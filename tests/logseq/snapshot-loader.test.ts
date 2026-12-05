@@ -328,4 +328,29 @@ describe('snapshot-loader', () => {
     expect(page?.effectiveTagIdents.has(':user.class/A')).toBe(true);
     expect(page?.effectiveTagIdents.has(':user.class/B')).toBe(true);
   });
+
+  it('uses identical bound variables across DataScript or branches in Q1 schema query', async () => {
+    const capturedQueries: string[] = [];
+    const sdk = {
+      Editor: {
+        getAllProperties: vi.fn(async () => []),
+        getAllTags: vi.fn(async () => []),
+      },
+      DB: {
+        datascriptQuery: vi.fn(async (query: string) => {
+          capturedQueries.push(query);
+          return [];
+        }),
+      },
+    } as unknown as ILSPluginUser;
+
+    await loadSchemaCatalog(sdk);
+
+    expect(capturedQueries).toHaveLength(1);
+    const q1 = capturedQueries[0] ?? '';
+    expect(q1).toContain(`[?t :db/ident ${BUILTIN_CLASS_IDENTS.property}]`);
+    expect(q1).toContain(`[?t :db/ident ${BUILTIN_CLASS_IDENTS.tag}]`);
+    expect(q1).not.toContain('?pt');
+    expect(q1).not.toContain('?tt');
+  });
 });

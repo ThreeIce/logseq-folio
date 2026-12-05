@@ -45,8 +45,9 @@ const Q1_SCHEMA_QUERY = `[:find (pull ?e [
 ])
 :where
 (or
-  (and [?pt :db/ident ${BUILTIN_CLASS_IDENTS.property}] [?e :block/tags ?pt])
-  (and [?tt :db/ident ${BUILTIN_CLASS_IDENTS.tag}] [?e :block/tags ?tt]))]`;
+  [?t :db/ident ${BUILTIN_CLASS_IDENTS.property}]
+  [?t :db/ident ${BUILTIN_CLASS_IDENTS.tag}])
+[?e :block/tags ?t]]`;
 
 const Q3_ALL_PAGES_QUERY = `[:find (pull ?p [:db/id :block/uuid :block/title :block/journal-day :logseq.property/alias])
 :where

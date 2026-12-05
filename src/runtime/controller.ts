@@ -233,146 +233,167 @@ export class PluginController {
     this.lastReport = null;
     this.dispatch({ type: 'BOOT_START', graphKey: null });
 
-    const isDb = await checkDbGraph(this.sdk);
-    if (epoch !== this.bootEpoch) {
-      return this.getSnapshot();
-    }
-    if (!isDb) {
-      this.dispatch({
-        type: 'GRAPH_UNSUPPORTED',
-        graphKey: null,
-        reason: 'Logseq Folio only supports Logseq DB graphs',
-      });
-      return this.getSnapshot();
-    }
+    try {
+      const isDb = await checkDbGraph(this.sdk);
+      if (epoch !== this.bootEpoch) {
+        return this.getSnapshot();
+      }
+      if (!isDb) {
+        this.dispatch({
+          type: 'GRAPH_UNSUPPORTED',
+          graphKey: null,
+          reason: 'Logseq Folio only supports Logseq DB graphs',
+        });
+        return this.getSnapshot();
+      }
 
-    const graphKey = await getCurrentGraphKey(this.sdk);
-    if (epoch !== this.bootEpoch) {
-      return this.getSnapshot();
-    }
-    if (!graphKey) {
-      this.dispatch({
-        type: 'GRAPH_UNSUPPORTED',
-        graphKey: null,
-        reason: 'No active Logseq graph detected',
-      });
-      return this.getSnapshot();
-    }
+      const graphKey = await getCurrentGraphKey(this.sdk);
+      if (epoch !== this.bootEpoch) {
+        return this.getSnapshot();
+      }
+      if (!graphKey) {
+        this.dispatch({
+          type: 'GRAPH_UNSUPPORTED',
+          graphKey: null,
+          reason: 'No active Logseq graph detected',
+        });
+        return this.getSnapshot();
+      }
 
-    this.graphKey = graphKey;
-    this.dispatch({ type: 'BOOT_START', graphKey });
+      this.graphKey = graphKey;
+      this.dispatch({ type: 'BOOT_START', graphKey });
 
-    const allSettings = this.settingsAdapter.read();
-    const existingLocal = allSettings.byGraphKey[graphKey] ?? null;
-
-    const [loadedConfig, schemaCatalog] = await Promise.all([
-      loadSharedConfig(this.sdk),
-      loadSchemaCatalog(this.sdk),
-    ]);
-    if (epoch !== this.bootEpoch) {
-      return this.getSnapshot();
-    }
-
-    this.schemaCatalog = schemaCatalog;
-
-    if (loadedConfig === null) {
-      this.graphConfig = null;
-      this.configPageUuid = null;
-      if (
-        existingLocal !== null &&
-        (existingLocal.enabled || existingLocal.knownConfigPageUuid !== null)
-      ) {
+      const allSettings = this.settingsAdapter.read();
+      const existingLocal = allSettings.byGraphKey[graphKey] ?? null;
+      if (existingLocal !== null) {
         this.localState = existingLocal;
+      }
+
+      const [loadedConfig, schemaCatalog] = await Promise.all([
+        loadSharedConfig(this.sdk),
+        loadSchemaCatalog(this.sdk),
+      ]);
+      if (epoch !== this.bootEpoch) {
+        return this.getSnapshot();
+      }
+
+      this.schemaCatalog = schemaCatalog;
+
+      if (loadedConfig === null) {
+        this.graphConfig = null;
+        this.configPageUuid = null;
+        if (
+          existingLocal !== null &&
+          (existingLocal.enabled || existingLocal.knownConfigPageUuid !== null)
+        ) {
+          this.localState = existingLocal;
+          this.dispatch({
+            type: 'BOOT_DISABLED',
+            graphKey,
+            reason: 'config_page_missing',
+            error: this.makeError(
+              'CONFIG_PAGE_MISSING',
+              'Shared plugin configuration page is missing from this graph',
+              true,
+            ),
+          });
+        } else {
+          this.localState = existingLocal ?? createDefaultGraphLocalState('fresh_init');
+          this.dispatch({
+            type: 'BOOT_DISABLED',
+            graphKey,
+            reason: 'fresh_install',
+          });
+        }
+        return this.getSnapshot();
+      }
+
+      if (loadedConfig.error !== undefined || !loadedConfig.config) {
+        this.graphConfig = null;
+        this.configPageUuid = loadedConfig.pageUuid;
+        this.localState = existingLocal ?? createDefaultGraphLocalState('device_join');
         this.dispatch({
           type: 'BOOT_DISABLED',
           graphKey,
-          reason: 'config_page_missing',
+          reason: 'invalid_config',
           error: this.makeError(
-            'CONFIG_PAGE_MISSING',
-            'Shared plugin configuration page is missing from this graph',
+            'INVALID_GRAPH_CONFIG',
+            loadedConfig.error ?? 'Graph shared configuration is malformed',
             true,
           ),
         });
-      } else {
-        this.localState = existingLocal ?? createDefaultGraphLocalState('fresh_init');
+        return this.getSnapshot();
+      }
+
+      this.graphConfig = loadedConfig.config;
+      this.configPageUuid = loadedConfig.pageUuid;
+
+      if (existingLocal === null) {
+        this.localState = {
+          ...createDefaultGraphLocalState('device_join'),
+          knownConfigPageUuid: loadedConfig.pageUuid,
+        };
         this.dispatch({
           type: 'BOOT_DISABLED',
           graphKey,
-          reason: 'fresh_install',
+          reason: 'device_join',
         });
+        return this.getSnapshot();
       }
-      return this.getSnapshot();
-    }
 
-    if (loadedConfig.error !== undefined || !loadedConfig.config) {
-      this.graphConfig = null;
-      this.configPageUuid = loadedConfig.pageUuid;
-      this.localState = existingLocal ?? createDefaultGraphLocalState('device_join');
+      this.localState = existingLocal;
+      const hasToken = existingLocal.readwiseAccessToken.trim().length > 0;
+
+      if (!existingLocal.enabled) {
+        this.dispatch({
+          type: 'BOOT_DISABLED',
+          graphKey,
+          reason: hasToken ? 'user_disabled' : 'token_missing',
+        });
+        return this.getSnapshot();
+      }
+
+      if (!hasToken) {
+        this.dispatch({
+          type: 'BOOT_DISABLED',
+          graphKey,
+          reason: 'token_missing',
+        });
+        return this.getSnapshot();
+      }
+
+      let nextPollAt: string | null = null;
+      if (existingLocal.autoSyncEnabled) {
+        nextPollAt = this.scheduler.scheduleAfterBootEnabled(
+          existingLocal.startupDelaySeconds,
+          existingLocal.pollIntervalMinutes,
+          (trigger) => this.handleScheduledTrigger(trigger),
+        );
+      }
+
+      this.dispatch({
+        type: 'BOOT_ENABLED',
+        graphKey,
+        nextPollAt,
+      });
+      return this.getSnapshot();
+    } catch (error) {
+      if (epoch !== this.bootEpoch) {
+        return this.getSnapshot();
+      }
+      const secrets = this.localState
+        ? buildTokenSecrets(this.localState.readwiseAccessToken)
+        : [];
+      const message = redactError(error, secrets);
+      console.error('[logseq-folio] boot failed:', message);
       this.dispatch({
         type: 'BOOT_DISABLED',
-        graphKey,
+        graphKey: this.graphKey ?? '',
         reason: 'invalid_config',
-        error: this.makeError(
-          'INVALID_GRAPH_CONFIG',
-          loadedConfig.error ?? 'Graph shared configuration is malformed',
-          true,
-        ),
+        error: this.makeError('BOOT_FAILED', message, true, secrets),
       });
       return this.getSnapshot();
     }
-
-    this.graphConfig = loadedConfig.config;
-    this.configPageUuid = loadedConfig.pageUuid;
-
-    if (existingLocal === null) {
-      this.localState = {
-        ...createDefaultGraphLocalState('device_join'),
-        knownConfigPageUuid: loadedConfig.pageUuid,
-      };
-      this.dispatch({
-        type: 'BOOT_DISABLED',
-        graphKey,
-        reason: 'device_join',
-      });
-      return this.getSnapshot();
-    }
-
-    this.localState = existingLocal;
-    const hasToken = existingLocal.readwiseAccessToken.trim().length > 0;
-
-    if (!existingLocal.enabled) {
-      this.dispatch({
-        type: 'BOOT_DISABLED',
-        graphKey,
-        reason: hasToken ? 'user_disabled' : 'token_missing',
-      });
-      return this.getSnapshot();
-    }
-
-    if (!hasToken) {
-      this.dispatch({
-        type: 'BOOT_DISABLED',
-        graphKey,
-        reason: 'token_missing',
-      });
-      return this.getSnapshot();
-    }
-
-    let nextPollAt: string | null = null;
-    if (existingLocal.autoSyncEnabled) {
-      nextPollAt = this.scheduler.scheduleAfterBootEnabled(
-        existingLocal.startupDelaySeconds,
-        existingLocal.pollIntervalMinutes,
-        (trigger) => this.handleScheduledTrigger(trigger),
-      );
-    }
-
-    this.dispatch({
-      type: 'BOOT_ENABLED',
-      graphKey,
-      nextPollAt,
-    });
-    return this.getSnapshot();
   }
 
   async refreshSchemaCatalog(): Promise<GraphSchemaCatalog> {

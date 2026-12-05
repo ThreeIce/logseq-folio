@@ -394,7 +394,7 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
           </div>
 
           {tokenTest.status === 'ok' && (
-            <div class="folio-banner folio-banner--success">连接验证通过（Readwise API v2/auth 204）</div>
+            <div class="folio-banner folio-banner--success">连接验证通过（Readwise Token 有效）</div>
           )}
           {tokenTest.status === 'error' && (
             <div class="folio-banner folio-banner--error">连接验证失败：{tokenTest.message}</div>

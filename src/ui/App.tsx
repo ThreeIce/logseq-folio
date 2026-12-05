@@ -199,6 +199,11 @@ export function App(props: AppProps) {
     setIsRefreshingSchema(true);
     try {
       await controller.refreshSchemaCatalog();
+    } catch (error) {
+      setFeedback({
+        tone: 'error',
+        message: error instanceof Error ? error.message : String(error),
+      });
     } finally {
       setIsRefreshingSchema(false);
     }

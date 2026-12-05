@@ -226,7 +226,9 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: PluginController):
     if (payload?.visible === true) {
       const snap = controller.getSnapshot();
       if (snap.lifecycle.status !== 'unsupported_graph' && snap.lifecycle.status !== 'booting') {
-        void controller.refreshSchemaCatalog();
+        void controller.refreshSchemaCatalog().catch((error: unknown) => {
+          console.error('[logseq-folio] schema refresh failed:', error);
+        });
       }
     }
   };

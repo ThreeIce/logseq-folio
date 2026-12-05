@@ -788,4 +788,30 @@ describe('runtime/controller', () => {
     expect(env.getStoredSettings().byGraphKey['graph-mid-delete']?.enabled).toBe(false);
     expect(env.graphWriteCalls).toHaveLength(0);
   });
+
+  it('does not hang in booting when datascriptQuery fails during boot', async () => {
+    const fixture = createEmptyGraphFixture('graph-boot-fail', true);
+    const env = createMockControllerEnv(fixture);
+    (env.sdk.DB.datascriptQuery as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      new Error('DataScript query error'),
+    );
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    try {
+      const controller = new PluginController({
+        sdk: env.sdk,
+        readerClient: { verifyAuth: vi.fn(async () => true), listPage: vi.fn() },
+        settingsAdapter: env.settingsAdapter,
+      });
+
+      const snap = await controller.boot();
+      expect(snap.lifecycle.status).toBe('disabled');
+      if (snap.lifecycle.status === 'disabled') {
+        expect(snap.lifecycle.lastError?.code).toBe('BOOT_FAILED');
+        expect(snap.lifecycle.lastError?.message).toContain('DataScript query error');
+      }
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+  });
 });
