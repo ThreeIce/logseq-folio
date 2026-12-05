@@ -1,0 +1,791 @@
+import type { ILSPluginUser, PageEntity } from '@logseq/libs/dist/LSPlugin';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  computeAdmissionRuleHash,
+  createDefaultGraphConfig,
+  serializeGraphSharedConfig,
+  type GraphSharedConfigV1,
+} from '../../src/config/graph-config';
+import {
+  createDefaultGraphLocalState,
+  type LocalPluginSettings,
+} from '../../src/config/local-config';
+import {
+  BUILTIN_CLASS_IDENTS,
+  INTERNAL_PROPS,
+  PROP_SPECS,
+  PUBLIC_PROP_SLOTS,
+  PUBLIC_TAG_SLOTS,
+  TAG_SPECS,
+  getUniqueDefaultPropSpecs,
+} from '../../src/domain/schema-specs';
+import {
+  ReaderAuthError,
+  ReaderTransientError,
+  type ReaderHttpClient,
+  type ReaderListPageResponse,
+} from '../../src/reader/http-client';
+import { PluginController, type LocalSettingsAdapter } from '../../src/runtime/controller';
+import { SyncScheduler, type SchedulerTimerApi } from '../../src/runtime/scheduler';
+
+interface FakeTimer {
+  id: number;
+  fireAt: number;
+  cb: () => void;
+  cleared: boolean;
+}
+
+class DeterministicClock {
+  currentMs: number;
+  private nextId = 1;
+  readonly timers: FakeTimer[] = [];
+
+  constructor(startIso: string) {
+    this.currentMs = Date.parse(startIso);
+  }
+
+  readonly api: SchedulerTimerApi = {
+    setTimeout: (cb, ms) => {
+      const entry: FakeTimer = {
+        id: this.nextId++,
+        fireAt: this.currentMs + ms,
+        cb,
+        cleared: false,
+      };
+      this.timers.push(entry);
+      return entry.id;
+    },
+    clearTimeout: (handle) => {
+      const entry = this.timers.find((t) => t.id === handle);
+      if (entry) {
+        entry.cleared = true;
+      }
+    },
+    now: () => this.currentMs,
+  };
+
+  async advanceBy(ms: number): Promise<void> {
+    const target = this.currentMs + ms;
+    while (true) {
+      const next = this.timers
+        .filter((t) => !t.cleared && t.fireAt <= target)
+        .sort((a, b) => a.fireAt - b.fireAt)[0];
+      if (!next) {
+        break;
+      }
+      next.cleared = true;
+      this.currentMs = next.fireAt;
+      next.cb();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    this.currentMs = target;
+  }
+}
+
+interface GraphFixture {
+  readonly graphKey: string;
+  readonly isDbGraph: boolean;
+  configPage: { id: number; uuid: string; title: string; rawConfig: unknown } | null;
+  props: Map<string, { id: number; uuid: string; ident: string; key: string; title: string; type: string; cardinality: string }>;
+  tags: Map<string, { id: number; uuid: string; ident: string; title: string; extendsIdents: string[]; propertyIdents: string[] }>;
+}
+
+function createEmptyGraphFixture(graphKey: string, isDbGraph = true): GraphFixture {
+  return {
+    graphKey,
+    isDbGraph,
+    configPage: null,
+    props: new Map(),
+    tags: new Map(),
+  };
+}
+
+function createProvisionedGraphFixture(graphKey: string): {
+  fixture: GraphFixture;
+  config: GraphSharedConfigV1;
+} {
+  const fixture = createEmptyGraphFixture(graphKey, true);
+  const base = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
+  const tags = { ...base.bindings.tags };
+  const props = { ...base.bindings.props };
+
+  let nextId = 100;
+  for (const spec of Object.values(INTERNAL_PROPS)) {
+    const id = nextId++;
+    fixture.props.set(spec.ident, {
+      id,
+      uuid: `prop-uuid-${spec.key}`,
+      ident: spec.ident,
+      key: spec.key,
+      title: spec.key,
+      type: spec.type,
+      cardinality: spec.cardinality,
+    });
+  }
+
+  for (const spec of getUniqueDefaultPropSpecs(Object.values(PROP_SPECS))) {
+    const id = nextId++;
+    fixture.props.set(spec.defaultIdent, {
+      id,
+      uuid: `prop-uuid-${spec.defaultKey}`,
+      ident: spec.defaultIdent,
+      key: spec.defaultKey,
+      title: spec.defaultDisplayName,
+      type: spec.type,
+      cardinality: spec.cardinality,
+    });
+  }
+
+  for (const slot of PUBLIC_PROP_SLOTS) {
+    props[slot] = { mode: 'default', resolvedIdent: PROP_SPECS[slot].defaultIdent };
+  }
+
+  for (const slot of PUBLIC_TAG_SLOTS) {
+    const spec = TAG_SPECS[slot];
+    const id = nextId++;
+    fixture.tags.set(spec.defaultIdent, {
+      id,
+      uuid: `tag-uuid-${slot}`,
+      ident: spec.defaultIdent,
+      title: spec.defaultName,
+      extendsIdents: spec.extendsSlot ? [TAG_SPECS[spec.extendsSlot].defaultIdent] : [],
+      propertyIdents: [],
+    });
+    tags[slot] = { mode: 'default', resolvedIdent: spec.defaultIdent };
+  }
+
+  const config: GraphSharedConfigV1 = {
+    ...base,
+    bindings: { ...base.bindings, tags, props },
+  };
+
+  fixture.configPage = {
+    id: 50,
+    uuid: `cfg-uuid-${graphKey}`,
+    title: 'Logseq Folio Config',
+    rawConfig: serializeGraphSharedConfig(config),
+  };
+
+  return { fixture, config };
+}
+
+function createMockControllerEnv(initialGraph: GraphFixture, initialSettings: LocalPluginSettings = { byGraphKey: {} }) {
+  let activeGraph = initialGraph;
+  let storedSettings: LocalPluginSettings = initialSettings;
+  let nextId = 500;
+  const graphWriteCalls: string[] = [];
+  const settingsWriteCalls: LocalPluginSettings[] = [];
+
+  const settingsAdapter: LocalSettingsAdapter = {
+    read: () => storedSettings,
+    write: async (next) => {
+      storedSettings = next;
+      settingsWriteCalls.push(next);
+    },
+  };
+
+  const sdk = {
+    App: {
+      checkCurrentIsDbGraph: vi.fn(async () => activeGraph.isDbGraph),
+      getCurrentGraph: vi.fn(async () => ({
+        url: activeGraph.graphKey,
+        name: activeGraph.graphKey,
+        path: `/graphs/${activeGraph.graphKey}`,
+      })),
+    },
+    DB: {
+      datascriptQuery: vi.fn(async (query: string) => {
+        if (query.includes(INTERNAL_PROPS.config.ident) && !query.includes(INTERNAL_PROPS.sourceAnchors.ident)) {
+          if (!activeGraph.configPage) {
+            return [];
+          }
+          return [
+            [
+              {
+                ':db/id': activeGraph.configPage.id,
+                ':block/uuid': activeGraph.configPage.uuid,
+                ':block/title': activeGraph.configPage.title,
+                [INTERNAL_PROPS.config.ident]: activeGraph.configPage.rawConfig,
+              },
+            ],
+          ];
+        }
+        if (query.includes(BUILTIN_CLASS_IDENTS.property) && query.includes(BUILTIN_CLASS_IDENTS.tag)) {
+          return [
+            ...Array.from(activeGraph.props.values()).map((p) => [
+              {
+                ':db/id': p.id,
+                ':db/ident': p.ident,
+                ':block/uuid': p.uuid,
+                ':block/title': p.title,
+                ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.property }],
+                ':db/cardinality':
+                  p.cardinality === 'many' ? ':db.cardinality/many' : ':db.cardinality/one',
+                ':logseq.property/type': p.type,
+                ':logseq.property/classes': [],
+              },
+            ]),
+            ...Array.from(activeGraph.tags.values()).map((t) => [
+              {
+                ':db/id': t.id,
+                ':db/ident': t.ident,
+                ':block/uuid': t.uuid,
+                ':block/title': t.title,
+                ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.tag }],
+                ':logseq.property.class/extends': t.extendsIdents.map((ident) => ({ ':db/ident': ident })),
+                ':logseq.property.class/properties': t.propertyIdents.map((ident) => ({ ':db/ident': ident })),
+              },
+            ]),
+          ];
+        }
+        if (query.includes(INTERNAL_PROPS.sourceAnchors.ident)) {
+          return activeGraph.configPage
+            ? [
+                [
+                  {
+                    ':db/id': activeGraph.configPage.id,
+                    ':block/uuid': activeGraph.configPage.uuid,
+                    ':block/title': activeGraph.configPage.title,
+                    [INTERNAL_PROPS.config.ident]: activeGraph.configPage.rawConfig,
+                  },
+                ],
+              ]
+            : [];
+        }
+        return [];
+      }),
+    },
+    Editor: {
+      getAllProperties: vi.fn(async () =>
+        Array.from(activeGraph.props.values()).map((p) => ({
+          id: p.id,
+          uuid: p.uuid,
+          ident: p.ident,
+          title: p.title,
+          name: p.key,
+          ':logseq.property/type': p.type,
+          cardinality: p.cardinality === 'many' ? ':db.cardinality/many' : ':db.cardinality/one',
+        })) as unknown as PageEntity[],
+      ),
+      getAllTags: vi.fn(async () =>
+        Array.from(activeGraph.tags.values()).map((t) => ({
+          id: t.id,
+          uuid: t.uuid,
+          ident: t.ident,
+          title: t.title,
+          name: t.title,
+        })) as unknown as PageEntity[],
+      ),
+      getProperty: vi.fn(async (key: string) => {
+        for (const p of activeGraph.props.values()) {
+          if (p.key === key || p.ident === key) {
+            return { id: p.id, uuid: p.uuid, ident: p.ident, title: p.title } as unknown as PageEntity;
+          }
+        }
+        return null;
+      }),
+      upsertProperty: vi.fn(async (key: string, schema: { type?: string; cardinality?: string }) => {
+        graphWriteCalls.push(`upsertProperty:${key}`);
+        const id = nextId++;
+        const ident = `:plugin.property.logseq-folio/${key}`;
+        const entry = {
+          id,
+          uuid: `prop-uuid-${key}-${id}`,
+          ident,
+          key,
+          title: key,
+          type: schema.type ?? 'default',
+          cardinality: schema.cardinality ?? 'one',
+        };
+        activeGraph.props.set(ident, entry);
+        return { id, uuid: entry.uuid, ident, title: key } as unknown as PageEntity;
+      }),
+      getTag: vi.fn(async (ident: string) => {
+        const tag = activeGraph.tags.get(ident);
+        return tag ? ({ id: tag.id, uuid: tag.uuid, ident: tag.ident, title: tag.title } as unknown as PageEntity) : null;
+      }),
+      createTag: vi.fn(async (name: string) => {
+        graphWriteCalls.push(`createTag:${name}`);
+        const id = nextId++;
+        const ident = `:plugin.class.logseq-folio/${name}`;
+        const entry = {
+          id,
+          uuid: `tag-uuid-${name}-${id}`,
+          ident,
+          title: name,
+          extendsIdents: [],
+          propertyIdents: [],
+        };
+        activeGraph.tags.set(ident, entry);
+        return { id, uuid: entry.uuid, ident, title: name } as unknown as PageEntity;
+      }),
+      addTagExtends: vi.fn(async (childUuid: string, parentUuid: string) => {
+        graphWriteCalls.push(`addTagExtends:${childUuid}->${parentUuid}`);
+        const child = Array.from(activeGraph.tags.values()).find((t) => t.uuid === childUuid);
+        const parent = Array.from(activeGraph.tags.values()).find((t) => t.uuid === parentUuid);
+        if (child && parent && !child.extendsIdents.includes(parent.ident)) {
+          child.extendsIdents.push(parent.ident);
+        }
+      }),
+      addTagProperty: vi.fn(async (tagId: number, propIdent: string) => {
+        graphWriteCalls.push(`addTagProperty:${tagId}:${propIdent}`);
+        const tag = Array.from(activeGraph.tags.values()).find((t) => t.id === tagId);
+        if (tag && !tag.propertyIdents.includes(propIdent)) {
+          tag.propertyIdents.push(propIdent);
+        }
+      }),
+      getPage: vi.fn(async (nameOrUuid: string) => {
+        if (
+          activeGraph.configPage &&
+          (activeGraph.configPage.uuid === nameOrUuid ||
+            activeGraph.configPage.title === nameOrUuid)
+        ) {
+          return {
+            id: activeGraph.configPage.id,
+            uuid: activeGraph.configPage.uuid,
+            title: activeGraph.configPage.title,
+          } as unknown as PageEntity;
+        }
+        return null;
+      }),
+      createPage: vi.fn(async (title: string) => {
+        graphWriteCalls.push(`createPage:${title}`);
+        const id = nextId++;
+        const uuid = `cfg-created-${id}`;
+        activeGraph.configPage = { id, uuid, title, rawConfig: null };
+        return { id, uuid, title } as unknown as PageEntity;
+      }),
+      insertBlock: vi.fn(async (_parent: unknown, content: string) => {
+        graphWriteCalls.push(`insertBlock:${content.slice(0, 20)}`);
+        const id = nextId++;
+        return { id, uuid: `blk-${id}`, title: content };
+      }),
+      updateBlock: vi.fn(async (id: number, title: string) => {
+        graphWriteCalls.push(`updateBlock:${id}:${title}`);
+        for (const p of activeGraph.props.values()) {
+          if (p.id === id) {
+            p.title = title;
+          }
+        }
+      }),
+      upsertBlockProperty: vi.fn(async (target: unknown, key: string, value: unknown) => {
+        graphWriteCalls.push(`upsertBlockProperty:${String(target)}:${key}`);
+        if (
+          key === INTERNAL_PROPS.config.ident &&
+          activeGraph.configPage &&
+          (target === activeGraph.configPage.uuid || target === activeGraph.configPage.id)
+        ) {
+          activeGraph.configPage.rawConfig = value;
+        }
+      }),
+    },
+  } as unknown as ILSPluginUser;
+
+  return {
+    sdk,
+    settingsAdapter,
+    graphWriteCalls,
+    settingsWriteCalls,
+    getStoredSettings: () => storedSettings,
+    switchGraph: (nextGraph: GraphFixture) => {
+      activeGraph = nextGraph;
+    },
+  };
+}
+
+describe('runtime/controller', () => {
+  it('fresh install boot performs 0 graph writes and 0 settings writes', async () => {
+    const graph = createEmptyGraphFixture('graph-fresh');
+    const env = createMockControllerEnv(graph);
+    const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
+    const controller = new PluginController({
+      sdk: env.sdk,
+      settingsAdapter: env.settingsAdapter,
+      scheduler: new SyncScheduler(clock.api),
+      now: clock.api.now,
+    });
+
+    const snap = await controller.boot();
+    expect(snap.lifecycle).toEqual({
+      status: 'disabled',
+      graphKey: 'graph-fresh',
+      reason: 'fresh_install',
+      lastError: null,
+    });
+    expect(env.graphWriteCalls).toHaveLength(0);
+    expect(env.settingsWriteCalls).toHaveLength(0);
+  });
+
+  it('rejects bad token during initializeAndEnable with 0 graph writes and redacted error', async () => {
+    const graph = createEmptyGraphFixture('graph-bad-token');
+    const env = createMockControllerEnv(graph);
+    const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
+    const badToken = 'rw_invalid_secret_999999';
+
+    const readerClient: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'> = {
+      verifyAuth: vi.fn(async () => {
+        throw new ReaderAuthError(`Invalid token ${badToken}`);
+      }),
+      listPage: vi.fn(),
+    };
+
+    const controller = new PluginController({
+      sdk: env.sdk,
+      readerClient,
+      settingsAdapter: env.settingsAdapter,
+      scheduler: new SyncScheduler(clock.api),
+      now: clock.api.now,
+    });
+
+    await controller.boot();
+    const res = await controller.initializeAndEnable(createDefaultGraphConfig(), {
+      readwiseAccessToken: badToken,
+      autoSyncEnabled: true,
+      pollIntervalMinutes: 30,
+    });
+
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.message).not.toContain(badToken);
+    }
+    expect(controller.getSnapshot().lifecycle).toMatchObject({
+      status: 'disabled',
+      reason: 'token_invalidated',
+    });
+    expect(env.graphWriteCalls).toHaveLength(0);
+    expect(env.settingsWriteCalls).toHaveLength(0);
+  });
+
+  it('initializeAndEnable provisions defaults and schedules pollIntervalMinutes (NOT immediate pull or startupDelaySeconds)', async () => {
+    const graph = createEmptyGraphFixture('graph-init');
+    const env = createMockControllerEnv(graph);
+    const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
+    const listPage = vi.fn(async (): Promise<ReaderListPageResponse> => ({
+      count: 0,
+      nextPageCursor: null,
+      results: [],
+    }));
+    const readerClient: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'> = {
+      verifyAuth: vi.fn(async () => true),
+      listPage,
+    };
+
+    const controller = new PluginController({
+      sdk: env.sdk,
+      readerClient,
+      settingsAdapter: env.settingsAdapter,
+      scheduler: new SyncScheduler(clock.api),
+      now: clock.api.now,
+    });
+
+    await controller.boot();
+    const res = await controller.initializeAndEnable(createDefaultGraphConfig(), {
+      readwiseAccessToken: 'rw_valid_token_12345',
+      autoSyncEnabled: true,
+      pollIntervalMinutes: 30,
+      startupDelaySeconds: 60,
+    });
+
+    expect(res.ok).toBe(true);
+    const snap = controller.getSnapshot();
+    expect(snap.lifecycle).toEqual({
+      status: 'enabled',
+      graphKey: 'graph-init',
+      nextPollAt: '2026-12-05T10:30:00.000Z',
+      lastReport: null,
+    });
+    expect(listPage).not.toHaveBeenCalled();
+
+    await clock.advanceBy(60_000);
+    expect(listPage).not.toHaveBeenCalled();
+
+    await clock.advanceBy(28 * 60_000);
+    expect(listPage).not.toHaveBeenCalled();
+
+    await clock.advanceBy(60_000);
+    expect(listPage).toHaveBeenCalled();
+  });
+
+  it('device_join restores shared config with autoSyncEnabled: false and 0 writes', async () => {
+    const { fixture, config } = createProvisionedGraphFixture('graph-shared');
+    const env = createMockControllerEnv(fixture, { byGraphKey: {} });
+    const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
+    const controller = new PluginController({
+      sdk: env.sdk,
+      settingsAdapter: env.settingsAdapter,
+      scheduler: new SyncScheduler(clock.api),
+      now: clock.api.now,
+    });
+
+    const snap = await controller.boot();
+    expect(snap.lifecycle).toEqual({
+      status: 'disabled',
+      graphKey: 'graph-shared',
+      reason: 'device_join',
+      lastError: null,
+    });
+    expect(snap.graphConfig).toEqual(config);
+    expect(snap.localState?.autoSyncEnabled).toBe(false);
+    expect(env.graphWriteCalls).toHaveLength(0);
+    expect(env.settingsWriteCalls).toHaveLength(0);
+  });
+
+  it('falls back to config_page_missing without recreating when config page was deleted', async () => {
+    const graph = createEmptyGraphFixture('graph-deleted-cfg');
+    const priorLocal = {
+      ...createDefaultGraphLocalState('fresh_init'),
+      readwiseAccessToken: 'rw_valid_token_12345',
+      enabled: true,
+      knownConfigPageUuid: 'old-deleted-cfg-uuid',
+    };
+    const env = createMockControllerEnv(graph, {
+      byGraphKey: { 'graph-deleted-cfg': priorLocal },
+    });
+    const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
+    const controller = new PluginController({
+      sdk: env.sdk,
+      settingsAdapter: env.settingsAdapter,
+      scheduler: new SyncScheduler(clock.api),
+      now: clock.api.now,
+    });
+
+    const snap = await controller.boot();
+    expect(snap.lifecycle).toMatchObject({
+      status: 'disabled',
+      graphKey: 'graph-deleted-cfg',
+      reason: 'config_page_missing',
+    });
+    expect(env.graphWriteCalls).toHaveLength(0);
+  });
+
+  it('transitions to disabled(token_invalidated) on 401 and stays enabled on 403 during sync', async () => {
+    const { fixture, config } = createProvisionedGraphFixture('graph-auth-test');
+    const local = {
+      ...createDefaultGraphLocalState('fresh_init'),
+      readwiseAccessToken: 'rw_token_live_12345',
+      enabled: true,
+      autoSyncEnabled: true,
+      pollIntervalMinutes: 30,
+      knownConfigPageUuid: fixture.configPage!.uuid,
+      readwiseCursor: {
+        lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
+        lastAdmissionRuleHash: computeAdmissionRuleHash(config),
+        pendingRetryDocIds: [],
+        lastSuccessAt: '2026-12-05T09:00:00.000Z',
+      },
+    };
+    const env = createMockControllerEnv(fixture, {
+      byGraphKey: { 'graph-auth-test': local },
+    });
+    const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
+    const scheduler = new SyncScheduler(clock.api);
+
+    let mode: '403' | '401' = '403';
+    const readerClient: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'> = {
+      verifyAuth: vi.fn(async () => true),
+      listPage: vi.fn(async () => {
+        if (mode === '403') {
+          throw new ReaderTransientError('Forbidden (HTTP 403)', { status: 403, code: 'READER_HTTP_403' });
+        }
+        throw new ReaderAuthError('Unauthorized (HTTP 401)');
+      }),
+    };
+
+    const controller = new PluginController({
+      sdk: env.sdk,
+      readerClient,
+      settingsAdapter: env.settingsAdapter,
+      scheduler,
+      now: clock.api.now,
+    });
+
+    await controller.boot();
+    expect(controller.getSnapshot().lifecycle).toMatchObject({
+      status: 'enabled',
+      nextPollAt: '2026-12-05T10:01:00.000Z',
+    });
+
+    await controller.triggerSync('manual');
+    expect(controller.getSnapshot().lifecycle).toMatchObject({
+      status: 'enabled',
+      nextPollAt: '2026-12-05T10:30:00.000Z',
+    });
+    expect(controller.getSnapshot().lastReport?.status).toBe('failed');
+
+    mode = '401';
+    await controller.triggerSync('manual');
+    expect(controller.getSnapshot().lifecycle).toMatchObject({
+      status: 'disabled',
+      reason: 'token_invalidated',
+    });
+    expect(scheduler.getNextPollAt()).toBeNull();
+    expect(env.getStoredSettings().byGraphKey['graph-auth-test']?.enabled).toBe(false);
+  });
+
+  it('isolates per-graph state and aborts active sync on handleGraphChanged()', async () => {
+    const { fixture: graphA, config: configA } = createProvisionedGraphFixture('graph-a');
+    const graphB = createEmptyGraphFixture('graph-b', false);
+
+    const localA = {
+      ...createDefaultGraphLocalState('fresh_init'),
+      readwiseAccessToken: 'rw_token_a_12345',
+      enabled: true,
+      autoSyncEnabled: true,
+      knownConfigPageUuid: graphA.configPage!.uuid,
+      readwiseCursor: {
+        lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
+        lastAdmissionRuleHash: computeAdmissionRuleHash(configA),
+        pendingRetryDocIds: [],
+        lastSuccessAt: '2026-12-05T09:00:00.000Z',
+      },
+    };
+
+    const env = createMockControllerEnv(graphA, { byGraphKey: { 'graph-a': localA } });
+    const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
+    const scheduler = new SyncScheduler(clock.api);
+
+    let capturedSignal: AbortSignal | undefined;
+    let releaseList!: () => void;
+    const listStarted = new Promise<void>((resolve) => {
+      releaseList = resolve;
+    });
+
+    const readerClient: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'> = {
+      verifyAuth: vi.fn(async () => true),
+      listPage: vi.fn(
+        async (_token, _params, signal): Promise<ReaderListPageResponse> => {
+          capturedSignal = signal;
+          releaseList();
+          return await new Promise<ReaderListPageResponse>((_resolve, reject) => {
+            signal?.addEventListener('abort', () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          });
+        },
+      ),
+    };
+
+    const controller = new PluginController({
+      sdk: env.sdk,
+      readerClient,
+      settingsAdapter: env.settingsAdapter,
+      scheduler,
+      now: clock.api.now,
+    });
+
+    await controller.boot();
+    const syncPromise = controller.triggerSync('manual');
+    await listStarted;
+
+    expect(controller.getSnapshot().lifecycle.status).toBe('syncing');
+
+    env.switchGraph(graphB);
+    const snapAfterSwitch = await controller.handleGraphChanged();
+    await syncPromise;
+
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(scheduler.getNextPollAt()).toBeNull();
+    expect(snapAfterSwitch.lifecycle).toMatchObject({
+      status: 'unsupported_graph',
+    });
+    expect(env.getStoredSettings().byGraphKey['graph-a']?.enabled).toBe(true);
+    expect(env.getStoredSettings().byGraphKey['graph-b']).toBeUndefined();
+  });
+
+  it('saveConfig provisions newly enabled defaults and disableForCurrentGraph stops scheduler & marks user_disabled', async () => {
+    const { fixture, config } = createProvisionedGraphFixture('graph-save');
+    fixture.props.delete(PROP_SPECS.docTags.defaultIdent);
+
+    const local = {
+      ...createDefaultGraphLocalState('fresh_init'),
+      readwiseAccessToken: 'rw_token_save_12345',
+      enabled: true,
+      autoSyncEnabled: true,
+      pollIntervalMinutes: 30,
+      knownConfigPageUuid: fixture.configPage!.uuid,
+    };
+    const env = createMockControllerEnv(fixture, { byGraphKey: { 'graph-save': local } });
+    const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
+    const scheduler = new SyncScheduler(clock.api);
+    const readerClient: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'> = {
+      verifyAuth: vi.fn(async () => true),
+      listPage: vi.fn(async (): Promise<ReaderListPageResponse> => ({
+        count: 0,
+        nextPageCursor: null,
+        results: [],
+      })),
+    };
+
+    const controller = new PluginController({
+      sdk: env.sdk,
+      readerClient,
+      settingsAdapter: env.settingsAdapter,
+      scheduler,
+      now: clock.api.now,
+    });
+
+    await controller.boot();
+
+    const saveRes = await controller.saveConfig(
+      {
+        ...config,
+        features: { importReaderTags: true },
+      },
+      { pollIntervalMinutes: 15 },
+    );
+    expect(saveRes.ok).toBe(true);
+    expect(fixture.props.has(PROP_SPECS.docTags.defaultIdent)).toBe(true);
+    expect(controller.getSnapshot().lifecycle).toMatchObject({
+      status: 'enabled',
+      nextPollAt: '2026-12-05T10:15:00.000Z',
+    });
+
+    await controller.disableForCurrentGraph();
+    expect(scheduler.getNextPollAt()).toBeNull();
+    expect(controller.getSnapshot().lifecycle).toEqual({
+      status: 'disabled',
+      graphKey: 'graph-save',
+      reason: 'user_disabled',
+      lastError: null,
+    });
+    expect(env.getStoredSettings().byGraphKey['graph-save']?.enabled).toBe(false);
+  });
+
+  it('transitions to disabled(config_page_missing) when config page is deleted mid-session before sync', async () => {
+    const { fixture } = createProvisionedGraphFixture('graph-mid-delete');
+    const local = {
+      ...createDefaultGraphLocalState('fresh_init'),
+      readwiseAccessToken: 'rw_token_mid_12345',
+      enabled: true,
+      autoSyncEnabled: true,
+      knownConfigPageUuid: fixture.configPage!.uuid,
+    };
+    const env = createMockControllerEnv(fixture, { byGraphKey: { 'graph-mid-delete': local } });
+    const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
+    const scheduler = new SyncScheduler(clock.api);
+    const listPage = vi.fn();
+
+    const controller = new PluginController({
+      sdk: env.sdk,
+      readerClient: { verifyAuth: vi.fn(async () => true), listPage },
+      settingsAdapter: env.settingsAdapter,
+      scheduler,
+      now: clock.api.now,
+    });
+
+    await controller.boot();
+    fixture.configPage = null;
+
+    await controller.triggerSync('manual');
+    expect(listPage).not.toHaveBeenCalled();
+    expect(scheduler.getNextPollAt()).toBeNull();
+    expect(controller.getSnapshot().lifecycle).toMatchObject({
+      status: 'disabled',
+      reason: 'config_page_missing',
+    });
+    expect(env.getStoredSettings().byGraphKey['graph-mid-delete']?.enabled).toBe(false);
+    expect(env.graphWriteCalls).toHaveLength(0);
+  });
+});

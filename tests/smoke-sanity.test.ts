@@ -44,9 +44,22 @@ describe('plugin shell', () => {
   it('performs zero DB writes on plugin load', async () => {
     const checkCurrentIsDbGraph = vi.fn(async () => true);
     const registerCommandPalette = vi.fn(() => false);
+    const onCurrentGraphChanged = vi.fn(() => () => undefined);
+    const beforeunload = vi.fn();
+    const getCurrentGraph = vi.fn(async () => ({
+      url: 'logseq_db_fresh_test',
+      name: 'fresh_test',
+      path: '/graphs/fresh_test',
+    }));
+    const getAllProperties = vi.fn(async () => []);
+    const getAllTags = vi.fn(async () => []);
+    const datascriptQuery = vi.fn(async () => []);
     const writeTrap = vi.fn();
 
     const mockSdk = {
+      settings: {},
+      updateSettings: writeTrap,
+      beforeunload,
       ready: vi.fn((cb?: () => void) => {
         cb?.();
         return Promise.resolve();
@@ -54,28 +67,43 @@ describe('plugin shell', () => {
       App: {
         checkCurrentIsDbGraph,
         registerCommandPalette,
-        getCurrentGraph: writeTrap,
+        onCurrentGraphChanged,
+        getCurrentGraph,
       },
       Editor: new Proxy(
-        {},
         {
-          get: () => writeTrap,
+          getAllProperties,
+          getAllTags,
+        },
+        {
+          get: (target, prop) =>
+            prop in target ? target[prop as keyof typeof target] : writeTrap,
         },
       ),
       DB: new Proxy(
-        {},
         {
-          get: () => writeTrap,
+          datascriptQuery,
+        },
+        {
+          get: (target, prop) =>
+            prop in target ? target[prop as keyof typeof target] : writeTrap,
         },
       ),
     } as unknown as ILSPluginUser;
 
     vi.stubGlobal('logseq', mockSdk);
-    await import('../src/index');
-    await Promise.resolve();
+    const mod = await import('../src/index');
+    await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(checkCurrentIsDbGraph).toHaveBeenCalledTimes(1);
+    expect(onCurrentGraphChanged).toHaveBeenCalledTimes(1);
+    expect(beforeunload).toHaveBeenCalledTimes(1);
     expect(writeTrap).not.toHaveBeenCalled();
+    expect(mod.getActiveController()?.getSnapshot().lifecycle).toMatchObject({
+      status: 'disabled',
+      reason: 'fresh_install',
+    });
+    mod.getActiveController()?.dispose();
   });
 });
 

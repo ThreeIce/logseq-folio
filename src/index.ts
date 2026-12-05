@@ -1,15 +1,39 @@
 import '@logseq/libs';
 import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
+import { PluginController, type ControllerSnapshot } from './runtime/controller';
 
 export interface PluginInitResult {
-  isDbGraph: boolean;
-  devProbeRegistered: boolean;
+  readonly isDbGraph: boolean;
+  readonly devProbeRegistered: boolean;
+  readonly controller: PluginController;
+  readonly snapshot: ControllerSnapshot;
+}
+
+let activeController: PluginController | null = null;
+
+export function getActiveController(): PluginController | null {
+  return activeController;
 }
 
 export async function initializePlugin(sdk: ILSPluginUser = logseq): Promise<PluginInitResult> {
-  const isDbGraph = Boolean(await sdk.App.checkCurrentIsDbGraph());
-  let devProbeRegistered = false;
+  if (activeController) {
+    activeController.dispose();
+  }
 
+  const controller = new PluginController({ sdk });
+  activeController = controller;
+
+  sdk.App.registerCommandPalette(
+    {
+      key: 'logseq-folio-sync-now',
+      label: 'Logseq Folio: Sync Now',
+    },
+    async () => {
+      await controller.triggerSync('manual');
+    },
+  );
+
+  let devProbeRegistered = false;
   if (import.meta.env.DEV || import.meta.env.VITE_FOLIO_DEV_PROBE === 'true') {
     sdk.App.registerCommandPalette(
       {
@@ -24,10 +48,34 @@ export async function initializePlugin(sdk: ILSPluginUser = logseq): Promise<Plu
     devProbeRegistered = true;
   }
 
-  return { isDbGraph, devProbeRegistered };
+  const offGraphChanged =
+    typeof sdk.App.onCurrentGraphChanged === 'function'
+      ? sdk.App.onCurrentGraphChanged(() => {
+          void controller.handleGraphChanged();
+        })
+      : undefined;
+
+  if (typeof sdk.beforeunload === 'function') {
+    sdk.beforeunload(async () => {
+      if (typeof offGraphChanged === 'function') {
+        offGraphChanged();
+      }
+      controller.dispose();
+      if (activeController === controller) {
+        activeController = null;
+      }
+    });
+  }
+
+  const snapshot = await controller.boot();
+  const isDbGraph = snapshot.lifecycle.status !== 'unsupported_graph';
+
+  return { isDbGraph, devProbeRegistered, controller, snapshot };
 }
 
-export function bootstrapPlugin(sdk: ILSPluginUser | undefined = globalThis.logseq): Promise<void> | undefined {
+export function bootstrapPlugin(
+  sdk: ILSPluginUser | undefined = globalThis.logseq,
+): Promise<void> | undefined {
   if (!sdk || typeof sdk.ready !== 'function') {
     return undefined;
   }
