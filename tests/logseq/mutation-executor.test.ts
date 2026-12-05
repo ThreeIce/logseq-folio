@@ -1,0 +1,445 @@
+import type { BlockEntity, IBatchBlock, ILSPluginUser, PageEntity } from '@logseq/libs/dist/LSPlugin';
+import { describe, expect, it, vi } from 'vitest';
+import { INTERNAL_PROPS, PROP_SPECS, TAG_SPECS } from '../../src/domain/schema-specs';
+import type { DocumentMutationPlan, PlannedBlockNode } from '../../src/domain/types';
+import { JournalDateResolver } from '../../src/logseq/codecs';
+import {
+  executeDocumentMutationPlan,
+  type MutationExecutionContext,
+} from '../../src/logseq/mutation-executor';
+
+function createContext(sdk: ILSPluginUser, batchThreshold?: number): MutationExecutionContext {
+  return {
+    propTypesByIdent: new Map([
+      [PROP_SPECS.title.defaultIdent, 'default'],
+      [PROP_SPECS.author.defaultIdent, 'node'],
+      [PROP_SPECS.publishedDate.defaultIdent, 'date'],
+      [PROP_SPECS.savedAt.defaultIdent, 'datetime'],
+      [PROP_SPECS.highlightReaderUrl.defaultIdent, 'url'],
+    ]),
+    tagUuidByIdent: new Map([
+      [TAG_SPECS.reference.defaultIdent, 'tag-ref-uuid'],
+      [TAG_SPECS.highlight.defaultIdent, 'tag-hl-uuid'],
+      [TAG_SPECS.readwiseHighlight.defaultIdent, 'tag-rhl-uuid'],
+      [':user.class/Author', 'tag-author-uuid'],
+    ]),
+    journalDates: new JournalDateResolver(sdk),
+    ...(batchThreshold !== undefined ? { batchThreshold } : {}),
+  };
+}
+
+describe('mutation-executor', () => {
+  it('executes strictly 0 writes on No-op plan', async () => {
+    const createPage = vi.fn();
+    const insertBlock = vi.fn();
+    const insertBatchBlock = vi.fn();
+    const upsertBlockProperty = vi.fn();
+    const addBlockTag = vi.fn();
+    const updateBlock = vi.fn();
+    const removeBlockProperty = vi.fn();
+
+    const sdk = {
+      Editor: {
+        createPage,
+        insertBlock,
+        insertBatchBlock,
+        upsertBlockProperty,
+        addBlockTag,
+        updateBlock,
+        removeBlockProperty,
+        createJournalPage: vi.fn(),
+      },
+    } as unknown as ILSPluginUser;
+
+    const noOpPlan: DocumentMutationPlan = {
+      sourceId: 'readwise-reader',
+      remoteDocId: 'doc-noop',
+      docAnchor: 'readwise-reader:doc:doc-noop',
+      isNoOp: true,
+      ops: [],
+      warnings: [],
+    };
+
+    const result = await executeDocumentMutationPlan(sdk, noOpPlan, createContext(sdk));
+    expect(result.isNoOp).toBe(true);
+    expect(result.writeCalls).toBe(0);
+    expect(createPage).not.toHaveBeenCalled();
+    expect(insertBlock).not.toHaveBeenCalled();
+    expect(insertBatchBlock).not.toHaveBeenCalled();
+    expect(upsertBlockProperty).not.toHaveBeenCalled();
+    expect(addBlockTag).not.toHaveBeenCalled();
+    expect(updateBlock).not.toHaveBeenCalled();
+    expect(removeBlockProperty).not.toHaveBeenCalled();
+  });
+
+  it('enforces strict write order on create-reference-page (source-anchors FIRST, sync-fingerprint LAST) with A4/A5 codecs', async () => {
+    const callLog: string[] = [];
+    let nextId = 100;
+
+    const sdk = {
+      Editor: {
+        createPage: vi.fn(async (title: string, _props: unknown, opts?: { customUUID?: string }) => {
+          nextId += 1;
+          callLog.push(`createPage:${title}`);
+          return {
+            id: nextId,
+            uuid: opts?.customUUID ?? `page-uuid-${nextId}`,
+            title,
+          } as unknown as PageEntity;
+        }),
+        createJournalPage: vi.fn(async (date: string) => {
+          callLog.push(`createJournalPage:${date}`);
+          return { id: 901, uuid: `j-${date}`, title: date } as unknown as PageEntity;
+        }),
+        addBlockTag: vi.fn(async (uuid: string, tagId: string) => {
+          callLog.push(`addBlockTag:${uuid}:${tagId}`);
+        }),
+        upsertBlockProperty: vi.fn(
+          async (uuid: string, key: string, value: unknown, opts?: Record<string, unknown>) => {
+            callLog.push(`upsertProp:${uuid}:${key}:${JSON.stringify(value)}:${JSON.stringify(opts ?? null)}`);
+          },
+        ),
+      },
+    } as unknown as ILSPluginUser;
+
+    const plan: DocumentMutationPlan = {
+      sourceId: 'readwise-reader',
+      remoteDocId: 'doc-1',
+      docAnchor: 'readwise-reader:doc:doc-1',
+      isNoOp: false,
+      warnings: [],
+      ops: [
+        {
+          kind: 'create-node-page',
+          tempId: 'node-author-1',
+          title: 'Ada Lovelace',
+          tagIdent: ':user.class/Author',
+        },
+        {
+          kind: 'create-reference-page',
+          tempId: 'ref-1',
+          customUuid: '11111111-1111-5111-8111-111111111111',
+          title: 'Notes on the Analytical Engine',
+          sourceAnchor: 'readwise-reader:doc:doc-1',
+          tagIdents: [TAG_SPECS.reference.defaultIdent],
+          propertyWrites: [
+            {
+              propIdent: PROP_SPECS.title.defaultIdent,
+              value: 'Notes on the Analytical Engine',
+              mode: 'scalar',
+            },
+            {
+              propIdent: PROP_SPECS.author.defaultIdent,
+              value: [],
+              mode: 'node-entity-ids',
+              nodeRefs: [{ kind: 'temp', tempId: 'node-author-1' }],
+              reset: true,
+            },
+            {
+              propIdent: PROP_SPECS.publishedDate.defaultIdent,
+              value: '2026-12-05',
+              mode: 'scalar',
+            },
+            {
+              propIdent: PROP_SPECS.savedAt.defaultIdent,
+              value: '2026-12-05T10:20:30.000Z',
+              mode: 'scalar',
+            },
+          ],
+          syncFingerprint: 'readwise-reader=v1:abcd1234:1f',
+        },
+      ],
+    };
+
+    const result = await executeDocumentMutationPlan(sdk, plan, createContext(sdk));
+
+    expect(result.createdPages).toBe(2);
+    expect(result.writeCalls).toBe(11);
+    expect(result.writeCalls).toBe(callLog.length);
+
+    const refStartIdx = callLog.indexOf('createPage:Notes on the Analytical Engine');
+    const refCalls = callLog.slice(refStartIdx);
+
+    expect(refCalls[0]).toBe('createPage:Notes on the Analytical Engine');
+    expect(refCalls[1]).toBe(
+      `upsertProp:11111111-1111-5111-8111-111111111111:${INTERNAL_PROPS.sourceAnchors.ident}:["readwise-reader:doc:doc-1"]:null`,
+    );
+    expect(refCalls[2]).toBe('addBlockTag:11111111-1111-5111-8111-111111111111:tag-ref-uuid');
+    expect(refCalls[4]).toBe(
+      `upsertProp:11111111-1111-5111-8111-111111111111:${PROP_SPECS.author.defaultIdent}:[101]:{"entityId":true,"reset":true}`,
+    );
+    expect(refCalls[5]).toBe('createJournalPage:2026-12-05');
+    expect(refCalls[6]).toBe(
+      `upsertProp:11111111-1111-5111-8111-111111111111:${PROP_SPECS.publishedDate.defaultIdent}:901:{"entityId":true}`,
+    );
+    expect(refCalls[7]).toBe(
+      `upsertProp:11111111-1111-5111-8111-111111111111:${PROP_SPECS.savedAt.defaultIdent}:${Date.parse('2026-12-05T10:20:30.000Z')}:null`,
+    );
+    expect(refCalls[refCalls.length - 1]).toBe(
+      `upsertProp:11111111-1111-5111-8111-111111111111:${INTERNAL_PROPS.syncFingerprint.ident}:"readwise-reader=v1:abcd1234:1f":null`,
+    );
+  });
+
+  it('does not commit sync-fingerprint if create-reference-page fails mid-way (source-anchors already written)', async () => {
+    const writtenKeys: string[] = [];
+
+    const sdk = {
+      Editor: {
+        createPage: vi.fn(async (_title: string, _props: unknown, opts?: { customUUID?: string }) => ({
+          id: 201,
+          uuid: opts?.customUUID ?? 'ref-fail-uuid',
+        }) as unknown as PageEntity),
+        addBlockTag: vi.fn(async () => undefined),
+        upsertBlockProperty: vi.fn(async (_uuid: string, key: string) => {
+          writtenKeys.push(key);
+          if (key === PROP_SPECS.title.defaultIdent) {
+            throw new Error('Simulated DB failure');
+          }
+        }),
+        createJournalPage: vi.fn(),
+      },
+    } as unknown as ILSPluginUser;
+
+    const plan: DocumentMutationPlan = {
+      sourceId: 'readwise-reader',
+      remoteDocId: 'doc-fail',
+      docAnchor: 'readwise-reader:doc:doc-fail',
+      isNoOp: false,
+      warnings: [],
+      ops: [
+        {
+          kind: 'create-reference-page',
+          tempId: 'ref-fail',
+          customUuid: '22222222-2222-5222-8222-222222222222',
+          title: 'Failing Doc',
+          sourceAnchor: 'readwise-reader:doc:doc-fail',
+          tagIdents: [TAG_SPECS.reference.defaultIdent],
+          propertyWrites: [
+            { propIdent: PROP_SPECS.title.defaultIdent, value: 'Failing Doc', mode: 'scalar' },
+          ],
+          syncFingerprint: 'readwise-reader=v1:ffff:1',
+        },
+      ],
+    };
+
+    await expect(executeDocumentMutationPlan(sdk, plan, createContext(sdk))).rejects.toThrow(
+      'Simulated DB failure',
+    );
+    expect(writtenKeys).toContain(INTERNAL_PROPS.sourceAnchors.ident);
+    expect(writtenKeys).not.toContain(INTERNAL_PROPS.syncFingerprint.ident);
+  });
+
+  it('passes before: true and customUUID when inserting Highlight Note at position first (A7 & A10)', async () => {
+    const insertBlock = vi.fn(async (_parent: string, content: string, opts?: { customUUID?: string }) => ({
+      id: 301,
+      uuid: opts?.customUUID ?? 'note-uuid',
+      title: content,
+    }) as unknown as BlockEntity);
+    const upsertBlockProperty = vi.fn(async () => undefined);
+    const addBlockTag = vi.fn(async () => undefined);
+    const updateBlock = vi.fn(async () => undefined);
+    const removeBlockProperty = vi.fn(async () => undefined);
+
+    const sdk = {
+      Editor: {
+        insertBlock,
+        upsertBlockProperty,
+        addBlockTag,
+        updateBlock,
+        removeBlockProperty,
+        createJournalPage: vi.fn(),
+      },
+    } as unknown as ILSPluginUser;
+
+    const plan: DocumentMutationPlan = {
+      sourceId: 'readwise-reader',
+      remoteDocId: 'doc-2',
+      docAnchor: 'readwise-reader:doc:doc-2',
+      isNoOp: false,
+      warnings: [],
+      ops: [
+        {
+          kind: 'insert-block-tree',
+          parent: { kind: 'existing', entityId: 250, uuid: 'hl-existing-uuid' },
+          position: 'first',
+          nodes: [
+            {
+              tempId: 'hn-1',
+              customUuid: '33333333-3333-5333-8333-333333333333',
+              title: 'My new note',
+              sourceAnchor: 'readwise-reader:highlight-note:hl-1',
+              containerRole: null,
+              tagIdents: [],
+              propertyWrites: [],
+              syncFingerprint: 'v1:1111:0',
+              children: [],
+            },
+          ],
+        },
+        {
+          kind: 'update-block-title',
+          target: { kind: 'existing', entityId: 251, uuid: 'dn-existing-uuid' },
+          title: '',
+        },
+        {
+          kind: 'remove-properties',
+          target: { kind: 'existing', entityId: 200, uuid: 'ref-existing-uuid' },
+          propIdents: [PROP_SPECS.summary.defaultIdent],
+        },
+        {
+          kind: 'commit-fingerprint',
+          target: { kind: 'existing', entityId: 200, uuid: 'ref-existing-uuid' },
+          fingerprint: 'readwise-reader=v1:2222:1',
+        },
+      ],
+    };
+
+    const result = await executeDocumentMutationPlan(sdk, plan, createContext(sdk));
+    expect(insertBlock).toHaveBeenCalledWith('hl-existing-uuid', 'My new note', {
+      customUUID: '33333333-3333-5333-8333-333333333333',
+      sibling: false,
+      before: true,
+    });
+    expect(updateBlock).toHaveBeenCalledWith('dn-existing-uuid', '');
+    expect(removeBlockProperty).toHaveBeenCalledWith(
+      'ref-existing-uuid',
+      PROP_SPECS.summary.defaultIdent,
+    );
+    expect(result.createdBlocks).toBe(1);
+    expect(result.writeCalls).toBe(6);
+  });
+
+  it('uses single insertBatchBlock with DFS UUID mapping for >= 10 new Highlights with Highlight Notes while preserving Container UUIDv5', async () => {
+    const propOrder: Array<{ uuid: string; key: string }> = [];
+    let nextId = 1000;
+
+    const insertBlock = vi.fn(async (_parent: string, content: string, opts?: { customUUID?: string }) => {
+      nextId += 1;
+      return {
+        id: nextId,
+        uuid: opts?.customUUID ?? `single-${nextId}`,
+        title: content,
+      } as unknown as BlockEntity;
+    });
+
+    const insertBatchBlock = vi.fn(async (_parent: string, batch: IBatchBlock | IBatchBlock[]) => {
+      const list = Array.isArray(batch) ? batch : [batch];
+      const flat: BlockEntity[] = [];
+      const visit = (items: IBatchBlock[]): void => {
+        for (const item of items) {
+          nextId += 1;
+          flat.push({
+            id: nextId,
+            uuid: `batch-real-${nextId}`,
+            title: item.content,
+          } as unknown as BlockEntity);
+          if (item.children) {
+            visit(item.children);
+          }
+        }
+      };
+      visit(list);
+      return flat;
+    });
+
+    const upsertBlockProperty = vi.fn(async (uuid: string, key: string) => {
+      propOrder.push({ uuid, key });
+    });
+    const addBlockTag = vi.fn(async () => undefined);
+
+    const sdk = {
+      Editor: {
+        insertBlock,
+        insertBatchBlock,
+        upsertBlockProperty,
+        addBlockTag,
+        createJournalPage: vi.fn(),
+      },
+    } as unknown as ILSPluginUser;
+
+    const highlightNodes: PlannedBlockNode[] = Array.from({ length: 10 }, (_, idx) => ({
+      tempId: `hl-${idx}`,
+      customUuid: `44444444-4444-5444-8444-0000000000${String(idx).padStart(2, '0')}`,
+      title: `Highlight ${idx}`,
+      sourceAnchor: `readwise-reader:highlight:h${idx}`,
+      containerRole: null,
+      tagIdents: [TAG_SPECS.readwiseHighlight.defaultIdent],
+      propertyWrites: [
+        {
+          propIdent: PROP_SPECS.highlightReaderUrl.defaultIdent,
+          value: `https://read.readwise.io/read/h${idx}`,
+          mode: 'scalar',
+        },
+      ],
+      syncFingerprint: `v1:hl${idx}:1`,
+      children: [
+        {
+          tempId: `hn-${idx}`,
+          customUuid: `55555555-5555-5555-8555-0000000000${String(idx).padStart(2, '0')}`,
+          title: `Note ${idx}`,
+          sourceAnchor: `readwise-reader:highlight-note:h${idx}`,
+          containerRole: null,
+          tagIdents: [],
+          propertyWrites: [],
+          syncFingerprint: `v1:hn${idx}:0`,
+          children: [],
+        },
+      ],
+    }));
+
+    const containerNode: PlannedBlockNode = {
+      tempId: 'container-hl',
+      customUuid: '66666666-6666-5666-8666-666666666666',
+      title: 'Highlights',
+      sourceAnchor: null,
+      containerRole: 'highlights',
+      tagIdents: [],
+      propertyWrites: [],
+      syncFingerprint: null,
+      children: highlightNodes,
+    };
+
+    const plan: DocumentMutationPlan = {
+      sourceId: 'readwise-reader',
+      remoteDocId: 'doc-batch',
+      docAnchor: 'readwise-reader:doc:doc-batch',
+      isNoOp: false,
+      warnings: [],
+      ops: [
+        {
+          kind: 'insert-block-tree',
+          parent: { kind: 'existing', entityId: 500, uuid: 'ref-batch-uuid' },
+          position: 'last',
+          nodes: [containerNode],
+        },
+      ],
+    };
+
+    const result = await executeDocumentMutationPlan(sdk, plan, createContext(sdk));
+
+    expect(insertBlock).toHaveBeenCalledTimes(1);
+    expect(insertBlock).toHaveBeenCalledWith('ref-batch-uuid', 'Highlights', {
+      customUUID: '66666666-6666-5666-8666-666666666666',
+      sibling: false,
+      before: false,
+    });
+    expect(insertBatchBlock).toHaveBeenCalledTimes(1);
+    expect(result.createdBlocks).toBe(21);
+
+    const hl0Ref = result.resolvedTempRefs.get('hl-0');
+    const hn0Ref = result.resolvedTempRefs.get('hn-0');
+    expect(hl0Ref?.uuid).toBe('batch-real-1002');
+    expect(hn0Ref?.uuid).toBe('batch-real-1003');
+
+    const anchorIndices = propOrder
+      .map((entry, idx) => (entry.key === INTERNAL_PROPS.sourceAnchors.ident ? idx : -1))
+      .filter((idx) => idx >= 0);
+    const fpIndices = propOrder
+      .map((entry, idx) => (entry.key === INTERNAL_PROPS.syncFingerprint.ident ? idx : -1))
+      .filter((idx) => idx >= 0);
+
+    expect(anchorIndices).toHaveLength(20);
+    expect(fpIndices).toHaveLength(20);
+    expect(Math.max(...anchorIndices)).toBeLessThan(Math.min(...fpIndices));
+  });
+});
