@@ -1,0 +1,36 @@
+{
+  "name": "logseq-folio",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.html",
+  "logseq": {
+    "id": "logseq-folio",
+    "title": "Logseq Folio",
+    "main": "dist/index.html"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "build:dev-probe": "VITE_FOLIO_DEV_PROBE=true vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "lint": "eslint .",
+    "smoke:reader": "tsx scripts/smoke-reader-v3.ts"
+  },
+  "dependencies": {
+    "@logseq/libs": "0.3.6",
+    "preact": "^10.26.4"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.22.0",
+    "@preact/preset-vite": "^2.10.2",
+    "@types/node": "^22.13.10",
+    "eslint": "^9.22.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "typescript-eslint": "^8.26.1",
+    "vite": "^6.2.2",
+    "vitest": "^3.0.9"
+  }
+}

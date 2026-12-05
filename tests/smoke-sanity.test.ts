@@ -1,0 +1,121 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
+import { build } from 'vite';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { redactError, redactText, redactValue } from '../src/dev/redact';
+
+vi.mock('@logseq/libs', () => ({}));
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const projectRoot = path.resolve(__dirname, '..');
+
+describe('redact helpers', () => {
+  it('removes raw tokens and Authorization headers from strings, objects, and errors', () => {
+    const token = 'rw_secret_token_1234567890';
+    const rawText = `Request failed with Authorization: Token ${token} and bearer Authorization: Bearer ${token}`;
+    const cleaned = redactText(rawText, [token]);
+
+    expect(cleaned).not.toContain(token);
+    expect(cleaned).toContain('Authorization: Token [REDACTED]');
+    expect(cleaned).toContain('Authorization: Bearer [REDACTED]');
+
+    const sanitizedObj = redactValue(
+      {
+        headers: { Authorization: `Token ${token}` },
+        nested: [{ note: `Leak ${token}` }],
+      },
+      [token],
+    );
+    expect(JSON.stringify(sanitizedObj)).not.toContain(token);
+    expect(sanitizedObj.headers.Authorization).toBe('Token [REDACTED]');
+
+    const errMessage = redactError(new Error(`401 for Token ${token}`), [token]);
+    expect(errMessage).not.toContain(token);
+  });
+});
+
+describe('plugin shell', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  });
+
+  it('performs zero DB writes on plugin load', async () => {
+    const checkCurrentIsDbGraph = vi.fn(async () => true);
+    const registerCommandPalette = vi.fn(() => false);
+    const writeTrap = vi.fn();
+
+    const mockSdk = {
+      ready: vi.fn((cb?: () => void) => {
+        cb?.();
+        return Promise.resolve();
+      }),
+      App: {
+        checkCurrentIsDbGraph,
+        registerCommandPalette,
+        getCurrentGraph: writeTrap,
+      },
+      Editor: new Proxy(
+        {},
+        {
+          get: () => writeTrap,
+        },
+      ),
+      DB: new Proxy(
+        {},
+        {
+          get: () => writeTrap,
+        },
+      ),
+    } as unknown as ILSPluginUser;
+
+    vi.stubGlobal('logseq', mockSdk);
+    await import('../src/index');
+    await Promise.resolve();
+
+    expect(checkCurrentIsDbGraph).toHaveBeenCalledTimes(1);
+    expect(writeTrap).not.toHaveBeenCalled();
+  });
+});
+
+describe('production bundle tree-shaking', () => {
+  it('excludes smoke-probe code from standard production build', async () => {
+    const prevProbeEnv = process.env.VITE_FOLIO_DEV_PROBE;
+    const prevNodeEnv = process.env.NODE_ENV;
+    delete process.env.VITE_FOLIO_DEV_PROBE;
+    process.env.NODE_ENV = 'production';
+
+    try {
+      const output = await build({
+        configFile: path.resolve(projectRoot, 'vite.config.ts'),
+        mode: 'production',
+        logLevel: 'silent',
+        build: {
+          write: false,
+        },
+      });
+
+      const bundles = Array.isArray(output) ? output : [output];
+      const artifacts = bundles.flatMap((bundle) => ('output' in bundle ? bundle.output : []));
+      expect(artifacts.length).toBeGreaterThan(0);
+
+      for (const item of artifacts) {
+        const text = item.type === 'chunk' ? item.code : String(item.source);
+        expect(item.fileName).not.toContain('smoke-probe');
+        expect(text).not.toContain('runPhase0SmokeProbe');
+        expect(text).not.toContain('FOLIO-SMOKE');
+        expect(text).not.toContain('Logseq Folio [Dev]: Run Phase-0 Smoke Probe');
+      }
+    } finally {
+      if (prevProbeEnv !== undefined) {
+        process.env.VITE_FOLIO_DEV_PROBE = prevProbeEnv;
+      }
+      if (prevNodeEnv !== undefined) {
+        process.env.NODE_ENV = prevNodeEnv;
+      } else {
+        delete process.env.NODE_ENV;
+      }
+    }
+  }, 30000);
+});
