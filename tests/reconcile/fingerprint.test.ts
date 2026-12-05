@@ -1,0 +1,179 @@
+import { createHash } from 'node:crypto';
+import { describe, expect, it } from 'vitest';
+import { PROP_SPECS } from '../../src/domain/schema-specs';
+import type { FeatureFlags, RemoteDocumentMeta, RemoteHighlight } from '../../src/domain/types';
+import {
+  computeDocFingerprint,
+  computeHighlightFingerprint,
+  computeTextBlockFingerprint,
+  formatPageFingerprints,
+  parsePageFingerprints,
+  parseSingleFingerprint,
+  sha256Hex,
+  upsertPageFingerprintSegment,
+} from '../../src/reconcile/fingerprint';
+
+function makeDoc(overrides: Partial<RemoteDocumentMeta> = {}): RemoteDocumentMeta {
+  return {
+    sourceId: 'readwise-reader',
+    remoteDocId: 'doc-1',
+    title: 'Sample Article',
+    authors: ['Alice Smith'],
+    sourceUrl: 'https://example.com/article',
+    publication: 'Example Blog',
+    summary: 'Short summary',
+    publishedDate: '2026-12-01',
+    savedAt: '2026-12-05T10:00:00Z',
+    tags: [],
+    sourceItemUrl: 'https://read.readwise.io/read/doc-1',
+    location: 'later',
+    category: 'article',
+    updatedAt: '2026-12-05T10:05:00Z',
+    ...overrides,
+  };
+}
+
+function makeHighlight(overrides: Partial<RemoteHighlight> = {}): RemoteHighlight {
+  return {
+    sourceId: 'readwise-reader',
+    remoteHighlightId: 'hl-1',
+    text: 'Key insight line 1\nline 2',
+    note: '',
+    tags: [],
+    sourceItemUrl: 'https://read.readwise.io/read/hl-1',
+    sortOrder: {
+      locationOffset: 100,
+      createdAt: '2026-12-05T10:01:00Z',
+      remoteHighlightId: 'hl-1',
+    },
+    updatedAt: '2026-12-05T10:01:00Z',
+    ...overrides,
+  };
+}
+
+describe('sha256Hex', () => {
+  it('matches Node crypto SHA-256 across empty, ASCII, UTF-8, and multi-block inputs', () => {
+    const samples = [
+      '',
+      'abc',
+      'The quick brown fox jumps over the lazy dog',
+      '中文测试 🚀 line1\nline2',
+      'a'.repeat(55),
+      'a'.repeat(56),
+      'a'.repeat(64),
+      'x'.repeat(2000),
+    ];
+    for (const sample of samples) {
+      const expected = createHash('sha256').update(sample, 'utf8').digest('hex');
+      expect(sha256Hex(sample)).toBe(expected);
+    }
+  });
+});
+
+describe('fingerprint formatting and parsing', () => {
+  it('parses valid single fingerprints and rejects malformed ones', () => {
+    const fp = computeTextBlockFingerprint('hello');
+    const parsed = parseSingleFingerprint(fp);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.version).toBe('v1');
+    expect(parsed?.hash16).toMatch(/^[0-9a-f]{16}$/);
+    expect(parsed?.nonEmptyMask).toBe(0);
+
+    expect(parseSingleFingerprint(null)).toBeNull();
+    expect(parseSingleFingerprint(undefined)).toBeNull();
+    expect(parseSingleFingerprint('')).toBeNull();
+    expect(parseSingleFingerprint('v2:0123456789abcdef:0')).toBeNull();
+    expect(parseSingleFingerprint('v1:short:0')).toBeNull();
+    expect(parseSingleFingerprint('v1:0123456789abcdef:zzzz')).toBeNull();
+  });
+
+  it('preserves other source segments and sorts lexicographically in multi-source page fingerprints', () => {
+    const rwFp = computeDocFingerprint(makeDoc(), { importReaderTags: false });
+    const existing = `zotero=v1:aaaaaaaaaaaaaaaa:1f;readwise-reader=v1:bbbbbbbbbbbbbbbb:7`;
+
+    const parsed = parsePageFingerprints(existing);
+    expect(parsed.get('zotero')).toBe('v1:aaaaaaaaaaaaaaaa:1f');
+    expect(parsed.get('readwise-reader')).toBe('v1:bbbbbbbbbbbbbbbb:7');
+
+    const updated = upsertPageFingerprintSegment(existing, 'readwise-reader', rwFp);
+    expect(updated).toBe(`readwise-reader=${rwFp};zotero=v1:aaaaaaaaaaaaaaaa:1f`);
+
+    const formatted = formatPageFingerprints(
+      new Map([
+        ['zotero', 'v1:aaaaaaaaaaaaaaaa:1f'],
+        ['alpha', 'v1:1111111111111111:1'],
+      ]),
+    );
+    expect(formatted).toBe('alpha=v1:1111111111111111:1;zotero=v1:aaaaaaaaaaaaaaaa:1f');
+  });
+});
+
+describe('zero-churn importReaderTags rule and bitmask', () => {
+  it('produces identical fingerprints for tagless documents when toggling importReaderTags', () => {
+    const taglessDoc = makeDoc({ tags: [] });
+    const fpOff = computeDocFingerprint(taglessDoc, { importReaderTags: false });
+    const fpOn = computeDocFingerprint(taglessDoc, { importReaderTags: true });
+    expect(fpOn).toBe(fpOff);
+
+    const parsed = parseSingleFingerprint(fpOn);
+    expect(parsed).not.toBeNull();
+    expect((parsed!.nonEmptyMask & (1 << PROP_SPECS.docTags.bitIndex)) === 0).toBe(true);
+  });
+
+  it('changes document fingerprint and sets docTags bit when tagged doc enables importReaderTags', () => {
+    const taggedDoc = makeDoc({ tags: ['zeta', 'alpha', 'alpha'] });
+    const fpOff = computeDocFingerprint(taggedDoc, { importReaderTags: false });
+    const fpOn = computeDocFingerprint(taggedDoc, { importReaderTags: true });
+    expect(fpOn).not.toBe(fpOff);
+
+    const parsedOff = parseSingleFingerprint(fpOff)!;
+    const parsedOn = parseSingleFingerprint(fpOn)!;
+    expect((parsedOff.nonEmptyMask & (1 << PROP_SPECS.docTags.bitIndex)) === 0).toBe(true);
+    expect((parsedOn.nonEmptyMask & (1 << PROP_SPECS.docTags.bitIndex)) !== 0).toBe(true);
+
+    const reorderedDoc = makeDoc({ tags: ['alpha', 'zeta'] });
+    expect(computeDocFingerprint(reorderedDoc, { importReaderTags: true })).toBe(fpOn);
+  });
+
+  it('produces identical fingerprints for tagless highlights when toggling importReaderTags', () => {
+    const taglessHl = makeHighlight({ tags: [] });
+    const fpOff = computeHighlightFingerprint(taglessHl, { importReaderTags: false });
+    const fpOn = computeHighlightFingerprint(taglessHl, { importReaderTags: true });
+    expect(fpOn).toBe(fpOff);
+  });
+
+  it('does not include highlight note in highlight fingerprint', () => {
+    const flags: FeatureFlags = { importReaderTags: false };
+    const hlWithoutNote = makeHighlight({ note: '' });
+    const hlWithNote = makeHighlight({ note: 'My annotation' });
+    expect(computeHighlightFingerprint(hlWithNote, flags)).toBe(
+      computeHighlightFingerprint(hlWithoutNote, flags),
+    );
+  });
+
+  it('tracks non-empty bitmask transitions accurately for 0->0 vs 1->0 detection', () => {
+    const flags: FeatureFlags = { importReaderTags: false };
+    const withSummary = makeDoc({ summary: 'Has summary', publication: null });
+    const withoutSummary = makeDoc({ summary: null, publication: null });
+
+    const maskWith = parseSingleFingerprint(computeDocFingerprint(withSummary, flags))!.nonEmptyMask;
+    const maskWithout = parseSingleFingerprint(
+      computeDocFingerprint(withoutSummary, flags),
+    )!.nonEmptyMask;
+
+    const summaryBit = 1 << PROP_SPECS.summary.bitIndex;
+    const pubBit = 1 << PROP_SPECS.publication.bitIndex;
+
+    expect((maskWith & summaryBit) !== 0).toBe(true);
+    expect((maskWithout & summaryBit) === 0).toBe(true);
+    expect((maskWith & pubBit) === 0).toBe(true);
+    expect((maskWithout & pubBit) === 0).toBe(true);
+  });
+
+  it('normalizes equivalent ISO datetime strings to identical fingerprints', () => {
+    const flags: FeatureFlags = { importReaderTags: false };
+    const docA = makeDoc({ savedAt: '2026-12-05T10:00:00Z' });
+    const docB = makeDoc({ savedAt: '2026-12-05T10:00:00.000Z' });
+    expect(computeDocFingerprint(docA, flags)).toBe(computeDocFingerprint(docB, flags));
+  });
+});
