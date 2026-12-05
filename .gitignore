@@ -1,0 +1,5 @@
+docs/agents/plan/
+node_modules/
+dist/
+.env
+.env.*
