@@ -37,6 +37,7 @@ export type LifecycleEvent =
   | {
       readonly type: 'SYNC_PROGRESS';
       readonly phase?: SyncRunPhase;
+      readonly detail?: string;
       readonly processedDocs?: number;
       readonly totalDocs?: number;
       readonly cancellable?: boolean;
@@ -149,6 +150,7 @@ export function reduceLifecycleState(
         run: {
           ...state.run,
           ...(event.phase !== undefined ? { phase: event.phase } : {}),
+          ...(event.detail !== undefined ? { detail: event.detail } : {}),
           ...(event.processedDocs !== undefined ? { processedDocs: event.processedDocs } : {}),
           ...(event.totalDocs !== undefined ? { totalDocs: event.totalDocs } : {}),
           ...(event.cancellable !== undefined ? { cancellable: event.cancellable } : {}),

@@ -35,6 +35,7 @@ import { reconcileBatch } from '../reconcile/reconcile-batch';
 
 export interface SyncProgressUpdate {
   readonly phase?: SyncRunPhase;
+  readonly detail?: string;
   readonly processedDocs?: number;
   readonly totalDocs?: number;
   readonly cancellable?: boolean;
@@ -399,6 +400,9 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
         onPhaseChange: (phase) => {
           params.onProgress?.({ phase, cancellable: true });
         },
+        onProgress: (detail) => {
+          params.onProgress?.({ detail, cancellable: true });
+        },
       });
     } catch (error) {
       if (error instanceof ReaderAuthError) {
@@ -483,6 +487,7 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
 
     params.onProgress?.({
       phase: 'reconciling',
+      detail: `正在计算 ${admittedDocCount} 篇准入文档的最小差异计划...`,
       processedDocs: 0,
       totalDocs: admittedDocCount,
       cancellable: true,
@@ -520,6 +525,7 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
     const totalPlans = batchResult.plans.length;
     params.onProgress?.({
       phase: 'applying_mutations',
+      detail: `正在写入 ${totalPlans} 篇文档...`,
       processedDocs: 0,
       totalDocs: totalPlans,
       cancellable: true,

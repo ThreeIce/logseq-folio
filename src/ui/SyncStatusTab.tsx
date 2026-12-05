@@ -206,10 +206,17 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
               <div class="folio-banner-title">
                 正在同步（{SYNC_PHASE_LABELS[run.phase]}）
               </div>
-              <span class="folio-muted">
-                进度：{run.processedDocs} / {run.totalDocs} 篇
-              </span>
+              {run.totalDocs > 0 && (
+                <span class="folio-muted">
+                  进度：{run.processedDocs} / {run.totalDocs} 篇
+                </span>
+              )}
             </div>
+            {run.detail && (
+              <div class="folio-muted" style={{ marginTop: '4px' }}>
+                {run.detail}
+              </div>
+            )}
             <div class="folio-progress-track" style={{ marginTop: '6px' }}>
               <div class="folio-progress-fill" style={{ width: `${pct}%` }} />
             </div>

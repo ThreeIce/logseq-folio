@@ -353,6 +353,28 @@ describe('ReaderHttpClient', () => {
       expect(errRes.bodyText).toBe('Slow down');
     });
 
+    it('createLogseqNetTransport does not forward signal to net.request and aborts immediately on local signal', async () => {
+      const requestMock = vi.fn<LogseqNetLike['request']>(() => new Promise<never>(() => undefined));
+      const transport = createLogseqNetTransport({ request: requestMock });
+      const abortController = new AbortController();
+
+      const pending = transport.request({
+        url: 'https://readwise.io/api/v3/list/?withHtmlContent=false',
+        method: 'GET',
+        headers: { Authorization: 'Token abc' },
+        signal: abortController.signal,
+        timeoutMs: 30_000,
+      });
+
+      expect(requestMock).toHaveBeenCalledTimes(1);
+      const passedOptions = requestMock.mock.calls[0]?.[0];
+      expect(passedOptions).toBeDefined();
+      expect('signal' in (passedOptions ?? {})).toBe(false);
+
+      abortController.abort();
+      await expect(pending).rejects.toBeInstanceOf(ReaderAbortError);
+    });
+
     it('createFetchTransport adapts standard fetch responses', async () => {
       const mockFetch = vi.fn().mockResolvedValue(
         new Response(JSON.stringify({ count: 0, nextPageCursor: null, results: [] }), {

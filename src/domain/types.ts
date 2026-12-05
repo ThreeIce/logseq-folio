@@ -317,6 +317,7 @@ export interface ActiveSyncRunState {
   readonly runId: string;
   readonly trigger: SyncTrigger;
   readonly phase: SyncRunPhase;
+  readonly detail?: string;
   readonly startedAt: string;
   readonly processedDocs: number;
   readonly totalDocs: number;

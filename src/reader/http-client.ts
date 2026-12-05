@@ -4,6 +4,13 @@ export const READWISE_API_BASE_URL = 'https://readwise.io';
 
 export type ReaderLocationFilter = 'new' | 'later' | 'shortlist' | 'archive' | 'feed';
 
+export interface ReaderListHooks {
+  readonly onWait?: (info: {
+    readonly reason: 'throttle' | 'rate_limit' | 'retry';
+    readonly waitMs: number;
+  }) => void;
+}
+
 export interface ReaderListParams {
   readonly updatedAfter?: string;
   readonly pageCursor?: string;
@@ -195,8 +202,12 @@ export function createLogseqNetTransport(net: LogseqNetLike): ReaderTransport {
       if (req.signal?.aborted) {
         throw new ReaderAbortError();
       }
+      const safetyTimeoutMs = (req.timeoutMs ?? 30_000) + 5_000;
+      let timerId: ReturnType<typeof setTimeout> | null = null;
+      let onAbort: (() => void) | null = null;
+
       try {
-        const res = await net.request({
+        const netPromise = net.request({
           url: req.url,
           method: req.method,
           headers: { ...req.headers },
@@ -204,8 +215,20 @@ export function createLogseqNetTransport(net: LogseqNetLike): ReaderTransport {
           timeout: req.timeoutMs,
           retry: 0,
           cache: false,
-          signal: req.signal,
         });
+
+        const guardPromise = new Promise<never>((_resolve, reject) => {
+          onAbort = () => {
+            reject(new ReaderAbortError());
+          };
+          req.signal?.addEventListener('abort', onAbort, { once: true });
+          timerId = setTimeout(() => {
+            reject(new Error(`Logseq Net request timed out after ${safetyTimeoutMs}ms`));
+          }, safetyTimeoutMs);
+        });
+
+        void netPromise.catch(() => undefined);
+        const res = await Promise.race([netPromise, guardPromise]);
         return {
           status: res.status,
           headers: normalizeHeaders(res.headers),
@@ -224,6 +247,13 @@ export function createLogseqNetTransport(net: LogseqNetLike): ReaderTransport {
           };
         }
         throw error;
+      } finally {
+        if (timerId !== null) {
+          clearTimeout(timerId);
+        }
+        if (onAbort !== null) {
+          req.signal?.removeEventListener('abort', onAbort);
+        }
       }
     },
   };
@@ -462,6 +492,7 @@ export class ReaderHttpClient {
     token: string,
     params: ReaderListParams = {},
     signal?: AbortSignal,
+    hooks?: ReaderListHooks,
   ): Promise<ReaderListPageResponse> {
     if (signal?.aborted) {
       throw new ReaderAbortError();
@@ -482,7 +513,9 @@ export class ReaderHttpClient {
       if (attempt === 0 && this.lastListRequestAtMs !== null && this.minListIntervalMs > 0) {
         const elapsed = this.now() - this.lastListRequestAtMs;
         if (elapsed < this.minListIntervalMs) {
-          await this.wait(this.minListIntervalMs - elapsed, signal);
+          const waitMs = this.minListIntervalMs - elapsed;
+          hooks?.onWait?.({ reason: 'throttle', waitMs });
+          await this.wait(waitMs, signal);
         }
       }
 
@@ -505,7 +538,9 @@ export class ReaderHttpClient {
           throw new ReaderAbortError();
         }
         if (attempt < this.maxRetries) {
-          await this.wait(this.computeBackoffMs(attempt), signal);
+          const waitMs = this.computeBackoffMs(attempt);
+          hooks?.onWait?.({ reason: 'retry', waitMs });
+          await this.wait(waitMs, signal);
           continue;
         }
         throw new ReaderTransientError(
@@ -538,6 +573,7 @@ export class ReaderHttpClient {
           parseRetryAfterMs(response.headers['retry-after'], this.now()) ??
           this.computeBackoffMs(attempt);
         if (attempt < this.maxRetries) {
+          hooks?.onWait?.({ reason: 'rate_limit', waitMs: retryAfterMs });
           await this.wait(retryAfterMs, signal);
           continue;
         }
@@ -552,7 +588,9 @@ export class ReaderHttpClient {
 
       if (response.status >= 500 && response.status < 600) {
         if (attempt < this.maxRetries) {
-          await this.wait(this.computeBackoffMs(attempt), signal);
+          const waitMs = this.computeBackoffMs(attempt);
+          hooks?.onWait?.({ reason: 'retry', waitMs });
+          await this.wait(waitMs, signal);
           continue;
         }
         throw new ReaderTransientError(

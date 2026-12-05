@@ -4,6 +4,7 @@ import { evaluateDocumentAdmission } from './admission';
 import type {
   RawReaderItem,
   ReaderHttpClient,
+  ReaderListHooks,
   ReaderListParams,
   ReaderLocationFilter,
 } from './http-client';
@@ -32,6 +33,7 @@ export interface HydrateReaderBundlesParams {
   readonly overlapSeconds?: number;
   readonly signal?: AbortSignal;
   readonly onPhaseChange?: (phase: 'fetching_remote' | 'hydrating_remote') => void;
+  readonly onProgress?: (detail: string) => void;
 }
 
 export interface HydrateReaderBundlesResult {
@@ -102,23 +104,70 @@ function ingestItems(state: CollectorState, items: readonly RawReaderItem[]): vo
   }
 }
 
+function describeListScope(params: ReaderListParams): string {
+  if (params.location) {
+    return `location=${params.location}`;
+  }
+  if (params.category) {
+    return `category=${params.category}`;
+  }
+  if (params.updatedAfter) {
+    return '增量列表';
+  }
+  return '全量列表';
+}
+
+function createWaitHooks(
+  scopeLabel: string,
+  onProgress?: (detail: string) => void,
+): ReaderListHooks | undefined {
+  if (!onProgress) {
+    return undefined;
+  }
+  return {
+    onWait: ({ reason, waitMs }) => {
+      const secs = Math.max(1, Math.ceil(waitMs / 1000));
+      if (reason === 'rate_limit') {
+        onProgress(`${scopeLabel} 触发 Readwise 429 限流，等待 ${secs} 秒后重试...`);
+      } else if (reason === 'retry') {
+        onProgress(`${scopeLabel} 请求异常，等待 ${secs} 秒后重试...`);
+      } else {
+        onProgress(`${scopeLabel} 遵循速率限制，等待 ${secs} 秒后继续...`);
+      }
+    },
+  };
+}
+
 async function fetchAllPages(
   client: Pick<ReaderHttpClient, 'listPage'>,
   token: string,
   baseParams: ReaderListParams,
   signal: AbortSignal | undefined,
   onItems: (items: readonly RawReaderItem[]) => void,
+  onProgress?: (detail: string) => void,
+  getTotalFetched?: () => number,
 ): Promise<void> {
   let cursor: string | undefined = baseParams.pageCursor;
   const seenCursors = new Set<string>();
+  const scopeLabel = describeListScope(baseParams);
+  const hooks = createWaitHooks(scopeLabel, onProgress);
+  let pageNumber = 0;
 
   while (true) {
+    pageNumber += 1;
+    onProgress?.(
+      `正在拉取 ${scopeLabel} 第 ${pageNumber} 页（累计 ${getTotalFetched?.() ?? 0} 条）...`,
+    );
     const page = await client.listPage(
       token,
       cursor ? { ...baseParams, pageCursor: cursor } : baseParams,
       signal,
+      hooks,
     );
     onItems(page.results);
+    onProgress?.(
+      `已拉取 ${scopeLabel} 第 ${pageNumber} 页（本页 ${page.results.length} 条，累计 ${getTotalFetched?.() ?? 0} 条）`,
+    );
 
     if (!page.nextPageCursor || seenCursors.has(page.nextPageCursor)) {
       break;
@@ -135,12 +184,13 @@ async function fetchMissingById(
   id: string,
   signal: AbortSignal | undefined,
   countAsHydratedParent: boolean,
+  hooks?: ReaderListHooks,
 ): Promise<void> {
   if (state.fetchedById.has(id)) {
     return;
   }
   state.fetchedById.add(id);
-  const page = await client.listPage(token, { id }, signal);
+  const page = await client.listPage(token, { id }, signal, hooks);
   ingestItems(state, page.results);
   if (countAsHydratedParent) {
     state.hydratedParentCount += 1;
@@ -160,6 +210,7 @@ export async function fetchAndHydrateReaderBundles(
     overlapSeconds = DEFAULT_OVERLAP_SECONDS,
     signal,
     onPhaseChange,
+    onProgress,
   } = params;
 
   const isFullScan = updatedAfter === null || updatedAfter.trim().length === 0;
@@ -173,21 +224,49 @@ export async function fetchAndHydrateReaderBundles(
 
   onPhaseChange?.('fetching_remote');
 
+  const getTotalFetched = () => state.fetchedItemCount;
+
   if (isFullScan) {
     if (rules.excludeFeed) {
       for (const location of FULL_SCAN_NON_FEED_LOCATIONS) {
-        await fetchAllPages(client, token, { location }, signal, (items) =>
-          ingestItems(state, items),
+        await fetchAllPages(
+          client,
+          token,
+          { location },
+          signal,
+          (items) => ingestItems(state, items),
+          onProgress,
+          getTotalFetched,
         );
       }
-      await fetchAllPages(client, token, { category: 'highlight' }, signal, (items) =>
-        ingestItems(state, items),
+      await fetchAllPages(
+        client,
+        token,
+        { category: 'highlight' },
+        signal,
+        (items) => ingestItems(state, items),
+        onProgress,
+        getTotalFetched,
       );
-      await fetchAllPages(client, token, { category: 'note' }, signal, (items) =>
-        ingestItems(state, items),
+      await fetchAllPages(
+        client,
+        token,
+        { category: 'note' },
+        signal,
+        (items) => ingestItems(state, items),
+        onProgress,
+        getTotalFetched,
       );
     } else {
-      await fetchAllPages(client, token, {}, signal, (items) => ingestItems(state, items));
+      await fetchAllPages(
+        client,
+        token,
+        {},
+        signal,
+        (items) => ingestItems(state, items),
+        onProgress,
+        getTotalFetched,
+      );
     }
   } else {
     const effectiveUpdatedAfter = subtractSeconds(updatedAfter, overlapSeconds);
@@ -197,17 +276,21 @@ export async function fetchAndHydrateReaderBundles(
       { updatedAfter: effectiveUpdatedAfter },
       signal,
       (items) => ingestItems(state, items),
+      onProgress,
+      getTotalFetched,
     );
   }
 
   onPhaseChange?.('hydrating_remote');
+  const hydrateHooks = createWaitHooks('补全父实体', onProgress);
 
   for (const rawRetryId of pendingRetryDocIds) {
     const retryDocId = rawRetryId.trim();
     if (retryDocId.length === 0 || state.itemsById.has(retryDocId)) {
       continue;
     }
-    await fetchMissingById(state, client, token, retryDocId, signal, false);
+    onProgress?.(`正在重试拉取文档 ${retryDocId}...`);
+    await fetchMissingById(state, client, token, retryDocId, signal, false, hydrateHooks);
   }
 
   const hop1MissingParentIds = new Set<string>();
@@ -221,8 +304,11 @@ export async function fetchAndHydrateReaderBundles(
     }
   }
 
+  let hop1Index = 0;
   for (const parentId of hop1MissingParentIds) {
-    await fetchMissingById(state, client, token, parentId, signal, true);
+    hop1Index += 1;
+    onProgress?.(`正在补全孤儿批注父实体（${hop1Index} / ${hop1MissingParentIds.size}）...`);
+    await fetchMissingById(state, client, token, parentId, signal, true, hydrateHooks);
   }
 
   const hop2MissingDocIds = new Set<string>();
@@ -236,8 +322,11 @@ export async function fetchAndHydrateReaderBundles(
     }
   }
 
+  let hop2Index = 0;
   for (const docId of hop2MissingDocIds) {
-    await fetchMissingById(state, client, token, docId, signal, true);
+    hop2Index += 1;
+    onProgress?.(`正在补全孤儿高亮父文档（${hop2Index} / ${hop2MissingDocIds.size}）...`);
+    await fetchMissingById(state, client, token, docId, signal, true, hydrateHooks);
   }
 
   let bundles = assembleDocumentBundles({
@@ -259,15 +348,23 @@ export async function fetchAndHydrateReaderBundles(
 
     if (backfillDocIds.size > 0) {
       const matchedHistoricalHighlights: RawReaderItem[] = [];
-      await fetchAllPages(client, token, { category: 'highlight' }, signal, (items) => {
-        state.fetchedItemCount += items.length;
-        for (const item of items) {
-          const parentId = getTrimmedString(item.parent_id);
-          if (parentId !== null && backfillDocIds.has(parentId)) {
-            matchedHistoricalHighlights.push(item);
+      await fetchAllPages(
+        client,
+        token,
+        { category: 'highlight' },
+        signal,
+        (items) => {
+          state.fetchedItemCount += items.length;
+          for (const item of items) {
+            const parentId = getTrimmedString(item.parent_id);
+            if (parentId !== null && backfillDocIds.has(parentId)) {
+              matchedHistoricalHighlights.push(item);
+            }
           }
-        }
-      });
+        },
+        onProgress,
+        getTotalFetched,
+      );
 
       if (matchedHistoricalHighlights.length > 0) {
         for (const highlight of matchedHistoricalHighlights) {
