@@ -1,6 +1,7 @@
 import '@logseq/libs';
 import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
 import { PluginController, type ControllerSnapshot } from './runtime/controller';
+import { mountPluginUI } from './ui/bridge';
 
 export interface PluginInitResult {
   readonly isDbGraph: boolean;
@@ -10,18 +11,25 @@ export interface PluginInitResult {
 }
 
 let activeController: PluginController | null = null;
+let activeUiDispose: (() => void) | null = null;
 
 export function getActiveController(): PluginController | null {
   return activeController;
 }
 
 export async function initializePlugin(sdk: ILSPluginUser = logseq): Promise<PluginInitResult> {
+  if (activeUiDispose) {
+    activeUiDispose();
+    activeUiDispose = null;
+  }
   if (activeController) {
     activeController.dispose();
   }
 
   const controller = new PluginController({ sdk });
   activeController = controller;
+  const disposeUi = mountPluginUI(sdk, controller);
+  activeUiDispose = disposeUi;
 
   sdk.App.registerCommandPalette(
     {
@@ -59,6 +67,10 @@ export async function initializePlugin(sdk: ILSPluginUser = logseq): Promise<Plu
     sdk.beforeunload(async () => {
       if (typeof offGraphChanged === 'function') {
         offGraphChanged();
+      }
+      disposeUi();
+      if (activeUiDispose === disposeUi) {
+        activeUiDispose = null;
       }
       controller.dispose();
       if (activeController === controller) {
