@@ -227,35 +227,47 @@ export async function fetchAndHydrateReaderBundles(
   const getTotalFetched = () => state.fetchedItemCount;
 
   if (isFullScan) {
-    for (const location of FULL_SCAN_NON_FEED_LOCATIONS) {
+    if (rules.excludePureFeed) {
+      for (const location of FULL_SCAN_NON_FEED_LOCATIONS) {
+        await fetchAllPages(
+          client,
+          token,
+          { location },
+          signal,
+          (items) => ingestItems(state, items),
+          onProgress,
+          getTotalFetched,
+        );
+      }
       await fetchAllPages(
         client,
         token,
-        { location },
+        { category: 'highlight' },
+        signal,
+        (items) => ingestItems(state, items),
+        onProgress,
+        getTotalFetched,
+      );
+      await fetchAllPages(
+        client,
+        token,
+        { category: 'note' },
+        signal,
+        (items) => ingestItems(state, items),
+        onProgress,
+        getTotalFetched,
+      );
+    } else {
+      await fetchAllPages(
+        client,
+        token,
+        {},
         signal,
         (items) => ingestItems(state, items),
         onProgress,
         getTotalFetched,
       );
     }
-    await fetchAllPages(
-      client,
-      token,
-      { category: 'highlight' },
-      signal,
-      (items) => ingestItems(state, items),
-      onProgress,
-      getTotalFetched,
-    );
-    await fetchAllPages(
-      client,
-      token,
-      { category: 'note' },
-      signal,
-      (items) => ingestItems(state, items),
-      onProgress,
-      getTotalFetched,
-    );
   } else {
     const effectiveUpdatedAfter = subtractSeconds(updatedAfter, overlapSeconds);
     await fetchAllPages(

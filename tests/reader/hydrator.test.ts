@@ -10,6 +10,7 @@ import type {
 import { fetchAndHydrateReaderBundles, subtractSeconds } from '../../src/reader/hydrator';
 
 const DEFAULT_RULES: ReadwiseAdmissionRules = {
+  excludePureFeed: true,
   includeWithHighlights: true,
   includeWithDocumentNote: true,
   syncTags: ['sync-me'],
@@ -118,6 +119,66 @@ describe('fetchAndHydrateReaderBundles', () => {
     ]);
     expect(result.bundles.every((b) => b.isCompleteChildrenSnapshot)).toBe(true);
     expect(result.maxRemoteUpdatedAt).toBe('2026-12-05T10:05:00.000Z');
+  });
+
+  it('full scan with excludePureFeed: false queries unfiltered {} and admits tagged pure feed and inline-noted feed docs', async () => {
+    const { client, calls } = createFakeClient((params) => {
+      if (params.location === undefined && params.category === undefined && params.id === undefined) {
+        return {
+          count: 3,
+          nextPageCursor: null,
+          results: [
+            {
+              id: 'doc_feed_tagged',
+              parent_id: null,
+              category: 'rss',
+              location: 'feed',
+              title: 'Tagged Feed Article',
+              tags: { 'sync-me': { name: 'sync-me' } },
+              updated_at: '2026-12-05T10:01:00Z',
+            },
+            {
+              id: 'doc_feed_inline_note',
+              parent_id: null,
+              category: 'rss',
+              location: 'feed',
+              title: 'Inline Note Feed Article',
+              notes: 'Inline document note',
+              updated_at: '2026-12-05T10:02:00Z',
+            },
+            {
+              id: 'doc_feed_plain',
+              parent_id: null,
+              category: 'rss',
+              location: 'feed',
+              title: 'Plain Untouched Feed Article',
+              updated_at: '2026-12-05T10:03:00Z',
+            },
+          ],
+        };
+      }
+      return { count: 0, nextPageCursor: null, results: [] };
+    });
+
+    const result = await fetchAndHydrateReaderBundles({
+      client,
+      token: 'rw_token',
+      updatedAfter: null,
+      rules: {
+        ...DEFAULT_RULES,
+        excludePureFeed: false,
+      },
+      anchoredDocIds: new Set(),
+    });
+
+    expect(result.isFullScan).toBe(true);
+    expect(calls).toEqual([{}]);
+    expect(result.bundles.map((b) => b.doc.remoteDocId).sort()).toEqual([
+      'doc_feed_inline_note',
+      'doc_feed_tagged',
+    ]);
+    expect(result.skippedByAdmissionCount).toBe(1);
+    expect(result.maxRemoteUpdatedAt).toBe('2026-12-05T10:03:00.000Z');
   });
 
   it('incremental mode applies 60s overlap, merges pendingRetryDocIds, and performs deduplicated two-hop orphan hydration', async () => {

@@ -40,10 +40,11 @@ function asNullableNonEmptyString(value: unknown): string | null {
 export function createDefaultGraphLocalState(
   mode: 'fresh_init' | 'device_join' = 'fresh_init',
 ): PerGraphLocalState {
+  void mode;
   return {
     readwiseAccessToken: '',
     enabled: false,
-    autoSyncEnabled: mode === 'device_join' ? false : true,
+    autoSyncEnabled: false,
     pollIntervalMinutes: DEFAULT_POLL_INTERVAL_MINUTES,
     startupDelaySeconds: DEFAULT_STARTUP_DELAY_SECONDS,
     knownConfigPageUuid: null,

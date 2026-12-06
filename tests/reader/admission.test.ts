@@ -63,13 +63,14 @@ function makeBundle(overrides: {
 }
 
 const DEFAULT_RULES: ReadwiseAdmissionRules = {
+  excludePureFeed: true,
   includeWithHighlights: true,
   includeWithDocumentNote: true,
   syncTags: ['Logseq', 'Evergreen'],
 };
 
 describe('evaluateDocumentAdmission', () => {
-  it('unconditionally admits already-anchored documents even if feed or empty', () => {
+  it('unconditionally admits already-anchored documents even if pure feed or empty', () => {
     const emptyFeedBundle = makeBundle({
       location: 'feed',
       tags: [],
@@ -80,7 +81,7 @@ describe('evaluateDocumentAdmission', () => {
     expect(evaluateDocumentAdmission(emptyFeedBundle, DEFAULT_RULES, false)).toBe(false);
   });
 
-  it('excludes unannotated pure feed items but admits feed items that have highlights, document notes, or syncTags', () => {
+  it('excludePureFeed: true blocks pure feed items even with syncTags, but NEVER blocks feed items with highlights or non-empty document notes', () => {
     const pureFeedBundle = makeBundle({
       location: 'feed',
       tags: [],
@@ -88,6 +89,24 @@ describe('evaluateDocumentAdmission', () => {
       documentNoteText: null,
     });
     expect(evaluateDocumentAdmission(pureFeedBundle, DEFAULT_RULES, false)).toBe(false);
+
+    const taggedPureFeedBundle = makeBundle({
+      location: 'feed',
+      tags: ['logseq'],
+      hasHighlight: false,
+      documentNoteText: null,
+    });
+    expect(evaluateDocumentAdmission(taggedPureFeedBundle, DEFAULT_RULES, false)).toBe(false);
+
+    const whitespaceNoteTaggedFeedBundle = makeBundle({
+      location: 'feed',
+      tags: ['logseq'],
+      hasHighlight: false,
+      documentNoteText: '   \n\t  ',
+    });
+    expect(evaluateDocumentAdmission(whitespaceNoteTaggedFeedBundle, DEFAULT_RULES, false)).toBe(
+      false,
+    );
 
     const highlightedFeedBundle = makeBundle({
       location: 'feed',
@@ -97,6 +116,25 @@ describe('evaluateDocumentAdmission', () => {
     });
     expect(evaluateDocumentAdmission(highlightedFeedBundle, DEFAULT_RULES, false)).toBe(true);
 
+    const highlightedTaggedFeedBundle = makeBundle({
+      location: 'feed',
+      tags: ['logseq'],
+      hasHighlight: true,
+      documentNoteText: null,
+    });
+    expect(
+      evaluateDocumentAdmission(
+        highlightedTaggedFeedBundle,
+        {
+          excludePureFeed: true,
+          includeWithHighlights: false,
+          includeWithDocumentNote: false,
+          syncTags: ['Logseq'],
+        },
+        false,
+      ),
+    ).toBe(true);
+
     const notedFeedBundle = makeBundle({
       location: 'feed',
       tags: [],
@@ -105,13 +143,47 @@ describe('evaluateDocumentAdmission', () => {
     });
     expect(evaluateDocumentAdmission(notedFeedBundle, DEFAULT_RULES, false)).toBe(true);
 
-    const taggedFeedBundle = makeBundle({
+    const notedTaggedFeedBundle = makeBundle({
+      location: 'feed',
+      tags: ['logseq'],
+      hasHighlight: false,
+      documentNoteText: 'Important note',
+    });
+    expect(
+      evaluateDocumentAdmission(
+        notedTaggedFeedBundle,
+        {
+          excludePureFeed: true,
+          includeWithHighlights: false,
+          includeWithDocumentNote: false,
+          syncTags: ['Logseq'],
+        },
+        false,
+      ),
+    ).toBe(true);
+  });
+
+  it('excludePureFeed: false admits tagged pure feed items while still rejecting untagged pure feed items', () => {
+    const rules: ReadwiseAdmissionRules = {
+      ...DEFAULT_RULES,
+      excludePureFeed: false,
+    };
+
+    const taggedPureFeedBundle = makeBundle({
       location: 'feed',
       tags: ['logseq'],
       hasHighlight: false,
       documentNoteText: null,
     });
-    expect(evaluateDocumentAdmission(taggedFeedBundle, DEFAULT_RULES, false)).toBe(true);
+    expect(evaluateDocumentAdmission(taggedPureFeedBundle, rules, false)).toBe(true);
+
+    const untaggedPureFeedBundle = makeBundle({
+      location: 'feed',
+      tags: [],
+      hasHighlight: false,
+      documentNoteText: null,
+    });
+    expect(evaluateDocumentAdmission(untaggedPureFeedBundle, rules, false)).toBe(false);
   });
 
   it('admits when any of the 3 OR rules match', () => {
@@ -119,6 +191,7 @@ describe('evaluateDocumentAdmission', () => {
       evaluateDocumentAdmission(
         makeBundle({ hasHighlight: true }),
         {
+          excludePureFeed: true,
           includeWithHighlights: true,
           includeWithDocumentNote: false,
           syncTags: [],
@@ -131,6 +204,7 @@ describe('evaluateDocumentAdmission', () => {
       evaluateDocumentAdmission(
         makeBundle({ documentNoteText: 'A doc note' }),
         {
+          excludePureFeed: true,
           includeWithHighlights: false,
           includeWithDocumentNote: true,
           syncTags: [],
@@ -143,6 +217,7 @@ describe('evaluateDocumentAdmission', () => {
       evaluateDocumentAdmission(
         makeBundle({ documentNoteText: '   ' }),
         {
+          excludePureFeed: true,
           includeWithHighlights: false,
           includeWithDocumentNote: true,
           syncTags: [],
@@ -155,6 +230,7 @@ describe('evaluateDocumentAdmission', () => {
       evaluateDocumentAdmission(
         makeBundle({ tags: ['EVERGREEN'] }),
         {
+          excludePureFeed: true,
           includeWithHighlights: false,
           includeWithDocumentNote: false,
           syncTags: ['evergreen'],

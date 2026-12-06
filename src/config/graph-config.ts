@@ -10,6 +10,7 @@ export type BindingTarget =
   | { readonly mode: 'existing'; readonly ident: string };
 
 export interface ReadwiseAdmissionRules {
+  readonly excludePureFeed: boolean;
   readonly includeWithHighlights: boolean;
   readonly includeWithDocumentNote: boolean;
   readonly syncTags: readonly string[];
@@ -96,6 +97,7 @@ export function createDefaultGraphConfig(now: string = new Date().toISOString())
     sources: {
       readwiseReader: {
         admission: {
+          excludePureFeed: true,
           includeWithHighlights: true,
           includeWithDocumentNote: true,
           syncTags: [],
@@ -151,6 +153,21 @@ export function parseGraphSharedConfig(raw: unknown): ParseGraphConfigResult {
     !Array.isArray(rawAdmission.syncTags)
   ) {
     return { ok: false, error: 'Invalid sources.readwiseReader.admission fields' };
+  }
+
+  let excludePureFeed: boolean;
+  if (rawAdmission.excludePureFeed !== undefined) {
+    if (typeof rawAdmission.excludePureFeed !== 'boolean') {
+      return { ok: false, error: 'admission.excludePureFeed must be a boolean' };
+    }
+    excludePureFeed = rawAdmission.excludePureFeed;
+  } else if (rawAdmission.excludeFeed !== undefined) {
+    if (typeof rawAdmission.excludeFeed !== 'boolean') {
+      return { ok: false, error: 'admission.excludeFeed must be a boolean' };
+    }
+    excludePureFeed = rawAdmission.excludeFeed;
+  } else {
+    excludePureFeed = true;
   }
 
   const syncTags: string[] = [];
@@ -222,6 +239,7 @@ export function parseGraphSharedConfig(raw: unknown): ParseGraphConfigResult {
       sources: {
         readwiseReader: {
           admission: {
+            excludePureFeed,
             includeWithHighlights: rawAdmission.includeWithHighlights,
             includeWithDocumentNote: rawAdmission.includeWithDocumentNote,
             syncTags,
@@ -265,6 +283,9 @@ export function serializeGraphSharedConfig(config: GraphSharedConfigV1): string 
     sources: {
       readwiseReader: {
         admission: {
+          excludePureFeed: Boolean(
+            config.sources.readwiseReader.admission.excludePureFeed,
+          ),
           includeWithHighlights: Boolean(
             config.sources.readwiseReader.admission.includeWithHighlights,
           ),
@@ -310,6 +331,7 @@ export function computeAdmissionRuleHash(config: GraphSharedConfigV1): string {
   ).sort();
 
   const payload = JSON.stringify({
+    excludePureFeed: admission.excludePureFeed,
     includeWithHighlights: admission.includeWithHighlights,
     includeWithDocumentNote: admission.includeWithDocumentNote,
     syncTags: normalizedTags,

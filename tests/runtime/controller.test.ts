@@ -456,7 +456,187 @@ describe('runtime/controller', () => {
     expect(env.settingsWriteCalls).toHaveLength(0);
   });
 
-  it('initializeAndEnable provisions defaults and schedules pollIntervalMinutes (NOT immediate pull or startupDelaySeconds)', async () => {
+  it('initializeAndEnable defaults to manual mode (autoSyncEnabled: false, nextPollAt: null, 0 syncs)', async () => {
+    const graph = createEmptyGraphFixture('graph-init-manual');
+    const env = createMockControllerEnv(graph);
+    const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
+    const listPage = vi.fn(async (): Promise<ReaderListPageResponse> => ({
+      count: 0,
+      nextPageCursor: null,
+      results: [],
+    }));
+    const readerClient: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'> = {
+      verifyAuth: vi.fn(async () => true),
+      listPage,
+    };
+    const scheduler = new SyncScheduler(clock.api);
+
+    const controller = new PluginController({
+      sdk: env.sdk,
+      readerClient,
+      settingsAdapter: env.settingsAdapter,
+      scheduler,
+      now: clock.api.now,
+    });
+
+    await controller.boot();
+    const res = await controller.initializeAndEnable(createDefaultGraphConfig(), {
+      readwiseAccessToken: 'rw_valid_token_12345',
+      pollIntervalMinutes: 30,
+      startupDelaySeconds: 60,
+    });
+
+    expect(res.ok).toBe(true);
+    const snap = controller.getSnapshot();
+    expect(snap.lifecycle).toEqual({
+      status: 'enabled',
+      graphKey: 'graph-init-manual',
+      nextPollAt: null,
+      lastReport: null,
+    });
+    expect(snap.localState?.autoSyncEnabled).toBe(false);
+    expect(env.getStoredSettings().byGraphKey['graph-init-manual']?.autoSyncEnabled).toBe(false);
+    expect(scheduler.getNextPollAt()).toBeNull();
+    expect(listPage).not.toHaveBeenCalled();
+
+    await clock.advanceBy(60 * 60_000);
+    expect(listPage).not.toHaveBeenCalled();
+  });
+
+  it('enableAutoSync persists autoSyncEnabled: true, triggers immediate sync, schedules next poll; disableAutoSync clears schedule and keeps manual sync working', async () => {
+    const graph = createEmptyGraphFixture('graph-auto-toggle');
+    const env = createMockControllerEnv(graph);
+    const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
+    const listPage = vi.fn(async (): Promise<ReaderListPageResponse> => ({
+      count: 0,
+      nextPageCursor: null,
+      results: [],
+    }));
+    const readerClient: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'> = {
+      verifyAuth: vi.fn(async () => true),
+      listPage,
+    };
+    const scheduler = new SyncScheduler(clock.api);
+
+    const controller = new PluginController({
+      sdk: env.sdk,
+      readerClient,
+      settingsAdapter: env.settingsAdapter,
+      scheduler,
+      now: clock.api.now,
+    });
+
+    await controller.boot();
+    const initRes = await controller.initializeAndEnable(createDefaultGraphConfig(), {
+      readwiseAccessToken: 'rw_valid_token_12345',
+      pollIntervalMinutes: 30,
+    });
+    expect(initRes.ok).toBe(true);
+    expect(listPage).not.toHaveBeenCalled();
+
+    const enableOutcome = await controller.enableAutoSync();
+    expect(enableOutcome?.kind).toBe('completed');
+    expect(listPage).toHaveBeenCalled();
+    const callsAfterEnable = listPage.mock.calls.length;
+
+    const snapAfterEnable = controller.getSnapshot();
+    expect(snapAfterEnable.localState?.autoSyncEnabled).toBe(true);
+    expect(env.getStoredSettings().byGraphKey['graph-auto-toggle']?.autoSyncEnabled).toBe(true);
+    expect(snapAfterEnable.lifecycle).toMatchObject({
+      status: 'enabled',
+      graphKey: 'graph-auto-toggle',
+      nextPollAt: '2026-12-05T10:30:00.000Z',
+    });
+    expect(scheduler.getNextPollAt()).toBe('2026-12-05T10:30:00.000Z');
+
+    await controller.disableAutoSync();
+    const snapAfterDisable = controller.getSnapshot();
+    expect(snapAfterDisable.localState?.autoSyncEnabled).toBe(false);
+    expect(env.getStoredSettings().byGraphKey['graph-auto-toggle']?.autoSyncEnabled).toBe(false);
+    expect(snapAfterDisable.lifecycle).toMatchObject({
+      status: 'enabled',
+      graphKey: 'graph-auto-toggle',
+      nextPollAt: null,
+    });
+    expect(scheduler.getNextPollAt()).toBeNull();
+
+    await clock.advanceBy(60 * 60_000);
+    expect(listPage.mock.calls.length).toBe(callsAfterEnable);
+
+    const manualOutcome = await controller.triggerSync('manual');
+    expect(manualOutcome?.kind).toBe('completed');
+    expect(listPage.mock.calls.length).toBeGreaterThan(callsAfterEnable);
+    expect(controller.getSnapshot().lifecycle).toMatchObject({
+      status: 'enabled',
+      nextPollAt: null,
+    });
+    expect(scheduler.getNextPollAt()).toBeNull();
+  });
+
+  it('enableAutoSync returns activeSyncPromise when syncing and disableAutoSync during syncing suppresses next poll', async () => {
+    const { fixture, config } = createProvisionedGraphFixture('graph-syncing-toggle');
+    const local = {
+      ...createDefaultGraphLocalState('fresh_init'),
+      readwiseAccessToken: 'rw_token_syncing_12345',
+      enabled: true,
+      autoSyncEnabled: true,
+      pollIntervalMinutes: 30,
+      knownConfigPageUuid: fixture.configPage!.uuid,
+      readwiseCursor: {
+        lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
+        lastAdmissionRuleHash: computeAdmissionRuleHash(config),
+        pendingRetryDocIds: [],
+        lastSuccessAt: '2026-12-05T09:00:00.000Z',
+      },
+    };
+    const env = createMockControllerEnv(fixture, { byGraphKey: { 'graph-syncing-toggle': local } });
+    const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
+    const scheduler = new SyncScheduler(clock.api);
+
+    let releaseList!: () => void;
+    const listGate = new Promise<void>((resolve) => {
+      releaseList = resolve;
+    });
+    let markStarted!: () => void;
+    const listStarted = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+
+    const listPage = vi.fn(async (): Promise<ReaderListPageResponse> => {
+      markStarted();
+      await listGate;
+      return { count: 0, nextPageCursor: null, results: [] };
+    });
+
+    const controller = new PluginController({
+      sdk: env.sdk,
+      readerClient: { verifyAuth: vi.fn(async () => true), listPage },
+      settingsAdapter: env.settingsAdapter,
+      scheduler,
+      now: clock.api.now,
+    });
+
+    await controller.boot();
+    const activePromise = controller.triggerSync('manual');
+    await listStarted;
+
+    const joinedPromise = controller.enableAutoSync();
+    await controller.disableAutoSync();
+    expect(controller.getSnapshot().localState?.autoSyncEnabled).toBe(false);
+    expect(env.getStoredSettings().byGraphKey['graph-syncing-toggle']?.autoSyncEnabled).toBe(false);
+
+    releaseList();
+    const [activeOutcome, joinedOutcome] = await Promise.all([activePromise, joinedPromise]);
+    expect(joinedOutcome).toEqual(activeOutcome);
+    expect(listPage).toHaveBeenCalledTimes(1);
+    expect(controller.getSnapshot().lifecycle).toMatchObject({
+      status: 'enabled',
+      nextPollAt: null,
+    });
+    expect(scheduler.getNextPollAt()).toBeNull();
+  });
+
+  it('initializeAndEnable provisions defaults and schedules pollIntervalMinutes when autoSyncEnabled: true is passed', async () => {
     const graph = createEmptyGraphFixture('graph-init');
     const env = createMockControllerEnv(graph);
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');

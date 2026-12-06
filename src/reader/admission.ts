@@ -29,13 +29,16 @@ export function evaluateDocumentAdmission(
   if (isAlreadyAnchored) {
     return true;
   }
-  if (rules.includeWithHighlights && bundle.highlights.length > 0) {
+  const hasHighlight = bundle.highlights.length > 0;
+  const hasDocumentNote = bundle.documentNotes.some((note) => note.text.trim().length > 0);
+  const isPureFeed = bundle.doc.location === 'feed' && !hasHighlight && !hasDocumentNote;
+  if (rules.excludePureFeed && isPureFeed) {
+    return false;
+  }
+  if (rules.includeWithHighlights && hasHighlight) {
     return true;
   }
-  if (
-    rules.includeWithDocumentNote &&
-    bundle.documentNotes.some((note) => note.text.trim().length > 0)
-  ) {
+  if (rules.includeWithDocumentNote && hasDocumentNote) {
     return true;
   }
   if (rules.syncTags.length > 0 && hasCaseInsensitiveTagMatch(bundle.doc.tags, rules.syncTags)) {

@@ -210,12 +210,30 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
     );
     expect(hNoHighlights).not.toBe(h1);
 
-    const legacyParsed = parseGraphSharedConfig({
-      ...createDefaultGraphConfig('2026-12-05T12:00:00.000Z'),
+    const cfgIncludePureFeed = {
+      ...makeCfg(['AI', 'Reading', 'to-read']),
       sources: {
         readwiseReader: {
           admission: {
-            excludeFeed: true,
+            ...makeCfg(['AI', 'Reading', 'to-read']).sources.readwiseReader.admission,
+            excludePureFeed: false,
+          },
+        },
+      },
+    };
+    expect(computeAdmissionRuleHash(cfgIncludePureFeed)).not.toBe(h1);
+  });
+
+  it('parses excludePureFeed with backward compatibility for legacy excludeFeed and omitted field', () => {
+    const base = createDefaultGraphConfig('2026-12-05T12:00:00.000Z');
+    expect(base.sources.readwiseReader.admission.excludePureFeed).toBe(true);
+
+    const withLegacyFalse = parseGraphSharedConfig({
+      ...base,
+      sources: {
+        readwiseReader: {
+          admission: {
+            excludeFeed: false,
             includeWithHighlights: true,
             includeWithDocumentNote: true,
             syncTags: ['keep'],
@@ -223,14 +241,104 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
         },
       },
     });
-    expect(legacyParsed.ok).toBe(true);
+    expect(withLegacyFalse.ok).toBe(true);
+    if (withLegacyFalse.ok) {
+      expect(withLegacyFalse.value.sources.readwiseReader.admission.excludePureFeed).toBe(false);
+      const serialized = serializeGraphSharedConfig(withLegacyFalse.value);
+      expect(serialized).toContain('"excludePureFeed":false');
+      expect(serialized).not.toContain('excludeFeed');
+    }
+
+    const withLegacyTrue = parseGraphSharedConfig({
+      ...base,
+      sources: {
+        readwiseReader: {
+          admission: {
+            excludeFeed: true,
+            includeWithHighlights: true,
+            includeWithDocumentNote: true,
+            syncTags: [],
+          },
+        },
+      },
+    });
+    expect(withLegacyTrue.ok).toBe(true);
+    if (withLegacyTrue.ok) {
+      expect(withLegacyTrue.value.sources.readwiseReader.admission.excludePureFeed).toBe(true);
+    }
+
+    const withOmitted = parseGraphSharedConfig({
+      ...base,
+      sources: {
+        readwiseReader: {
+          admission: {
+            includeWithHighlights: true,
+            includeWithDocumentNote: true,
+            syncTags: [],
+          },
+        },
+      },
+    });
+    expect(withOmitted.ok).toBe(true);
+    if (withOmitted.ok) {
+      expect(withOmitted.value.sources.readwiseReader.admission.excludePureFeed).toBe(true);
+    }
+
+    const withBoth = parseGraphSharedConfig({
+      ...base,
+      sources: {
+        readwiseReader: {
+          admission: {
+            excludePureFeed: false,
+            excludeFeed: true,
+            includeWithHighlights: true,
+            includeWithDocumentNote: true,
+            syncTags: [],
+          },
+        },
+      },
+    });
+    expect(withBoth.ok).toBe(true);
+    if (withBoth.ok) {
+      expect(withBoth.value.sources.readwiseReader.admission.excludePureFeed).toBe(false);
+    }
+
+    const badExcludePureFeed = parseGraphSharedConfig({
+      ...base,
+      sources: {
+        readwiseReader: {
+          admission: {
+            excludePureFeed: 'yes',
+            includeWithHighlights: true,
+            includeWithDocumentNote: true,
+            syncTags: [],
+          },
+        },
+      },
+    });
+    expect(badExcludePureFeed.ok).toBe(false);
+
+    const badLegacyExcludeFeed = parseGraphSharedConfig({
+      ...base,
+      sources: {
+        readwiseReader: {
+          admission: {
+            excludeFeed: 'no',
+            includeWithHighlights: true,
+            includeWithDocumentNote: true,
+            syncTags: [],
+          },
+        },
+      },
+    });
+    expect(badLegacyExcludeFeed.ok).toBe(false);
   });
 });
 
 describe('local-config defaults, parsing, and graphKey derivation', () => {
-  it('sets autoSyncEnabled based on fresh_init vs device_join mode', () => {
+  it('defaults autoSyncEnabled to false for both fresh_init and device_join modes', () => {
     const fresh = createDefaultGraphLocalState('fresh_init');
-    expect(fresh.autoSyncEnabled).toBe(true);
+    expect(fresh.autoSyncEnabled).toBe(false);
     expect(fresh.enabled).toBe(false);
     expect(fresh.pollIntervalMinutes).toBe(DEFAULT_POLL_INTERVAL_MINUTES);
     expect(fresh.startupDelaySeconds).toBe(DEFAULT_STARTUP_DELAY_SECONDS);

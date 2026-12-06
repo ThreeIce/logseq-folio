@@ -60,7 +60,7 @@ export type ControllerListener = (snapshot: ControllerSnapshot) => void;
 
 export interface LocalPrefsInput {
   readonly readwiseAccessToken: string;
-  readonly autoSyncEnabled: boolean;
+  readonly autoSyncEnabled?: boolean;
   readonly pollIntervalMinutes: number;
   readonly startupDelaySeconds?: number;
 }
@@ -528,7 +528,7 @@ export class PluginController {
       const nextLocalState: PerGraphLocalState = {
         readwiseAccessToken: localPrefs.readwiseAccessToken.trim(),
         enabled: true,
-        autoSyncEnabled: localPrefs.autoSyncEnabled,
+        autoSyncEnabled: localPrefs.autoSyncEnabled ?? false,
         pollIntervalMinutes: clampPollIntervalMinutes(localPrefs.pollIntervalMinutes),
         startupDelaySeconds: clampStartupDelaySeconds(
           localPrefs.startupDelaySeconds ?? baseLocal.startupDelaySeconds,
@@ -731,6 +731,65 @@ export class PluginController {
           secrets,
         ),
       };
+    }
+  }
+
+  async enableAutoSync(): Promise<SyncExecutionOutcome | null> {
+    if (this.lifecycle.status === 'syncing') {
+      return this.activeSyncPromise;
+    }
+    if (
+      this.lifecycle.status !== 'enabled' ||
+      this.graphKey === null ||
+      this.localState === null
+    ) {
+      return null;
+    }
+
+    const graphKey = this.graphKey;
+    const epoch = this.bootEpoch;
+    const nextLocalState: PerGraphLocalState = {
+      ...this.localState,
+      autoSyncEnabled: true,
+    };
+
+    await this.persistGraphLocalState(graphKey, nextLocalState);
+    if (epoch !== this.bootEpoch || this.lifecycle.status !== 'enabled') {
+      return null;
+    }
+
+    this.localState = nextLocalState;
+    return this.triggerSync('manual');
+  }
+
+  async disableAutoSync(): Promise<void> {
+    if (
+      this.graphKey === null ||
+      this.localState === null ||
+      (this.lifecycle.status !== 'enabled' && this.lifecycle.status !== 'syncing')
+    ) {
+      return;
+    }
+
+    const graphKey = this.graphKey;
+    const epoch = this.bootEpoch;
+    this.scheduler.clear();
+
+    const nextLocalState: PerGraphLocalState = {
+      ...this.localState,
+      autoSyncEnabled: false,
+    };
+    this.localState = nextLocalState;
+    await this.persistGraphLocalState(graphKey, nextLocalState);
+
+    if (epoch !== this.bootEpoch) {
+      return;
+    }
+
+    if (this.lifecycle.status === 'enabled') {
+      this.dispatch({ type: 'SCHEDULE_UPDATED', nextPollAt: null });
+    } else {
+      this.notify();
     }
   }
 
