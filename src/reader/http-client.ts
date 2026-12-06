@@ -8,6 +8,7 @@ export interface ReaderListHooks {
   readonly onWait?: (info: {
     readonly reason: 'throttle' | 'rate_limit' | 'retry';
     readonly waitMs: number;
+    readonly detail?: string;
   }) => void;
 }
 
@@ -175,25 +176,96 @@ function isAbortLikeError(error: unknown, signal?: AbortSignal): boolean {
   return false;
 }
 
+interface NetErrorResponseCandidate {
+  readonly status?: unknown;
+  readonly statusCode?: unknown;
+  readonly headers?: Record<string, string>;
+  readonly body?: unknown;
+  readonly text?: () => Promise<string>;
+}
+
+function isRecognizedHttpErrorStatus(status: number): boolean {
+  return status === 401 || status === 403 || status === 429 || (status >= 500 && status <= 599);
+}
+
+function extractStatusFromErrorMessage(
+  message: string,
+  headers: Record<string, string> | undefined,
+): LogseqNetResponseLike | null {
+  const statusMatch = /(?:status(?:\s+code)?|HTTP)\s*[:=]?\s*(\d{3})\b/i.exec(message);
+  if (statusMatch) {
+    const parsed = Number(statusMatch[1]);
+    if (isRecognizedHttpErrorStatus(parsed)) {
+      return {
+        status: parsed,
+        headers,
+        body: message,
+      };
+    }
+  }
+  if (/too many requests/i.test(message)) {
+    return {
+      status: 429,
+      headers,
+      body: message,
+    };
+  }
+  return null;
+}
+
 function extractNetErrorResponse(error: unknown): LogseqNetResponseLike | null {
+  if (typeof error === 'string') {
+    return extractStatusFromErrorMessage(error, undefined);
+  }
   if (error === null || typeof error !== 'object') {
     return null;
   }
   const candidate = error as {
-    response?: LogseqNetResponseLike;
+    response?: NetErrorResponseCandidate;
     status?: unknown;
+    statusCode?: unknown;
     headers?: Record<string, string>;
     body?: unknown;
+    message?: unknown;
   };
-  if (candidate.response && typeof candidate.response.status === 'number') {
-    return candidate.response;
+  if (candidate.response && typeof candidate.response === 'object') {
+    const responseStatus =
+      typeof candidate.response.status === 'number' && Number.isFinite(candidate.response.status)
+        ? candidate.response.status
+        : typeof candidate.response.statusCode === 'number' &&
+            Number.isFinite(candidate.response.statusCode)
+          ? candidate.response.statusCode
+          : null;
+    if (responseStatus !== null) {
+      return {
+        status: responseStatus,
+        headers: candidate.response.headers,
+        body: candidate.response.body,
+        text: candidate.response.text,
+      };
+    }
   }
-  if (typeof candidate.status === 'number') {
+  const directStatus =
+    typeof candidate.status === 'number' && Number.isFinite(candidate.status)
+      ? candidate.status
+      : typeof candidate.statusCode === 'number' && Number.isFinite(candidate.statusCode)
+        ? candidate.statusCode
+        : null;
+  if (directStatus !== null) {
     return {
-      status: candidate.status,
+      status: directStatus,
       headers: candidate.headers,
       body: candidate.body,
     };
+  }
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof candidate.message === 'string'
+        ? candidate.message
+        : null;
+  if (message !== null) {
+    return extractStatusFromErrorMessage(message, candidate.headers ?? candidate.response?.headers);
   }
   return null;
 }
@@ -399,7 +471,7 @@ export class ReaderHttpClient {
   constructor(options: ReaderHttpClientOptions = {}) {
     this.transport = options.transport ?? createDefaultReaderTransport();
     this.baseUrl = options.baseUrl ?? READWISE_API_BASE_URL;
-    this.minListIntervalMs = options.minListIntervalMs ?? 0;
+    this.minListIntervalMs = options.minListIntervalMs ?? 350;
     this.maxListRequestsPerWindow = options.maxListRequestsPerWindow ?? 18;
     this.rateLimitWindowMs = options.rateLimitWindowMs ?? 60_000;
     this.maxRetries = options.maxRetries ?? 3;
@@ -533,7 +605,9 @@ export class ReaderHttpClient {
               1,
               this.listRequestTimestampsMs[0]! + this.rateLimitWindowMs - now,
             );
-            hooks?.onWait?.({ reason: 'throttle', waitMs });
+            if (waitMs >= 1000) {
+              hooks?.onWait?.({ reason: 'throttle', waitMs });
+            }
             await this.wait(waitMs, signal);
             now = this.now();
             this.pruneListRequestTimestamps(now);
@@ -543,7 +617,9 @@ export class ReaderHttpClient {
           const elapsed = this.now() - this.lastListRequestAtMs;
           if (elapsed < this.minListIntervalMs) {
             const waitMs = this.minListIntervalMs - elapsed;
-            hooks?.onWait?.({ reason: 'throttle', waitMs });
+            if (waitMs >= 1000) {
+              hooks?.onWait?.({ reason: 'throttle', waitMs });
+            }
             await this.wait(waitMs, signal);
           }
         }
@@ -572,14 +648,15 @@ export class ReaderHttpClient {
         if (isAbortLikeError(error, signal)) {
           throw new ReaderAbortError();
         }
+        const detail = redactError(error, secrets);
         if (attempt < this.maxRetries) {
           const waitMs = this.computeBackoffMs(attempt);
-          hooks?.onWait?.({ reason: 'retry', waitMs });
+          hooks?.onWait?.({ reason: 'retry', waitMs, detail });
           await this.wait(waitMs, signal);
           continue;
         }
         throw new ReaderTransientError(
-          `Readwise Reader list network error: ${redactError(error, secrets)}`,
+          `Readwise Reader list network error: ${detail}`,
           { status: null, code: 'READER_NETWORK_ERROR' },
         );
       }
@@ -606,9 +683,9 @@ export class ReaderHttpClient {
       if (response.status === 429) {
         const retryAfterMs =
           parseRetryAfterMs(response.headers['retry-after'], this.now()) ??
-          this.computeBackoffMs(attempt);
+          Math.max(5000, this.computeBackoffMs(attempt));
         if (attempt < this.maxRetries) {
-          hooks?.onWait?.({ reason: 'rate_limit', waitMs: retryAfterMs });
+          hooks?.onWait?.({ reason: 'rate_limit', waitMs: retryAfterMs, detail: 'HTTP 429' });
           await this.wait(retryAfterMs, signal);
           continue;
         }
@@ -624,7 +701,7 @@ export class ReaderHttpClient {
       if (response.status >= 500 && response.status < 600) {
         if (attempt < this.maxRetries) {
           const waitMs = this.computeBackoffMs(attempt);
-          hooks?.onWait?.({ reason: 'retry', waitMs });
+          hooks?.onWait?.({ reason: 'retry', waitMs, detail: `HTTP ${response.status}` });
           await this.wait(waitMs, signal);
           continue;
         }

@@ -526,4 +526,42 @@ describe('fetchAndHydrateReaderBundles', () => {
     expect(result.bundles.reduce((sum, b) => sum + b.highlights.length, 0)).toBe(500);
     expect(elapsedMs).toBeLessThan(80);
   });
+
+  it('surfaces retry wait detail (truncated to 80 chars) and fallback text via onProgress', async () => {
+    const progressMessages: string[] = [];
+    const longDetail = `Error: ${'x'.repeat(120)}`;
+    let callCount = 0;
+
+    const client: Pick<ReaderHttpClient, 'listPage'> = {
+      async listPage(_token, params = {}, _signal, hooks) {
+        callCount += 1;
+        if (callCount === 1) {
+          hooks?.onWait?.({ reason: 'retry', waitMs: 2000, detail: 'HTTP 502' });
+          hooks?.onWait?.({ reason: 'retry', waitMs: 4000, detail: longDetail });
+          hooks?.onWait?.({ reason: 'retry', waitMs: 1000 });
+          hooks?.onWait?.({ reason: 'rate_limit', waitMs: 5000, detail: 'HTTP 429' });
+        }
+        if (params.updatedAfter) {
+          return { count: 0, nextPageCursor: null, results: [] };
+        }
+        return { count: 0, nextPageCursor: null, results: [] };
+      },
+    };
+
+    await fetchAndHydrateReaderBundles({
+      client,
+      token: 'rw_token',
+      updatedAfter: '2026-12-05T12:00:00.000Z',
+      rules: DEFAULT_RULES,
+      anchoredDocIds: new Set(),
+      onProgress: (msg) => progressMessages.push(msg),
+    });
+
+    expect(progressMessages).toContain('增量列表 请求异常（HTTP 502），等待 2 秒后重试...');
+    expect(progressMessages).toContain(
+      `增量列表 请求异常（${longDetail.slice(0, 80)}），等待 4 秒后重试...`,
+    );
+    expect(progressMessages).toContain('增量列表 请求异常，等待 1 秒后重试...');
+    expect(progressMessages).toContain('增量列表 触发 Readwise 429 限流，等待 5 秒后重试...');
+  });
 });

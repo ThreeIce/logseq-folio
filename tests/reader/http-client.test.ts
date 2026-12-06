@@ -137,10 +137,10 @@ describe('ReaderHttpClient', () => {
   });
 
   describe('rate-limit throttle, 429 Retry-After, and 5xx backoff', () => {
-    it('allows 18 listPage burst requests with 0 throttle sleeps and throttles the 19th until the oldest expires from the 60s window', async () => {
+    it('paces back-to-back requests by 350ms by default without emitting throttle onWait below 1000ms', async () => {
       let currentMs = 10_000;
       const sleeps: number[] = [];
-      const waits: Array<{ reason: string; waitMs: number }> = [];
+      const waits: Array<{ reason: string; waitMs: number; detail?: string }> = [];
       const { transport } = createMockTransport(() => ({
         status: 200,
         headers: {},
@@ -149,6 +149,41 @@ describe('ReaderHttpClient', () => {
 
       const client = new ReaderHttpClient({
         transport,
+        now: () => currentMs,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+          currentMs += ms;
+        },
+      });
+
+      await client.listPage('rw_token', { id: 'doc_1' }, undefined, {
+        onWait: (info) => waits.push(info),
+      });
+      await client.listPage('rw_token', { id: 'doc_2' }, undefined, {
+        onWait: (info) => waits.push(info),
+      });
+      currentMs += 100;
+      await client.listPage('rw_token', { id: 'doc_3' }, undefined, {
+        onWait: (info) => waits.push(info),
+      });
+
+      expect(sleeps).toEqual([350, 250]);
+      expect(waits).toEqual([]);
+    });
+
+    it('allows 18 listPage burst requests with 0 throttle sleeps when minListIntervalMs is 0 and throttles the 19th until the oldest expires from the 60s window', async () => {
+      let currentMs = 10_000;
+      const sleeps: number[] = [];
+      const waits: Array<{ reason: string; waitMs: number; detail?: string }> = [];
+      const { transport } = createMockTransport(() => ({
+        status: 200,
+        headers: {},
+        bodyText: JSON.stringify({ count: 0, nextPageCursor: null, results: [] }),
+      }));
+
+      const client = new ReaderHttpClient({
+        transport,
+        minListIntervalMs: 0,
         now: () => currentMs,
         sleep: async (ms) => {
           sleeps.push(ms);
@@ -265,8 +300,9 @@ describe('ReaderHttpClient', () => {
       expect(page.results).toHaveLength(1);
     });
 
-    it('retries HTTP 5xx up to 3 times with exponential backoff and then throws ReaderTransientError', async () => {
+    it('retries HTTP 5xx up to 3 times with exponential backoff, reports HTTP status detail, and then throws ReaderTransientError', async () => {
       const sleeps: number[] = [];
+      const waits: Array<{ reason: string; waitMs: number; detail?: string }> = [];
       const secret = 'rw_secret_500_token';
       const { transport, requests } = createMockTransport(() => ({
         status: 503,
@@ -286,16 +322,92 @@ describe('ReaderHttpClient', () => {
 
       let caught: unknown;
       try {
-        await client.listPage(secret, {});
+        await client.listPage(secret, {}, undefined, {
+          onWait: (info) => waits.push(info),
+        });
       } catch (err) {
         caught = err;
       }
 
       expect(requests).toHaveLength(4);
       expect(sleeps).toEqual([100, 200, 400]);
+      expect(waits).toEqual([
+        { reason: 'retry', waitMs: 100, detail: 'HTTP 503' },
+        { reason: 'retry', waitMs: 200, detail: 'HTTP 503' },
+        { reason: 'retry', waitMs: 400, detail: 'HTTP 503' },
+      ]);
       expect(caught).toBeInstanceOf(ReaderTransientError);
       expect((caught as ReaderTransientError).status).toBe(503);
       expect((caught as Error).message).not.toContain(secret);
+    });
+
+    it('passes redacted detail in onWait when retrying thrown network errors', async () => {
+      const secret = 'rw_super_secret_retry_token';
+      const waits: Array<{ reason: string; waitMs: number; detail?: string }> = [];
+      const { transport } = createMockTransport((_, idx): ReaderHttpResponse => {
+        if (idx === 0) {
+          throw new Error(`ECONNRESET Authorization: Token ${secret} leaked=${secret}`);
+        }
+        return {
+          status: 200,
+          headers: {},
+          bodyText: JSON.stringify({ count: 0, nextPageCursor: null, results: [] }),
+        };
+      });
+
+      const client = new ReaderHttpClient({
+        transport,
+        minListIntervalMs: 0,
+        baseBackoffMs: 250,
+        sleep: async () => undefined,
+      });
+
+      await client.listPage(secret, {}, undefined, {
+        onWait: (info) => waits.push(info),
+      });
+
+      expect(waits).toHaveLength(1);
+      expect(waits[0]?.reason).toBe('retry');
+      expect(waits[0]?.waitMs).toBe(250);
+      expect(waits[0]?.detail).toBeDefined();
+      expect(waits[0]?.detail).toContain('ECONNRESET');
+      expect(waits[0]?.detail).not.toContain(secret);
+      expect(waits[0]?.detail).toContain('[REDACTED]');
+    });
+
+    it('backs off at least 5000ms on HTTP 429 without Retry-After and passes HTTP 429 detail', async () => {
+      const sleeps: number[] = [];
+      const waits: Array<{ reason: string; waitMs: number; detail?: string }> = [];
+      const { transport } = createMockTransport((_, idx): ReaderHttpResponse => {
+        if (idx === 0) {
+          return {
+            status: 429,
+            headers: {},
+            bodyText: 'Too Many Requests',
+          };
+        }
+        return {
+          status: 200,
+          headers: {},
+          bodyText: JSON.stringify({ count: 0, nextPageCursor: null, results: [] }),
+        };
+      });
+
+      const client = new ReaderHttpClient({
+        transport,
+        minListIntervalMs: 0,
+        baseBackoffMs: 1000,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      });
+
+      await client.listPage('rw_token', {}, undefined, {
+        onWait: (info) => waits.push(info),
+      });
+
+      expect(sleeps).toEqual([5000]);
+      expect(waits).toEqual([{ reason: 'rate_limit', waitMs: 5000, detail: 'HTTP 429' }]);
     });
 
     it('never retries HTTP 401 or HTTP 403 on listPage', async () => {
@@ -400,6 +512,46 @@ describe('ReaderHttpClient', () => {
       expect(errRes.status).toBe(429);
       expect(errRes.headers['retry-after']).toBe('5');
       expect(errRes.bodyText).toBe('Slow down');
+    });
+
+    it('createLogseqNetTransport extracts statusCode, response.statusCode, and message-embedded 429 as rate_limit with >=5000ms fallback backoff', async () => {
+      const mockNet: LogseqNetLike = {
+        request: vi
+          .fn()
+          .mockRejectedValueOnce({ statusCode: 429, body: 'rate limited' })
+          .mockRejectedValueOnce(new Error('Request failed with status code 429'))
+          .mockRejectedValueOnce({ response: { statusCode: 429, body: 'nested statusCode' } })
+          .mockResolvedValueOnce({
+            status: 200,
+            headers: {},
+            body: JSON.stringify({ count: 1, nextPageCursor: null, results: [{ id: 'doc_ok' }] }),
+          }),
+      };
+
+      const transport = createLogseqNetTransport(mockNet);
+      const sleeps: number[] = [];
+      const waits: Array<{ reason: string; waitMs: number; detail?: string }> = [];
+      const client = new ReaderHttpClient({
+        transport,
+        minListIntervalMs: 0,
+        baseBackoffMs: 1000,
+        maxRetries: 3,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      });
+
+      const page = await client.listPage('rw_token', { id: 'doc_ok' }, undefined, {
+        onWait: (info) => waits.push(info),
+      });
+
+      expect(page.results).toHaveLength(1);
+      expect(sleeps).toEqual([5000, 5000, 5000]);
+      expect(waits).toEqual([
+        { reason: 'rate_limit', waitMs: 5000, detail: 'HTTP 429' },
+        { reason: 'rate_limit', waitMs: 5000, detail: 'HTTP 429' },
+        { reason: 'rate_limit', waitMs: 5000, detail: 'HTTP 429' },
+      ]);
     });
 
     it('createLogseqNetTransport does not forward signal to net.request and aborts immediately on local signal', async () => {

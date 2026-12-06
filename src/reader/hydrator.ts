@@ -125,12 +125,19 @@ function createWaitHooks(
     return undefined;
   }
   return {
-    onWait: ({ reason, waitMs }) => {
+    onWait: ({ reason, waitMs, detail }) => {
       const secs = Math.max(1, Math.ceil(waitMs / 1000));
       if (reason === 'rate_limit') {
         onProgress(`${scopeLabel} 触发 Readwise 429 限流，等待 ${secs} 秒后重试...`);
       } else if (reason === 'retry') {
-        onProgress(`${scopeLabel} 请求异常，等待 ${secs} 秒后重试...`);
+        const trimmedDetail = detail?.trim();
+        if (trimmedDetail) {
+          onProgress(
+            `${scopeLabel} 请求异常（${trimmedDetail.slice(0, 80)}），等待 ${secs} 秒后重试...`,
+          );
+        } else {
+          onProgress(`${scopeLabel} 请求异常，等待 ${secs} 秒后重试...`);
+        }
       } else {
         onProgress(`${scopeLabel} 遵循速率限制，等待 ${secs} 秒后继续...`);
       }
