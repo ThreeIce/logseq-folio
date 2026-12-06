@@ -98,19 +98,38 @@ export function extractEntityIds(raw: unknown): readonly number[] {
   return result;
 }
 
-export function extractStringArray(raw: unknown): readonly string[] {
+export function extractStringValue(raw: unknown): string | null {
   if (typeof raw === 'string') {
-    return raw.length > 0 ? [raw] : [];
+    return raw;
   }
-  if (!Array.isArray(raw)) {
+  if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+    const record = raw as Record<string, unknown>;
+    const candidate =
+      record[':block/title'] ??
+      record['block/title'] ??
+      record['title'] ??
+      record[':block/content'] ??
+      record['block/content'] ??
+      record['content'];
+    if (typeof candidate === 'string') {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+export function extractStringArray(raw: unknown): readonly string[] {
+  if (raw === null || raw === undefined) {
     return [];
   }
+  const items = Array.isArray(raw) ? raw : [raw];
   const seen = new Set<string>();
   const result: string[] = [];
-  for (const item of raw) {
-    if (typeof item === 'string' && item.length > 0 && !seen.has(item)) {
-      seen.add(item);
-      result.push(item);
+  for (const item of items) {
+    const extracted = extractStringValue(item);
+    if (extracted !== null && extracted.length > 0 && !seen.has(extracted)) {
+      seen.add(extracted);
+      result.push(extracted);
     }
   }
   return result;

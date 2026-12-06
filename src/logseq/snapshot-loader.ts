@@ -24,6 +24,7 @@ import {
   decodeJsonPropertyValue,
   extractEntityIds,
   extractStringArray,
+  extractStringValue,
   formatJournalDayToIsoDate,
 } from './codecs';
 
@@ -36,6 +37,7 @@ const Q1_SCHEMA_QUERY = `[:find (pull ?e [
   :block/title
   :block/tags
   :db/cardinality
+  :db/valueType
   :logseq.property/type
   :logseq.property/hide?
   :logseq.property/hide-empty-value
@@ -222,8 +224,34 @@ function compareEntityPriority(
   return a.entityId - b.entityId;
 }
 
-function buildManagedEntitiesQuery(activePropIdents: readonly string[]): string {
-  const attrs: string[] = [
+function isTextRefProperty(ident: string, schema: GraphSchemaCatalog): boolean {
+  const prop = schema.propertiesByIdent.get(ident);
+  if (!prop) {
+    return false;
+  }
+  if (
+    prop.type === 'node' ||
+    prop.type === 'date' ||
+    prop.type === 'datetime' ||
+    prop.type === 'json'
+  ) {
+    return false;
+  }
+  return prop.valueType === ':db.type/ref';
+}
+
+function formatPullAttr(ident: string, schema: GraphSchemaCatalog): string {
+  if (isTextRefProperty(ident, schema)) {
+    return `{${ident} [:db/id :block/title :block/content]}`;
+  }
+  return ident;
+}
+
+function buildManagedEntitiesQuery(
+  activePropIdents: readonly string[],
+  schema: GraphSchemaCatalog,
+): string {
+  const baseAttrs: string[] = [
     ':db/id',
     ':block/uuid',
     ':block/title',
@@ -232,12 +260,14 @@ function buildManagedEntitiesQuery(activePropIdents: readonly string[]): string 
     ':block/page',
     ':block/parent',
     ':block/tags',
+  ];
+  const propIdents: string[] = [
     INTERNAL_PROPS.config.ident,
     INTERNAL_PROPS.sourceAnchors.ident,
     INTERNAL_PROPS.containerRole.ident,
     INTERNAL_PROPS.syncFingerprint.ident,
   ];
-  const seen = new Set<string>(attrs);
+  const seen = new Set<string>([...baseAttrs, ...propIdents]);
   for (const rawIdent of activePropIdents) {
     const normalized = normalizeKeywordIdent(rawIdent);
     if (
@@ -246,11 +276,16 @@ function buildManagedEntitiesQuery(activePropIdents: readonly string[]): string 
       !seen.has(normalized)
     ) {
       seen.add(normalized);
-      attrs.push(normalized);
+      propIdents.push(normalized);
     }
   }
 
-  return `[:find (pull ?e [${attrs.join(' ')}])
+  const pullSpec = [
+    ...baseAttrs,
+    ...propIdents.map((ident) => formatPullAttr(ident, schema)),
+  ];
+
+  return `[:find (pull ?e [${pullSpec.join(' ')}])
 :where
 (or
   [?e ${INTERNAL_PROPS.config.ident} _]
@@ -295,8 +330,9 @@ function expandAncestorTags(
 }
 
 function parseContainerRole(raw: unknown): ContainerRole | null {
-  if (raw === CONTAINER_ROLES.documentNotes || raw === CONTAINER_ROLES.highlights) {
-    return raw;
+  const extracted = extractStringValue(raw);
+  if (extracted === CONTAINER_ROLES.documentNotes || extracted === CONTAINER_ROLES.highlights) {
+    return extracted;
   }
   return null;
 }
@@ -346,7 +382,8 @@ function decodePublicPropValue(
   if (propSchema?.cardinality === 'many' && Array.isArray(raw)) {
     return extractStringArray(raw);
   }
-  return raw;
+  const textValue = extractStringValue(raw);
+  return textValue !== null ? textValue : raw;
 }
 
 function extractPublicProps(
@@ -505,6 +542,10 @@ export async function loadSchemaCatalog(sdk: ILSPluginUser): Promise<GraphSchema
       readAttr(baseRecord, 'cardinality', ':db/cardinality') ??
         readAttr(pulled, ':db/cardinality', 'cardinality'),
     );
+    const valueType = normalizeKeywordIdent(
+      readAttr(baseRecord, 'valueType', ':db/valueType', 'value-type') ??
+        readAttr(pulled, ':db/valueType', 'valueType', 'value-type'),
+    );
     const hide =
       readOptionalBoolean(baseRecord, ':logseq.property/hide?') ??
       readOptionalBoolean(pulled, ':logseq.property/hide?', 'hide');
@@ -523,6 +564,7 @@ export async function loadSchemaCatalog(sdk: ILSPluginUser): Promise<GraphSchema
       title,
       type,
       cardinality,
+      ...(valueType !== null ? { valueType } : {}),
       ...(hide !== undefined ? { hide } : {}),
       ...(hideEmptyValue !== undefined ? { hideEmptyValue } : {}),
       classes,
@@ -622,7 +664,7 @@ export async function loadGraphSnapshot(
 ): Promise<GraphSnapshot> {
   const schema = await loadSchemaCatalog(sdk);
 
-  const q2Query = buildManagedEntitiesQuery(activePropIdents);
+  const q2Query = buildManagedEntitiesQuery(activePropIdents, schema);
   const [rawQ2, rawQ3, rawQ4] = await Promise.all([
     sdk.DB.datascriptQuery<unknown>(q2Query),
     sdk.DB.datascriptQuery<unknown>(Q3_ALL_PAGES_QUERY),
@@ -807,7 +849,7 @@ export async function loadGraphSnapshot(
 
     const sourceAnchors = parseValidAnchors(readAttr(row, INTERNAL_PROPS.sourceAnchors.ident));
     if (sourceAnchors.length > 0) {
-      const syncFingerprint = readString(row, INTERNAL_PROPS.syncFingerprint.ident);
+      const syncFingerprint = extractStringValue(readAttr(row, INTERNAL_PROPS.syncFingerprint.ident));
       const publicProps = extractPublicProps(
         row,
         activePropIdents,

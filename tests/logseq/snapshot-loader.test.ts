@@ -353,4 +353,141 @@ describe('snapshot-loader', () => {
     expect(q1).not.toContain('?pt');
     expect(q1).not.toContain('?tt');
   });
+
+  it('pulls and decodes :db.type/ref default and url properties for anchors, containers, fingerprints, and metadata', async () => {
+    const capturedQueries: string[] = [];
+    const sdk = {
+      Editor: {
+        getAllProperties: vi.fn(async () => [
+          {
+            id: 319,
+            uuid: 'p-anchors',
+            ident: INTERNAL_PROPS.sourceAnchors.ident,
+            title: 'source-anchors',
+            ':logseq.property/type': 'default',
+            cardinality: ':db.cardinality/many',
+            valueType: ':db.type/ref',
+          },
+          {
+            id: 320,
+            uuid: 'p-role',
+            ident: INTERNAL_PROPS.containerRole.ident,
+            title: 'container-role',
+            ':logseq.property/type': 'default',
+            cardinality: ':db.cardinality/one',
+            valueType: ':db.type/ref',
+          },
+          {
+            id: 321,
+            uuid: 'p-fp',
+            ident: INTERNAL_PROPS.syncFingerprint.ident,
+            title: 'sync-fingerprint',
+            ':logseq.property/type': 'default',
+            cardinality: ':db.cardinality/one',
+            valueType: ':db.type/ref',
+          },
+          {
+            id: 322,
+            uuid: 'p-title',
+            ident: PROP_SPECS.title.defaultIdent,
+            title: 'Title',
+            ':logseq.property/type': 'default',
+            cardinality: ':db.cardinality/one',
+            valueType: ':db.type/ref',
+          },
+          {
+            id: 328,
+            uuid: 'p-reader-url',
+            ident: PROP_SPECS.docReaderUrl.defaultIdent,
+            title: 'Reader URL',
+            ':logseq.property/type': 'url',
+            cardinality: ':db.cardinality/one',
+            valueType: ':db.type/ref',
+          },
+        ]),
+        getAllTags: vi.fn(async () => []),
+      },
+      DB: {
+        datascriptQuery: vi.fn(async (query: string) => {
+          capturedQueries.push(query);
+          if (query.includes(BUILTIN_CLASS_IDENTS.property)) {
+            return [];
+          }
+          if (query.includes(INTERNAL_PROPS.sourceAnchors.ident)) {
+            const usesNestedAnchors = query.includes(
+              `{${INTERNAL_PROPS.sourceAnchors.ident} [:db/id :block/title :block/content]}`,
+            );
+            const usesNestedRole = query.includes(
+              `{${INTERNAL_PROPS.containerRole.ident} [:db/id :block/title :block/content]}`,
+            );
+            const usesNestedFp = query.includes(
+              `{${INTERNAL_PROPS.syncFingerprint.ident} [:db/id :block/title :block/content]}`,
+            );
+            const usesNestedTitle = query.includes(
+              `{${PROP_SPECS.title.defaultIdent} [:db/id :block/title :block/content]}`,
+            );
+            const usesNestedUrl = query.includes(
+              `{${PROP_SPECS.docReaderUrl.defaultIdent} [:db/id :block/title :block/content]}`,
+            );
+            return [
+              [
+                {
+                  'db/id': 335,
+                  'block/uuid': '4a7e93c2-e93f-5fd5-8350-813dd486a4fa',
+                  'block/title': 'The 4 Levels of Personal Knowledge Management',
+                  'plugin.property.logseq-folio/source-anchors': usesNestedAnchors
+                    ? [
+                        { 'db/id': 336, 'block/title': 'readwise-reader:doc:01h5v2jjz2v106yfyy3t3wg2hv' },
+                        { 'db/id': 1703, 'block/title': 'readwise-reader:doc:01h5v2jjz2v106yfyy3t3wg2hv' },
+                      ]
+                    : [{ 'db/id': 336 }, { 'db/id': 1703 }],
+                  'plugin.property.logseq-folio/sync-fingerprint': usesNestedFp
+                    ? { 'db/id': 1709, 'block/title': 'readwise-reader=v1:efbdf49ed7c91d93:17f' }
+                    : { 'db/id': 1709 },
+                  'plugin.property.logseq-folio/title': usesNestedTitle
+                    ? { 'db/id': 1704, 'block/title': 'The 4 Levels of Personal Knowledge Management' }
+                    : { 'db/id': 1704 },
+                  'plugin.property.logseq-folio/reader-url': usesNestedUrl
+                    ? { 'db/id': 1708, 'block/title': 'https://read.readwise.io/read/01h5v2jjz2v106yfyy3t3wg2hv' }
+                    : { 'db/id': 1708 },
+                },
+              ],
+              [
+                {
+                  'db/id': 344,
+                  'block/uuid': '20a0b1e7-1366-5df9-98a6-05e2bb60104a',
+                  'block/title': 'Highlights',
+                  'block/page': { 'db/id': 335 },
+                  'block/parent': { 'db/id': 335 },
+                  'plugin.property.logseq-folio/container-role': usesNestedRole
+                    ? { 'db/id': 345, 'block/title': 'highlights' }
+                    : { 'db/id': 345 },
+                },
+              ],
+            ];
+          }
+          return [];
+        }),
+      },
+    } as unknown as ILSPluginUser;
+
+    const snapshot = await loadGraphSnapshot(sdk, [
+      PROP_SPECS.title.defaultIdent,
+      PROP_SPECS.docReaderUrl.defaultIdent,
+    ]);
+
+    const page = snapshot.pagesBySourceAnchor.get('readwise-reader:doc:01h5v2jjz2v106yfyy3t3wg2hv');
+    expect(page?.entityId).toBe(335);
+    expect(page?.sourceAnchors).toEqual(['readwise-reader:doc:01h5v2jjz2v106yfyy3t3wg2hv']);
+    expect(page?.syncFingerprint).toBe('readwise-reader=v1:efbdf49ed7c91d93:17f');
+    expect(page?.publicProps.get(PROP_SPECS.title.defaultIdent)).toBe(
+      'The 4 Levels of Personal Knowledge Management',
+    );
+    expect(page?.publicProps.get(PROP_SPECS.docReaderUrl.defaultIdent)).toBe(
+      'https://read.readwise.io/read/01h5v2jjz2v106yfyy3t3wg2hv',
+    );
+
+    const container = snapshot.containersByPageAndRole.get(makeContainerMapKey(335, 'highlights'));
+    expect(container?.entityId).toBe(344);
+  });
 });

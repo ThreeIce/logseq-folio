@@ -93,6 +93,7 @@ export interface SnapshotPropertySchema {
   readonly title: string;
   readonly type: PropValueType | (string & {});
   readonly cardinality: Cardinality;
+  readonly valueType?: string;
   readonly hide?: boolean;
   readonly hideEmptyValue?: boolean;
   readonly classes: readonly string[];
