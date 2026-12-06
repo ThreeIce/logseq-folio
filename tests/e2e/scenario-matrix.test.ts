@@ -1,0 +1,1802 @@
+import type {
+  BlockEntity,
+  IBatchBlock,
+  ILSPluginUser,
+  PageEntity,
+} from '@logseq/libs/dist/LSPlugin';
+import { describe, expect, it } from 'vitest';
+import { createDefaultGraphConfig, type GraphSharedConfigV1 } from '../../src/config/graph-config';
+import type { LocalPluginSettings } from '../../src/config/local-config';
+import { makeAnchorKey } from '../../src/domain/anchors';
+import {
+  BUILTIN_CLASS_IDENTS,
+  INTERNAL_PROPS,
+  PROP_SPECS,
+  TAG_SPECS,
+} from '../../src/domain/schema-specs';
+import {
+  ReaderAuthError,
+  type RawReaderItem,
+  type ReaderHttpClient,
+  type ReaderListPageResponse,
+  type ReaderListParams,
+} from '../../src/reader/http-client';
+import { PluginController, type LocalSettingsAdapter } from '../../src/runtime/controller';
+import { SyncScheduler, type SchedulerTimerApi } from '../../src/runtime/scheduler';
+
+interface FakeTimer {
+  id: number;
+  fireAt: number;
+  cb: () => void;
+  cleared: boolean;
+}
+
+class DeterministicClock {
+  currentMs: number;
+  private nextId = 1;
+  readonly timers: FakeTimer[] = [];
+
+  constructor(startIso: string) {
+    this.currentMs = Date.parse(startIso);
+  }
+
+  readonly api: SchedulerTimerApi = {
+    setTimeout: (cb, ms) => {
+      const entry: FakeTimer = {
+        id: this.nextId++,
+        fireAt: this.currentMs + ms,
+        cb,
+        cleared: false,
+      };
+      this.timers.push(entry);
+      return entry.id;
+    },
+    clearTimeout: (handle) => {
+      const entry = this.timers.find((t) => t.id === handle);
+      if (entry) {
+        entry.cleared = true;
+      }
+    },
+    now: () => this.currentMs,
+  };
+
+  async advanceBy(ms: number): Promise<void> {
+    const target = this.currentMs + ms;
+    while (true) {
+      const next = this.timers
+        .filter((t) => !t.cleared && t.fireAt <= target)
+        .sort((a, b) => a.fireAt - b.fireAt)[0];
+      if (!next) {
+        break;
+      }
+      next.cleared = true;
+      this.currentMs = next.fireAt;
+      next.cb();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    this.currentMs = target;
+  }
+}
+
+interface StoredProperty {
+  id: number;
+  uuid: string;
+  ident: string;
+  key: string;
+  title: string;
+  type: string;
+  cardinality: 'one' | 'many';
+  valueType?: string;
+  hide: boolean;
+  hideEmptyValue?: boolean;
+  classes: string[];
+}
+
+interface StoredTag {
+  id: number;
+  uuid: string;
+  ident: string;
+  title: string;
+  extendsIdents: string[];
+  propertyIdents: string[];
+}
+
+interface StoredEntity {
+  id: number;
+  uuid: string;
+  title: string;
+  createdAt: number;
+  isPage: boolean;
+  pageId: number;
+  parentId: number | null;
+  journalDay?: number;
+  aliases: string[];
+  tagIdents: Set<string>;
+  props: Map<string, unknown>;
+  childrenIds: number[];
+}
+
+interface WriteCounter {
+  total: number;
+  byOp: Record<string, number>;
+  datascriptQueries: number;
+}
+
+class InMemoryLogseqDb {
+  readonly graphKey: string;
+  readonly isDbGraph: boolean;
+  private nextId = 100;
+  private nextRefStubId = 900000;
+  private nextCreatedAt = 1000;
+  readonly propsByIdent = new Map<string, StoredProperty>();
+  readonly tagsByIdent = new Map<string, StoredTag>();
+  readonly entitiesById = new Map<number, StoredEntity>();
+  readonly entitiesByUuid = new Map<string, StoredEntity>();
+  readonly counters: WriteCounter = { total: 0, byOp: {}, datascriptQueries: 0 };
+
+  constructor(graphKey: string, isDbGraph = true) {
+    this.graphKey = graphKey;
+    this.isDbGraph = isDbGraph;
+  }
+
+  resetCounters(): void {
+    this.counters.total = 0;
+    this.counters.byOp = {};
+    this.counters.datascriptQueries = 0;
+  }
+
+  private recordWrite(op: string): void {
+    this.counters.total += 1;
+    this.counters.byOp[op] = (this.counters.byOp[op] ?? 0) + 1;
+  }
+
+  private inferValueType(type: string): string | undefined {
+    if (type === 'json' || type === 'datetime') {
+      return undefined;
+    }
+    return ':db.type/ref';
+  }
+
+  createUserProperty(
+    ident: string,
+    options: {
+      title: string;
+      type?: string;
+      cardinality?: 'one' | 'many';
+      classes?: string[];
+      hideEmptyValue?: boolean;
+    },
+  ): StoredProperty {
+    const id = this.nextId++;
+    const type = options.type ?? 'default';
+    const prop: StoredProperty = {
+      id,
+      uuid: `user-prop-uuid-${id}`,
+      ident,
+      key: ident.split('/')[1] ?? ident,
+      title: options.title,
+      type,
+      cardinality: options.cardinality ?? 'one',
+      valueType: this.inferValueType(type),
+      hide: false,
+      ...(options.hideEmptyValue !== undefined ? { hideEmptyValue: options.hideEmptyValue } : {}),
+      classes: [...(options.classes ?? [])],
+    };
+    this.propsByIdent.set(ident, prop);
+    return prop;
+  }
+
+  createUserPage(
+    title: string,
+    options: { tagIdents?: readonly string[]; aliases?: readonly string[] } = {},
+  ): StoredEntity {
+    const id = this.nextId++;
+    const uuid = `user-page-uuid-${id}`;
+    const entity: StoredEntity = {
+      id,
+      uuid,
+      title,
+      createdAt: this.nextCreatedAt++,
+      isPage: true,
+      pageId: id,
+      parentId: null,
+      aliases: [...(options.aliases ?? [])],
+      tagIdents: new Set([BUILTIN_CLASS_IDENTS.page, ...(options.tagIdents ?? [])]),
+      props: new Map(),
+      childrenIds: [],
+    };
+    this.entitiesById.set(id, entity);
+    this.entitiesByUuid.set(uuid, entity);
+    return entity;
+  }
+
+  addLocalBlock(parentUuid: string, title: string, position: 'first' | 'last' = 'last'): StoredEntity {
+    const parent = this.entitiesByUuid.get(parentUuid);
+    if (!parent) {
+      throw new Error(`Parent ${parentUuid} not found`);
+    }
+    const id = this.nextId++;
+    const uuid = `local-blk-uuid-${id}`;
+    const entity: StoredEntity = {
+      id,
+      uuid,
+      title,
+      createdAt: this.nextCreatedAt++,
+      isPage: false,
+      pageId: parent.isPage ? parent.id : parent.pageId,
+      parentId: parent.id,
+      aliases: [],
+      tagIdents: new Set(),
+      props: new Map(),
+      childrenIds: [],
+    };
+    this.entitiesById.set(id, entity);
+    this.entitiesByUuid.set(uuid, entity);
+    if (position === 'first') {
+      parent.childrenIds.unshift(id);
+    } else {
+      parent.childrenIds.push(id);
+    }
+    return entity;
+  }
+
+  renameEntity(uuid: string, newTitle: string): void {
+    const entity = this.entitiesByUuid.get(uuid);
+    if (!entity) {
+      throw new Error(`Entity ${uuid} not found`);
+    }
+    entity.title = newTitle;
+  }
+
+  moveBlock(blockUuid: string, newParentUuid: string, position: 'first' | 'last' = 'last'): void {
+    const block = this.entitiesByUuid.get(blockUuid);
+    const newParent = this.entitiesByUuid.get(newParentUuid);
+    if (!block || !newParent || block.isPage) {
+      throw new Error(`Invalid moveBlock(${blockUuid} -> ${newParentUuid})`);
+    }
+    if (block.parentId !== null) {
+      const oldParent = this.entitiesById.get(block.parentId);
+      if (oldParent) {
+        oldParent.childrenIds = oldParent.childrenIds.filter((cid) => cid !== block.id);
+      }
+    }
+    block.parentId = newParent.id;
+    const nextPageId = newParent.isPage ? newParent.id : newParent.pageId;
+    const updateSubtreePageId = (node: StoredEntity): void => {
+      node.pageId = nextPageId;
+      for (const childId of node.childrenIds) {
+        const child = this.entitiesById.get(childId);
+        if (child) {
+          updateSubtreePageId(child);
+        }
+      }
+    };
+    updateSubtreePageId(block);
+    if (position === 'first') {
+      newParent.childrenIds.unshift(block.id);
+    } else {
+      newParent.childrenIds.push(block.id);
+    }
+  }
+
+  deleteBlockSubtree(blockUuid: string): void {
+    const block = this.entitiesByUuid.get(blockUuid);
+    if (!block || block.isPage) {
+      throw new Error(`Invalid deleteBlockSubtree(${blockUuid})`);
+    }
+    if (block.parentId !== null) {
+      const parent = this.entitiesById.get(block.parentId);
+      if (parent) {
+        parent.childrenIds = parent.childrenIds.filter((cid) => cid !== block.id);
+      }
+    }
+    const removeRecursive = (node: StoredEntity): void => {
+      for (const childId of [...node.childrenIds]) {
+        const child = this.entitiesById.get(childId);
+        if (child) {
+          removeRecursive(child);
+        }
+      }
+      this.entitiesById.delete(node.id);
+      this.entitiesByUuid.delete(node.uuid);
+    };
+    removeRecursive(block);
+  }
+
+  findByAnchor(anchor: string): StoredEntity[] {
+    const matches: StoredEntity[] = [];
+    for (const entity of this.entitiesById.values()) {
+      const anchors = entity.props.get(INTERNAL_PROPS.sourceAnchors.ident);
+      if (Array.isArray(anchors) && anchors.includes(anchor)) {
+        matches.push(entity);
+      }
+    }
+    return matches;
+  }
+
+  findContainersOnPage(pageId: number, role: string): StoredEntity[] {
+    const matches: StoredEntity[] = [];
+    for (const entity of this.entitiesById.values()) {
+      if (
+        !entity.isPage &&
+        entity.pageId === pageId &&
+        entity.props.get(INTERNAL_PROPS.containerRole.ident) === role
+      ) {
+        matches.push(entity);
+      }
+    }
+    return matches;
+  }
+
+  getChildren(parentUuid: string): StoredEntity[] {
+    const parent = this.entitiesByUuid.get(parentUuid);
+    if (!parent) {
+      return [];
+    }
+    return parent.childrenIds
+      .map((cid) => this.entitiesById.get(cid))
+      .filter((e): e is StoredEntity => e !== undefined);
+  }
+
+  private encodePropForQ2(
+    ident: string,
+    rawValue: unknown,
+    query: string,
+  ): unknown {
+    const prop = this.propsByIdent.get(ident);
+    if (!prop) {
+      return rawValue;
+    }
+    if (prop.type === 'node') {
+      const ids = Array.isArray(rawValue) ? rawValue : [rawValue];
+      return ids.map((id) => ({ id }));
+    }
+    if (prop.type === 'date') {
+      return typeof rawValue === 'number' ? { id: rawValue } : rawValue;
+    }
+    if (prop.type === 'datetime' || prop.type === 'json') {
+      return rawValue;
+    }
+    if (prop.valueType === ':db.type/ref') {
+      const usesNestedPull = query.includes(`{${ident} [:db/id :block/title :block/content]}`);
+      const encodeSingle = (v: unknown): Record<string, unknown> => {
+        const refId = this.nextRefStubId++;
+        if (usesNestedPull) {
+          return { 'db/id': refId, 'block/title': String(v) };
+        }
+        return { 'db/id': refId };
+      };
+      if (prop.cardinality === 'many') {
+        const arr = Array.isArray(rawValue) ? rawValue : [rawValue];
+        return arr.map(encodeSingle);
+      }
+      return encodeSingle(rawValue);
+    }
+    return rawValue;
+  }
+
+  private resolveTagRef(tagIdOrUuidOrIdent: string | number): StoredTag | undefined {
+    for (const tag of this.tagsByIdent.values()) {
+      if (
+        tag.uuid === tagIdOrUuidOrIdent ||
+        tag.ident === tagIdOrUuidOrIdent ||
+        tag.id === tagIdOrUuidOrIdent
+      ) {
+        return tag;
+      }
+    }
+    return undefined;
+  }
+
+  private findPropById(id: number): StoredProperty | undefined {
+    for (const prop of this.propsByIdent.values()) {
+      if (prop.id === id) {
+        return prop;
+      }
+    }
+    return undefined;
+  }
+
+  private findEntityByTarget(target: string | number): StoredEntity | undefined {
+    if (typeof target === 'number') {
+      return this.entitiesById.get(target);
+    }
+    return this.entitiesByUuid.get(target);
+  }
+
+  handleDatascriptQuery(query: string): unknown[] {
+    this.counters.datascriptQueries += 1;
+
+    if (
+      query.includes(INTERNAL_PROPS.config.ident) &&
+      !query.includes(INTERNAL_PROPS.sourceAnchors.ident)
+    ) {
+      const rows: unknown[] = [];
+      for (const entity of this.entitiesById.values()) {
+        if (entity.props.has(INTERNAL_PROPS.config.ident)) {
+          rows.push([
+            {
+              ':db/id': entity.id,
+              ':block/uuid': entity.uuid,
+              ':block/title': entity.title,
+              ':block/created-at': entity.createdAt,
+              [INTERNAL_PROPS.config.ident]: entity.props.get(INTERNAL_PROPS.config.ident),
+            },
+          ]);
+        }
+      }
+      return rows;
+    }
+
+    if (
+      query.includes(BUILTIN_CLASS_IDENTS.property) &&
+      query.includes(BUILTIN_CLASS_IDENTS.tag)
+    ) {
+      return [
+        ...Array.from(this.propsByIdent.values()).map((p) => [
+          {
+            ':db/id': p.id,
+            ':db/ident': p.ident,
+            ':block/uuid': p.uuid,
+            ':block/title': p.title,
+            ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.property }],
+            ':db/cardinality':
+              p.cardinality === 'many' ? ':db.cardinality/many' : ':db.cardinality/one',
+            ...(p.valueType ? { ':db/valueType': p.valueType } : {}),
+            ':logseq.property/type': p.type,
+            ':logseq.property/hide?': p.hide,
+            ...(p.hideEmptyValue !== undefined
+              ? { ':logseq.property/hide-empty-value': p.hideEmptyValue }
+              : {}),
+            ':logseq.property/classes': p.classes.map((ident) => ({ ':db/ident': ident })),
+          },
+        ]),
+        ...Array.from(this.tagsByIdent.values()).map((t) => [
+          {
+            ':db/id': t.id,
+            ':db/ident': t.ident,
+            ':block/uuid': t.uuid,
+            ':block/title': t.title,
+            ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.tag }],
+            ':logseq.property.class/extends': t.extendsIdents.map((ident) => ({
+              ':db/ident': ident,
+            })),
+            ':logseq.property.class/properties': t.propertyIdents.map((ident) => ({
+              ':db/ident': ident,
+            })),
+          },
+        ]),
+      ];
+    }
+
+    if (query.includes(INTERNAL_PROPS.sourceAnchors.ident)) {
+      const rows: unknown[] = [];
+      for (const entity of this.entitiesById.values()) {
+        const isManaged =
+          entity.props.has(INTERNAL_PROPS.config.ident) ||
+          entity.props.has(INTERNAL_PROPS.sourceAnchors.ident) ||
+          entity.props.has(INTERNAL_PROPS.containerRole.ident);
+        if (!isManaged) {
+          continue;
+        }
+        const tagRefs: Array<{ id: number }> = [];
+        for (const tagIdent of entity.tagIdents) {
+          const tag = this.tagsByIdent.get(tagIdent);
+          if (tag) {
+            tagRefs.push({ id: tag.id });
+          }
+        }
+        const record: Record<string, unknown> = {
+          'db/id': entity.id,
+          'block/uuid': entity.uuid,
+          'block/title': entity.title,
+          'block/created-at': entity.createdAt,
+          'block/tags': tagRefs,
+        };
+        if (!entity.isPage) {
+          record['block/page'] = { 'db/id': entity.pageId };
+          if (entity.parentId !== null) {
+            record['block/parent'] = { 'db/id': entity.parentId };
+          }
+        }
+        for (const [propIdent, rawVal] of entity.props) {
+          if (!query.includes(propIdent)) {
+            continue;
+          }
+          const bareKey = propIdent.startsWith(':') ? propIdent.slice(1) : propIdent;
+          record[bareKey] = this.encodePropForQ2(propIdent, rawVal, query);
+        }
+        rows.push([record]);
+      }
+      return rows;
+    }
+
+    if (query.includes(':block/journal-day')) {
+      const rows: unknown[] = [];
+      for (const entity of this.entitiesById.values()) {
+        if (!entity.isPage) {
+          continue;
+        }
+        rows.push([
+          {
+            ':db/id': entity.id,
+            ':block/uuid': entity.uuid,
+            ':block/title': entity.title,
+            ...(entity.journalDay !== undefined ? { ':block/journal-day': entity.journalDay } : {}),
+            ...(entity.aliases.length > 0 ? { ':logseq.property/alias': entity.aliases } : {}),
+          },
+        ]);
+      }
+      return rows;
+    }
+
+    if (query.includes('?tagIdent')) {
+      const rows: unknown[] = [];
+      for (const entity of this.entitiesById.values()) {
+        if (!entity.isPage) {
+          continue;
+        }
+        for (const tagIdent of entity.tagIdents) {
+          rows.push([entity.id, tagIdent]);
+        }
+      }
+      return rows;
+    }
+
+    return [];
+  }
+
+  createSdk(): ILSPluginUser {
+    return {
+      App: {
+        checkCurrentIsDbGraph: async () => this.isDbGraph,
+        getCurrentGraph: async () => ({
+          url: this.graphKey,
+          name: this.graphKey,
+          path: `/graphs/${this.graphKey}`,
+        }),
+      },
+      DB: {
+        datascriptQuery: async (query: string) => this.handleDatascriptQuery(query),
+      },
+      Editor: {
+        getAllProperties: async () =>
+          Array.from(this.propsByIdent.values()).map((p) => ({
+            id: p.id,
+            uuid: p.uuid,
+            ident: p.ident,
+            title: p.title,
+            name: p.key,
+            ':logseq.property/type': p.type,
+            cardinality:
+              p.cardinality === 'many' ? ':db.cardinality/many' : ':db.cardinality/one',
+            ...(p.valueType ? { valueType: p.valueType } : {}),
+            ':logseq.property/hide?': p.hide,
+          })) as unknown as PageEntity[],
+        getAllTags: async () =>
+          Array.from(this.tagsByIdent.values()).map((t) => ({
+            id: t.id,
+            uuid: t.uuid,
+            ident: t.ident,
+            title: t.title,
+            name: t.title,
+          })) as unknown as PageEntity[],
+        getProperty: async (key: string) => {
+          for (const p of this.propsByIdent.values()) {
+            if (p.key === key || p.ident === key) {
+              return { id: p.id, uuid: p.uuid, ident: p.ident, title: p.title } as unknown as PageEntity;
+            }
+          }
+          return null;
+        },
+        upsertProperty: async (
+          key: string,
+          schema: { type?: string; cardinality?: string; hide?: boolean },
+        ) => {
+          this.recordWrite('upsertProperty');
+          const ident = `:plugin.property.logseq-folio/${key}`;
+          const existing = this.propsByIdent.get(ident);
+          if (existing) {
+            existing.title = key;
+            return {
+              id: existing.id,
+              uuid: existing.uuid,
+              ident: existing.ident,
+              title: existing.title,
+            } as unknown as PageEntity;
+          }
+          const id = this.nextId++;
+          const type = schema?.type ?? 'default';
+          const prop: StoredProperty = {
+            id,
+            uuid: `prop-uuid-${key}-${id}`,
+            ident,
+            key,
+            title: key,
+            type,
+            cardinality: schema?.cardinality === 'many' ? 'many' : 'one',
+            valueType: this.inferValueType(type),
+            hide: Boolean(schema?.hide),
+            classes: [],
+          };
+          this.propsByIdent.set(ident, prop);
+          return { id, uuid: prop.uuid, ident, title: key } as unknown as PageEntity;
+        },
+        getTag: async (identOrName: string) => {
+          const found = this.resolveTagRef(identOrName);
+          return found
+            ? ({ id: found.id, uuid: found.uuid, ident: found.ident, title: found.title } as unknown as PageEntity)
+            : null;
+        },
+        createTag: async (name: string) => {
+          this.recordWrite('createTag');
+          const ident = `:plugin.class.logseq-folio/${name}`;
+          const existing = this.tagsByIdent.get(ident);
+          if (existing) {
+            return {
+              id: existing.id,
+              uuid: existing.uuid,
+              ident: existing.ident,
+              title: existing.title,
+            } as unknown as PageEntity;
+          }
+          const id = this.nextId++;
+          const tag: StoredTag = {
+            id,
+            uuid: `tag-uuid-${name}-${id}`,
+            ident,
+            title: name,
+            extendsIdents: [],
+            propertyIdents: [],
+          };
+          this.tagsByIdent.set(ident, tag);
+          return { id, uuid: tag.uuid, ident, title: name } as unknown as PageEntity;
+        },
+        addTagExtends: async (childUuid: string, parentUuid: string) => {
+          this.recordWrite('addTagExtends');
+          const child = this.resolveTagRef(childUuid);
+          const parent = this.resolveTagRef(parentUuid);
+          if (child && parent && !child.extendsIdents.includes(parent.ident)) {
+            child.extendsIdents.push(parent.ident);
+          }
+        },
+        addTagProperty: async (tagId: number, propIdent: string) => {
+          this.recordWrite('addTagProperty');
+          const tag = this.resolveTagRef(tagId);
+          if (tag && !tag.propertyIdents.includes(propIdent)) {
+            tag.propertyIdents.push(propIdent);
+          }
+        },
+        getPage: async (nameOrUuid: string) => {
+          const byUuid = this.entitiesByUuid.get(nameOrUuid);
+          if (byUuid && byUuid.isPage) {
+            return { id: byUuid.id, uuid: byUuid.uuid, title: byUuid.title } as unknown as PageEntity;
+          }
+          const lower = nameOrUuid.toLowerCase();
+          for (const entity of this.entitiesById.values()) {
+            if (entity.isPage && entity.title.toLowerCase() === lower) {
+              return { id: entity.id, uuid: entity.uuid, title: entity.title } as unknown as PageEntity;
+            }
+          }
+          return null;
+        },
+        createPage: async (
+          title: string,
+          _props?: unknown,
+          opts?: { customUUID?: string; redirect?: boolean },
+        ) => {
+          this.recordWrite('createPage');
+          const lower = title.toLowerCase();
+          for (const entity of this.entitiesById.values()) {
+            if (entity.isPage && entity.title.toLowerCase() === lower) {
+              return { id: entity.id, uuid: entity.uuid, title: entity.title } as unknown as PageEntity;
+            }
+          }
+          const id = this.nextId++;
+          const uuid = opts?.customUUID ?? `page-uuid-${id}`;
+          const page: StoredEntity = {
+            id,
+            uuid,
+            title,
+            createdAt: this.nextCreatedAt++,
+            isPage: true,
+            pageId: id,
+            parentId: null,
+            aliases: [],
+            tagIdents: new Set([BUILTIN_CLASS_IDENTS.page]),
+            props: new Map(),
+            childrenIds: [],
+          };
+          this.entitiesById.set(id, page);
+          this.entitiesByUuid.set(uuid, page);
+          return { id, uuid, title } as unknown as PageEntity;
+        },
+        createJournalPage: async (yyyyMmDd: string) => {
+          this.recordWrite('createJournalPage');
+          const journalDay = Number(yyyyMmDd.replaceAll('-', ''));
+          for (const entity of this.entitiesById.values()) {
+            if (entity.isPage && entity.journalDay === journalDay) {
+              return { id: entity.id, uuid: entity.uuid, title: entity.title } as unknown as PageEntity;
+            }
+          }
+          const id = this.nextId++;
+          const uuid = `journal-uuid-${journalDay}`;
+          const page: StoredEntity = {
+            id,
+            uuid,
+            title: yyyyMmDd,
+            createdAt: this.nextCreatedAt++,
+            isPage: true,
+            pageId: id,
+            parentId: null,
+            journalDay,
+            aliases: [],
+            tagIdents: new Set([BUILTIN_CLASS_IDENTS.page]),
+            props: new Map(),
+            childrenIds: [],
+          };
+          this.entitiesById.set(id, page);
+          this.entitiesByUuid.set(uuid, page);
+          return { id, uuid, title: yyyyMmDd } as unknown as PageEntity;
+        },
+        insertBlock: async (
+          parentUuid: string,
+          content: string,
+          opts?: { customUUID?: string; sibling?: boolean; before?: boolean },
+        ) => {
+          this.recordWrite('insertBlock');
+          const parent = this.entitiesByUuid.get(parentUuid);
+          if (!parent) {
+            throw new Error(`insertBlock: parent ${parentUuid} not found`);
+          }
+          const id = this.nextId++;
+          const uuid = opts?.customUUID ?? `blk-uuid-${id}`;
+          const block: StoredEntity = {
+            id,
+            uuid,
+            title: content,
+            createdAt: this.nextCreatedAt++,
+            isPage: false,
+            pageId: parent.isPage ? parent.id : parent.pageId,
+            parentId: parent.id,
+            aliases: [],
+            tagIdents: new Set(),
+            props: new Map(),
+            childrenIds: [],
+          };
+          this.entitiesById.set(id, block);
+          this.entitiesByUuid.set(uuid, block);
+          if (opts?.before === true && opts?.sibling === false) {
+            parent.childrenIds.unshift(id);
+          } else {
+            parent.childrenIds.push(id);
+          }
+          return { id, uuid, title: content } as unknown as BlockEntity;
+        },
+        insertBatchBlock: async (parentUuid: string, batch: IBatchBlock | IBatchBlock[]) => {
+          this.recordWrite('insertBatchBlock');
+          const rootParent = this.entitiesByUuid.get(parentUuid);
+          if (!rootParent) {
+            throw new Error(`insertBatchBlock: parent ${parentUuid} not found`);
+          }
+          const list = Array.isArray(batch) ? batch : [batch];
+          const flat: BlockEntity[] = [];
+          const visit = (parent: StoredEntity, items: IBatchBlock[]): void => {
+            for (const item of items) {
+              const id = this.nextId++;
+              const uuid = `batch-blk-uuid-${id}`;
+              const block: StoredEntity = {
+                id,
+                uuid,
+                title: item.content,
+                createdAt: this.nextCreatedAt++,
+                isPage: false,
+                pageId: parent.isPage ? parent.id : parent.pageId,
+                parentId: parent.id,
+                aliases: [],
+                tagIdents: new Set(),
+                props: new Map(),
+                childrenIds: [],
+              };
+              this.entitiesById.set(id, block);
+              this.entitiesByUuid.set(uuid, block);
+              parent.childrenIds.push(id);
+              flat.push({ id, uuid, title: item.content } as unknown as BlockEntity);
+              if (item.children && item.children.length > 0) {
+                visit(block, item.children);
+              }
+            }
+          };
+          visit(rootParent, list);
+          return flat;
+        },
+        updateBlock: async (target: string | number, title: string) => {
+          this.recordWrite('updateBlock');
+          if (typeof target === 'number') {
+            const prop = this.findPropById(target);
+            if (prop) {
+              prop.title = title;
+              return;
+            }
+          }
+          const entity = this.findEntityByTarget(target);
+          if (!entity) {
+            throw new Error(`updateBlock: target ${String(target)} not found`);
+          }
+          entity.title = title;
+        },
+        upsertBlockProperty: async (
+          target: string | number,
+          key: string,
+          value: unknown,
+        ) => {
+          this.recordWrite('upsertBlockProperty');
+          if (typeof target === 'number' && key === ':logseq.property/hide-empty-value') {
+            const prop = this.findPropById(target);
+            if (prop) {
+              prop.hideEmptyValue = Boolean(value);
+              return;
+            }
+          }
+          if (typeof target === 'number' && key === ':logseq.property.class/properties') {
+            const tag = this.resolveTagRef(target);
+            if (tag && Array.isArray(value)) {
+              const idents: string[] = [];
+              for (const propId of value) {
+                const prop = typeof propId === 'number' ? this.findPropById(propId) : undefined;
+                if (prop) {
+                  idents.push(prop.ident);
+                }
+              }
+              tag.propertyIdents = idents;
+              return;
+            }
+          }
+          const entity = this.findEntityByTarget(target);
+          if (!entity) {
+            throw new Error(`upsertBlockProperty: target ${String(target)} not found`);
+          }
+          entity.props.set(key, value);
+        },
+        removeBlockProperty: async (target: string | number, key: string) => {
+          this.recordWrite('removeBlockProperty');
+          const entity = this.findEntityByTarget(target);
+          if (!entity) {
+            throw new Error(`removeBlockProperty: target ${String(target)} not found`);
+          }
+          entity.props.delete(key);
+        },
+        addBlockTag: async (targetUuid: string, tagId: string | number) => {
+          this.recordWrite('addBlockTag');
+          const entity = this.entitiesByUuid.get(targetUuid);
+          const tag = this.resolveTagRef(tagId);
+          if (!entity || !tag) {
+            throw new Error(`addBlockTag: target=${targetUuid} tag=${String(tagId)} not found`);
+          }
+          entity.tagIdents.add(tag.ident);
+        },
+      },
+    } as unknown as ILSPluginUser;
+  }
+}
+
+class MockReaderServer implements Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'> {
+  readonly itemsById = new Map<string, RawReaderItem>();
+  readonly validTokens = new Set<string>(['rw_valid_token']);
+  readonly calls: ReaderListParams[] = [];
+
+  upsert(item: RawReaderItem): void {
+    const id = String(item.id);
+    this.itemsById.set(id, item);
+  }
+
+  async verifyAuth(token: string): Promise<boolean> {
+    if (!this.validTokens.has(token.trim())) {
+      throw new ReaderAuthError('Unauthorized (HTTP 401)');
+    }
+    return true;
+  }
+
+  async listPage(token: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> {
+    if (!this.validTokens.has(token.trim())) {
+      throw new ReaderAuthError('Unauthorized (HTTP 401)');
+    }
+    this.calls.push(params);
+    const all = Array.from(this.itemsById.values());
+
+    if (params.id) {
+      const found = this.itemsById.get(params.id);
+      return {
+        count: found ? 1 : 0,
+        nextPageCursor: null,
+        results: found ? [found] : [],
+      };
+    }
+
+    let filtered = all;
+    if (params.location) {
+      filtered = filtered.filter(
+        (item) =>
+          item.category !== 'highlight' &&
+          item.category !== 'note' &&
+          item.location === params.location,
+      );
+    }
+    if (params.category) {
+      filtered = filtered.filter((item) => item.category === params.category);
+    }
+    if (params.updatedAfter) {
+      const threshold = Date.parse(params.updatedAfter);
+      filtered = filtered.filter((item) => {
+        const rawTs = item.updated_at ?? item.saved_at ?? item.created_at;
+        return typeof rawTs === 'string' && Date.parse(rawTs) >= threshold;
+      });
+    }
+
+    return {
+      count: filtered.length,
+      nextPageCursor: null,
+      results: filtered,
+    };
+  }
+}
+
+interface E2eHarness {
+  readonly db: InMemoryLogseqDb;
+  readonly reader: MockReaderServer;
+  readonly clock: DeterministicClock;
+  readonly scheduler: SyncScheduler;
+  readonly controller: PluginController;
+  readonly getSettings: () => LocalPluginSettings;
+  readonly switchDb: (nextDb: InMemoryLogseqDb) => void;
+}
+
+function createE2eHarness(
+  initialDb: InMemoryLogseqDb,
+  reader = new MockReaderServer(),
+  initialSettings: LocalPluginSettings = { byGraphKey: {} },
+  startIso = '2026-12-05T10:00:00.000Z',
+): E2eHarness {
+  let activeDb = initialDb;
+  let storedSettings = initialSettings;
+  const clock = new DeterministicClock(startIso);
+  const scheduler = new SyncScheduler(clock.api);
+
+  const delegatingSdk = new Proxy({} as ILSPluginUser, {
+    get(_target, prop) {
+      const sdk = activeDb.createSdk();
+      return Reflect.get(sdk, prop);
+    },
+  });
+
+  const settingsAdapter: LocalSettingsAdapter = {
+    read: () => storedSettings,
+    write: async (next) => {
+      storedSettings = next;
+    },
+  };
+
+  const controller = new PluginController({
+    sdk: delegatingSdk,
+    readerClient: reader,
+    settingsAdapter,
+    scheduler,
+    now: clock.api.now,
+  });
+
+  return {
+    db: initialDb,
+    reader,
+    clock,
+    scheduler,
+    controller,
+    getSettings: () => storedSettings,
+    switchDb: (nextDb) => {
+      activeDb = nextDb;
+    },
+  };
+}
+
+async function bootAndInitDefault(
+  harness: E2eHarness,
+  configOverride?: (base: GraphSharedConfigV1) => GraphSharedConfigV1,
+): Promise<void> {
+  await harness.controller.boot();
+  const base = createDefaultGraphConfig('2026-12-05T10:00:00.000Z');
+  const config = configOverride ? configOverride(base) : base;
+  const res = await harness.controller.initializeAndEnable(config, {
+    readwiseAccessToken: 'rw_valid_token',
+    pollIntervalMinutes: 30,
+  });
+  expect(res.ok).toBe(true);
+}
+
+describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle/isolation)', () => {
+  it('Row 1 & Row 2: creates Document Note, Highlight with Highlight Note, then executes 0 writes on No-op sync', async () => {
+    const db = new InMemoryLogseqDb('graph-row1-2');
+    const reader = new MockReaderServer();
+    reader.upsert({
+      id: 'doc_1',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Distributed Systems Notes',
+      author: 'Martin Kleppmann',
+      source_url: 'https://example.com/ds',
+      site_name: 'O Reilly',
+      summary: 'Foundations of consensus',
+      published_date: '2026-11-20',
+      saved_at: '2026-12-05T09:00:00.000Z',
+      url: 'https://read.readwise.io/read/doc_1',
+      notes: 'Doc note line 1\nDoc note line 2',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+    reader.upsert({
+      id: 'hl_1',
+      parent_id: 'doc_1',
+      category: 'highlight',
+      content: 'Highlight line 1\nHighlight line 2',
+      notes: 'Highlight note line 1\nHighlight note line 2',
+      url: 'https://read.readwise.io/read/hl_1',
+      location_offset: 10,
+      created_at: '2026-12-05T09:10:00.000Z',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+
+    const harness = createE2eHarness(db, reader);
+    await bootAndInitDefault(harness);
+
+    const first = await harness.controller.triggerSync('manual');
+    expect(first?.kind).toBe('completed');
+    if (first?.kind === 'completed') {
+      expect(first.report.status).toBe('success');
+      expect(first.report.createdPages).toBe(2);
+      expect(first.report.createdBlocks).toBe(5);
+    }
+
+    const refPages = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_1'));
+    expect(refPages).toHaveLength(1);
+    const refPage = refPages[0]!;
+    expect(refPage.title).toBe('Distributed Systems Notes');
+    expect(refPage.tagIdents.has(TAG_SPECS.reference.defaultIdent)).toBe(true);
+    expect(refPage.props.get(PROP_SPECS.title.defaultIdent)).toBe('Distributed Systems Notes');
+    expect(refPage.props.get(PROP_SPECS.publication.defaultIdent)).toBe('O Reilly');
+    expect(refPage.props.get(PROP_SPECS.docReaderUrl.defaultIdent)).toBe(
+      'https://read.readwise.io/read/doc_1',
+    );
+
+    const docNotesContainers = db.findContainersOnPage(refPage.id, 'document-notes');
+    expect(docNotesContainers).toHaveLength(1);
+    const docNoteBlocks = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc-note', 'doc_1'));
+    expect(docNoteBlocks).toHaveLength(1);
+    const docNote = docNoteBlocks[0]!;
+    expect(docNote.parentId).toBe(docNotesContainers[0]!.id);
+    expect(docNote.title).toBe('Doc note line 1\nDoc note line 2');
+    expect(docNote.tagIdents.has(TAG_SPECS.readwiseNote.defaultIdent)).toBe(true);
+
+    const hlContainers = db.findContainersOnPage(refPage.id, 'highlights');
+    expect(hlContainers).toHaveLength(1);
+    const hlBlocks = db.findByAnchor(makeAnchorKey('readwise-reader', 'highlight', 'hl_1'));
+    expect(hlBlocks).toHaveLength(1);
+    const hl = hlBlocks[0]!;
+    expect(hl.parentId).toBe(hlContainers[0]!.id);
+    expect(hl.title).toBe('Highlight line 1\nHighlight line 2');
+    expect(hl.tagIdents.has(TAG_SPECS.readwiseHighlight.defaultIdent)).toBe(true);
+    expect(hl.props.get(PROP_SPECS.highlightReaderUrl.defaultIdent)).toBe(
+      'https://read.readwise.io/read/hl_1',
+    );
+
+    const hlNoteBlocks = db.findByAnchor(
+      makeAnchorKey('readwise-reader', 'highlight-note', 'hl_1'),
+    );
+    expect(hlNoteBlocks).toHaveLength(1);
+    const hlNote = hlNoteBlocks[0]!;
+    expect(hlNote.parentId).toBe(hl.id);
+    expect(hlNote.title).toBe('Highlight note line 1\nHighlight note line 2');
+    expect(hlNote.tagIdents.size).toBe(0);
+
+    db.resetCounters();
+    const second = await harness.controller.triggerSync('manual');
+    expect(second?.kind).toBe('completed');
+    if (second?.kind === 'completed') {
+      expect(second.report.status).toBe('success');
+      expect(second.report.admittedDocCount).toBe(1);
+      expect(second.report.noOpDocs).toBe(1);
+      expect(second.report.totalWriteCalls).toBe(0);
+    }
+    expect(db.counters.total).toBe(0);
+  });
+
+  it('Row 3: inserts new Highlight Note at position first ahead of existing user Local Block', async () => {
+    const db = new InMemoryLogseqDb('graph-row3');
+    const reader = new MockReaderServer();
+    reader.upsert({
+      id: 'doc_3',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Row 3 Doc',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+    reader.upsert({
+      id: 'hl_3',
+      parent_id: 'doc_3',
+      category: 'highlight',
+      content: 'Important claim',
+      notes: '',
+      created_at: '2026-12-05T09:30:00.000Z',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+
+    const harness = createE2eHarness(db, reader);
+    await bootAndInitDefault(harness);
+    await harness.controller.triggerSync('manual');
+
+    const hl = db.findByAnchor(makeAnchorKey('readwise-reader', 'highlight', 'hl_3'))[0]!;
+    const localBlock = db.addLocalBlock(hl.uuid, 'My personal thought on this claim');
+
+    reader.upsert({
+      id: 'hl_3',
+      parent_id: 'doc_3',
+      category: 'highlight',
+      content: 'Important claim',
+      notes: 'Remote annotation line 1\nRemote annotation line 2',
+      created_at: '2026-12-05T09:30:00.000Z',
+      updated_at: '2026-12-05T10:05:00.000Z',
+    });
+
+    await harness.controller.triggerSync('manual');
+
+    const children = db.getChildren(hl.uuid);
+    expect(children).toHaveLength(2);
+    expect(children[0]!.title).toBe('Remote annotation line 1\nRemote annotation line 2');
+    expect(children[0]!.tagIdents.size).toBe(0);
+    expect(children[1]!.uuid).toBe(localBlock.uuid);
+    expect(children[1]!.title).toBe('My personal thought on this claim');
+  });
+
+  it('Row 4 & Row 5: edits Document Note, Highlight, Highlight Note in place, then clears notes while preserving Local Blocks', async () => {
+    const db = new InMemoryLogseqDb('graph-row4-5');
+    const reader = new MockReaderServer();
+    reader.upsert({
+      id: 'doc_4',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Row 4 and 5 Doc',
+      notes: 'Original doc note',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+    reader.upsert({
+      id: 'hl_4',
+      parent_id: 'doc_4',
+      category: 'highlight',
+      content: 'Original highlight',
+      notes: 'Original highlight note',
+      created_at: '2026-12-05T09:30:00.000Z',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+
+    const harness = createE2eHarness(db, reader);
+    await bootAndInitDefault(harness);
+    await harness.controller.triggerSync('manual');
+
+    const docNote = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc-note', 'doc_4'))[0]!;
+    const hl = db.findByAnchor(makeAnchorKey('readwise-reader', 'highlight', 'hl_4'))[0]!;
+    const hlNote = db.findByAnchor(
+      makeAnchorKey('readwise-reader', 'highlight-note', 'hl_4'),
+    )[0]!;
+
+    const localUnderDocNote = db.addLocalBlock(docNote.uuid, 'Local thought under doc note');
+    const localSiblingOfHlNote = db.addLocalBlock(hl.uuid, 'Local thought under highlight');
+    const localUnderHlNote = db.addLocalBlock(hlNote.uuid, 'Local thought under highlight note');
+
+    reader.upsert({
+      id: 'doc_4',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Row 4 and 5 Doc',
+      notes: 'Updated doc note\nSecond line',
+      updated_at: '2026-12-05T10:05:00.000Z',
+    });
+    reader.upsert({
+      id: 'hl_4',
+      parent_id: 'doc_4',
+      category: 'highlight',
+      content: 'Updated highlight\nLine B',
+      notes: 'Updated highlight note\nLine 2',
+      created_at: '2026-12-05T09:30:00.000Z',
+      updated_at: '2026-12-05T10:05:00.000Z',
+    });
+
+    await harness.controller.triggerSync('manual');
+
+    expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc-note', 'doc_4'))).toHaveLength(1);
+    expect(docNote.title).toBe('Updated doc note\nSecond line');
+    expect(hl.title).toBe('Updated highlight\nLine B');
+    expect(hlNote.title).toBe('Updated highlight note\nLine 2');
+    expect(localUnderDocNote.title).toBe('Local thought under doc note');
+    expect(localSiblingOfHlNote.title).toBe('Local thought under highlight');
+    expect(localUnderHlNote.title).toBe('Local thought under highlight note');
+
+    reader.upsert({
+      id: 'doc_4',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Row 4 and 5 Doc',
+      notes: '',
+      updated_at: '2026-12-05T10:10:00.000Z',
+    });
+    reader.upsert({
+      id: 'hl_4',
+      parent_id: 'doc_4',
+      category: 'highlight',
+      content: 'Updated highlight\nLine B',
+      notes: '',
+      created_at: '2026-12-05T09:30:00.000Z',
+      updated_at: '2026-12-05T10:10:00.000Z',
+    });
+
+    await harness.controller.triggerSync('manual');
+
+    expect(db.entitiesByUuid.has(docNote.uuid)).toBe(true);
+    expect(docNote.title).toBe('');
+    expect(db.getChildren(docNote.uuid).map((c) => c.uuid)).toEqual([localUnderDocNote.uuid]);
+
+    expect(db.entitiesByUuid.has(hlNote.uuid)).toBe(true);
+    expect(hlNote.title).toBe('');
+    expect(db.getChildren(hlNote.uuid).map((c) => c.uuid)).toEqual([localUnderHlNote.uuid]);
+    expect(db.getChildren(hl.uuid).map((c) => c.uuid)).toEqual([
+      hlNote.uuid,
+      localSiblingOfHlNote.uuid,
+    ]);
+  });
+
+  it('Row 6: preserves user-renamed Reference page title while updating Title property', async () => {
+    const db = new InMemoryLogseqDb('graph-row6');
+    const reader = new MockReaderServer();
+    reader.upsert({
+      id: 'doc_6',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Original Remote Title',
+      notes: 'Note to admit',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+
+    const harness = createE2eHarness(db, reader);
+    await bootAndInitDefault(harness);
+    await harness.controller.triggerSync('manual');
+
+    const refPage = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_6'))[0]!;
+    db.renameEntity(refPage.uuid, 'My Custom Local Page Title');
+
+    reader.upsert({
+      id: 'doc_6',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Revised Remote Title',
+      notes: 'Note to admit',
+      updated_at: '2026-12-05T10:05:00.000Z',
+    });
+
+    await harness.controller.triggerSync('manual');
+
+    expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_6'))).toHaveLength(1);
+    expect(refPage.title).toBe('My Custom Local Page Title');
+    expect(refPage.props.get(PROP_SPECS.title.defaultIdent)).toBe('Revised Remote Title');
+  });
+
+  it('Row 7: matches Container Block by container-role after rename and in-page move', async () => {
+    const db = new InMemoryLogseqDb('graph-row7');
+    const reader = new MockReaderServer();
+    reader.upsert({
+      id: 'doc_7',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Row 7 Doc',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+    reader.upsert({
+      id: 'hl_7a',
+      parent_id: 'doc_7',
+      category: 'highlight',
+      content: 'First highlight',
+      created_at: '2026-12-05T09:10:00.000Z',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+
+    const harness = createE2eHarness(db, reader);
+    await bootAndInitDefault(harness);
+    await harness.controller.triggerSync('manual');
+
+    const refPage = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_7'))[0]!;
+    const container = db.findContainersOnPage(refPage.id, 'highlights')[0]!;
+    const sectionBlock = db.addLocalBlock(refPage.uuid, '## Reading Excerpts');
+    db.renameEntity(container.uuid, 'My Renamed Quotes');
+    db.moveBlock(container.uuid, sectionBlock.uuid);
+
+    reader.upsert({
+      id: 'hl_7b',
+      parent_id: 'doc_7',
+      category: 'highlight',
+      content: 'Second highlight',
+      created_at: '2026-12-05T09:20:00.000Z',
+      updated_at: '2026-12-05T10:05:00.000Z',
+    });
+
+    await harness.controller.triggerSync('manual');
+
+    expect(db.findContainersOnPage(refPage.id, 'highlights')).toHaveLength(1);
+    expect(container.title).toBe('My Renamed Quotes');
+    expect(container.parentId).toBe(sectionBlock.id);
+
+    const secondHl = db.findByAnchor(makeAnchorKey('readwise-reader', 'highlight', 'hl_7b'))[0]!;
+    expect(secondHl.parentId).toBe(container.id);
+    expect(db.getChildren(container.uuid)).toHaveLength(2);
+  });
+
+  it('Row 8: updates moved Document Note and Highlight in place across pages without duplicates while placing new items in original container', async () => {
+    const db = new InMemoryLogseqDb('graph-row8');
+    const scratchpad = db.createUserPage('Scratchpad');
+    const reader = new MockReaderServer();
+    reader.upsert({
+      id: 'doc_8',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Row 8 Doc',
+      notes: 'Doc note v1',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+    reader.upsert({
+      id: 'hl_8a',
+      parent_id: 'doc_8',
+      category: 'highlight',
+      content: 'Highlight A v1',
+      notes: '',
+      created_at: '2026-12-05T09:10:00.000Z',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+
+    const harness = createE2eHarness(db, reader);
+    await bootAndInitDefault(harness);
+    await harness.controller.triggerSync('manual');
+
+    const refPage = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_8'))[0]!;
+    const docNote = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc-note', 'doc_8'))[0]!;
+    const hlA = db.findByAnchor(makeAnchorKey('readwise-reader', 'highlight', 'hl_8a'))[0]!;
+    const hlContainer = db.findContainersOnPage(refPage.id, 'highlights')[0]!;
+
+    db.moveBlock(docNote.uuid, scratchpad.uuid);
+    db.moveBlock(hlA.uuid, scratchpad.uuid);
+
+    reader.upsert({
+      id: 'doc_8',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Row 8 Doc',
+      notes: 'Doc note v2 on scratchpad',
+      updated_at: '2026-12-05T10:05:00.000Z',
+    });
+    reader.upsert({
+      id: 'hl_8a',
+      parent_id: 'doc_8',
+      category: 'highlight',
+      content: 'Highlight A v2 on scratchpad',
+      notes: 'Note added to moved highlight',
+      created_at: '2026-12-05T09:10:00.000Z',
+      updated_at: '2026-12-05T10:05:00.000Z',
+    });
+    reader.upsert({
+      id: 'hl_8b',
+      parent_id: 'doc_8',
+      category: 'highlight',
+      content: 'Brand new Highlight B',
+      created_at: '2026-12-05T09:20:00.000Z',
+      updated_at: '2026-12-05T10:05:00.000Z',
+    });
+
+    await harness.controller.triggerSync('manual');
+
+    expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc-note', 'doc_8'))).toHaveLength(1);
+    expect(docNote.pageId).toBe(scratchpad.id);
+    expect(docNote.title).toBe('Doc note v2 on scratchpad');
+
+    expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'highlight', 'hl_8a'))).toHaveLength(1);
+    expect(hlA.pageId).toBe(scratchpad.id);
+    expect(hlA.title).toBe('Highlight A v2 on scratchpad');
+
+    const movedHlNote = db.findByAnchor(
+      makeAnchorKey('readwise-reader', 'highlight-note', 'hl_8a'),
+    )[0]!;
+    expect(movedHlNote.parentId).toBe(hlA.id);
+    expect(movedHlNote.pageId).toBe(scratchpad.id);
+    expect(movedHlNote.title).toBe('Note added to moved highlight');
+
+    const hlB = db.findByAnchor(makeAnchorKey('readwise-reader', 'highlight', 'hl_8b'))[0]!;
+    expect(hlB.pageId).toBe(refPage.id);
+    expect(hlB.parentId).toBe(hlContainer.id);
+  });
+
+  it('Row 9: recreates deleted or relocated Container Block for deleted/new items while updating surviving moved items in place', async () => {
+    const db = new InMemoryLogseqDb('graph-row9');
+    const archivePage = db.createUserPage('Moved Archive');
+    const reader = new MockReaderServer();
+    reader.upsert({
+      id: 'doc_9',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Row 9 Doc',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+    reader.upsert({
+      id: 'hl_9_moved',
+      parent_id: 'doc_9',
+      category: 'highlight',
+      content: 'Surviving moved highlight v1',
+      created_at: '2026-12-05T09:10:00.000Z',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+    reader.upsert({
+      id: 'hl_9_deleted',
+      parent_id: 'doc_9',
+      category: 'highlight',
+      content: 'Deleted with container',
+      created_at: '2026-12-05T09:15:00.000Z',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+
+    const harness = createE2eHarness(db, reader);
+    await bootAndInitDefault(harness);
+    await harness.controller.triggerSync('manual');
+
+    const refPage = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_9'))[0]!;
+    const originalContainer = db.findContainersOnPage(refPage.id, 'highlights')[0]!;
+    const movedHl = db.findByAnchor(makeAnchorKey('readwise-reader', 'highlight', 'hl_9_moved'))[0]!;
+    db.moveBlock(movedHl.uuid, archivePage.uuid);
+    db.deleteBlockSubtree(originalContainer.uuid);
+
+    expect(db.findContainersOnPage(refPage.id, 'highlights')).toHaveLength(0);
+    expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'highlight', 'hl_9_deleted'))).toHaveLength(0);
+
+    reader.upsert({
+      id: 'hl_9_moved',
+      parent_id: 'doc_9',
+      category: 'highlight',
+      content: 'Surviving moved highlight v2',
+      created_at: '2026-12-05T09:10:00.000Z',
+      updated_at: '2026-12-05T10:05:00.000Z',
+    });
+    reader.upsert({
+      id: 'hl_9_deleted',
+      parent_id: 'doc_9',
+      category: 'highlight',
+      content: 'Deleted with container',
+      created_at: '2026-12-05T09:15:00.000Z',
+      updated_at: '2026-12-05T10:05:00.000Z',
+    });
+
+    await harness.controller.triggerSync('manual');
+
+    const recreatedContainers = db.findContainersOnPage(refPage.id, 'highlights');
+    expect(recreatedContainers).toHaveLength(1);
+    const recreatedContainer = recreatedContainers[0]!;
+    expect(recreatedContainer.uuid).toBe(originalContainer.uuid);
+
+    expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'highlight', 'hl_9_moved'))).toHaveLength(1);
+    expect(movedHl.pageId).toBe(archivePage.id);
+    expect(movedHl.title).toBe('Surviving moved highlight v2');
+
+    const rebuiltHl = db.findByAnchor(
+      makeAnchorKey('readwise-reader', 'highlight', 'hl_9_deleted'),
+    )[0]!;
+    expect(rebuiltHl.pageId).toBe(refPage.id);
+    expect(rebuiltHl.parentId).toBe(recreatedContainer.id);
+
+    db.moveBlock(recreatedContainer.uuid, archivePage.uuid);
+    expect(db.findContainersOnPage(refPage.id, 'highlights')).toHaveLength(0);
+
+    reader.upsert({
+      id: 'hl_9_after_move',
+      parent_id: 'doc_9',
+      category: 'highlight',
+      content: 'Highlight after container moved away',
+      created_at: '2026-12-05T09:20:00.000Z',
+      updated_at: '2026-12-05T10:10:00.000Z',
+    });
+
+    await harness.controller.triggerSync('manual');
+
+    const containersOnRefAfterMove = db.findContainersOnPage(refPage.id, 'highlights');
+    expect(containersOnRefAfterMove).toHaveLength(1);
+    const newHl = db.findByAnchor(
+      makeAnchorKey('readwise-reader', 'highlight', 'hl_9_after_move'),
+    )[0]!;
+    expect(newHl.pageId).toBe(refPage.id);
+    expect(newHl.parentId).toBe(containersOnRefAfterMove[0]!.id);
+  });
+
+  it('Rebind-on-touch: avoids full-library sweep after rebind and backfills only the newly bound property on touch without deleting old property', async () => {
+    const db = new InMemoryLogseqDb('graph-rebind');
+    db.createUserProperty(':user.property/custom-publication', {
+      title: 'Publisher',
+      type: 'default',
+      cardinality: 'one',
+    });
+
+    const reader = new MockReaderServer();
+    reader.upsert({
+      id: 'doc_untouched',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Untouched Doc',
+      site_name: 'Old Journal',
+      notes: 'Keep me',
+      updated_at: '2026-12-05T09:50:00.000Z',
+    });
+    reader.upsert({
+      id: 'doc_touched',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Touched Doc',
+      site_name: 'Target Magazine',
+      notes: 'Keep me too',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+
+    const harness = createE2eHarness(db, reader);
+    await bootAndInitDefault(harness);
+    await harness.controller.triggerSync('manual');
+
+    const untouchedPage = db.findByAnchor(
+      makeAnchorKey('readwise-reader', 'doc', 'doc_untouched'),
+    )[0]!;
+    const touchedPage = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_touched'))[0]!;
+    const originalFingerprint = touchedPage.props.get(INTERNAL_PROPS.syncFingerprint.ident);
+
+    const currentConfig = harness.controller.getSnapshot().graphConfig!;
+    const reboundConfig: GraphSharedConfigV1 = {
+      ...currentConfig,
+      bindings: {
+        ...currentConfig.bindings,
+        props: {
+          ...currentConfig.bindings.props,
+          publication: { mode: 'existing', ident: ':user.property/custom-publication' },
+        },
+      },
+    };
+
+    const saveRes = await harness.controller.saveConfig(reboundConfig);
+    expect(saveRes.ok).toBe(true);
+    expect(untouchedPage.props.has(':user.property/custom-publication')).toBe(false);
+    expect(touchedPage.props.has(':user.property/custom-publication')).toBe(false);
+
+    reader.upsert({
+      id: 'doc_touched',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Touched Doc',
+      site_name: 'Target Magazine',
+      notes: 'Keep me too',
+      updated_at: '2026-12-05T10:05:00.000Z',
+    });
+
+    db.resetCounters();
+    const syncOutcome = await harness.controller.triggerSync('manual');
+    expect(syncOutcome?.kind).toBe('completed');
+    if (syncOutcome?.kind === 'completed') {
+      expect(syncOutcome.report.fullRescan).toBe(false);
+      expect(syncOutcome.report.totalWriteCalls).toBe(1);
+    }
+
+    expect(db.counters.total).toBe(1);
+    expect(touchedPage.props.get(':user.property/custom-publication')).toBe('Target Magazine');
+    expect(touchedPage.props.get(PROP_SPECS.publication.defaultIdent)).toBe('Target Magazine');
+    expect(touchedPage.props.get(INTERNAL_PROPS.syncFingerprint.ident)).toBe(originalFingerprint);
+
+    expect(untouchedPage.props.has(':user.property/custom-publication')).toBe(false);
+    expect(untouchedPage.props.get(PROP_SPECS.publication.defaultIdent)).toBe('Old Journal');
+  });
+
+  it('Pure-feed admission: excludePureFeed blocks untagged and tagged pure feed while admitting highlighted/noted feed, and false admits tagged pure feed on full rescan', async () => {
+    const db = new InMemoryLogseqDb('graph-feed');
+    const reader = new MockReaderServer();
+
+    reader.upsert({
+      id: 'feed_plain',
+      parent_id: null,
+      category: 'rss',
+      location: 'feed',
+      title: 'Plain Pure Feed',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+    reader.upsert({
+      id: 'feed_tagged',
+      parent_id: null,
+      category: 'rss',
+      location: 'feed',
+      title: 'Tagged Pure Feed',
+      tags: { 'sync-me': { name: 'sync-me' } },
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+    reader.upsert({
+      id: 'feed_with_hl',
+      parent_id: null,
+      category: 'rss',
+      location: 'feed',
+      title: 'Feed With Highlight',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+    reader.upsert({
+      id: 'hl_on_feed',
+      parent_id: 'feed_with_hl',
+      category: 'highlight',
+      content: 'Great sentence in RSS feed',
+      created_at: '2026-12-05T09:50:00.000Z',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+    reader.upsert({
+      id: 'feed_with_note',
+      parent_id: null,
+      category: 'rss',
+      location: 'feed',
+      title: 'Feed With Doc Note',
+      notes: 'Substantial note on feed item',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+    reader.upsert({
+      id: 'note_on_feed',
+      parent_id: 'feed_with_note',
+      category: 'note',
+      content: 'Substantial note on feed item',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+
+    const harness = createE2eHarness(db, reader);
+    await bootAndInitDefault(harness, (base) => ({
+      ...base,
+      sources: {
+        readwiseReader: {
+          admission: {
+            ...base.sources.readwiseReader.admission,
+            excludePureFeed: true,
+            syncTags: ['sync-me'],
+          },
+        },
+      },
+    }));
+
+    const first = await harness.controller.triggerSync('manual');
+    expect(first?.kind).toBe('completed');
+    expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'feed_plain'))).toHaveLength(0);
+    expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'feed_tagged'))).toHaveLength(0);
+    expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'feed_with_hl'))).toHaveLength(1);
+    expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'feed_with_note'))).toHaveLength(
+      1,
+    );
+
+    const cfg = harness.controller.getSnapshot().graphConfig!;
+    const allowFeedConfig: GraphSharedConfigV1 = {
+      ...cfg,
+      sources: {
+        readwiseReader: {
+          admission: {
+            ...cfg.sources.readwiseReader.admission,
+            excludePureFeed: false,
+          },
+        },
+      },
+    };
+    const saveRes = await harness.controller.saveConfig(allowFeedConfig);
+    expect(saveRes.ok).toBe(true);
+
+    const second = await harness.controller.triggerSync('manual');
+    expect(second?.kind).toBe('completed');
+    if (second?.kind === 'completed') {
+      expect(second.report.fullRescan).toBe(true);
+      expect(second.report.noOpDocs).toBe(2);
+    }
+
+    expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'feed_tagged'))).toHaveLength(1);
+    expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'feed_plain'))).toHaveLength(0);
+  });
+
+  it('Decoupled lifecycle & multi-graph / multi-device isolation', async () => {
+    const dbA = new InMemoryLogseqDb('graph-A');
+    const dbB = new InMemoryLogseqDb('graph-B');
+    const reader = new MockReaderServer();
+    reader.validTokens.add('rw_token_A');
+    reader.validTokens.add('rw_token_B');
+    reader.upsert({
+      id: 'doc_iso',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Isolation Doc',
+      notes: 'Note for isolation test',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+
+    const harness = createE2eHarness(dbA, reader);
+    await harness.controller.boot();
+    const initA = await harness.controller.initializeAndEnable(createDefaultGraphConfig(), {
+      readwiseAccessToken: 'rw_token_A',
+      pollIntervalMinutes: 30,
+    });
+    expect(initA.ok).toBe(true);
+    expect(harness.controller.getSnapshot().localState?.autoSyncEnabled).toBe(false);
+    expect(harness.scheduler.getNextPollAt()).toBeNull();
+    expect(reader.calls).toHaveLength(0);
+
+    await harness.clock.advanceBy(60 * 60_000);
+    expect(reader.calls).toHaveLength(0);
+
+    const autoEnableOutcome = await harness.controller.enableAutoSync();
+    expect(autoEnableOutcome?.kind).toBe('completed');
+    expect(harness.controller.getSnapshot().localState?.autoSyncEnabled).toBe(true);
+    expect(harness.scheduler.getNextPollAt()).toBe('2026-12-05T11:30:00.000Z');
+    expect(dbA.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_iso'))).toHaveLength(1);
+    const callsAfterEnable = reader.calls.length;
+
+    await harness.controller.disableAutoSync();
+    expect(harness.controller.getSnapshot().localState?.autoSyncEnabled).toBe(false);
+    expect(harness.scheduler.getNextPollAt()).toBeNull();
+
+    await harness.clock.advanceBy(60 * 60_000);
+    expect(reader.calls.length).toBe(callsAfterEnable);
+
+    const manualAfterDisable = await harness.controller.triggerSync('manual');
+    expect(manualAfterDisable?.kind).toBe('completed');
+    expect(reader.calls.length).toBeGreaterThan(callsAfterEnable);
+
+    const cursorA = harness.getSettings().byGraphKey['graph-A']?.readwiseCursor;
+    expect(cursorA?.lastUpdatedAfter).toBe('2026-12-05T10:00:00.000Z');
+
+    harness.switchDb(dbB);
+    const snapB = await harness.controller.boot();
+    expect(snapB.lifecycle).toEqual({
+      status: 'disabled',
+      graphKey: 'graph-B',
+      reason: 'fresh_install',
+      lastError: null,
+    });
+    expect(dbB.counters.total).toBe(0);
+    expect(harness.getSettings().byGraphKey['graph-B']).toBeUndefined();
+    expect(harness.getSettings().byGraphKey['graph-A']?.readwiseAccessToken).toBe('rw_token_A');
+    expect(harness.getSettings().byGraphKey['graph-A']?.readwiseCursor).toEqual(cursorA);
+
+    const deviceTwoController = new PluginController({
+      sdk: dbA.createSdk(),
+      readerClient: reader,
+      settingsAdapter: {
+        read: () => ({ byGraphKey: {} }),
+        write: async () => undefined,
+      },
+      scheduler: new SyncScheduler(harness.clock.api),
+      now: harness.clock.api.now,
+    });
+    dbA.resetCounters();
+    const deviceTwoSnap = await deviceTwoController.boot();
+    expect(deviceTwoSnap.lifecycle).toEqual({
+      status: 'disabled',
+      graphKey: 'graph-A',
+      reason: 'device_join',
+      lastError: null,
+    });
+    expect(deviceTwoSnap.graphConfig).not.toBeNull();
+    expect(deviceTwoSnap.localState?.readwiseAccessToken).toBe('');
+    expect(deviceTwoSnap.localState?.autoSyncEnabled).toBe(false);
+    expect(dbA.counters.total).toBe(0);
+  });
+});
