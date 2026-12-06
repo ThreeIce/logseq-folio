@@ -572,7 +572,7 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
         failedDocIds.push(plan.remoteDocId);
         const rawTitle = bundleTitleByDocId.get(plan.remoteDocId) ?? null;
         const redactedMessage = redactError(error, secrets);
-        console.error('[logseq-folio] doc mutation failed', {
+        const redactedPayload = {
           remoteDocId: redactText(plan.remoteDocId, secrets),
           title: rawTitle !== null ? redactText(rawTitle, secrets) : null,
           ...(error instanceof MutationStepError
@@ -582,7 +582,8 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
               }
             : {}),
           message: redactedMessage,
-        });
+        };
+        console.error('[logseq-folio] doc mutation failed', JSON.stringify(redactedPayload));
         docErrors.push({
           sourceId: plan.sourceId,
           remoteDocId: plan.remoteDocId,

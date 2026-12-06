@@ -42,6 +42,7 @@ interface MockGraphState {
   allPages: Array<Record<string, unknown>>;
   pageTagPairs: Array<[number, string]>;
   failOnPageTitle?: string;
+  failOnInsertBatchBlock?: boolean;
 }
 
 function buildDefaultProvisionedConfig(): GraphSharedConfigV1 {
@@ -144,6 +145,9 @@ function createMockRuntimeSdk(state: MockGraphState) {
 
   const insertBatchBlock = vi.fn(async (parent: unknown, batch: unknown[]) => {
     writeCalls.push({ method: 'insertBatchBlock', args: [parent, batch] });
+    if (state.failOnInsertBatchBlock) {
+      throw new Error('Simulated batch failure with Token rw_secret_abc123456789');
+    }
     const created: BlockEntity[] = [];
     const visit = (nodes: unknown[]): void => {
       for (const n of nodes) {
@@ -696,5 +700,103 @@ describe('runtime/sync-runner', () => {
       expect(outcome.report.totalWriteCalls).toBe(0);
     }
     expect(writeCalls).toHaveLength(0);
+  });
+
+  it('logs doc mutation failure as valid redacted JSON string with uncollapsed detail.nodes and no leaked token', async () => {
+    const config = buildDefaultProvisionedConfig();
+    const { sdk } = createMockRuntimeSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: 'cfg-page-uuid',
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [],
+      allPages: [],
+      pageTagPairs: [],
+      failOnInsertBatchBlock: true,
+    });
+
+    const parentDoc = makeRawDoc({
+      id: 'doc-batch-fail',
+      title: 'How To Take Smart Notes',
+      notes: '',
+    });
+    const rawHighlights: RawReaderItem[] = Array.from({ length: 10 }, (_, idx) => ({
+      id: `hl-batch-${idx + 1}`,
+      category: 'highlight',
+      location: null,
+      parent_id: 'doc-batch-fail',
+      content: `Highlight item ${idx + 1}`,
+      notes: '',
+      tags: {},
+      url: `https://read.readwise.io/read/hl-batch-${idx + 1}`,
+      created_at: `2026-12-05T10:00:${String(idx).padStart(2, '0')}.000Z`,
+      updated_at: `2026-12-05T10:00:${String(idx).padStart(2, '0')}.000Z`,
+    }));
+
+    const listPage = vi.fn(
+      async (_token: string, params?: ReaderListParams): Promise<ReaderListPageResponse> => {
+        if (params?.updatedAfter) {
+          return {
+            count: 1 + rawHighlights.length,
+            nextPageCursor: null,
+            results: [parentDoc, ...rawHighlights],
+          };
+        }
+        return { count: 0, nextPageCursor: null, results: [] };
+      },
+    );
+
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const outcome = await executeSyncRun({
+        sdk,
+        readerClient: { listPage },
+        localState: makeLocalState({
+          readwiseCursor: {
+            lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
+            lastAdmissionRuleHash: computeAdmissionRuleHash(config),
+            pendingRetryDocIds: [],
+            lastSuccessAt: '2026-12-05T09:00:00.000Z',
+          },
+        }),
+        trigger: 'manual',
+      });
+
+      expect(outcome.kind).toBe('completed');
+      const mutationLogCall = errorSpy.mock.calls.find(
+        (call) => call[0] === '[logseq-folio] doc mutation failed',
+      );
+      expect(mutationLogCall).toBeDefined();
+      expect(typeof mutationLogCall?.[1]).toBe('string');
+
+      const jsonString = mutationLogCall?.[1] as string;
+      expect(jsonString).not.toContain('rw_secret_abc123456789');
+      expect(jsonString).toContain('[REDACTED]');
+
+      const parsed = JSON.parse(jsonString) as {
+        remoteDocId: string;
+        title: string;
+        step: string;
+        detail: {
+          nodeCount: number;
+          nodes: Array<{ anchor: string; titlePreview: string }>;
+        };
+        message: string;
+      };
+      expect(parsed.remoteDocId).toBe('doc-batch-fail');
+      expect(parsed.title).toBe('How To Take Smart Notes');
+      expect(parsed.step).toBe('insert-batch-block(10 nodes)');
+      expect(parsed.detail.nodeCount).toBe(10);
+      expect(parsed.detail.nodes).toHaveLength(10);
+      expect(parsed.detail.nodes[0]).toEqual({
+        anchor: 'readwise-reader:highlight:hl-batch-1',
+        titlePreview: 'Highlight item 1',
+      });
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 });

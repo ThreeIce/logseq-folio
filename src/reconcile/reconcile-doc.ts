@@ -28,6 +28,7 @@ import type {
   ResolvedNodeBinding,
   SnapshotManagedBlock,
 } from '../domain/types';
+import { escapeBlockContent } from './block-content';
 import {
   computeDocFingerprint,
   computeHighlightFingerprint,
@@ -393,11 +394,12 @@ function reconcileExistingTextBlock(
       tagIdents: [requiredTagIdent],
     });
   }
-  if (block.title !== targetText) {
+  const escapedTitle = escapeBlockContent(targetText);
+  if (block.title !== escapedTitle) {
     ops.push({
       kind: 'update-block-title',
       target: targetRef,
-      title: targetText,
+      title: escapedTitle,
     });
   }
   ops.push({
@@ -579,7 +581,7 @@ export async function reconcileDocument(
       pendingNewDocNotes.push({
         tempId: `block:${noteAnchor}`,
         customUuid: await generateDeterministicUuidV5(noteAnchor),
-        title: note.text,
+        title: escapeBlockContent(note.text),
         sourceAnchor: noteAnchor,
         containerRole: null,
         tagIdents: [docNoteTagIdent],
@@ -670,11 +672,12 @@ export async function reconcileDocument(
             tagIdents: [hlTagIdent],
           });
         }
-        if (existingHl.title !== hl.text) {
+        const escapedHlTitle = escapeBlockContent(hl.text);
+        if (existingHl.title !== escapedHlTitle) {
           docOps.push({
             kind: 'update-block-title',
             target: hlRef,
-            title: hl.text,
+            title: escapedHlTitle,
           });
         }
         const { writes, removals } = reconcileExistingProps({
@@ -716,7 +719,7 @@ export async function reconcileDocument(
         const noteNode: PlannedBlockNode = {
           tempId: `block:${hlNoteAnchor}`,
           customUuid: await generateDeterministicUuidV5(hlNoteAnchor),
-          title: hl.note,
+          title: escapeBlockContent(hl.note),
           sourceAnchor: hlNoteAnchor,
           containerRole: null,
           tagIdents: [],
@@ -754,7 +757,7 @@ export async function reconcileDocument(
         children.push({
           tempId: `block:${hlNoteAnchor}`,
           customUuid: await generateDeterministicUuidV5(hlNoteAnchor),
-          title: hl.note,
+          title: escapeBlockContent(hl.note),
           sourceAnchor: hlNoteAnchor,
           containerRole: null,
           tagIdents: [],
@@ -767,7 +770,7 @@ export async function reconcileDocument(
       pendingNewHighlights.push({
         tempId: `block:${hlAnchor}`,
         customUuid: await generateDeterministicUuidV5(hlAnchor),
-        title: hl.text,
+        title: escapeBlockContent(hl.text),
         sourceAnchor: hlAnchor,
         containerRole: null,
         tagIdents: [hlTagIdent],

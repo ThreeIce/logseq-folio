@@ -1371,3 +1371,260 @@ describe('reconcileBatch — cross-document deduplication and performance', () =
     expect(elapsedMs).toBeLessThan(150);
   });
 });
+
+describe('reconcileDocument — block content escaping and raw-text fingerprints', () => {
+  it('escapes new Document Notes, Highlights, and Highlight Notes while keeping raw-text fingerprints and 0-write No-op on matching fingerprint', async () => {
+    const features: FeatureFlags = { importReaderTags: false };
+    const bindings = makeDefaultBindings(features);
+    const doc = makeDocMeta();
+    const rawDocNote = 'Author:: Tiago Forte\nSee [[prefix/page/test]]';
+    const rawHighlight = 'Principle #1: Collapse [[prefix/page/test]] -> [[../test]]';
+    const rawHighlightNote = 'foo:: bar\nstarting at #1';
+    const hl = makeHighlight({ text: rawHighlight, note: rawHighlightNote });
+
+    const bundle: RemoteDocBundle = {
+      doc,
+      documentNotes: [
+        {
+          sourceId: 'readwise-reader',
+          remoteNoteId: doc.remoteDocId,
+          text: rawDocNote,
+          updatedAt: '2026-12-05T10:05:00Z',
+        },
+      ],
+      highlights: [hl],
+      isCompleteChildrenSnapshot: true,
+    };
+
+    const createPlan = await reconcileDocument(bundle, {
+      snapshot: makeEmptySnapshot(),
+      bindings,
+      features,
+    });
+
+    const insertOps = createPlan.ops.filter((op) => op.kind === 'insert-block-tree');
+    expect(insertOps).toHaveLength(2);
+
+    const docNoteNode = insertOps[0]!.nodes[0]!.children[0]!;
+    expect(docNoteNode.title).toBe('Author:\\: Tiago Forte\nSee \\[[prefix/page/test]]');
+    expect(docNoteNode.syncFingerprint).toBe(computeTextBlockFingerprint(rawDocNote));
+
+    const hlNode = insertOps[1]!.nodes[0]!.children[0]!;
+    expect(hlNode.title).toBe('Principle \\#1: Collapse \\[[prefix/page/test]] -> \\[[../test]]');
+    expect(hlNode.syncFingerprint).toBe(computeHighlightFingerprint(hl, features));
+
+    const hlNoteNode = hlNode.children[0]!;
+    expect(hlNoteNode.title).toBe('foo:\\: bar\nstarting at \\#1');
+    expect(hlNoteNode.syncFingerprint).toBe(computeTextBlockFingerprint(rawHighlightNote));
+
+    const page = makeSyncedPage(doc, bindings, features);
+    const docNoteAnchor = makeAnchorKey('readwise-reader', 'doc-note', doc.remoteDocId);
+    const hlAnchor = makeAnchorKey('readwise-reader', 'highlight', hl.remoteHighlightId);
+    const hlNoteAnchor = makeAnchorKey('readwise-reader', 'highlight-note', hl.remoteHighlightId);
+
+    const syncedSnapshot = makeEmptySnapshot({
+      pagesBySourceAnchor: new Map([[page.sourceAnchors[0]!, page]]),
+      managedBlocksBySourceAnchor: new Map<AnchorKey, SnapshotManagedBlock>([
+        [
+          docNoteAnchor,
+          {
+            entityId: 201,
+            uuid: 'dn-201',
+            pageEntityId: 100,
+            parentEntityId: 150,
+            title: docNoteNode.title,
+            sourceAnchors: [docNoteAnchor],
+            tagIdents: [bindings.tags.readwiseNote.ident],
+            syncFingerprint: computeTextBlockFingerprint(rawDocNote),
+            publicProps: new Map(),
+          },
+        ],
+        [
+          hlAnchor,
+          {
+            entityId: 202,
+            uuid: 'hl-202',
+            pageEntityId: 100,
+            parentEntityId: 151,
+            title: hlNode.title,
+            sourceAnchors: [hlAnchor],
+            tagIdents: [bindings.tags.readwiseHighlight.ident],
+            syncFingerprint: computeHighlightFingerprint(hl, features),
+            publicProps: new Map([[bindings.props.highlightReaderUrl.ident, hl.sourceItemUrl]]),
+          },
+        ],
+        [
+          hlNoteAnchor,
+          {
+            entityId: 203,
+            uuid: 'hln-203',
+            pageEntityId: 100,
+            parentEntityId: 202,
+            title: hlNoteNode.title,
+            sourceAnchors: [hlNoteAnchor],
+            tagIdents: [],
+            syncFingerprint: computeTextBlockFingerprint(rawHighlightNote),
+            publicProps: new Map(),
+          },
+        ],
+      ]),
+    });
+
+    const noopPlan = await reconcileDocument(bundle, {
+      snapshot: syncedSnapshot,
+      bindings,
+      features,
+    });
+    expect(noopPlan.isNoOp).toBe(true);
+    expect(noopPlan.ops).toEqual([]);
+  });
+
+  it('compares existing block titles against escaped content on updates and skips redundant update-block-title when already escaped', async () => {
+    const features: FeatureFlags = { importReaderTags: false };
+    const bindings = makeDefaultBindings(features);
+    const doc = makeDocMeta();
+    const page = makeSyncedPage(doc, bindings, features);
+
+    const hlEdited = makeHighlight({
+      remoteHighlightId: 'hl-edit',
+      text: 'Principle #1: updated [[a/b]]',
+      note: 'foo:: updated',
+    });
+    const hlAlreadyEscaped = makeHighlight({
+      remoteHighlightId: 'hl-same-escaped',
+      text: 'Principle #1: same',
+      note: 'bar:: same',
+      sourceItemUrl: 'https://read.readwise.io/read/hl-same-escaped-new-url',
+    });
+
+    const docNoteAnchor = makeAnchorKey('readwise-reader', 'doc-note', doc.remoteDocId);
+    const hlEditAnchor = makeAnchorKey('readwise-reader', 'highlight', hlEdited.remoteHighlightId);
+    const hlEditNoteAnchor = makeAnchorKey('readwise-reader', 'highlight-note', hlEdited.remoteHighlightId);
+    const hlSameAnchor = makeAnchorKey('readwise-reader', 'highlight', hlAlreadyEscaped.remoteHighlightId);
+    const hlSameNoteAnchor = makeAnchorKey('readwise-reader', 'highlight-note', hlAlreadyEscaped.remoteHighlightId);
+
+    const snapshot = makeEmptySnapshot({
+      pagesBySourceAnchor: new Map([[page.sourceAnchors[0]!, page]]),
+      managedBlocksBySourceAnchor: new Map<AnchorKey, SnapshotManagedBlock>([
+        [
+          docNoteAnchor,
+          {
+            entityId: 201,
+            uuid: 'dn-201',
+            pageEntityId: 100,
+            parentEntityId: 150,
+            title: 'Old note',
+            sourceAnchors: [docNoteAnchor],
+            tagIdents: [bindings.tags.readwiseNote.ident],
+            syncFingerprint: computeTextBlockFingerprint('Old note'),
+            publicProps: new Map(),
+          },
+        ],
+        [
+          hlEditAnchor,
+          {
+            entityId: 202,
+            uuid: 'hl-202',
+            pageEntityId: 100,
+            parentEntityId: 151,
+            title: 'Old highlight',
+            sourceAnchors: [hlEditAnchor],
+            tagIdents: [bindings.tags.readwiseHighlight.ident],
+            syncFingerprint: computeHighlightFingerprint(
+              makeHighlight({ remoteHighlightId: 'hl-edit', text: 'Old highlight' }),
+              features,
+            ),
+            publicProps: new Map([[bindings.props.highlightReaderUrl.ident, hlEdited.sourceItemUrl]]),
+          },
+        ],
+        [
+          hlEditNoteAnchor,
+          {
+            entityId: 203,
+            uuid: 'hln-203',
+            pageEntityId: 100,
+            parentEntityId: 202,
+            title: 'Old hl note',
+            sourceAnchors: [hlEditNoteAnchor],
+            tagIdents: [],
+            syncFingerprint: computeTextBlockFingerprint('Old hl note'),
+            publicProps: new Map(),
+          },
+        ],
+        [
+          hlSameAnchor,
+          {
+            entityId: 204,
+            uuid: 'hl-204',
+            pageEntityId: 100,
+            parentEntityId: 151,
+            title: 'Principle \\#1: same',
+            sourceAnchors: [hlSameAnchor],
+            tagIdents: [bindings.tags.readwiseHighlight.ident],
+            syncFingerprint: computeHighlightFingerprint(
+              makeHighlight({
+                remoteHighlightId: 'hl-same-escaped',
+                text: 'Principle #1: same',
+                sourceItemUrl: 'https://read.readwise.io/read/hl-same-escaped-old-url',
+              }),
+              features,
+            ),
+            publicProps: new Map([
+              [bindings.props.highlightReaderUrl.ident, 'https://read.readwise.io/read/hl-same-escaped-old-url'],
+            ]),
+          },
+        ],
+        [
+          hlSameNoteAnchor,
+          {
+            entityId: 205,
+            uuid: 'hln-205',
+            pageEntityId: 100,
+            parentEntityId: 204,
+            title: 'bar:\\: same',
+            sourceAnchors: [hlSameNoteAnchor],
+            tagIdents: [],
+            syncFingerprint: computeTextBlockFingerprint('stale-fp'),
+            publicProps: new Map(),
+          },
+        ],
+      ]),
+    });
+
+    const plan = await reconcileDocument(
+      {
+        doc,
+        documentNotes: [
+          {
+            sourceId: 'readwise-reader',
+            remoteNoteId: doc.remoteDocId,
+            text: 'Author:: Alice\nNote #2',
+            updatedAt: '2026-12-05T11:00:00Z',
+          },
+        ],
+        highlights: [hlEdited, hlAlreadyEscaped],
+        isCompleteChildrenSnapshot: true,
+      },
+      { snapshot, bindings, features },
+    );
+
+    const titleUpdates = plan.ops.filter((op) => op.kind === 'update-block-title');
+    expect(titleUpdates).toEqual([
+      {
+        kind: 'update-block-title',
+        target: { kind: 'existing', entityId: 201, uuid: 'dn-201' },
+        title: 'Author:\\: Alice\nNote \\#2',
+      },
+      {
+        kind: 'update-block-title',
+        target: { kind: 'existing', entityId: 202, uuid: 'hl-202' },
+        title: 'Principle \\#1: updated \\[[a/b]]',
+      },
+      {
+        kind: 'update-block-title',
+        target: { kind: 'existing', entityId: 203, uuid: 'hln-203' },
+        title: 'foo:\\: updated',
+      },
+    ]);
+  });
+});
