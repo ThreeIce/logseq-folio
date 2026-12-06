@@ -564,4 +564,58 @@ describe('fetchAndHydrateReaderBundles', () => {
     expect(progressMessages).toContain('增量列表 请求异常，等待 1 秒后重试...');
     expect(progressMessages).toContain('增量列表 触发 Readwise 429 限流，等待 5 秒后重试...');
   });
+
+  it('backfills historical highlights for anchored pendingRetryDocIds in incremental mode so partial-failure retries recover missing highlights', async () => {
+    const { client, calls } = createFakeClient((params) => {
+      if (params.updatedAfter) {
+        return { count: 0, nextPageCursor: null, results: [] };
+      }
+      if (params.id === 'doc_partial_retry') {
+        return {
+          count: 1,
+          nextPageCursor: null,
+          results: [
+            {
+              id: 'doc_partial_retry',
+              parent_id: null,
+              category: 'article',
+              location: 'later',
+              title: 'Partial Retry Article',
+              updated_at: '2026-12-05T10:00:00Z',
+            },
+          ],
+        };
+      }
+      if (params.category === 'highlight') {
+        return {
+          count: 1,
+          nextPageCursor: null,
+          results: [
+            {
+              id: 'hl_missed_1',
+              parent_id: 'doc_partial_retry',
+              category: 'highlight',
+              content: 'Recovered highlight text',
+              updated_at: '2026-12-05T10:01:00Z',
+            },
+          ],
+        };
+      }
+      return { count: 0, nextPageCursor: null, results: [] };
+    });
+
+    const result = await fetchAndHydrateReaderBundles({
+      client,
+      token: 'rw_token',
+      updatedAfter: '2026-12-05T12:00:00.000Z',
+      rules: DEFAULT_RULES,
+      anchoredDocIds: new Set(['doc_partial_retry']),
+      pendingRetryDocIds: ['doc_partial_retry'],
+    });
+
+    expect(calls.some((c) => c.category === 'highlight')).toBe(true);
+    expect(result.bundles).toHaveLength(1);
+    expect(result.bundles[0]?.doc.remoteDocId).toBe('doc_partial_retry');
+    expect(result.bundles[0]?.highlights.map((h) => h.remoteHighlightId)).toEqual(['hl_missed_1']);
+  });
 });

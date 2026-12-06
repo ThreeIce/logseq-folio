@@ -335,13 +335,17 @@ export async function fetchAndHydrateReaderBundles(
   });
 
   if (!isFullScan) {
+    const retryDocIdSet = new Set(
+      pendingRetryDocIds.map((id) => id.trim()).filter((id) => id.length > 0),
+    );
     const backfillDocIds = new Set<string>();
     for (const bundle of bundles) {
       const isAnchored = anchoredDocIds.has(bundle.doc.remoteDocId);
-      if (isAnchored) {
+      const isPendingRetry = retryDocIdSet.has(bundle.doc.remoteDocId);
+      if (isAnchored && !isPendingRetry) {
         continue;
       }
-      if (evaluateDocumentAdmission(bundle, rules, false)) {
+      if (isPendingRetry || evaluateDocumentAdmission(bundle, rules, false)) {
         backfillDocIds.add(bundle.doc.remoteDocId);
       }
     }
