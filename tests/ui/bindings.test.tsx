@@ -697,6 +697,70 @@ describe('Preact Main UI & BindingsTab', () => {
     );
   });
 
+  it('renders titleSanitization inputs on 入库规则, allows empty string save without modal, and blocks raw / or #', async () => {
+    const container = createContainer();
+    const savedConfig = createDefaultGraphConfig('2026-12-06T00:00:00.000Z');
+    const { controller, spies } = createFakeController({
+      lifecycle: {
+        status: 'enabled',
+        graphKey: 'test-db',
+        nextPollAt: null,
+        lastReport: null,
+      },
+      graphKey: 'test-db',
+      graphConfig: savedConfig,
+      configPageUuid: 'cfg-1',
+      localState: {
+        ...createDefaultGraphLocalState('fresh_init'),
+        enabled: true,
+        readwiseAccessToken: 'rw_tok',
+      },
+      schemaCatalog: makeCatalog(),
+      lastReport: null,
+    });
+
+    render(h(App, { controller, initialTab: 'rules' }), container);
+    await flushUi();
+
+    const slashInput = container.querySelector('#folio-slash-replacement') as HTMLInputElement;
+    const hashInput = container.querySelector('#folio-hash-replacement') as HTMLInputElement;
+    const saveBtn = container.querySelector('.folio-footer .folio-btn--primary') as HTMLButtonElement;
+
+    expect(slashInput).not.toBeNull();
+    expect(hashInput).not.toBeNull();
+    expect(slashInput.value).toBe('／');
+    expect(hashInput.value).toBe('＃');
+
+    inputText(slashInput, '/');
+    await flushUi();
+    expect(saveBtn.disabled).toBe(true);
+    expect(container.textContent).toContain('页面标题替代符不能包含 /、#、[、] 或换行符');
+
+    inputText(slashInput, '');
+    await flushUi();
+    expect(saveBtn.disabled).toBe(false);
+
+    inputText(hashInput, '#');
+    await flushUi();
+    expect(saveBtn.disabled).toBe(true);
+    expect(container.textContent).toContain('页面标题替代符不能包含 /、#、[、] 或换行符');
+
+    inputText(hashInput, '');
+    await flushUi();
+    expect(saveBtn.disabled).toBe(false);
+    expect(container.textContent).not.toContain('页面标题替代符不能包含 /、#、[、] 或换行符');
+
+    clickElement(saveBtn);
+    await flushUi();
+
+    expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(spies.saveConfig).toHaveBeenCalledTimes(1);
+    expect(spies.saveConfig.mock.calls[0]?.[0].titleSanitization).toEqual({
+      slashReplacement: '',
+      hashReplacement: '',
+    });
+  });
+
   it('shows missing config warning and 确认并重新保存配置 recovery CTA in config_page_missing state', async () => {
     const container = createContainer();
     const { controller, spies } = createFakeController({

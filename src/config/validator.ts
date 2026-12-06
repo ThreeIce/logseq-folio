@@ -17,7 +17,7 @@ import type {
   ResolvedPropBinding,
   ResolvedTagBinding,
 } from '../domain/types';
-import type { GraphSharedConfigV1 } from './graph-config';
+import { isValidTitleReplacement, type GraphSharedConfigV1 } from './graph-config';
 
 export type ValidationIssueCode =
   | 'MISSING_TAG'
@@ -26,11 +26,12 @@ export type ValidationIssueCode =
   | 'INCOMPATIBLE_PROPERTY_CARDINALITY'
   | 'TAG_EXTENDS_CYCLE'
   | 'MISSING_MULTI_CLASS_DEFAULT'
-  | 'INVALID_MULTI_CLASS_DEFAULT';
+  | 'INVALID_MULTI_CLASS_DEFAULT'
+  | 'INVALID_TITLE_SANITIZATION';
 
 export interface ValidationIssue {
   readonly code: ValidationIssueCode;
-  readonly slot: PublicTagSlot | PublicPropSlot;
+  readonly slot: PublicTagSlot | PublicPropSlot | 'titleSanitization';
   readonly ident: string;
   readonly message: string;
 }
@@ -202,6 +203,19 @@ export function validateAndResolveConfig(
 ): ConfigValidationResult {
   const issues: ValidationIssue[] = [];
   const warnings: string[] = [];
+
+  if (
+    !isValidTitleReplacement(config.titleSanitization.slashReplacement) ||
+    !isValidTitleReplacement(config.titleSanitization.hashReplacement)
+  ) {
+    issues.push({
+      code: 'INVALID_TITLE_SANITIZATION',
+      slot: 'titleSanitization',
+      ident: 'titleSanitization',
+      message: '页面标题替代符不能包含 /、#、[、] 或换行符',
+    });
+  }
+
   const resolvedTags = {} as Record<PublicTagSlot, ResolvedTagBinding>;
   const resolvedTagIdents = {} as Record<PublicTagSlot, string>;
 

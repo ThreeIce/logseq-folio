@@ -1,4 +1,8 @@
 import {
+  DEFAULT_TITLE_SANITIZATION,
+  type TitleSanitizationConfig,
+} from '../config/graph-config';
+import {
   CONTAINER_ROLES,
   generateDeterministicUuidV5,
   makeAnchorKey,
@@ -45,6 +49,7 @@ export interface ReconcileContext {
   readonly snapshot: GraphSnapshot;
   readonly bindings: ResolvedBindings;
   readonly features: FeatureFlags;
+  readonly titleSanitization?: TitleSanitizationConfig;
 }
 
 export interface ReconcileSharedState {
@@ -216,7 +221,13 @@ function buildPropertyWrite(
       boundProp.ident,
       ctx.bindings,
     );
-    const resolved = resolveNodeRefs(names, nodeBinding, ctx.snapshot, nodePageState);
+    const resolved = resolveNodeRefs(
+      names,
+      nodeBinding,
+      ctx.snapshot,
+      nodePageState,
+      ctx.titleSanitization ?? DEFAULT_TITLE_SANITIZATION,
+    );
     if (resolved.refs.length === 0) {
       return null;
     }
@@ -423,6 +434,7 @@ export async function reconcileDocument(
       doc.remoteDocId,
       ctx.snapshot.pagesByLowerTitle,
       state.batchReservedLowerTitles,
+      ctx.titleSanitization ?? DEFAULT_TITLE_SANITIZATION,
     );
     const customUuid = await generateDeterministicUuidV5(docAnchor);
     const propertyWrites: PlannedPropertyWrite[] = [];

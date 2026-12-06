@@ -4,6 +4,7 @@ import {
   type BindingTarget,
   type GraphSharedConfigV1,
   type ReadwiseAdmissionRules,
+  type TitleSanitizationConfig,
 } from '../config/graph-config';
 import {
   createDefaultGraphLocalState,
@@ -317,6 +318,14 @@ export function App(props: AppProps) {
         ...prev.features,
         importReaderTags,
       },
+    }));
+  };
+
+  const handleTitleSanitizationChange = (titleSanitization: TitleSanitizationConfig) => {
+    setIsConfigDirty(true);
+    setDraftConfig((prev) => ({
+      ...prev,
+      titleSanitization,
     }));
   };
 
@@ -636,9 +645,11 @@ export function App(props: AppProps) {
               <RulesTab
                 admission={draftConfig.sources.readwiseReader.admission}
                 importReaderTags={draftConfig.features.importReaderTags}
+                titleSanitization={draftConfig.titleSanitization}
                 disabled={isUnsupported || isBusy}
                 onAdmissionChange={handleAdmissionChange}
                 onImportReaderTagsChange={handleImportReaderTagsChange}
+                onTitleSanitizationChange={handleTitleSanitizationChange}
               />
             )}
 

@@ -32,6 +32,21 @@ describe('escapePageTitle and escapeNodePageTitle', () => {
   it('returns empty string for blank input', () => {
     expect(escapePageTitle('   \n\t  ')).toBe('');
   });
+
+  it('supports custom replacements, empty string stripping, and literal $ safety', () => {
+    const custom = { slashReplacement: '-', hashReplacement: '_' };
+    expect(escapePageTitle('API/Guide #42 [Draft]', custom)).toBe('API-Guide _42 ［Draft］');
+    expect(escapeNodePageTitle('AC/DC #1', custom)).toBe('AC-DC _1');
+
+    const stripped = { slashReplacement: '', hashReplacement: '' };
+    expect(escapePageTitle('A/B #99 [Note]', stripped)).toBe('AB 99 ［Note］');
+    expect(escapeNodePageTitle('Author/#1', stripped)).toBe('Author1');
+    expect(escapePageTitle('/// ###', stripped)).toBe('');
+
+    const dollarSafe = { slashReplacement: '$&', hashReplacement: '$1$$' };
+    expect(escapePageTitle('A/B #C', dollarSafe)).toBe('A$&B $1$$C');
+    expect(escapeNodePageTitle('X/Y #Z', dollarSafe)).toBe('X$&Y $1$$Z');
+  });
 });
 
 describe('resolveNewReferencePageTitle', () => {
@@ -80,5 +95,37 @@ describe('resolveNewReferencePageTitle', () => {
     expect(t1).toBe('API ／ Guide');
     expect(t2).toBe('api ／ guide (222222)');
     expect(t3).toBe('API ／ Guide (222222-2)');
+  });
+
+  it('applies custom titleSanitization and falls back to Untitled Reference when stripping leaves blank', () => {
+    const existing = new Map<string, readonly SnapshotPageCandidate[]>();
+    const reserved = new Set<string>();
+
+    const customTitle = resolveNewReferencePageTitle(
+      'AI/ML #12',
+      'doc-111111',
+      existing,
+      reserved,
+      { slashReplacement: '-', hashReplacement: '_' },
+    );
+    expect(customTitle).toBe('AI-ML _12');
+
+    const strippedTitle = resolveNewReferencePageTitle(
+      'AI/ML #12',
+      'doc-222222',
+      existing,
+      reserved,
+      { slashReplacement: '', hashReplacement: '' },
+    );
+    expect(strippedTitle).toBe('AIML 12');
+
+    const blankAfterStrip = resolveNewReferencePageTitle(
+      '/// ###',
+      'doc-333333',
+      existing,
+      reserved,
+      { slashReplacement: '', hashReplacement: '' },
+    );
+    expect(blankAfterStrip).toBe(UNTITLED_REFERENCE_FALLBACK);
   });
 });

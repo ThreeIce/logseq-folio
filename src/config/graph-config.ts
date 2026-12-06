@@ -16,12 +16,27 @@ export interface ReadwiseAdmissionRules {
   readonly syncTags: readonly string[];
 }
 
+export interface TitleSanitizationConfig {
+  readonly slashReplacement: string;
+  readonly hashReplacement: string;
+}
+
+export const DEFAULT_TITLE_SANITIZATION: TitleSanitizationConfig = {
+  slashReplacement: '／',
+  hashReplacement: '＃',
+};
+
+export function isValidTitleReplacement(value: string): boolean {
+  return !/[/#[\]\r\n]/.test(value);
+}
+
 export interface GraphSharedConfigV1 {
   readonly schemaVersion: 1;
   readonly updatedAt: string;
   readonly features: {
     readonly importReaderTags: boolean;
   };
+  readonly titleSanitization: TitleSanitizationConfig;
   readonly sources: {
     readonly readwiseReader: {
       readonly admission: ReadwiseAdmissionRules;
@@ -94,6 +109,7 @@ export function createDefaultGraphConfig(now: string = new Date().toISOString())
     features: {
       importReaderTags: false,
     },
+    titleSanitization: { ...DEFAULT_TITLE_SANITIZATION },
     sources: {
       readwiseReader: {
         admission: {
@@ -136,6 +152,32 @@ export function parseGraphSharedConfig(raw: unknown): ParseGraphConfigResult {
 
   if (!isPlainObject(decoded.features) || typeof decoded.features.importReaderTags !== 'boolean') {
     return { ok: false, error: 'features.importReaderTags must be a boolean' };
+  }
+
+  let titleSanitization: TitleSanitizationConfig;
+  if (decoded.titleSanitization === undefined) {
+    titleSanitization = { ...DEFAULT_TITLE_SANITIZATION };
+  } else {
+    if (!isPlainObject(decoded.titleSanitization)) {
+      return { ok: false, error: 'titleSanitization must be an object' };
+    }
+    const { slashReplacement, hashReplacement } = decoded.titleSanitization;
+    if (typeof slashReplacement !== 'string' || typeof hashReplacement !== 'string') {
+      return {
+        ok: false,
+        error: 'titleSanitization.slashReplacement and hashReplacement must be strings',
+      };
+    }
+    if (!isValidTitleReplacement(slashReplacement) || !isValidTitleReplacement(hashReplacement)) {
+      return {
+        ok: false,
+        error: 'titleSanitization replacements cannot contain /, #, [, ], or newlines',
+      };
+    }
+    titleSanitization = {
+      slashReplacement,
+      hashReplacement,
+    };
   }
 
   if (
@@ -236,6 +278,7 @@ export function parseGraphSharedConfig(raw: unknown): ParseGraphConfigResult {
       features: {
         importReaderTags: decoded.features.importReaderTags,
       },
+      titleSanitization,
       sources: {
         readwiseReader: {
           admission: {
@@ -279,6 +322,10 @@ export function serializeGraphSharedConfig(config: GraphSharedConfigV1): string 
     updatedAt: config.updatedAt,
     features: {
       importReaderTags: Boolean(config.features.importReaderTags),
+    },
+    titleSanitization: {
+      slashReplacement: config.titleSanitization.slashReplacement,
+      hashReplacement: config.titleSanitization.hashReplacement,
     },
     sources: {
       readwiseReader: {

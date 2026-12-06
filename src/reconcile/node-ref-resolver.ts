@@ -1,3 +1,7 @@
+import {
+  DEFAULT_TITLE_SANITIZATION,
+  type TitleSanitizationConfig,
+} from '../config/graph-config';
 import type {
   EntityRef,
   GraphSnapshot,
@@ -90,6 +94,7 @@ export function resolveNodeRefs(
   nodeBinding: ResolvedNodeBinding,
   snapshot: GraphSnapshot,
   batchState: NodePageBatchState,
+  sanitization: TitleSanitizationConfig = DEFAULT_TITLE_SANITIZATION,
 ): NodeRefResolutionResult {
   const refs: EntityRef[] = [];
   const createOps: CreateNodePageOp[] = [];
@@ -99,7 +104,7 @@ export function resolveNodeRefs(
   const hasTagConstraint = nodeBinding.allowedBusinessTagIdents.length > 0;
 
   for (const rawName of names) {
-    const escaped = escapeNodePageTitle(rawName);
+    const escaped = escapeNodePageTitle(rawName, sanitization);
     if (escaped.length === 0) {
       continue;
     }

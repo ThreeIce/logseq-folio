@@ -1,21 +1,28 @@
 import { useState } from 'preact/hooks';
-import type { ReadwiseAdmissionRules } from '../config/graph-config';
+import type {
+  ReadwiseAdmissionRules,
+  TitleSanitizationConfig,
+} from '../config/graph-config';
 
 export interface RulesTabProps {
   readonly admission: ReadwiseAdmissionRules;
   readonly importReaderTags: boolean;
+  readonly titleSanitization: TitleSanitizationConfig;
   readonly disabled?: boolean;
   readonly onAdmissionChange: (next: ReadwiseAdmissionRules) => void;
   readonly onImportReaderTagsChange: (next: boolean) => void;
+  readonly onTitleSanitizationChange: (next: TitleSanitizationConfig) => void;
 }
 
 export function RulesTab(props: RulesTabProps) {
   const {
     admission,
     importReaderTags,
+    titleSanitization,
     disabled = false,
     onAdmissionChange,
     onImportReaderTagsChange,
+    onTitleSanitizationChange,
   } = props;
 
   const [tagDraft, setTagDraft] = useState('');
@@ -170,6 +177,56 @@ export function RulesTab(props: RulesTabProps) {
           disabled={disabled}
           checked={importReaderTags}
           onChange={(e) => onImportReaderTagsChange((e.target as HTMLInputElement).checked)}
+        />
+      </div>
+
+      <div class="folio-section-heading">页面标题转义</div>
+
+      <div class="folio-row">
+        <div class="folio-row-text">
+          <label class="folio-row-title" for="folio-slash-replacement">
+            / 替代符
+          </label>
+          <div class="folio-row-desc">新建页面标题中的 / 会替换为该字符，留空则直接移除。</div>
+        </div>
+        <input
+          id="folio-slash-replacement"
+          type="text"
+          class="folio-input folio-input--num"
+          aria-label="/ 替代符"
+          placeholder="留空移除"
+          disabled={disabled}
+          value={titleSanitization.slashReplacement}
+          onInput={(e) =>
+            onTitleSanitizationChange({
+              ...titleSanitization,
+              slashReplacement: (e.target as HTMLInputElement).value,
+            })
+          }
+        />
+      </div>
+
+      <div class="folio-row">
+        <div class="folio-row-text">
+          <label class="folio-row-title" for="folio-hash-replacement">
+            # 替代符
+          </label>
+          <div class="folio-row-desc">新建页面标题中的 # 会替换为该字符，留空则直接移除。</div>
+        </div>
+        <input
+          id="folio-hash-replacement"
+          type="text"
+          class="folio-input folio-input--num"
+          aria-label="# 替代符"
+          placeholder="留空移除"
+          disabled={disabled}
+          value={titleSanitization.hashReplacement}
+          onInput={(e) =>
+            onTitleSanitizationChange({
+              ...titleSanitization,
+              hashReplacement: (e.target as HTMLInputElement).value,
+            })
+          }
         />
       </div>
     </>

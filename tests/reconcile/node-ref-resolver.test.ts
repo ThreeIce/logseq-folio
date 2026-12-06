@@ -235,4 +235,50 @@ describe('resolveNodeRefs', () => {
       { kind: 'temp', tempId: 'node-page:3' },
     ]);
   });
+
+  it('applies custom and empty titleSanitization when creating node pages and skips blank results', () => {
+    const snapshot = buildSnapshot([]);
+    const binding: ResolvedNodeBinding = {
+      slot: 'docTags',
+      propIdent: ':plugin.property.logseq-folio/tags',
+      allowedBusinessTagIdents: [':user.class/Topic'],
+      effectiveAllowedTagIdents: new Set<string>([':user.class/Topic']),
+      defaultNewTagIdent: ':user.class/Topic',
+    };
+
+    const customBatch = createNodePageBatchState();
+    const customRes = resolveNodeRefs(
+      ['AI/ML #1'],
+      binding,
+      snapshot,
+      customBatch,
+      { slashReplacement: '-', hashReplacement: '_' },
+    );
+    expect(customRes.createOps).toEqual([
+      {
+        kind: 'create-node-page',
+        tempId: 'node-page:1',
+        title: 'AI-ML _1',
+        tagIdent: ':user.class/Topic',
+      },
+    ]);
+
+    const strippedBatch = createNodePageBatchState();
+    const strippedRes = resolveNodeRefs(
+      ['AI/ML #2', '/// ###'],
+      binding,
+      snapshot,
+      strippedBatch,
+      { slashReplacement: '', hashReplacement: '' },
+    );
+    expect(strippedRes.createOps).toEqual([
+      {
+        kind: 'create-node-page',
+        tempId: 'node-page:1',
+        title: 'AIML 2',
+        tagIdent: ':user.class/Topic',
+      },
+    ]);
+    expect(strippedRes.refs).toEqual([{ kind: 'temp', tempId: 'node-page:1' }]);
+  });
 });

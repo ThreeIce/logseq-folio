@@ -1,9 +1,11 @@
 import { performance } from 'node:perf_hooks';
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_TITLE_SANITIZATION,
   type GraphSharedConfigV1,
   computeAdmissionRuleHash,
   createDefaultGraphConfig,
+  isValidTitleReplacement,
   parseGraphSharedConfig,
   serializeGraphSharedConfig,
 } from '../../src/config/graph-config';
@@ -332,6 +334,88 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
       },
     });
     expect(badLegacyExcludeFeed.ok).toBe(false);
+  });
+
+  it('parses titleSanitization with backward-compat defaults, allows empty string, rejects unsafe characters, and leaves admissionRuleHash unchanged', () => {
+    const base = createDefaultGraphConfig('2026-12-05T12:00:00.000Z');
+    expect(base.titleSanitization).toEqual(DEFAULT_TITLE_SANITIZATION);
+    expect(isValidTitleReplacement('')).toBe(true);
+    expect(isValidTitleReplacement('-')).toBe(true);
+    expect(isValidTitleReplacement('_')).toBe(true);
+    expect(isValidTitleReplacement(' ')).toBe(true);
+    expect(isValidTitleReplacement('／')).toBe(true);
+    expect(isValidTitleReplacement('＃')).toBe(true);
+    expect(isValidTitleReplacement('/')).toBe(false);
+    expect(isValidTitleReplacement('#')).toBe(false);
+    expect(isValidTitleReplacement('[')).toBe(false);
+    expect(isValidTitleReplacement(']')).toBe(false);
+    expect(isValidTitleReplacement('\n')).toBe(false);
+    expect(isValidTitleReplacement('\r')).toBe(false);
+
+    const legacyWithoutField: Record<string, unknown> = { ...base };
+    delete legacyWithoutField.titleSanitization;
+    const parsedLegacy = parseGraphSharedConfig(legacyWithoutField);
+    expect(parsedLegacy.ok).toBe(true);
+    if (parsedLegacy.ok) {
+      expect(parsedLegacy.value.titleSanitization).toEqual(DEFAULT_TITLE_SANITIZATION);
+    }
+
+    const withEmptyAndCustom = parseGraphSharedConfig({
+      ...base,
+      titleSanitization: {
+        slashReplacement: '',
+        hashReplacement: '-',
+      },
+    });
+    expect(withEmptyAndCustom.ok).toBe(true);
+    if (withEmptyAndCustom.ok) {
+      expect(withEmptyAndCustom.value.titleSanitization).toEqual({
+        slashReplacement: '',
+        hashReplacement: '-',
+      });
+      const serialized = serializeGraphSharedConfig(withEmptyAndCustom.value);
+      expect(serialized).toContain('"titleSanitization":{"slashReplacement":"","hashReplacement":"-"}');
+      expect(computeAdmissionRuleHash(withEmptyAndCustom.value)).toBe(
+        computeAdmissionRuleHash(base),
+      );
+    }
+
+    expect(
+      parseGraphSharedConfig({
+        ...base,
+        titleSanitization: { slashReplacement: '/', hashReplacement: '＃' },
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseGraphSharedConfig({
+        ...base,
+        titleSanitization: { slashReplacement: '／', hashReplacement: '#' },
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseGraphSharedConfig({
+        ...base,
+        titleSanitization: { slashReplacement: '[', hashReplacement: '＃' },
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseGraphSharedConfig({
+        ...base,
+        titleSanitization: { slashReplacement: 'a\nb', hashReplacement: '＃' },
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseGraphSharedConfig({
+        ...base,
+        titleSanitization: 'invalid',
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseGraphSharedConfig({
+        ...base,
+        titleSanitization: { slashReplacement: 123, hashReplacement: '' },
+      }).ok,
+    ).toBe(false);
   });
 });
 
@@ -803,6 +887,64 @@ describe('validateAndResolveConfig', () => {
     expect(elapsedMs).toBeLessThan(15);
     if (res.ok) {
       expect(res.resolved.nodeBindings.author?.effectiveAllowedTagIdents.size).toBe(200);
+    }
+  });
+
+  it('flags invalid titleSanitization replacements and allows empty string', () => {
+    const catalog = createDefaultCatalog();
+    const base = createDefaultGraphConfig('2026-12-05T12:00:00.000Z');
+
+    const emptyAllowed = validateAndResolveConfig(
+      {
+        ...base,
+        titleSanitization: {
+          slashReplacement: '',
+          hashReplacement: '',
+        },
+      },
+      catalog,
+      { allowPendingDefaults: false },
+    );
+    expect(emptyAllowed.ok).toBe(true);
+
+    const invalidSlash = validateAndResolveConfig(
+      {
+        ...base,
+        titleSanitization: {
+          slashReplacement: 'a/b',
+          hashReplacement: '-',
+        },
+      },
+      catalog,
+      { allowPendingDefaults: false },
+    );
+    expect(invalidSlash.ok).toBe(false);
+    if (!invalidSlash.ok) {
+      expect(invalidSlash.issues).toEqual([
+        {
+          code: 'INVALID_TITLE_SANITIZATION',
+          slot: 'titleSanitization',
+          ident: 'titleSanitization',
+          message: '页面标题替代符不能包含 /、#、[、] 或换行符',
+        },
+      ]);
+    }
+
+    const invalidHash = validateAndResolveConfig(
+      {
+        ...base,
+        titleSanitization: {
+          slashReplacement: '-',
+          hashReplacement: '#',
+        },
+      },
+      catalog,
+      { allowPendingDefaults: false },
+    );
+    expect(invalidHash.ok).toBe(false);
+    if (!invalidHash.ok) {
+      expect(invalidHash.issues[0]?.code).toBe('INVALID_TITLE_SANITIZATION');
+      expect(invalidHash.issues[0]?.slot).toBe('titleSanitization');
     }
   });
 });

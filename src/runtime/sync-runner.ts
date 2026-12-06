@@ -502,6 +502,7 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
       snapshot,
       bindings,
       features: sharedConfig.features,
+      titleSanitization: sharedConfig.titleSanitization,
     });
 
     if (params.signal?.aborted) {

@@ -1,11 +1,18 @@
+import {
+  DEFAULT_TITLE_SANITIZATION,
+  type TitleSanitizationConfig,
+} from '../config/graph-config';
 import type { SnapshotPageCandidate } from '../domain/types';
 
 export const UNTITLED_REFERENCE_FALLBACK = 'Untitled Reference';
 
-export function escapePageTitle(rawTitle: string): string {
+export function escapePageTitle(
+  rawTitle: string,
+  sanitization: TitleSanitizationConfig = DEFAULT_TITLE_SANITIZATION,
+): string {
   return rawTitle
-    .replace(/\//g, '／')
-    .replace(/#/g, '＃')
+    .replace(/\//g, () => sanitization.slashReplacement)
+    .replace(/#/g, () => sanitization.hashReplacement)
     .replace(/\[/g, '［')
     .replace(/\]/g, '］')
     .replace(/[\r\n\t]+/g, ' ')
@@ -13,8 +20,11 @@ export function escapePageTitle(rawTitle: string): string {
     .trim();
 }
 
-export function escapeNodePageTitle(rawName: string): string {
-  return escapePageTitle(rawName);
+export function escapeNodePageTitle(
+  rawName: string,
+  sanitization: TitleSanitizationConfig = DEFAULT_TITLE_SANITIZATION,
+): string {
+  return escapePageTitle(rawName, sanitization);
 }
 
 function isTitleTaken(
@@ -35,8 +45,9 @@ export function resolveNewReferencePageTitle(
   remoteDocId: string,
   existingPagesByLowerTitle: ReadonlyMap<string, readonly SnapshotPageCandidate[]>,
   batchReservedLowerTitles: Set<string>,
+  sanitization: TitleSanitizationConfig = DEFAULT_TITLE_SANITIZATION,
 ): string {
-  const escaped = escapePageTitle(rawTitle);
+  const escaped = escapePageTitle(rawTitle, sanitization);
   const baseTitle = escaped.length > 0 ? escaped : UNTITLED_REFERENCE_FALLBACK;
 
   if (!isTitleTaken(baseTitle, existingPagesByLowerTitle, batchReservedLowerTitles)) {
@@ -44,7 +55,7 @@ export function resolveNewReferencePageTitle(
     return baseTitle;
   }
 
-  const rawSuffix = escapePageTitle(remoteDocId.slice(-6));
+  const rawSuffix = escapePageTitle(remoteDocId.slice(-6), sanitization);
   const suffix = rawSuffix.length > 0 ? rawSuffix : 'ref';
   const primaryCandidate = `${baseTitle} (${suffix})`;
   if (!isTitleTaken(primaryCandidate, existingPagesByLowerTitle, batchReservedLowerTitles)) {
