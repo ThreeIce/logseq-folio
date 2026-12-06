@@ -176,7 +176,11 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
   });
 
   it('produces stable admissionRuleHash across tag casing, whitespace, order, and duplicates', () => {
-    const makeCfg = (syncTags: string[], importReaderTags = false, excludeFeed = true) => {
+    const makeCfg = (
+      syncTags: string[],
+      importReaderTags = false,
+      includeWithHighlights = true,
+    ) => {
       const cfg = createDefaultGraphConfig('2026-12-05T12:00:00.000Z');
       return {
         ...cfg,
@@ -185,7 +189,7 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
           readwiseReader: {
             admission: {
               ...cfg.sources.readwiseReader.admission,
-              excludeFeed,
+              includeWithHighlights,
               syncTags,
             },
           },
@@ -201,10 +205,25 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
     const hWithTags = computeAdmissionRuleHash(makeCfg(['AI', 'Reading', 'to-read'], true));
     expect(hWithTags).not.toBe(h1);
 
-    const hIncludeFeed = computeAdmissionRuleHash(
+    const hNoHighlights = computeAdmissionRuleHash(
       makeCfg(['AI', 'Reading', 'to-read'], false, false),
     );
-    expect(hIncludeFeed).not.toBe(h1);
+    expect(hNoHighlights).not.toBe(h1);
+
+    const legacyParsed = parseGraphSharedConfig({
+      ...createDefaultGraphConfig('2026-12-05T12:00:00.000Z'),
+      sources: {
+        readwiseReader: {
+          admission: {
+            excludeFeed: true,
+            includeWithHighlights: true,
+            includeWithDocumentNote: true,
+            syncTags: ['keep'],
+          },
+        },
+      },
+    });
+    expect(legacyParsed.ok).toBe(true);
   });
 });
 

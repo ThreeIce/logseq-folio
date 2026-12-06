@@ -63,7 +63,6 @@ function makeBundle(overrides: {
 }
 
 const DEFAULT_RULES: ReadwiseAdmissionRules = {
-  excludeFeed: true,
   includeWithHighlights: true,
   includeWithDocumentNote: true,
   syncTags: ['Logseq', 'Evergreen'],
@@ -81,17 +80,38 @@ describe('evaluateDocumentAdmission', () => {
     expect(evaluateDocumentAdmission(emptyFeedBundle, DEFAULT_RULES, false)).toBe(false);
   });
 
-  it('excludes unanchored feed items when excludeFeed is true, even with highlights/notes/tags', () => {
-    const richFeedBundle = makeBundle({
+  it('excludes unannotated pure feed items but admits feed items that have highlights, document notes, or syncTags', () => {
+    const pureFeedBundle = makeBundle({
       location: 'feed',
-      tags: ['logseq'],
+      tags: [],
+      hasHighlight: false,
+      documentNoteText: null,
+    });
+    expect(evaluateDocumentAdmission(pureFeedBundle, DEFAULT_RULES, false)).toBe(false);
+
+    const highlightedFeedBundle = makeBundle({
+      location: 'feed',
+      tags: [],
       hasHighlight: true,
+      documentNoteText: null,
+    });
+    expect(evaluateDocumentAdmission(highlightedFeedBundle, DEFAULT_RULES, false)).toBe(true);
+
+    const notedFeedBundle = makeBundle({
+      location: 'feed',
+      tags: [],
+      hasHighlight: false,
       documentNoteText: 'Important note',
     });
-    expect(evaluateDocumentAdmission(richFeedBundle, DEFAULT_RULES, false)).toBe(false);
-    expect(
-      evaluateDocumentAdmission(richFeedBundle, { ...DEFAULT_RULES, excludeFeed: false }, false),
-    ).toBe(true);
+    expect(evaluateDocumentAdmission(notedFeedBundle, DEFAULT_RULES, false)).toBe(true);
+
+    const taggedFeedBundle = makeBundle({
+      location: 'feed',
+      tags: ['logseq'],
+      hasHighlight: false,
+      documentNoteText: null,
+    });
+    expect(evaluateDocumentAdmission(taggedFeedBundle, DEFAULT_RULES, false)).toBe(true);
   });
 
   it('admits when any of the 3 OR rules match', () => {
@@ -99,7 +119,6 @@ describe('evaluateDocumentAdmission', () => {
       evaluateDocumentAdmission(
         makeBundle({ hasHighlight: true }),
         {
-          excludeFeed: true,
           includeWithHighlights: true,
           includeWithDocumentNote: false,
           syncTags: [],
@@ -112,7 +131,6 @@ describe('evaluateDocumentAdmission', () => {
       evaluateDocumentAdmission(
         makeBundle({ documentNoteText: 'A doc note' }),
         {
-          excludeFeed: true,
           includeWithHighlights: false,
           includeWithDocumentNote: true,
           syncTags: [],
@@ -125,7 +143,6 @@ describe('evaluateDocumentAdmission', () => {
       evaluateDocumentAdmission(
         makeBundle({ documentNoteText: '   ' }),
         {
-          excludeFeed: true,
           includeWithHighlights: false,
           includeWithDocumentNote: true,
           syncTags: [],
@@ -138,7 +155,6 @@ describe('evaluateDocumentAdmission', () => {
       evaluateDocumentAdmission(
         makeBundle({ tags: ['EVERGREEN'] }),
         {
-          excludeFeed: true,
           includeWithHighlights: false,
           includeWithDocumentNote: false,
           syncTags: ['evergreen'],

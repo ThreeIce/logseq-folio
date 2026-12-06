@@ -29,9 +29,6 @@ export function evaluateDocumentAdmission(
   if (isAlreadyAnchored) {
     return true;
   }
-  if (rules.excludeFeed && bundle.doc.location === 'feed') {
-    return false;
-  }
   if (rules.includeWithHighlights && bundle.highlights.length > 0) {
     return true;
   }

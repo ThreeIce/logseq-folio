@@ -10,7 +10,6 @@ export type BindingTarget =
   | { readonly mode: 'existing'; readonly ident: string };
 
 export interface ReadwiseAdmissionRules {
-  readonly excludeFeed: boolean;
   readonly includeWithHighlights: boolean;
   readonly includeWithDocumentNote: boolean;
   readonly syncTags: readonly string[];
@@ -97,7 +96,6 @@ export function createDefaultGraphConfig(now: string = new Date().toISOString())
     sources: {
       readwiseReader: {
         admission: {
-          excludeFeed: true,
           includeWithHighlights: true,
           includeWithDocumentNote: true,
           syncTags: [],
@@ -148,7 +146,6 @@ export function parseGraphSharedConfig(raw: unknown): ParseGraphConfigResult {
 
   const rawAdmission = decoded.sources.readwiseReader.admission;
   if (
-    typeof rawAdmission.excludeFeed !== 'boolean' ||
     typeof rawAdmission.includeWithHighlights !== 'boolean' ||
     typeof rawAdmission.includeWithDocumentNote !== 'boolean' ||
     !Array.isArray(rawAdmission.syncTags)
@@ -225,7 +222,6 @@ export function parseGraphSharedConfig(raw: unknown): ParseGraphConfigResult {
       sources: {
         readwiseReader: {
           admission: {
-            excludeFeed: rawAdmission.excludeFeed,
             includeWithHighlights: rawAdmission.includeWithHighlights,
             includeWithDocumentNote: rawAdmission.includeWithDocumentNote,
             syncTags,
@@ -269,7 +265,6 @@ export function serializeGraphSharedConfig(config: GraphSharedConfigV1): string 
     sources: {
       readwiseReader: {
         admission: {
-          excludeFeed: Boolean(config.sources.readwiseReader.admission.excludeFeed),
           includeWithHighlights: Boolean(
             config.sources.readwiseReader.admission.includeWithHighlights,
           ),
@@ -315,7 +310,6 @@ export function computeAdmissionRuleHash(config: GraphSharedConfigV1): string {
   ).sort();
 
   const payload = JSON.stringify({
-    excludeFeed: admission.excludeFeed,
     includeWithHighlights: admission.includeWithHighlights,
     includeWithDocumentNote: admission.includeWithDocumentNote,
     syncTags: normalizedTags,

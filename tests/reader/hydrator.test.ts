@@ -10,7 +10,6 @@ import type {
 import { fetchAndHydrateReaderBundles, subtractSeconds } from '../../src/reader/hydrator';
 
 const DEFAULT_RULES: ReadwiseAdmissionRules = {
-  excludeFeed: true,
   includeWithHighlights: true,
   includeWithDocumentNote: true,
   syncTags: ['sync-me'],
@@ -35,7 +34,7 @@ function createFakeClient(
 }
 
 describe('fetchAndHydrateReaderBundles', () => {
-  it('full scan with excludeFeed=true queries non-feed locations + highlights + notes and skips feed', async () => {
+  it('full scan queries non-feed locations + highlights + notes, skips pure feed, and hydrates highlighted feed parents', async () => {
     const { client, calls } = createFakeClient((params) => {
       if (params.location === 'later') {
         return {
@@ -55,7 +54,7 @@ describe('fetchAndHydrateReaderBundles', () => {
       }
       if (params.category === 'highlight') {
         return {
-          count: 1,
+          count: 2,
           nextPageCursor: null,
           results: [
             {
@@ -64,6 +63,29 @@ describe('fetchAndHydrateReaderBundles', () => {
               category: 'highlight',
               content: 'Good insight',
               updated_at: '2026-12-05T10:05:00Z',
+            },
+            {
+              id: 'hl_feed',
+              parent_id: 'doc_feed_highlighted',
+              category: 'highlight',
+              content: 'Feed highlight',
+              updated_at: '2026-12-05T10:04:00Z',
+            },
+          ],
+        };
+      }
+      if (params.id === 'doc_feed_highlighted') {
+        return {
+          count: 1,
+          nextPageCursor: null,
+          results: [
+            {
+              id: 'doc_feed_highlighted',
+              parent_id: null,
+              category: 'rss',
+              location: 'feed',
+              title: 'Highlighted Feed Article',
+              updated_at: '2026-12-05T10:01:00Z',
             },
           ],
         };
@@ -80,68 +102,22 @@ describe('fetchAndHydrateReaderBundles', () => {
     });
 
     expect(result.isFullScan).toBe(true);
-    expect(calls.map((c) => c.location ?? c.category ?? 'unfiltered')).toEqual([
+    expect(calls.map((c) => c.location ?? c.category ?? c.id ?? 'unfiltered')).toEqual([
       'new',
       'later',
       'shortlist',
       'archive',
       'highlight',
       'note',
+      'doc_feed_highlighted',
     ]);
     expect(calls.some((c) => c.location === 'feed')).toBe(false);
-    expect(result.bundles).toHaveLength(1);
-    expect(result.bundles[0]?.doc.remoteDocId).toBe('doc_later');
-    expect(result.bundles[0]?.isCompleteChildrenSnapshot).toBe(true);
+    expect(result.bundles.map((b) => b.doc.remoteDocId).sort()).toEqual([
+      'doc_feed_highlighted',
+      'doc_later',
+    ]);
+    expect(result.bundles.every((b) => b.isCompleteChildrenSnapshot)).toBe(true);
     expect(result.maxRemoteUpdatedAt).toBe('2026-12-05T10:05:00.000Z');
-  });
-
-  it('full scan with excludeFeed=false paginates unfiltered list', async () => {
-    const { client, calls } = createFakeClient((params) => {
-      if (!params.pageCursor) {
-        return {
-          count: 2,
-          nextPageCursor: 'page_2',
-          results: [
-            {
-              id: 'doc_feed',
-              parent_id: null,
-              category: 'rss',
-              location: 'feed',
-              title: 'Feed Article',
-              notes: 'Keep this',
-              updated_at: '2026-12-05T08:00:00Z',
-            },
-          ],
-        };
-      }
-      return {
-        count: 2,
-        nextPageCursor: null,
-        results: [
-          {
-            id: 'doc_ignored',
-            parent_id: null,
-            category: 'article',
-            location: 'new',
-            title: 'No Highlights',
-            updated_at: '2026-12-05T09:00:00Z',
-          },
-        ],
-      };
-    });
-
-    const result = await fetchAndHydrateReaderBundles({
-      client,
-      token: 'rw_token',
-      updatedAfter: null,
-      rules: { ...DEFAULT_RULES, excludeFeed: false },
-      anchoredDocIds: new Set(),
-    });
-
-    expect(calls).toEqual([{}, { pageCursor: 'page_2' }]);
-    expect(result.bundles).toHaveLength(1);
-    expect(result.bundles[0]?.doc.remoteDocId).toBe('doc_feed');
-    expect(result.skippedByAdmissionCount).toBe(1);
   });
 
   it('incremental mode applies 60s overlap, merges pendingRetryDocIds, and performs deduplicated two-hop orphan hydration', async () => {

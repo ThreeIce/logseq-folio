@@ -47,37 +47,10 @@ export function RulesTab(props: RulesTabProps) {
   return (
     <>
       <div class="folio-card">
-        <div class="folio-field-row">
-          <div>
-            <div class="folio-label">排除纯 Feed 信息流（excludeFeed）</div>
-            <div class="folio-muted">
-              默认开启：排除处于 Reader <code>feed</code> 位置且未进入 Inbox/Later/Archive
-              的纯信息流条目，避免海量 RSS 文章进入图谱，并加速全量扫描。
-            </div>
-          </div>
-          <label class="folio-switch">
-            <input
-              type="checkbox"
-              aria-label="排除纯 Feed 信息流"
-              disabled={disabled}
-              checked={admission.excludeFeed}
-              onChange={(e) =>
-                onAdmissionChange({
-                  ...admission,
-                  excludeFeed: (e.target as HTMLInputElement).checked,
-                })
-              }
-            />
-            <span>{admission.excludeFeed ? '已开启' : '已关闭'}</span>
-          </label>
-        </div>
-      </div>
-
-      <div class="folio-card">
         <div>
           <h3 class="folio-card-title">入库准入条件（满足任意一条即同步为 #Reference）</h3>
           <div class="folio-muted">
-            已同步锚定到图谱的文档不受新过滤条件拦截，以便远端清空笔记或移除标签时能同步更新。
+            无高亮、无文档笔记且未命中同步标签的纯信息流（feed）会自动排除；已同步锚定到图谱的文档不受新过滤条件拦截。
           </div>
         </div>
 
