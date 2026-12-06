@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import sampleFixture from './fixtures/reader-v3-sample.json';
+import { evaluateDocumentAdmission } from '../../src/reader/admission';
 import {
   assembleDocumentBundles,
   classifyRawItem,
@@ -245,6 +246,106 @@ describe('Reader v3 parser', () => {
         'hl_no_offset_earlier',
         'hl_no_offset_a',
         'hl_no_offset_b',
+      ]);
+    });
+
+    it('drops empty ghost highlights so they do not trigger highlight admission while keeping highlights with text or note', () => {
+      const bundles = assembleDocumentBundles({
+        items: [
+          {
+            id: 'doc_feed_ghost',
+            parent_id: null,
+            category: 'email',
+            location: 'feed',
+            title: 'Pure Feed Email With Ghost Highlight',
+            updated_at: '2026-12-06T00:00:00Z',
+          },
+          {
+            id: 'hl_ghost_empty',
+            parent_id: 'doc_feed_ghost',
+            category: 'highlight',
+            content: '',
+            notes: '',
+            updated_at: '2026-12-06T00:01:00Z',
+          },
+          {
+            id: 'hl_ghost_whitespace',
+            parent_id: 'doc_feed_ghost',
+            category: 'highlight',
+            content: '   \r\n\t  ',
+            notes: '   ',
+            updated_at: '2026-12-06T00:02:00Z',
+          },
+          {
+            id: 'doc_kept',
+            parent_id: null,
+            category: 'article',
+            location: 'later',
+            title: 'Doc With Text-Only And Note-Only Highlights',
+            updated_at: '2026-12-06T01:00:00Z',
+          },
+          {
+            id: 'hl_text_only',
+            parent_id: 'doc_kept',
+            category: 'highlight',
+            content: 'Non-empty highlight text',
+            notes: '',
+            updated_at: '2026-12-06T01:01:00Z',
+          },
+          {
+            id: 'hl_note_only',
+            parent_id: 'doc_kept',
+            category: 'highlight',
+            content: '',
+            notes: 'Non-empty inline note',
+            updated_at: '2026-12-06T01:02:00Z',
+          },
+          {
+            id: 'hl_child_note_only',
+            parent_id: 'doc_kept',
+            category: 'highlight',
+            content: '   ',
+            notes: '',
+            updated_at: '2026-12-06T01:03:00Z',
+          },
+          {
+            id: 'note_for_child_only',
+            parent_id: 'hl_child_note_only',
+            category: 'note',
+            content: 'Non-empty child note',
+            updated_at: '2026-12-06T01:04:00Z',
+          },
+          {
+            id: 'hl_kept_ghost',
+            parent_id: 'doc_kept',
+            category: 'highlight',
+            content: '',
+            notes: '',
+            updated_at: '2026-12-06T01:05:00Z',
+          },
+        ],
+      });
+
+      const ghostDoc = bundles.find((b) => b.doc.remoteDocId === 'doc_feed_ghost')!;
+      expect(ghostDoc.highlights).toEqual([]);
+      expect(
+        evaluateDocumentAdmission(
+          ghostDoc,
+          {
+            includeWithHighlights: true,
+            includeWithDocumentNote: true,
+            syncTags: [],
+            excludePureFeed: true,
+          },
+          false,
+        ),
+      ).toBe(false);
+
+      const keptDoc = bundles.find((b) => b.doc.remoteDocId === 'doc_kept')!;
+      expect(keptDoc.highlights.map((h) => h.remoteHighlightId)).toEqual([
+        'hl_text_only',
+        'hl_note_only',
+        'hl_child_note_only',
       ]);
     });
   });

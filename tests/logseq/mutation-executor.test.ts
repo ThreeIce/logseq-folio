@@ -442,4 +442,115 @@ describe('mutation-executor', () => {
     expect(fpIndices).toHaveLength(20);
     expect(Math.max(...anchorIndices)).toBeLessThan(Math.min(...fpIndices));
   });
+
+  it('aborts create-reference-page before writing properties or tags if createPage returns a UUID in existingPageUuids', async () => {
+    const upsertBlockProperty = vi.fn(async () => undefined);
+    const addBlockTag = vi.fn(async () => undefined);
+
+    const sdk = {
+      Editor: {
+        createPage: vi.fn(async (title: string) => ({
+          id: 77,
+          uuid: 'existing-person-uuid',
+          title,
+        }) as unknown as PageEntity),
+        upsertBlockProperty,
+        addBlockTag,
+        createJournalPage: vi.fn(),
+      },
+    } as unknown as ILSPluginUser;
+
+    const plan: DocumentMutationPlan = {
+      sourceId: 'readwise-reader',
+      remoteDocId: 'doc-hijack-1',
+      docAnchor: 'readwise-reader:doc:doc-hijack-1',
+      isNoOp: false,
+      warnings: [],
+      ops: [
+        {
+          kind: 'create-reference-page',
+          tempId: 'ref-hijack-1',
+          customUuid: '77777777-7777-5777-8777-777777777777',
+          title: 'AIGC Weekly ＃88',
+          sourceAnchor: 'readwise-reader:doc:doc-hijack-1',
+          tagIdents: [TAG_SPECS.reference.defaultIdent],
+          propertyWrites: [
+            { propIdent: PROP_SPECS.title.defaultIdent, value: 'AIGC Weekly #88', mode: 'scalar' },
+          ],
+          syncFingerprint: 'readwise-reader=v1:aaaa:1',
+        },
+      ],
+    };
+
+    const ctx: MutationExecutionContext = {
+      ...createContext(sdk),
+      existingPageUuids: new Set(['existing-person-uuid']),
+    };
+
+    await expect(executeDocumentMutationPlan(sdk, plan, ctx)).rejects.toThrow(
+      /existing-person-uuid/,
+    );
+    expect(upsertBlockProperty).not.toHaveBeenCalled();
+    expect(addBlockTag).not.toHaveBeenCalled();
+  });
+
+  it('aborts create-reference-page before writing properties or tags if createPage returns a UUID already in tempRefs', async () => {
+    const upsertBlockProperty = vi.fn(async () => undefined);
+    const addBlockTag = vi.fn(async () => undefined);
+
+    const sdk = {
+      Editor: {
+        createPage: vi
+          .fn()
+          .mockResolvedValueOnce({
+            id: 88,
+            uuid: 'batch-person-uuid',
+            title: 'AIGC Weekly',
+          } as unknown as PageEntity)
+          .mockResolvedValueOnce({
+            id: 88,
+            uuid: 'batch-person-uuid',
+            title: 'AIGC Weekly',
+          } as unknown as PageEntity),
+        upsertBlockProperty,
+        addBlockTag,
+        createJournalPage: vi.fn(),
+      },
+    } as unknown as ILSPluginUser;
+
+    const plan: DocumentMutationPlan = {
+      sourceId: 'readwise-reader',
+      remoteDocId: 'doc-hijack-2',
+      docAnchor: 'readwise-reader:doc:doc-hijack-2',
+      isNoOp: false,
+      warnings: [],
+      ops: [
+        {
+          kind: 'create-node-page',
+          tempId: 'node-author-aigc',
+          title: 'AIGC Weekly',
+          tagIdent: ':user.class/Author',
+        },
+        {
+          kind: 'create-reference-page',
+          tempId: 'ref-hijack-2',
+          customUuid: '88888888-8888-5888-8888-888888888888',
+          title: 'AIGC Weekly #88',
+          sourceAnchor: 'readwise-reader:doc:doc-hijack-2',
+          tagIdents: [TAG_SPECS.reference.defaultIdent],
+          propertyWrites: [
+            { propIdent: PROP_SPECS.title.defaultIdent, value: 'AIGC Weekly #88', mode: 'scalar' },
+          ],
+          syncFingerprint: 'readwise-reader=v1:bbbb:1',
+        },
+      ],
+    };
+
+    await expect(executeDocumentMutationPlan(sdk, plan, createContext(sdk))).rejects.toThrow(
+      /batch-person-uuid/,
+    );
+    expect(upsertBlockProperty).not.toHaveBeenCalled();
+    expect(addBlockTag).toHaveBeenCalledTimes(1);
+    expect(addBlockTag).toHaveBeenCalledWith('batch-person-uuid', 'tag-author-uuid');
+  });
 });

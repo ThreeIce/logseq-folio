@@ -368,10 +368,15 @@ export function assembleDocumentBundles(
     if (docId === null || !docsById.has(docId)) {
       continue;
     }
+    const text = normalizeMultilineText(raw.content);
     const childNotes = notesByParentId.get(highlightId) ?? [];
     const childNoteTexts = childNotes.map((n) => normalizeMultilineText(n.content));
     const inlineNote = normalizeMultilineText(raw.notes);
     const mergedNote = deduplicateNotes(inlineNote, childNoteTexts);
+
+    if (text.length === 0 && mergedNote.length === 0) {
+      continue;
+    }
 
     let updatedAt = getItemUpdatedAt(raw);
     for (const childNote of childNotes) {
@@ -381,7 +386,7 @@ export function assembleDocumentBundles(
     const highlight: RemoteHighlight = {
       sourceId: READWISE_READER_SOURCE_ID,
       remoteHighlightId: highlightId,
-      text: normalizeMultilineText(raw.content),
+      text,
       note: mergedNote,
       tags: normalizeTags(raw.tags),
       sourceItemUrl: extractNonEmptyString(raw.url),

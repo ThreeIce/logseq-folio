@@ -5,6 +5,9 @@ export const UNTITLED_REFERENCE_FALLBACK = 'Untitled Reference';
 export function escapePageTitle(rawTitle: string): string {
   return rawTitle
     .replace(/\//g, '／')
+    .replace(/#/g, '＃')
+    .replace(/\[/g, '［')
+    .replace(/\]/g, '］')
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();

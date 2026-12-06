@@ -39,10 +39,91 @@ export function redactValue<T>(value: T, secrets: readonly string[] = []): T {
   return value;
 }
 
+function safeJsonStringify(value: unknown): string {
+  const seen = new WeakSet<object>();
+  try {
+    const serialized = JSON.stringify(value, (_key, current: unknown) => {
+      if (typeof current === 'bigint') {
+        return current.toString();
+      }
+      if (current !== null && typeof current === 'object') {
+        if (seen.has(current)) {
+          return '[Circular]';
+        }
+        seen.add(current);
+      }
+      return current;
+    });
+    return serialized ?? String(value);
+  } catch {
+    return '[Unserializable Object]';
+  }
+}
+
+function readStringField(record: Record<string, unknown>, key: string): string | null {
+  const val = record[key];
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (trimmed.length > 0) {
+      return trimmed;
+    }
+  }
+  return null;
+}
+
+function readCodeField(record: Record<string, unknown>): string | null {
+  const val = record.code;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (trimmed.length > 0) {
+      return trimmed;
+    }
+  }
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    return String(val);
+  }
+  return null;
+}
+
+function formatObjectError(value: object): string {
+  try {
+    const record = value as Record<string, unknown>;
+    const nestedError = record.error;
+    const primary =
+      readStringField(record, 'message') ??
+      readStringField(record, 'msg') ??
+      readStringField(record, 'error') ??
+      (nestedError instanceof Error ? `${nestedError.name}: ${nestedError.message}` : null);
+
+    if (primary !== null) {
+      const name = readStringField(record, 'name');
+      const code = readCodeField(record);
+      const prefixParts: string[] = [];
+      if (name !== null) {
+        prefixParts.push(name);
+      }
+      if (code !== null) {
+        prefixParts.push(code);
+      }
+      return prefixParts.length > 0 ? `${prefixParts.join(' ')}: ${primary}` : primary;
+    }
+
+    return safeJsonStringify(value);
+  } catch {
+    return '[Unserializable Object]';
+  }
+}
+
 export function redactError(error: unknown, secrets: readonly string[] = []): string {
   if (error instanceof Error) {
     const base = `${error.name}: ${error.message}`;
     return redactText(base, secrets);
+  }
+  if (typeof error === 'string') {
+    return redactText(error, secrets);
+  }
+  if (error !== null && typeof error === 'object') {
+    return redactText(formatObjectError(error), secrets);
   }
   return redactText(String(error), secrets);
 }

@@ -24,6 +24,11 @@ describe('escapePageTitle and escapeNodePageTitle', () => {
     expect(escapeNodePageTitle('AC/DC\r\nLive')).toBe('AC／DC Live');
   });
 
+  it('escapes hash and bracket syntax characters so Logseq DB does not parse tags or refs', () => {
+    expect(escapePageTitle('AIGC Weekly #88 [Notes]')).toBe('AIGC Weekly ＃88 ［Notes］');
+    expect(escapeNodePageTitle('Author [#1]')).toBe('Author ［＃1］');
+  });
+
   it('returns empty string for blank input', () => {
     expect(escapePageTitle('   \n\t  ')).toBe('');
   });

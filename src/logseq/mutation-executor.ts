@@ -294,6 +294,22 @@ async function insertBlockNodes(
   }
 }
 
+function isKnownPageUuid(
+  uuid: string,
+  ctx: MutationExecutionContext,
+  tempRefs: ReadonlyMap<string, ResolvedTempRef>,
+): boolean {
+  if (ctx.existingPageUuids?.has(uuid)) {
+    return true;
+  }
+  for (const ref of tempRefs.values()) {
+    if (ref.uuid === uuid) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function recordExistingMutation(
   ref: EntityRef,
   kind: 'page' | 'block' | 'auto',
@@ -371,6 +387,11 @@ export async function executeDocumentMutationPlan(
           throw new Error(`createPage returned null for reference page "${op.title}"`);
         }
         counters.writeCalls += 1;
+        if (isKnownPageUuid(page.uuid, ctx, tempRefs)) {
+          throw new Error(
+            `createPage for reference page "${op.title}" collided with existing page UUID "${page.uuid}"`,
+          );
+        }
         counters.createdPages += 1;
         tempRefs.set(op.tempId, { entityId: page.id, uuid: page.uuid });
 
