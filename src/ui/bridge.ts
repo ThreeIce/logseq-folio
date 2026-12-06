@@ -16,6 +16,19 @@ export interface ToolbarBadgeState {
   readonly tooltip: string;
 }
 
+const HOST_THEME_CSS_PROP_MAP: readonly (readonly [string, string])[] = [
+  ['--ls-primary-background-color', '--folio-bg-page'],
+  ['--ls-secondary-background-color', '--folio-bg-sidebar'],
+  ['--ls-tertiary-background-color', '--folio-bg-hover'],
+  ['--ls-quaternary-background-color', '--folio-bg-active'],
+  ['--ls-border-color', '--folio-border'],
+  ['--ls-primary-text-color', '--folio-fg'],
+  ['--ls-secondary-text-color', '--folio-fg-muted'],
+  ['--ls-error-text-color', '--folio-danger-fg'],
+];
+
+const HOST_THEME_CSS_PROPS: string[] = HOST_THEME_CSS_PROP_MAP.map(([hostProp]) => hostProp);
+
 const HOST_TOOLBAR_STYLE = `
 .logseq-folio-toolbar-btn {
   position: relative;
@@ -41,20 +54,20 @@ const HOST_TOOLBAR_STYLE = `
   border: 1.5px solid var(--ls-primary-background-color, #ffffff);
 }
 .logseq-folio-dot--disabled {
-  background: #94a3b8;
+  background: #a1a1aa;
 }
 .logseq-folio-dot--enabled {
-  background: #22c55e;
+  background: #16a34a;
 }
 .logseq-folio-dot--syncing {
-  background: #3b82f6;
+  background: #52525b;
   animation: logseq-folio-pulse 1s ease-in-out infinite;
 }
 .logseq-folio-dot--error {
-  background: #ef4444;
+  background: #dc2626;
 }
 .logseq-folio-dot--unsupported_graph {
-  background: #f59e0b;
+  background: #ca8a04;
 }
 @keyframes logseq-folio-pulse {
   0%, 100% { opacity: 1; transform: scale(1); }
@@ -135,7 +148,26 @@ function applyThemeMode(mode: unknown): void {
   document.documentElement.dataset.theme = mode === 'dark' ? 'dark' : 'light';
 }
 
+function applyResolvedThemeTokens(values: Record<string, string | undefined> | null): void {
+  if (typeof document === 'undefined' || !document.documentElement) {
+    return;
+  }
+  const style = document.documentElement.style;
+  for (const [hostProp, folioProp] of HOST_THEME_CSS_PROP_MAP) {
+    const raw = values?.[hostProp];
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (trimmed.length > 0) {
+      style.setProperty(folioProp, trimmed);
+    } else {
+      style.removeProperty(folioProp);
+    }
+  }
+}
+
 export function mountPluginUI(sdk: ILSPluginUser, controller: PluginController): () => void {
+  let disposed = false;
+  let themeSyncSeq = 0;
+
   const openPanel = () => {
     if (typeof sdk.showMainUI === 'function') {
       sdk.showMainUI({ autoFocus: true });
@@ -146,6 +178,27 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: PluginController):
     if (typeof sdk.hideMainUI === 'function') {
       sdk.hideMainUI({ restoreEditingCursor: true });
     }
+  };
+
+  const syncHostThemeTokens = () => {
+    if (
+      disposed ||
+      typeof document === 'undefined' ||
+      !document.documentElement ||
+      typeof sdk.UI?.resolveThemeCssPropsVals !== 'function'
+    ) {
+      return;
+    }
+    themeSyncSeq += 1;
+    const seq = themeSyncSeq;
+    void Promise.resolve(sdk.UI.resolveThemeCssPropsVals(HOST_THEME_CSS_PROPS))
+      .then((resolved) => {
+        if (disposed || seq !== themeSyncSeq) {
+          return;
+        }
+        applyResolvedThemeTokens(resolved);
+      })
+      .catch(() => undefined);
   };
 
   if (typeof sdk.provideStyle === 'function') {
@@ -208,6 +261,9 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: PluginController):
   if (typeof sdk.App?.getUserConfigs === 'function') {
     void Promise.resolve(sdk.App.getUserConfigs())
       .then((configs) => {
+        if (disposed) {
+          return;
+        }
         applyThemeMode(configs?.preferredThemeMode);
       })
       .catch(() => undefined);
@@ -215,15 +271,29 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: PluginController):
     applyThemeMode('light');
   }
 
+  syncHostThemeTokens();
+
   const offThemeModeChanged =
     typeof sdk.App?.onThemeModeChanged === 'function'
       ? sdk.App.onThemeModeChanged(({ mode }) => {
           applyThemeMode(mode);
+          syncHostThemeTokens();
+        })
+      : undefined;
+
+  const offThemeChanged =
+    typeof sdk.App?.onThemeChanged === 'function'
+      ? sdk.App.onThemeChanged((payload) => {
+          if (payload?.mode === 'dark' || payload?.mode === 'light') {
+            applyThemeMode(payload.mode);
+          }
+          syncHostThemeTokens();
         })
       : undefined;
 
   const handleUiVisibleChanged = (payload: { visible: boolean }) => {
     if (payload?.visible === true) {
+      syncHostThemeTokens();
       const snap = controller.getSnapshot();
       if (snap.lifecycle.status !== 'unsupported_graph' && snap.lifecycle.status !== 'booting') {
         void controller.refreshSchemaCatalog().catch((error: unknown) => {
@@ -256,9 +326,13 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: PluginController):
   }
 
   return () => {
+    disposed = true;
     unsubscribeController();
     if (typeof offThemeModeChanged === 'function') {
       offThemeModeChanged();
+    }
+    if (typeof offThemeChanged === 'function') {
+      offThemeChanged();
     }
     if (typeof sdk.off === 'function') {
       sdk.off('ui:visible:changed', handleUiVisibleChanged);

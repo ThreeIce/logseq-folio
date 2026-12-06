@@ -46,131 +46,131 @@ export function RulesTab(props: RulesTabProps) {
 
   return (
     <>
-      <div class="folio-card">
-        <div>
-          <h3 class="folio-card-title">入库准入条件（满足任意一条即同步为 #Reference）</h3>
-          <div class="folio-muted">
-            无高亮、无文档笔记且未命中同步标签的纯信息流（feed）会自动排除；已同步锚定到图谱的文档不受新过滤条件拦截。
+      <div class="folio-row">
+        <div class="folio-row-text">
+          <div class="folio-row-title">排除纯 Feed 信息流</div>
+          <div class="folio-row-desc">
+            跳过无高亮且无文档笔记的 Feed 条目（避免被 RSS 自动标签带入，并加速首次全量扫描）；含高亮或文档笔记的 Feed 仍按下方规则同步。
           </div>
         </div>
-
-        <div class="folio-field-row">
-          <div>
-            <div class="folio-label">包含至少一条 Highlight</div>
-            <div class="folio-muted">当外部文档拥有任意高亮摘录时自动入库。</div>
-          </div>
-          <label class="folio-switch">
-            <input
-              type="checkbox"
-              aria-label="包含至少一条 Highlight"
-              disabled={disabled}
-              checked={admission.includeWithHighlights}
-              onChange={(e) =>
-                onAdmissionChange({
-                  ...admission,
-                  includeWithHighlights: (e.target as HTMLInputElement).checked,
-                })
-              }
-            />
-            <span>{admission.includeWithHighlights ? '启用' : '关闭'}</span>
-          </label>
-        </div>
-
-        <div class="folio-field-row">
-          <div>
-            <div class="folio-label">拥有非空 Document Note</div>
-            <div class="folio-muted">当外部文档拥有非空的文档笔记时自动入库。</div>
-          </div>
-          <label class="folio-switch">
-            <input
-              type="checkbox"
-              aria-label="拥有非空 Document Note"
-              disabled={disabled}
-              checked={admission.includeWithDocumentNote}
-              onChange={(e) =>
-                onAdmissionChange({
-                  ...admission,
-                  includeWithDocumentNote: (e.target as HTMLInputElement).checked,
-                })
-              }
-            />
-            <span>{admission.includeWithDocumentNote ? '启用' : '关闭'}</span>
-          </label>
-        </div>
-
-        <div class="folio-field">
-          <label class="folio-label" for="folio-sync-tag-input">
-            带有指定 Reader 同步标签（syncTags，大小写不敏感）
-          </label>
-          <div class="folio-input-group">
-            <input
-              id="folio-sync-tag-input"
-              type="text"
-              class="folio-input"
-              placeholder="输入标签名后按 Enter 或点击添加，例如 logseq / inbox-pick"
-              disabled={disabled}
-              value={tagDraft}
-              onInput={(e) => setTagDraft((e.target as HTMLInputElement).value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  addSyncTag();
-                }
-              }}
-            />
-            <button
-              type="button"
-              class="folio-btn"
-              disabled={disabled || tagDraft.trim().length === 0}
-              onClick={addSyncTag}
-            >
-              添加标签
-            </button>
-          </div>
-          {admission.syncTags.length > 0 ? (
-            <div class="folio-chips" style={{ marginTop: '4px' }}>
-              {admission.syncTags.map((tag) => (
-                <span key={tag} class="folio-chip">
-                  <span>{tag}</span>
-                  <button
-                    type="button"
-                    class="folio-chip-remove"
-                    aria-label={`移除同步标签 ${tag}`}
-                    disabled={disabled}
-                    onClick={() => removeSyncTag(tag)}
-                  >
-                    ×
-                  </button>
-                </span>
-              ))}
-            </div>
-          ) : (
-            <div class="folio-muted">尚未设置指定同步标签。</div>
-          )}
-        </div>
+        <input
+          type="checkbox"
+          aria-label="排除纯 Feed 信息流"
+          disabled={disabled}
+          checked={admission.excludePureFeed}
+          onChange={(e) =>
+            onAdmissionChange({
+              ...admission,
+              excludePureFeed: (e.target as HTMLInputElement).checked,
+            })
+          }
+        />
       </div>
 
-      <div class="folio-card">
-        <div class="folio-field-row">
-          <div>
-            <div class="folio-label">导入 Reader Tags（importReaderTags）</div>
-            <div class="folio-muted">
-              开启后将 Reader 文档与高亮的 <code>tags</code> 作为多值 <code>node</code>{' '}
-              引用属性分别挂载并写入 <code>#Reference</code> 与 <code>#Highlight</code>
-              ；无标签实体在开关切换时保持 No-op 零写入。
-            </div>
-          </div>
-          <label class="folio-switch">
-            <input
-              type="checkbox"
-              aria-label="导入 Reader Tags"
-              disabled={disabled}
-              checked={importReaderTags}
-              onChange={(e) => onImportReaderTagsChange((e.target as HTMLInputElement).checked)}
-            />
-            <span>{importReaderTags ? '已开启' : '已关闭'}</span>
-          </label>
+      <div class="folio-row">
+        <div class="folio-row-text">
+          <div class="folio-row-title">含 Highlight 的文章</div>
+          <div class="folio-row-desc">文档包含至少一条高亮时自动同步。</div>
         </div>
+        <input
+          type="checkbox"
+          aria-label="含 Highlight 的文章"
+          disabled={disabled}
+          checked={admission.includeWithHighlights}
+          onChange={(e) =>
+            onAdmissionChange({
+              ...admission,
+              includeWithHighlights: (e.target as HTMLInputElement).checked,
+            })
+          }
+        />
+      </div>
+
+      <div class="folio-row">
+        <div class="folio-row-text">
+          <div class="folio-row-title">含 Document Note 的文章</div>
+          <div class="folio-row-desc">文档包含非空文档笔记时自动同步。</div>
+        </div>
+        <input
+          type="checkbox"
+          aria-label="含 Document Note 的文章"
+          disabled={disabled}
+          checked={admission.includeWithDocumentNote}
+          onChange={(e) =>
+            onAdmissionChange({
+              ...admission,
+              includeWithDocumentNote: (e.target as HTMLInputElement).checked,
+            })
+          }
+        />
+      </div>
+
+      <div class="folio-row folio-row--stack">
+        <div class="folio-row-text">
+          <label class="folio-row-title" for="folio-sync-tag-input">
+            指定同步标签
+          </label>
+          <div class="folio-row-desc">
+            带有以下任意 Reader 标签的文章也会同步（不区分大小写）。
+          </div>
+        </div>
+        <div class="folio-input-row">
+          <input
+            id="folio-sync-tag-input"
+            type="text"
+            class="folio-input"
+            placeholder="输入标签名，例如 logseq"
+            disabled={disabled}
+            value={tagDraft}
+            onInput={(e) => setTagDraft((e.target as HTMLInputElement).value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                addSyncTag();
+              }
+            }}
+          />
+          <button
+            type="button"
+            class="folio-btn"
+            disabled={disabled || tagDraft.trim().length === 0}
+            onClick={addSyncTag}
+          >
+            添加
+          </button>
+        </div>
+        {admission.syncTags.length > 0 && (
+          <div class="folio-chips">
+            {admission.syncTags.map((tag) => (
+              <span key={tag} class="folio-chip">
+                <span>{tag}</span>
+                <button
+                  type="button"
+                  class="folio-chip-remove"
+                  aria-label={`移除同步标签 ${tag}`}
+                  disabled={disabled}
+                  onClick={() => removeSyncTag(tag)}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div class="folio-row">
+        <div class="folio-row-text">
+          <div class="folio-row-title">导入 Reader 标签</div>
+          <div class="folio-row-desc">将文档与高亮的 Reader 标签写入对应页面与块属性。</div>
+        </div>
+        <input
+          type="checkbox"
+          aria-label="导入 Reader 标签"
+          disabled={disabled}
+          checked={importReaderTags}
+          onChange={(e) => onImportReaderTagsChange((e.target as HTMLInputElement).checked)}
+        />
       </div>
     </>
   );

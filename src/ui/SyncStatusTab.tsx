@@ -1,79 +1,78 @@
-import { useEffect, useState } from 'preact/hooks';
-import { MIN_POLL_INTERVAL_MINUTES, type PerGraphLocalState } from '../config/local-config';
+import type { PerGraphLocalState } from '../config/local-config';
 import type {
   DisabledReason,
   PluginLifecycleState,
   SyncReport,
   SyncRunPhase,
 } from '../domain/types';
-import type { TokenTestResult } from '../runtime/controller';
 
 export interface SyncStatusTabProps {
   readonly lifecycle: PluginLifecycleState;
   readonly localState: PerGraphLocalState | null;
   readonly lastReport: SyncReport | null;
-  readonly token: string;
-  readonly autoSyncEnabled: boolean;
   readonly pollIntervalMinutes: number;
-  readonly onTokenChange: (next: string) => void;
-  readonly onAutoSyncChange: (next: boolean) => void;
-  readonly onPollIntervalChange: (next: number) => void;
-  readonly onTestToken: (token: string) => Promise<TokenTestResult>;
+  readonly isBusy: boolean;
+  readonly canInitialize: boolean;
+  readonly initActionLabel: string;
+  readonly onGoToConnection: () => void;
+  readonly onInitialize: () => Promise<void>;
   readonly onTriggerSync: () => Promise<void>;
+  readonly onEnableAutoSync: () => Promise<void>;
+  readonly onDisableAutoSync: () => Promise<void>;
   readonly onCancelSync: () => void;
 }
 
 const DISABLED_REASON_COPY: Readonly<
-  Record<DisabledReason, { readonly tone: 'info' | 'warning' | 'error'; readonly title: string; readonly detail: string }>
+  Record<DisabledReason, { readonly isError: boolean; readonly title: string; readonly detail: string }>
 > = {
   fresh_install: {
-    tone: 'info',
-    title: '尚未初始化（当前对图谱零写入）',
-    detail: '请填写 Readwise Access Token、调整入库规则与 Schema 绑定，然后点击底部「初始化并启用」。启用后不会立即强制拉取数据，方便您先在 Logseq 原生界面重命名或限定 Tag。',
+    isError: false,
+    title: '尚未初始化',
+    detail: '当前对图谱零写入。请先配置 Token、入库规则与映射，再执行初始化。',
   },
   device_join: {
-    tone: 'info',
-    title: '检测到图谱共享配置（新设备接入）',
-    detail: '已从图谱专属配置页还原共享规则与映射（本机自动同步默认关闭）。请在本机填入 Readwise Access Token 后点击「验证 Token 并启用」。',
+    isError: false,
+    title: '检测到图谱共享配置',
+    detail: '已读取共享规则与映射。请在本机填写 Readwise Access Token 后完成初始化。',
   },
   config_page_missing: {
-    tone: 'error',
+    isError: true,
     title: '图谱专属配置页缺失',
-    detail: '未在当前图谱找到插件专属配置页（可能已被误删）。为避免静默创建冲突默认项，同步已暂停；请核对规则与映射后点击底部「确认并重新保存配置」。',
+    detail: '未在当前图谱找到插件配置页，同步已暂停。请核对规则与映射后重新保存。',
   },
   token_missing: {
-    tone: 'warning',
-    title: '本机尚未配置 Readwise Access Token',
-    detail: '请在下方填写本机 Access Token（仅存本机，绝不写入图谱），然后点击「验证 Token 并启用」。',
+    isError: false,
+    title: '尚未配置 Readwise Access Token',
+    detail: '请前往连接与轮询页填写本机 Access Token，再执行初始化。',
   },
   token_invalidated: {
-    tone: 'error',
-    title: 'Readwise Access Token 已失效（HTTP 401）',
-    detail: '插件已自动停止后台轮询并保持现有图谱配置不变。请更新有效的 Access Token 后点击「验证 Token 并启用」。',
+    isError: true,
+    title: 'Readwise Access Token 已失效',
+    detail: '后台轮询已停止且现有图谱配置已保留。请更新有效 Token 后重新初始化。',
   },
   user_disabled: {
-    tone: 'info',
-    title: '本机已手动停用同步',
-    detail: '图谱共享配置与历史游标已保留。需要恢复时请点击底部「验证 Token 并启用」。',
+    isError: false,
+    title: '本机同步已停用',
+    detail: '图谱共享配置与游标已保留。需要恢复时请验证 Token 并初始化。',
   },
   invalid_config: {
-    tone: 'error',
-    title: '图谱共享配置异常或校验未通过',
-    detail: '图谱中的共享配置无法通过校验或格式损坏。请检查配置与映射后点击底部「确认并重新保存配置」。',
+    isError: true,
+    title: '图谱共享配置异常',
+    detail: '共享配置校验未通过或格式损坏。请核对规则与映射后重新保存。',
   },
 };
 
 const SYNC_PHASE_LABELS: Readonly<Record<SyncRunPhase, string>> = {
   checking_auth: '校验 Readwise Token',
   fetching_remote: '拉取 Readwise Reader 文档与高亮',
-  hydrating_remote: '补全孤儿父实体与历史高亮',
+  hydrating_remote: '补全父文档与历史高亮',
   loading_snapshot: '读取 Logseq DB 图谱快照',
-  reconciling: '计算差异与最小写入计划',
+  reconciling: '计算差异与写入计划',
   applying_mutations: '写入 Logseq DB',
   finalizing: '保存本机同步游标',
 };
 
-function formatDateTime(iso: string | null | undefined): string {
+function formatShortTime(iso: string | null | undefined): string {
   if (!iso) {
     return '—';
   }
@@ -81,31 +80,40 @@ function formatDateTime(iso: string | null | undefined): string {
   if (Number.isNaN(timestamp)) {
     return iso;
   }
-  return new Date(timestamp).toLocaleString();
-}
-
-function formatDuration(startedAt: string, finishedAt: string): string {
-  const ms = Math.max(0, Date.parse(finishedAt) - Date.parse(startedAt));
-  if (!Number.isFinite(ms)) {
-    return '—';
-  }
-  if (ms < 1000) {
-    return `${ms} ms`;
-  }
-  return `${(ms / 1000).toFixed(2)} s`;
+  const d = new Date(timestamp);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
 }
 
 function formatReportStatus(status: SyncReport['status']): string {
   switch (status) {
     case 'success':
-      return '同步完成';
+      return '完成';
     case 'partial_failure':
-      return '部分文档失败';
+      return '部分失败';
     case 'failed':
-      return '同步失败';
+      return '失败';
     case 'cancelled':
       return '已取消';
   }
+}
+
+function formatReportSummary(report: SyncReport): string {
+  const parts: string[] = [];
+  if (report.createdPages > 0) {
+    parts.push(`新增 ${report.createdPages} 篇`);
+  }
+  if (report.updatedPages > 0) {
+    parts.push(`更新 ${report.updatedPages} 篇`);
+  }
+  if (report.docErrors.length > 0) {
+    parts.push(`${report.docErrors.length} 篇失败`);
+  }
+  if (parts.length === 0) {
+    return report.status === 'cancelled' ? '未写入变更' : '无新增或变更';
+  }
+  return parts.join('，');
 }
 
 export function SyncStatusTab(props: SyncStatusTabProps) {
@@ -113,344 +121,253 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
     lifecycle,
     localState,
     lastReport,
-    token,
-    autoSyncEnabled,
     pollIntervalMinutes,
-    onTokenChange,
-    onAutoSyncChange,
-    onPollIntervalChange,
-    onTestToken,
+    isBusy,
+    canInitialize,
+    initActionLabel,
+    onGoToConnection,
+    onInitialize,
     onTriggerSync,
+    onEnableAutoSync,
+    onDisableAutoSync,
     onCancelSync,
   } = props;
 
-  const [showToken, setShowToken] = useState(false);
-  const [tokenTest, setTokenTest] = useState<
-    | { readonly status: 'idle' }
-    | { readonly status: 'testing' }
-    | { readonly status: 'ok' }
-    | { readonly status: 'error'; readonly message: string }
-  >({ status: 'idle' });
-  const [errorsExpanded, setErrorsExpanded] = useState(false);
+  if (lifecycle.status === 'booting') {
+    return (
+      <div class="folio-row">
+        <div class="folio-row-text">
+          <div class="folio-row-title">
+            <span class="folio-dot folio-dot--idle" />
+            <span>正在检测当前图谱...</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
-  useEffect(() => {
-    setTokenTest({ status: 'idle' });
-  }, [token, lifecycle.graphKey]);
+  if (lifecycle.status === 'unsupported_graph') {
+    return (
+      <div class="folio-notice" role="alert">
+        <div class="folio-notice-title">仅支持 Logseq DB 图谱</div>
+        <div>{lifecycle.reason}</div>
+      </div>
+    );
+  }
 
-  const handleTestClick = async () => {
-    setTokenTest({ status: 'testing' });
-    const result = await onTestToken(token);
-    if (result.ok) {
-      setTokenTest({ status: 'ok' });
-    } else {
-      setTokenTest({ status: 'error', message: result.message });
-    }
-  };
+  if (lifecycle.status === 'initializing') {
+    return (
+      <div class="folio-row">
+        <div class="folio-row-text">
+          <div class="folio-row-title">
+            <span class="folio-dot folio-dot--run" />
+            <span>正在初始化...</span>
+          </div>
+          <div class="folio-row-desc">
+            正在验证 Token、按需创建默认 Tag/属性并写入图谱专属配置页。
+          </div>
+        </div>
+      </div>
+    );
+  }
 
-  const renderStatusBanner = () => {
-    switch (lifecycle.status) {
-      case 'booting':
-        return (
-          <div class="folio-banner folio-banner--info">
-            <div class="folio-banner-title">正在检查当前图谱状态...</div>
+  if (lifecycle.status === 'disabled') {
+    const copy = DISABLED_REASON_COPY[lifecycle.reason];
+    const hasError = copy.isError || lifecycle.lastError !== null;
+    return (
+      <div class="folio-row">
+        <div class="folio-row-text">
+          <div class="folio-row-title">
+            <span class={`folio-dot ${hasError ? 'folio-dot--err' : 'folio-dot--idle'}`} />
+            <span>{copy.title}</span>
           </div>
-        );
-      case 'unsupported_graph':
-        return (
-          <div class="folio-banner folio-banner--warning">
-            <div class="folio-banner-title">当前图谱不受支持</div>
-            <div>{lifecycle.reason}</div>
-          </div>
-        );
-      case 'initializing':
-        return (
-          <div class="folio-banner folio-banner--info">
-            <div class="folio-banner-title">正在初始化并保存配置...</div>
-            <div>正在验证 Token、按需创建默认 Tag/属性并写入图谱专属配置页。</div>
-          </div>
-        );
-      case 'disabled': {
-        const copy = DISABLED_REASON_COPY[lifecycle.reason];
-        return (
-          <div class={`folio-banner folio-banner--${copy.tone}`}>
-            <div class="folio-banner-title">{copy.title}</div>
-            <div>{copy.detail}</div>
-            {lifecycle.lastError && (
-              <div class="folio-muted" style={{ marginTop: '6px' }}>
-                详情（{lifecycle.lastError.code}）：{lifecycle.lastError.message}
-              </div>
-            )}
-          </div>
-        );
-      }
-      case 'enabled':
-        return (
-          <div class="folio-banner folio-banner--success">
-            <div class="folio-banner-title">已启用同步</div>
-            <div>
-              {lifecycle.nextPollAt
-                ? `下次自动轮询：${formatDateTime(lifecycle.nextPollAt)}`
-                : '本机自动轮询已关闭，可通过「立即同步」或命令面板手动触发。'}
+          <div class="folio-row-desc">{copy.detail}</div>
+          {lifecycle.lastError && (
+            <div class="folio-row-desc">
+              {lifecycle.lastError.code}：{lifecycle.lastError.message}
             </div>
-          </div>
-        );
-      case 'syncing': {
-        const { run } = lifecycle;
-        const pct =
-          run.totalDocs > 0
-            ? Math.min(100, Math.round((run.processedDocs / run.totalDocs) * 100))
-            : 15;
-        return (
-          <div class="folio-banner folio-banner--info">
-            <div class="folio-card-header">
-              <div class="folio-banner-title">
-                正在同步（{SYNC_PHASE_LABELS[run.phase]}）
-              </div>
-              {run.totalDocs > 0 && (
-                <span class="folio-muted">
-                  进度：{run.processedDocs} / {run.totalDocs} 篇
-                </span>
-              )}
-            </div>
-            {run.detail && (
-              <div class="folio-muted" style={{ marginTop: '4px' }}>
-                {run.detail}
-              </div>
-            )}
-            <div class="folio-progress-track" style={{ marginTop: '6px' }}>
-              <div class="folio-progress-fill" style={{ width: `${pct}%` }} />
-            </div>
-          </div>
-        );
-      }
-    }
-  };
+          )}
+        </div>
+        <div class="folio-row-actions">
+          <button
+            type="button"
+            class="folio-btn"
+            disabled={isBusy}
+            onClick={onGoToConnection}
+          >
+            前往配置
+          </button>
+          <button
+            type="button"
+            class="folio-btn folio-btn--primary"
+            disabled={isBusy || !canInitialize}
+            onClick={() => void onInitialize()}
+          >
+            {initActionLabel}
+          </button>
+        </div>
+      </div>
+    );
+  }
 
-  const isUnsupported = lifecycle.status === 'unsupported_graph';
-  const isBusy = lifecycle.status === 'initializing' || lifecycle.status === 'syncing';
+  if (lifecycle.status === 'syncing') {
+    const { run } = lifecycle;
+    const pct =
+      run.totalDocs > 0
+        ? Math.min(100, Math.round((run.processedDocs / run.totalDocs) * 100))
+        : 20;
+    const progressDetail =
+      run.detail ??
+      (run.totalDocs > 0
+        ? `${SYNC_PHASE_LABELS[run.phase]}（${run.processedDocs} / ${run.totalDocs}）`
+        : SYNC_PHASE_LABELS[run.phase]);
+
+    return (
+      <div class="folio-row folio-row--stack">
+        <div class="folio-row-head">
+          <div class="folio-row-text">
+            <div class="folio-row-title">
+              <span class="folio-dot folio-dot--run" />
+              <span>正在同步 Readwise Reader</span>
+            </div>
+            <div class="folio-row-desc">{progressDetail}</div>
+          </div>
+          <button
+            type="button"
+            class="folio-btn"
+            disabled={!run.cancellable}
+            onClick={onCancelSync}
+          >
+            取消
+          </button>
+        </div>
+        <div class="folio-progress-track">
+          <div class="folio-progress-fill" style={{ width: `${pct}%` }} />
+        </div>
+      </div>
+    );
+  }
+
+  const isAuto = localState?.autoSyncEnabled === true;
+  const effectivePollMinutes = localState?.pollIntervalMinutes ?? pollIntervalMinutes;
+  const hasReportError =
+    lastReport !== null &&
+    (lastReport.status === 'failed' ||
+      lastReport.status === 'partial_failure' ||
+      lastReport.docErrors.length > 0 ||
+      lastReport.fatalError !== null);
 
   return (
     <>
-      {renderStatusBanner()}
-
-      <div class="folio-card">
-        <div class="folio-card-header">
-          <div>
-            <h3 class="folio-card-title">手动同步控制</h3>
-            <div class="folio-muted">
-              统一增量同步入口（自动处理首次建库、增量拉取、容器自愈与 No-op 零冗余写入）
+      {isAuto ? (
+        <div class="folio-row">
+          <div class="folio-row-text">
+            <div class="folio-row-title">
+              <span class={`folio-dot ${hasReportError ? 'folio-dot--err' : 'folio-dot--ok'}`} />
+              <span>自动同步运行中</span>
+            </div>
+            <div class="folio-row-desc">
+              每 {effectivePollMinutes} 分钟自动增量同步
+              {lifecycle.nextPollAt ? ` · 下次同步 ${formatShortTime(lifecycle.nextPollAt)}` : ''}
             </div>
           </div>
-          <div class="folio-input-group">
+          <div class="folio-row-actions">
+            <button
+              type="button"
+              class="folio-btn folio-btn--danger"
+              disabled={isBusy}
+              onClick={() => void onDisableAutoSync()}
+            >
+              停用自动同步
+            </button>
             <button
               type="button"
               class="folio-btn folio-btn--primary"
-              disabled={lifecycle.status !== 'enabled'}
+              disabled={isBusy}
               onClick={() => void onTriggerSync()}
             >
               立即同步
             </button>
-            {lifecycle.status === 'syncing' && (
-              <button
-                type="button"
-                class="folio-btn folio-btn--danger"
-                disabled={!lifecycle.run.cancellable}
-                onClick={onCancelSync}
-              >
-                取消同步
-              </button>
-            )}
           </div>
         </div>
-        <div class="folio-muted">
-          本机增量游标：
-          <span class="folio-mono">
-            {localState?.readwiseCursor.lastUpdatedAfter ?? '尚未建立（下次同步将执行全量扫描）'}
-          </span>
-          {localState?.readwiseCursor.lastSuccessAt && (
-            <span> · 上次成功：{formatDateTime(localState.readwiseCursor.lastSuccessAt)}</span>
-          )}
-          {localState && localState.readwiseCursor.pendingRetryDocIds.length > 0 && (
-            <span> · 待重试文档：{localState.readwiseCursor.pendingRetryDocIds.length} 篇</span>
-          )}
-        </div>
-      </div>
-
-      {lastReport && (
-        <div class="folio-card">
-          <div class="folio-card-header">
-            <h3 class="folio-card-title">
-              最近一次同步报告 · {formatReportStatus(lastReport.status)}
-            </h3>
-            <span class="folio-muted">
-              耗时 {formatDuration(lastReport.startedAt, lastReport.finishedAt)} · 完成于{' '}
-              {formatDateTime(lastReport.finishedAt)}
-            </span>
-          </div>
-
-          <div class="folio-metrics-grid">
-            <div class="folio-metric">
-              <div class="folio-metric-label">新建 #Reference</div>
-              <div class="folio-metric-value">{lastReport.createdPages}</div>
+      ) : (
+        <div class="folio-row">
+          <div class="folio-row-text">
+            <div class="folio-row-title">
+              <span class={`folio-dot ${hasReportError ? 'folio-dot--err' : 'folio-dot--idle'}`} />
+              <span>已初始化 · 自动同步未启用</span>
             </div>
-            <div class="folio-metric">
-              <div class="folio-metric-label">更新 #Reference</div>
-              <div class="folio-metric-value">{lastReport.updatedPages}</div>
-            </div>
-            <div class="folio-metric">
-              <div class="folio-metric-label">No-op 跳过</div>
-              <div class="folio-metric-value">{lastReport.noOpDocs}</div>
-            </div>
-            <div class="folio-metric">
-              <div class="folio-metric-label">新增 / 更新块</div>
-              <div class="folio-metric-value">
-                {lastReport.createdBlocks} / {lastReport.updatedBlocks}
-              </div>
-            </div>
-            <div class="folio-metric">
-              <div class="folio-metric-label">DB 写入次数</div>
-              <div class="folio-metric-value">{lastReport.totalWriteCalls}</div>
-            </div>
-            <div class="folio-metric">
-              <div class="folio-metric-label">失败文档</div>
-              <div class="folio-metric-value">{lastReport.docErrors.length}</div>
+            <div class="folio-row-desc">
+              启用自动同步后将立即执行一次同步，并按每 {effectivePollMinutes} 分钟增量轮询。
             </div>
           </div>
-
-          {lastReport.fatalError && (
-            <div class="folio-banner folio-banner--error">
-              <div class="folio-banner-title">错误（{lastReport.fatalError.code}）</div>
-              <div>{lastReport.fatalError.message}</div>
-            </div>
-          )}
-
-          {lastReport.warnings.length > 0 && (
-            <div class="folio-banner folio-banner--warning">
-              <div class="folio-banner-title">非阻塞提醒（{lastReport.warnings.length}）</div>
-              <ul class="folio-error-list">
-                {lastReport.warnings.map((warning, idx) => (
-                  <li key={idx}>{warning}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          {lastReport.docErrors.length > 0 && (
-            <div>
-              <button
-                type="button"
-                class="folio-btn folio-btn--sm"
-                onClick={() => setErrorsExpanded((prev) => !prev)}
-              >
-                {errorsExpanded ? '收起' : '展开'}单篇文档错误明细（{lastReport.docErrors.length}）
-              </button>
-              {errorsExpanded && (
-                <ul class="folio-error-list" style={{ marginTop: '8px' }}>
-                  {lastReport.docErrors.map((err) => (
-                    <li key={err.remoteDocId}>
-                      <strong>{err.title ?? err.remoteDocId}</strong>（
-                      <span class="folio-mono">{err.code}</span>）：{err.message}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
+          <div class="folio-row-actions">
+            <button
+              type="button"
+              class="folio-btn"
+              disabled={isBusy}
+              onClick={() => void onTriggerSync()}
+            >
+              立即同步
+            </button>
+            <button
+              type="button"
+              class="folio-btn folio-btn--primary"
+              disabled={isBusy}
+              onClick={() => void onEnableAutoSync()}
+            >
+              启用自动同步
+            </button>
+          </div>
         </div>
       )}
 
-      <div class="folio-card">
-        <div>
-          <h3 class="folio-card-title">本机凭据与自动轮询（按图谱独立隔离）</h3>
-          <div class="folio-muted">
-            仅保存在本机插件设置中，绝不会写入图谱配置页、页面属性或同步日志。
-          </div>
-        </div>
-
-        <div class="folio-field">
-          <label class="folio-label" for="folio-readwise-token">
-            Readwise Access Token
-          </label>
-          <div class="folio-input-group">
-            <input
-              id="folio-readwise-token"
-              type={showToken ? 'text' : 'password'}
-              class="folio-input"
-              placeholder="粘贴 Readwise Access Token（https://readwise.io/access_token）"
-              autocomplete="off"
-              disabled={isUnsupported || isBusy}
-              value={token}
-              onInput={(e) => onTokenChange((e.target as HTMLInputElement).value)}
-            />
-            <button
-              type="button"
-              class="folio-btn"
-              disabled={isUnsupported}
-              onClick={() => setShowToken((prev) => !prev)}
-            >
-              {showToken ? '隐藏' : '显示'}
-            </button>
-            <button
-              type="button"
-              class="folio-btn"
-              disabled={isUnsupported || tokenTest.status === 'testing'}
-              onClick={() => void handleTestClick()}
-            >
-              {tokenTest.status === 'testing' ? '测试中...' : '测试连接'}
-            </button>
-          </div>
-
-          {tokenTest.status === 'ok' && (
-            <div class="folio-banner folio-banner--success">连接验证通过（Readwise Token 有效）</div>
-          )}
-          {tokenTest.status === 'error' && (
-            <div class="folio-banner folio-banner--error">连接验证失败：{tokenTest.message}</div>
-          )}
-        </div>
-
-        <div class="folio-field-row">
+      {lastReport && (lastReport.fatalError !== null || lastReport.docErrors.length > 0) ? (
+        <div class="folio-notice folio-notice--err" role="alert">
           <div>
-            <div class="folio-label">开启后台自动同步</div>
-            <div class="folio-muted">
-              {lifecycle.status === 'disabled' && lifecycle.reason === 'device_join'
-                ? '新设备接入默认关闭自动同步，可按需开启。'
-                : '开启后按设定周期后台增量轮询，无变更时对图谱执行 0 次写入。'}
+            <strong>上次同步（{formatShortTime(lastReport.finishedAt)}）：</strong>
+            {formatReportSummary(lastReport)}
+          </div>
+          {lastReport.fatalError && (
+            <div class="folio-row-desc">
+              {lastReport.fatalError.code}：{lastReport.fatalError.message}
+            </div>
+          )}
+          {lastReport.docErrors.length > 0 && (
+            <ul class="folio-err-list">
+              {lastReport.docErrors.map((err) => (
+                <li key={err.remoteDocId}>
+                  <strong>{err.title ?? err.remoteDocId}</strong>：{err.message}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      ) : (
+        <div class="folio-row">
+          <div class="folio-row-text">
+            <div class="folio-row-title">上次同步</div>
+            <div class="folio-row-desc">
+              {lastReport
+                ? `${formatShortTime(lastReport.finishedAt)} ${formatReportStatus(lastReport.status)} · ${formatReportSummary(lastReport)}`
+                : localState?.readwiseCursor.lastSuccessAt
+                  ? `${formatShortTime(localState.readwiseCursor.lastSuccessAt)} 完成`
+                  : '尚未同步'}
             </div>
           </div>
-          <label class="folio-switch">
-            <input
-              type="checkbox"
-              aria-label="开启后台自动同步"
-              disabled={isUnsupported || isBusy}
-              checked={autoSyncEnabled}
-              onChange={(e) => onAutoSyncChange((e.target as HTMLInputElement).checked)}
-            />
-            <span>{autoSyncEnabled ? '已开启' : '已关闭'}</span>
-          </label>
         </div>
+      )}
 
-        <div class="folio-field-row">
-          <div>
-            <label class="folio-label" for="folio-poll-interval">
-              自动同步周期（分钟）
-            </label>
-            <div class="folio-muted">最小 {MIN_POLL_INTERVAL_MINUTES} 分钟，默认 30 分钟</div>
-          </div>
-          <input
-            id="folio-poll-interval"
-            type="number"
-            min={MIN_POLL_INTERVAL_MINUTES}
-            step={1}
-            class="folio-input folio-input--sm"
-            disabled={isUnsupported || isBusy}
-            value={pollIntervalMinutes}
-            onInput={(e) => {
-              const raw = Number((e.target as HTMLInputElement).value);
-              onPollIntervalChange(Number.isFinite(raw) ? raw : MIN_POLL_INTERVAL_MINUTES);
-            }}
-          />
+      {lastReport && lastReport.warnings.length > 0 && (
+        <div class="folio-notice">
+          <div class="folio-notice-title">提醒（{lastReport.warnings.length}）</div>
+          <ul class="folio-err-list">
+            {lastReport.warnings.map((warning, idx) => (
+              <li key={idx}>{warning}</li>
+            ))}
+          </ul>
         </div>
-      </div>
+      )}
     </>
   );
 }

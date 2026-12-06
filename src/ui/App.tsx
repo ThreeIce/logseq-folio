@@ -10,7 +10,14 @@ import {
   MIN_POLL_INTERVAL_MINUTES,
 } from '../config/local-config';
 import { validateAndResolveConfig } from '../config/validator';
-import { BUILTIN_CLASS_IDENTS, NODE_PROP_SLOTS, PROP_SPECS } from '../domain/schema-specs';
+import {
+  BUILTIN_CLASS_IDENTS,
+  NODE_PROP_SLOTS,
+  PROP_SPECS,
+  PUBLIC_PROP_SLOTS,
+  PUBLIC_TAG_SLOTS,
+  TAG_SPECS,
+} from '../domain/schema-specs';
 import type {
   NodePropSlot,
   PluginLifecycleState,
@@ -19,11 +26,12 @@ import type {
 } from '../domain/types';
 import type { ControllerSnapshot, PluginController } from '../runtime/controller';
 import { BindingsTab } from './BindingsTab';
+import { ConnectionTab } from './ConnectionTab';
 import { RulesTab } from './RulesTab';
 import { SyncStatusTab } from './SyncStatusTab';
 import './styles.css';
 
-export type AppTab = 'sync' | 'rules' | 'bindings';
+export type AppTab = 'sync' | 'conn' | 'rules' | 'bindings';
 
 export interface AppProps {
   readonly controller: PluginController;
@@ -33,7 +41,6 @@ export interface AppProps {
 
 interface LocalPrefsDraft {
   readonly readwiseAccessToken: string;
-  readonly autoSyncEnabled: boolean;
   readonly pollIntervalMinutes: number;
 }
 
@@ -45,31 +52,63 @@ function isNodePropSlot(slot: PublicPropSlot): slot is NodePropSlot {
   return (NODE_PROP_SLOTS as readonly string[]).includes(slot);
 }
 
-function getHeaderStatusPill(lifecycle: PluginLifecycleState): {
-  readonly className: string;
-  readonly label: string;
-} {
+function formatShortGraphName(graphKey: string | null): string {
+  if (!graphKey) {
+    return '未检测到图谱';
+  }
+  const trimmed = graphKey.trim();
+  const withoutPrefix = trimmed.replace(/^logseq_(?:db|local)_/i, '');
+  const segments = withoutPrefix.split(/[\\/]/).filter((part) => part.length > 0);
+  return segments[segments.length - 1] ?? withoutPrefix;
+}
+
+function getSidebarDotClass(snapshot: ControllerSnapshot): string {
+  const { lifecycle, localState, lastReport } = snapshot;
   switch (lifecycle.status) {
     case 'booting':
-      return { className: 'folio-status-pill--disabled', label: '检测中' };
+      return 'folio-dot--idle';
     case 'unsupported_graph':
-      return { className: 'folio-status-pill--unsupported', label: '非 DB 图谱' };
+      return 'folio-dot--err';
     case 'initializing':
-      return { className: 'folio-status-pill--syncing', label: '初始化中' };
     case 'syncing':
-      return { className: 'folio-status-pill--syncing', label: '同步中' };
-    case 'enabled':
-      return { className: 'folio-status-pill--enabled', label: '已启用' };
+      return 'folio-dot--run';
     case 'disabled': {
-      const isErrorReason =
+      const hasError =
         lifecycle.lastError !== null ||
         lifecycle.reason === 'token_invalidated' ||
         lifecycle.reason === 'config_page_missing' ||
         lifecycle.reason === 'invalid_config';
-      return isErrorReason
-        ? { className: 'folio-status-pill--error', label: '需要处理' }
-        : { className: 'folio-status-pill--disabled', label: '未启用' };
+      return hasError ? 'folio-dot--err' : 'folio-dot--idle';
     }
+    case 'enabled': {
+      const hasReportError =
+        lastReport !== null &&
+        (lastReport.status === 'failed' ||
+          lastReport.status === 'partial_failure' ||
+          lastReport.docErrors.length > 0 ||
+          lastReport.fatalError !== null);
+      if (hasReportError) {
+        return 'folio-dot--err';
+      }
+      return localState?.autoSyncEnabled ? 'folio-dot--ok' : 'folio-dot--idle';
+    }
+  }
+}
+
+function getDisabledPrimaryLabel(
+  reason: Extract<PluginLifecycleState, { readonly status: 'disabled' }>['reason'],
+): string {
+  switch (reason) {
+    case 'fresh_install':
+      return '初始化';
+    case 'config_page_missing':
+    case 'invalid_config':
+      return '确认并重新保存配置';
+    case 'device_join':
+    case 'token_missing':
+    case 'token_invalidated':
+    case 'user_disabled':
+      return '验证 Token 并初始化';
   }
 }
 
@@ -82,34 +121,57 @@ function getPrimaryActionLabel(lifecycle: PluginLifecycleState): string {
     case 'initializing':
       return '正在初始化...';
     case 'syncing':
-      return '同步进行中...';
+      return '同步中...';
     case 'enabled':
-      return '保存配置';
+      return '保存设置';
     case 'disabled':
-      switch (lifecycle.reason) {
-        case 'fresh_install':
-          return '初始化并启用';
-        case 'config_page_missing':
-        case 'invalid_config':
-          return '确认并重新保存配置';
-        case 'device_join':
-        case 'token_missing':
-        case 'token_invalidated':
-        case 'user_disabled':
-          return '验证 Token 并启用';
-      }
+      return getDisabledPrimaryLabel(lifecycle.reason);
   }
 }
 
 function extractLocalDraft(
-  localState: ReturnType<PluginController['getSnapshot']>['localState'],
+  localState: ControllerSnapshot['localState'],
 ): LocalPrefsDraft {
   const base = localState ?? createDefaultGraphLocalState('fresh_init');
   return {
     readwiseAccessToken: base.readwiseAccessToken,
-    autoSyncEnabled: base.autoSyncEnabled,
     pollIntervalMinutes: base.pollIntervalMinutes,
   };
+}
+
+function canonicalBindingKey(target: BindingTarget, defaultIdent: string): string {
+  if (target.mode === 'existing') {
+    return `existing:${target.ident}`;
+  }
+  return `default:${target.resolvedIdent ?? defaultIdent}`;
+}
+
+function hasSchemaBindingChanges(
+  baseline: GraphSharedConfigV1 | null,
+  draft: GraphSharedConfigV1,
+): boolean {
+  if (!baseline) {
+    return false;
+  }
+  for (const slot of PUBLIC_TAG_SLOTS) {
+    const defaultIdent = TAG_SPECS[slot].defaultIdent;
+    if (
+      canonicalBindingKey(baseline.bindings.tags[slot], defaultIdent) !==
+      canonicalBindingKey(draft.bindings.tags[slot], defaultIdent)
+    ) {
+      return true;
+    }
+  }
+  for (const slot of PUBLIC_PROP_SLOTS) {
+    const defaultIdent = PROP_SPECS[slot].defaultIdent;
+    if (
+      canonicalBindingKey(baseline.bindings.props[slot], defaultIdent) !==
+      canonicalBindingKey(draft.bindings.props[slot], defaultIdent)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function App(props: AppProps) {
@@ -130,9 +192,9 @@ export function App(props: AppProps) {
   );
   const [isConfigDirty, setIsConfigDirty] = useState(false);
   const [isLocalDirty, setIsLocalDirty] = useState(false);
-  const [isUnlocked, setIsUnlocked] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isRefreshingSchema, setIsRefreshingSchema] = useState(false);
+  const [saveConfirmOpen, setSaveConfirmOpen] = useState(false);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
 
   const prevGraphKeyRef = useRef<string | null>(snapshot.graphKey);
@@ -148,7 +210,7 @@ export function App(props: AppProps) {
       setDraftLocal(extractLocalDraft(snapshot.localState));
       setIsConfigDirty(false);
       setIsLocalDirty(false);
-      setIsUnlocked(false);
+      setSaveConfirmOpen(false);
       setFeedback(null);
       return;
     }
@@ -168,6 +230,23 @@ export function App(props: AppProps) {
     }
   }, [snapshot.graphKey, snapshot.graphConfig, snapshot.localState, isConfigDirty, isLocalDirty]);
 
+  useEffect(() => {
+    if (!saveConfirmOpen) {
+      return;
+    }
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setSaveConfirmOpen(false);
+      }
+    };
+    document.addEventListener('keydown', handleEscape, true);
+    return () => {
+      document.removeEventListener('keydown', handleEscape, true);
+    };
+  }, [saveConfirmOpen]);
+
   const validation = useMemo(() => {
     if (!snapshot.schemaCatalog) {
       return null;
@@ -182,18 +261,18 @@ export function App(props: AppProps) {
   const isUnsupported = lifecycle.status === 'unsupported_graph';
   const isBusy =
     isSubmitting || lifecycle.status === 'initializing' || lifecycle.status === 'syncing';
-  const requiresUnlockLock =
-    snapshot.graphConfig !== null ||
-    lifecycle.status === 'enabled' ||
-    lifecycle.status === 'syncing';
-
-  const statusPill = getHeaderStatusPill(lifecycle);
   const primaryLabel = getPrimaryActionLabel(lifecycle);
   const canSubmit =
     !isUnsupported &&
     !isBusy &&
     lifecycle.status !== 'booting' &&
     (validation === null || validation.ok);
+
+  const handleSelectTab = (nextTab: AppTab) => {
+    setActiveTab(nextTab);
+    setSaveConfirmOpen(false);
+    setFeedback(null);
+  };
 
   const handleRefreshSchema = async () => {
     setIsRefreshingSchema(true);
@@ -304,84 +383,134 @@ export function App(props: AppProps) {
     });
   };
 
-  const handlePrimarySubmit = async () => {
-    if (!canSubmit) {
+  const buildLocalPrefsPayload = () => ({
+    readwiseAccessToken: draftLocal.readwiseAccessToken,
+    pollIntervalMinutes: Math.max(
+      MIN_POLL_INTERVAL_MINUTES,
+      Math.floor(draftLocal.pollIntervalMinutes || MIN_POLL_INTERVAL_MINUTES),
+    ),
+  });
+
+  const executeInitialize = async () => {
+    if (!canSubmit || lifecycle.status !== 'disabled') {
       return;
     }
+    if (
+      lifecycle.reason === 'fresh_install' &&
+      draftLocal.readwiseAccessToken.trim().length === 0
+    ) {
+      setActiveTab('conn');
+      setFeedback({
+        tone: 'error',
+        message: '请先填写 Readwise Access Token 后再执行初始化。',
+      });
+      return;
+    }
+
     setIsSubmitting(true);
     setFeedback(null);
-    const localPrefs = {
-      readwiseAccessToken: draftLocal.readwiseAccessToken,
-      autoSyncEnabled: draftLocal.autoSyncEnabled,
-      pollIntervalMinutes: Math.max(
-        MIN_POLL_INTERVAL_MINUTES,
-        Math.floor(draftLocal.pollIntervalMinutes || MIN_POLL_INTERVAL_MINUTES),
-      ),
-    };
-
     try {
-      if (lifecycle.status === 'disabled') {
-        const prevReason = lifecycle.reason;
-        const result = await controller.initializeAndEnable(draftConfig, localPrefs);
-        if (result.ok) {
-          setDraftConfig(result.config);
-          setIsConfigDirty(false);
-          setIsLocalDirty(false);
-          setIsUnlocked(false);
-          setFeedback({
-            tone: 'success',
-            message:
-              prevReason === 'fresh_install'
-                ? '初始化并启用成功！尚未立即拉取数据，您可先在 Logseq 原生界面重命名默认 Tag/属性或配置原生 Tag 限定，随后点击「立即同步」或等待定时轮询。'
-                : '配置与 Token 已验证并启用同步！可点击「立即同步」或等待定时轮询。',
-          });
-        } else {
-          setFeedback({
-            tone: 'error',
-            message: result.error.message,
-          });
-        }
-        return;
-      }
-
-      if (lifecycle.status === 'enabled') {
-        const result = await controller.saveConfig(draftConfig, localPrefs);
-        if (result.ok) {
-          setDraftConfig(result.config);
-          setIsConfigDirty(false);
-          setIsLocalDirty(false);
-          setIsUnlocked(false);
-          setFeedback({
-            tone: 'success',
-            message:
-              '配置已保存（不自动迁移历史数据，新绑定将在后续同步触达对应实体时按需应用）。',
-          });
-        } else {
-          setFeedback({
-            tone: 'error',
-            message: result.error.message,
-          });
-        }
+      const result = await controller.initializeAndEnable(draftConfig, buildLocalPrefsPayload());
+      if (result.ok) {
+        setDraftConfig(result.config);
+        setIsConfigDirty(false);
+        setIsLocalDirty(false);
+        setActiveTab('sync');
+      } else {
+        setFeedback({
+          tone: 'error',
+          message: result.error.message,
+        });
       }
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const handleDisable = async () => {
+  const executeSave = async () => {
+    if (!canSubmit || lifecycle.status !== 'enabled') {
+      return;
+    }
+    setIsSubmitting(true);
+    setSaveConfirmOpen(false);
+    setFeedback(null);
+    try {
+      const result = await controller.saveConfig(draftConfig, buildLocalPrefsPayload());
+      if (result.ok) {
+        setDraftConfig(result.config);
+        setIsConfigDirty(false);
+        setIsLocalDirty(false);
+        setFeedback({
+          tone: 'success',
+          message: '设置已保存。',
+        });
+      } else {
+        setFeedback({
+          tone: 'error',
+          message: result.error.message,
+        });
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handlePrimarySubmit = async () => {
+    if (!canSubmit) {
+      return;
+    }
+    if (lifecycle.status === 'disabled') {
+      await executeInitialize();
+      return;
+    }
+    if (lifecycle.status === 'enabled') {
+      if (hasSchemaBindingChanges(snapshot.graphConfig, draftConfig)) {
+        setSaveConfirmOpen(true);
+        return;
+      }
+      await executeSave();
+    }
+  };
+
+  const handleEnableAutoSync = async () => {
     setIsSubmitting(true);
     setFeedback(null);
     try {
-      await controller.disableForCurrentGraph();
-      setIsUnlocked(false);
+      await controller.enableAutoSync();
+    } catch (error) {
       setFeedback({
-        tone: 'success',
-        message: '已停用本机同步（图谱共享配置与游标已保留）。',
+        tone: 'error',
+        message: error instanceof Error ? error.message : String(error),
       });
     } finally {
       setIsSubmitting(false);
     }
   };
+
+  const handleDisableAutoSync = async () => {
+    setIsSubmitting(true);
+    setFeedback(null);
+    try {
+      await controller.disableAutoSync();
+    } catch (error) {
+      setFeedback({
+        tone: 'error',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleTriggerSync = async () => {
+    setFeedback(null);
+    await controller.triggerSync('manual');
+  };
+
+  const showFooter = activeTab !== 'sync' && !isUnsupported;
+  const hasValidationErrors = !isUnsupported && validation !== null && !validation.ok;
+  const shortGraphName = formatShortGraphName(snapshot.graphKey);
+  const sidebarDotClass = getSidebarDotClass(snapshot);
 
   return (
     <div
@@ -392,180 +521,210 @@ export function App(props: AppProps) {
         }
       }}
     >
-      <div class="folio-panel" role="dialog" aria-modal="true" aria-label="Logseq Folio 设置与同步">
-        <header class="folio-header">
-          <div class="folio-header-top">
-            <div class="folio-title-group">
-              <h2 class="folio-title">Logseq Folio</h2>
-              {snapshot.graphKey && (
-                <span class="folio-graph-badge" title={snapshot.graphKey}>
-                  {snapshot.graphKey}
-                </span>
-              )}
-            </div>
-            <div class="folio-header-actions">
-              <span class={`folio-status-pill ${statusPill.className}`}>{statusPill.label}</span>
+      <div class="folio-shell" role="dialog" aria-modal="true" aria-label="Logseq Folio 设置与同步">
+        <aside class="folio-sidebar">
+          <div>
+            <div class="folio-sidebar-brand">Logseq Folio</div>
+            <nav class="folio-sidebar-nav" aria-label="Logseq Folio 导航">
               <button
                 type="button"
-                class="folio-close-btn"
-                aria-label="关闭面板"
-                onClick={() => onClose?.()}
+                class="folio-nav-item"
+                aria-current={activeTab === 'sync' ? 'page' : undefined}
+                onClick={() => handleSelectTab('sync')}
               >
-                ×
+                同步状态
               </button>
-            </div>
+              <button
+                type="button"
+                class="folio-nav-item"
+                aria-current={activeTab === 'conn' ? 'page' : undefined}
+                onClick={() => handleSelectTab('conn')}
+              >
+                连接与轮询
+              </button>
+              <button
+                type="button"
+                class="folio-nav-item"
+                aria-current={activeTab === 'rules' ? 'page' : undefined}
+                onClick={() => handleSelectTab('rules')}
+              >
+                入库规则
+              </button>
+              <button
+                type="button"
+                class="folio-nav-item"
+                aria-current={activeTab === 'bindings' ? 'page' : undefined}
+                onClick={() => handleSelectTab('bindings')}
+              >
+                Tag 与属性映射
+              </button>
+            </nav>
           </div>
+          <div class="folio-sidebar-graph" title={snapshot.graphKey ?? shortGraphName}>
+            <span class={`folio-dot ${sidebarDotClass}`} />
+            <span class="folio-sidebar-graph-name">{shortGraphName}</span>
+          </div>
+        </aside>
 
-          <nav class="folio-tabs" role="tablist" aria-label="Logseq Folio 功能标签页">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'sync'}
-              class={`folio-tab ${activeTab === 'sync' ? 'folio-tab--active' : ''}`}
-              onClick={() => setActiveTab('sync')}
-            >
-              同步与凭据
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'rules'}
-              class={`folio-tab ${activeTab === 'rules' ? 'folio-tab--active' : ''}`}
-              onClick={() => setActiveTab('rules')}
-            >
-              入库规则
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'bindings'}
-              class={`folio-tab ${activeTab === 'bindings' ? 'folio-tab--active' : ''}`}
-              onClick={() => setActiveTab('bindings')}
-            >
-              Tag 与属性映射
-            </button>
-          </nav>
-        </header>
+        <div class="folio-main-col">
+          <button
+            type="button"
+            class="folio-close-btn"
+            aria-label="关闭面板"
+            onClick={() => onClose?.()}
+          >
+            ×
+          </button>
 
-        <main class="folio-body">
-          {isUnsupported && (
-            <div class="folio-banner folio-banner--warning" role="alert">
-              <div class="folio-banner-title">仅支持 Logseq DB 图谱</div>
-              <div>
-                Logseq Folio 依赖于 Logseq DB 的 Tag 继承与强类型属性 Schema，当前图谱不受支持。插件保持只读，不会执行任何写入。
+          <main class="folio-content">
+            {isUnsupported && activeTab !== 'sync' && (
+              <div class="folio-notice" role="alert">
+                <div class="folio-notice-title">仅支持 Logseq DB 图谱</div>
+                <div>{lifecycle.reason}</div>
+              </div>
+            )}
+
+            {activeTab === 'sync' && (
+              <SyncStatusTab
+                lifecycle={lifecycle}
+                localState={snapshot.localState}
+                lastReport={snapshot.lastReport}
+                pollIntervalMinutes={draftLocal.pollIntervalMinutes}
+                isBusy={isBusy}
+                canInitialize={canSubmit}
+                initActionLabel={primaryLabel}
+                onGoToConnection={() => handleSelectTab('conn')}
+                onInitialize={executeInitialize}
+                onTriggerSync={handleTriggerSync}
+                onEnableAutoSync={handleEnableAutoSync}
+                onDisableAutoSync={handleDisableAutoSync}
+                onCancelSync={() => {
+                  controller.cancelSync();
+                }}
+              />
+            )}
+
+            {activeTab === 'conn' && (
+              <ConnectionTab
+                graphKey={snapshot.graphKey}
+                token={draftLocal.readwiseAccessToken}
+                pollIntervalMinutes={draftLocal.pollIntervalMinutes}
+                disabled={isUnsupported || isBusy}
+                onTokenChange={(next) => {
+                  setIsLocalDirty(true);
+                  setDraftLocal((prev) => ({ ...prev, readwiseAccessToken: next }));
+                }}
+                onPollIntervalChange={(next) => {
+                  setIsLocalDirty(true);
+                  setDraftLocal((prev) => ({ ...prev, pollIntervalMinutes: next }));
+                }}
+                onTestToken={(token) => controller.testToken(token)}
+              />
+            )}
+
+            {activeTab === 'rules' && (
+              <RulesTab
+                admission={draftConfig.sources.readwiseReader.admission}
+                importReaderTags={draftConfig.features.importReaderTags}
+                disabled={isUnsupported || isBusy}
+                onAdmissionChange={handleAdmissionChange}
+                onImportReaderTagsChange={handleImportReaderTagsChange}
+              />
+            )}
+
+            {activeTab === 'bindings' && (
+              <BindingsTab
+                draftConfig={draftConfig}
+                schemaCatalog={snapshot.schemaCatalog}
+                disabled={isUnsupported || isBusy}
+                isRefreshingSchema={isRefreshingSchema}
+                onRefreshSchema={handleRefreshSchema}
+                onTagBindingChange={handleTagBindingChange}
+                onPropBindingChange={handlePropBindingChange}
+                onMultiClassDefaultChange={handleMultiClassDefaultChange}
+              />
+            )}
+          </main>
+
+          {(hasValidationErrors || feedback !== null) && (
+            <div class="folio-alerts">
+              {hasValidationErrors && validation && !validation.ok && (
+                <div class="folio-notice folio-notice--err" role="alert">
+                  <div class="folio-notice-title">配置校验未通过</div>
+                  <ul class="folio-err-list">
+                    {validation.issues.map((issue, idx) => (
+                      <li key={`${issue.code}-${issue.slot}-${idx}`}>{issue.message}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {feedback && (
+                <div
+                  class={`folio-notice ${
+                    feedback.tone === 'success' ? 'folio-notice--ok' : 'folio-notice--err'
+                  }`}
+                  role={feedback.tone === 'error' ? 'alert' : 'status'}
+                >
+                  {feedback.message}
+                </div>
+              )}
+            </div>
+          )}
+
+          {showFooter && (
+            <footer class="folio-footer">
+              <button
+                type="button"
+                class="folio-btn folio-btn--primary"
+                disabled={!canSubmit}
+                onClick={() => void handlePrimarySubmit()}
+              >
+                {primaryLabel}
+              </button>
+            </footer>
+          )}
+
+          {saveConfirmOpen && (
+            <div
+              class="folio-confirm-overlay"
+              role="alertdialog"
+              aria-modal="true"
+              aria-label="确认保存映射修改"
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setSaveConfirmOpen(false);
+                }
+              }}
+            >
+              <div class="folio-confirm-dialog">
+                <div class="folio-confirm-title">确认修改 Tag 或属性映射？</div>
+                <div class="folio-confirm-body">
+                  保存后不会迁移历史页面，也不会删除旧页面上的原 Tag 或属性。新映射仅在后续同步触达对应文章时按需补齐。
+                </div>
+                <div class="folio-confirm-actions">
+                  <button
+                    type="button"
+                    class="folio-btn"
+                    onClick={() => setSaveConfirmOpen(false)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    class="folio-btn folio-btn--primary"
+                    disabled={isSubmitting}
+                    onClick={() => void executeSave()}
+                  >
+                    确认保存
+                  </button>
+                </div>
               </div>
             </div>
           )}
-
-          {activeTab === 'sync' && (
-            <SyncStatusTab
-              lifecycle={lifecycle}
-              localState={snapshot.localState}
-              lastReport={snapshot.lastReport}
-              token={draftLocal.readwiseAccessToken}
-              autoSyncEnabled={draftLocal.autoSyncEnabled}
-              pollIntervalMinutes={draftLocal.pollIntervalMinutes}
-              onTokenChange={(next) => {
-                setIsLocalDirty(true);
-                setDraftLocal((prev) => ({ ...prev, readwiseAccessToken: next }));
-              }}
-              onAutoSyncChange={(next) => {
-                setIsLocalDirty(true);
-                setDraftLocal((prev) => ({ ...prev, autoSyncEnabled: next }));
-              }}
-              onPollIntervalChange={(next) => {
-                setIsLocalDirty(true);
-                setDraftLocal((prev) => ({ ...prev, pollIntervalMinutes: next }));
-              }}
-              onTestToken={(token) => controller.testToken(token)}
-              onTriggerSync={async () => {
-                await controller.triggerSync('manual');
-              }}
-              onCancelSync={() => {
-                controller.cancelSync();
-              }}
-            />
-          )}
-
-          {activeTab === 'rules' && (
-            <RulesTab
-              admission={draftConfig.sources.readwiseReader.admission}
-              importReaderTags={draftConfig.features.importReaderTags}
-              disabled={isUnsupported || isBusy}
-              onAdmissionChange={handleAdmissionChange}
-              onImportReaderTagsChange={handleImportReaderTagsChange}
-            />
-          )}
-
-          {activeTab === 'bindings' && (
-            <BindingsTab
-              draftConfig={draftConfig}
-              schemaCatalog={snapshot.schemaCatalog}
-              requiresUnlockLock={requiresUnlockLock}
-              isUnlocked={isUnlocked}
-              disabled={isUnsupported || isBusy}
-              isRefreshingSchema={isRefreshingSchema}
-              onConfirmUnlock={() => setIsUnlocked(true)}
-              onRefreshSchema={handleRefreshSchema}
-              onTagBindingChange={handleTagBindingChange}
-              onPropBindingChange={handlePropBindingChange}
-              onMultiClassDefaultChange={handleMultiClassDefaultChange}
-            />
-          )}
-        </main>
-
-        <footer class="folio-footer">
-          {validation && !validation.ok && (
-            <div class="folio-banner folio-banner--error" role="alert">
-              <div class="folio-banner-title">配置校验未通过（请修正后提交）</div>
-              <ul class="folio-error-list">
-                {validation.issues.map((issue, idx) => (
-                  <li key={`${issue.code}-${issue.slot}-${idx}`}>{issue.message}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          {feedback && (
-            <div
-              class={`folio-banner ${
-                feedback.tone === 'success' ? 'folio-banner--success' : 'folio-banner--error'
-              }`}
-            >
-              {feedback.message}
-            </div>
-          )}
-
-          <div class="folio-footer-row">
-            <div class="folio-footer-note">
-              {lifecycle.status === 'disabled' && lifecycle.reason === 'fresh_install'
-                ? '初始化启用后不会立即强制拉取数据，方便您先在 Logseq 原生界面重命名或限定 Tag。'
-                : '图谱共享配置跨设备同步，Token 与同步游标仅保存在本机。'}
-            </div>
-            <div class="folio-footer-buttons">
-              {lifecycle.status === 'enabled' && (
-                <button
-                  type="button"
-                  class="folio-btn folio-btn--danger"
-                  disabled={isBusy}
-                  onClick={() => void handleDisable()}
-                >
-                  停用本机同步
-                </button>
-              )}
-              {!isUnsupported && (
-                <button
-                  type="button"
-                  class="folio-btn folio-btn--primary"
-                  disabled={!canSubmit}
-                  onClick={() => void handlePrimarySubmit()}
-                >
-                  {primaryLabel}
-                </button>
-              )}
-            </div>
-          </div>
-        </footer>
+        </div>
       </div>
     </div>
   );
