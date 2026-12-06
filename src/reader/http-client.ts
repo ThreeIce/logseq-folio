@@ -128,6 +128,8 @@ export interface ReaderHttpClientOptions {
   readonly transport?: ReaderTransport;
   readonly baseUrl?: string;
   readonly minListIntervalMs?: number;
+  readonly maxListRequestsPerWindow?: number;
+  readonly rateLimitWindowMs?: number;
   readonly maxRetries?: number;
   readonly baseBackoffMs?: number;
   readonly maxBackoffMs?: number;
@@ -383,6 +385,8 @@ export class ReaderHttpClient {
   private readonly transport: ReaderTransport;
   private readonly baseUrl: string;
   private readonly minListIntervalMs: number;
+  private readonly maxListRequestsPerWindow: number;
+  private readonly rateLimitWindowMs: number;
   private readonly maxRetries: number;
   private readonly baseBackoffMs: number;
   private readonly maxBackoffMs: number;
@@ -390,17 +394,27 @@ export class ReaderHttpClient {
   private readonly now: () => number;
   private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
   private lastListRequestAtMs: number | null = null;
+  private readonly listRequestTimestampsMs: number[] = [];
 
   constructor(options: ReaderHttpClientOptions = {}) {
     this.transport = options.transport ?? createDefaultReaderTransport();
     this.baseUrl = options.baseUrl ?? READWISE_API_BASE_URL;
-    this.minListIntervalMs = options.minListIntervalMs ?? 3100;
+    this.minListIntervalMs = options.minListIntervalMs ?? 0;
+    this.maxListRequestsPerWindow = options.maxListRequestsPerWindow ?? 18;
+    this.rateLimitWindowMs = options.rateLimitWindowMs ?? 60_000;
     this.maxRetries = options.maxRetries ?? 3;
     this.baseBackoffMs = options.baseBackoffMs ?? 1000;
     this.maxBackoffMs = options.maxBackoffMs ?? 60000;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30000;
     this.now = options.now ?? (() => Date.now());
     this.sleepFn = options.sleep ?? abortableSleep;
+  }
+
+  private pruneListRequestTimestamps(nowMs: number): void {
+    const cutoff = nowMs - this.rateLimitWindowMs;
+    while (this.listRequestTimestampsMs.length > 0 && this.listRequestTimestampsMs[0]! <= cutoff) {
+      this.listRequestTimestampsMs.shift();
+    }
   }
 
   private async wait(ms: number, signal?: AbortSignal): Promise<void> {
@@ -510,16 +524,37 @@ export class ReaderHttpClient {
         throw new ReaderAbortError();
       }
 
-      if (attempt === 0 && this.lastListRequestAtMs !== null && this.minListIntervalMs > 0) {
-        const elapsed = this.now() - this.lastListRequestAtMs;
-        if (elapsed < this.minListIntervalMs) {
-          const waitMs = this.minListIntervalMs - elapsed;
-          hooks?.onWait?.({ reason: 'throttle', waitMs });
-          await this.wait(waitMs, signal);
+      if (attempt === 0) {
+        if (this.maxListRequestsPerWindow > 0 && this.rateLimitWindowMs > 0) {
+          let now = this.now();
+          this.pruneListRequestTimestamps(now);
+          while (this.listRequestTimestampsMs.length >= this.maxListRequestsPerWindow) {
+            const waitMs = Math.max(
+              1,
+              this.listRequestTimestampsMs[0]! + this.rateLimitWindowMs - now,
+            );
+            hooks?.onWait?.({ reason: 'throttle', waitMs });
+            await this.wait(waitMs, signal);
+            now = this.now();
+            this.pruneListRequestTimestamps(now);
+          }
+        }
+        if (this.lastListRequestAtMs !== null && this.minListIntervalMs > 0) {
+          const elapsed = this.now() - this.lastListRequestAtMs;
+          if (elapsed < this.minListIntervalMs) {
+            const waitMs = this.minListIntervalMs - elapsed;
+            hooks?.onWait?.({ reason: 'throttle', waitMs });
+            await this.wait(waitMs, signal);
+          }
         }
       }
 
-      this.lastListRequestAtMs = this.now();
+      const requestSentAtMs = this.now();
+      this.lastListRequestAtMs = requestSentAtMs;
+      if (this.maxListRequestsPerWindow > 0 && this.rateLimitWindowMs > 0) {
+        this.pruneListRequestTimestamps(requestSentAtMs);
+        this.listRequestTimestampsMs.push(requestSentAtMs);
+      }
 
       let response: ReaderHttpResponse;
       try {

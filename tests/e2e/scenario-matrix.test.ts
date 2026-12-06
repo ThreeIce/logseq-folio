@@ -1652,14 +1652,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
       category: 'rss',
       location: 'feed',
       title: 'Feed With Doc Note',
-      notes: 'Substantial note on feed item',
-      updated_at: '2026-12-05T10:00:00.000Z',
-    });
-    reader.upsert({
-      id: 'note_on_feed',
-      parent_id: 'feed_with_note',
-      category: 'note',
-      content: 'Substantial note on feed item',
+      notes: '',
       updated_at: '2026-12-05T10:00:00.000Z',
     });
 
@@ -1683,8 +1676,25 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'feed_tagged'))).toHaveLength(0);
     expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'feed_with_hl'))).toHaveLength(1);
     expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'feed_with_note'))).toHaveLength(
+      0,
+    );
+
+    reader.upsert({
+      id: 'feed_with_note',
+      parent_id: null,
+      category: 'rss',
+      location: 'feed',
+      title: 'Feed With Doc Note',
+      notes: 'Substantial note on feed item',
+      updated_at: '2026-12-05T10:05:00.000Z',
+    });
+
+    const incremental = await harness.controller.triggerSync('manual');
+    expect(incremental?.kind).toBe('completed');
+    expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'feed_with_note'))).toHaveLength(
       1,
     );
+    expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'feed_tagged'))).toHaveLength(0);
 
     const cfg = harness.controller.getSnapshot().graphConfig!;
     const allowFeedConfig: GraphSharedConfigV1 = {

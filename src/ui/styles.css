@@ -94,8 +94,7 @@ input[type='checkbox'] {
 
 .folio-shell {
   width: min(728px, 94vw);
-  height: min(620px, 86vh);
-  min-height: 460px;
+  height: min(460px, 84vh);
   border: 1px solid var(--folio-border);
   border-radius: 8px;
   background: var(--folio-bg-page);
@@ -176,11 +175,21 @@ input[type='checkbox'] {
   position: relative;
 }
 
+.folio-pane-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 14px 6px 20px;
+  flex-shrink: 0;
+}
+
+.folio-pane-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--folio-fg);
+}
+
 .folio-close-btn {
-  position: absolute;
-  top: 8px;
-  right: 10px;
-  z-index: 2;
   appearance: none;
   border: none;
   background: transparent;
@@ -194,6 +203,7 @@ input[type='checkbox'] {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
 }
 
 .folio-close-btn:hover {
@@ -205,7 +215,7 @@ input[type='checkbox'] {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 34px 20px 16px;
+  padding: 4px 20px 16px;
 }
 
 .folio-section-heading {

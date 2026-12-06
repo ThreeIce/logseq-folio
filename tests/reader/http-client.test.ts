@@ -137,7 +137,55 @@ describe('ReaderHttpClient', () => {
   });
 
   describe('rate-limit throttle, 429 Retry-After, and 5xx backoff', () => {
-    it('throttles consecutive listPage calls by minListIntervalMs (default 3100ms)', async () => {
+    it('allows 18 listPage burst requests with 0 throttle sleeps and throttles the 19th until the oldest expires from the 60s window', async () => {
+      let currentMs = 10_000;
+      const sleeps: number[] = [];
+      const waits: Array<{ reason: string; waitMs: number }> = [];
+      const { transport } = createMockTransport(() => ({
+        status: 200,
+        headers: {},
+        bodyText: JSON.stringify({ count: 0, nextPageCursor: null, results: [] }),
+      }));
+
+      const client = new ReaderHttpClient({
+        transport,
+        now: () => currentMs,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+          currentMs += ms;
+        },
+      });
+
+      for (let i = 0; i < 18; i += 1) {
+        await client.listPage('rw_token', { pageCursor: `p${i + 1}` }, undefined, {
+          onWait: (info) => waits.push(info),
+        });
+        currentMs += 1_000;
+      }
+
+      expect(sleeps).toEqual([]);
+      expect(waits).toEqual([]);
+
+      await client.listPage('rw_token', { pageCursor: 'p19' }, undefined, {
+        onWait: (info) => waits.push(info),
+      });
+
+      expect(sleeps).toEqual([42_000]);
+      expect(waits).toEqual([{ reason: 'throttle', waitMs: 42_000 }]);
+      expect(currentMs).toBe(70_000);
+
+      await client.listPage('rw_token', { pageCursor: 'p20' }, undefined, {
+        onWait: (info) => waits.push(info),
+      });
+
+      expect(sleeps).toEqual([42_000, 1_000]);
+      expect(waits).toEqual([
+        { reason: 'throttle', waitMs: 42_000 },
+        { reason: 'throttle', waitMs: 1_000 },
+      ]);
+    });
+
+    it('enforces explicit minListIntervalMs when configured', async () => {
       let currentMs = 10_000;
       const sleeps: number[] = [];
       const { transport } = createMockTransport(() => ({
@@ -148,6 +196,7 @@ describe('ReaderHttpClient', () => {
 
       const client = new ReaderHttpClient({
         transport,
+        minListIntervalMs: 3100,
         now: () => currentMs,
         sleep: async (ms) => {
           sleeps.push(ms);

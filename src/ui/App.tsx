@@ -33,6 +33,13 @@ import './styles.css';
 
 export type AppTab = 'sync' | 'conn' | 'rules' | 'bindings';
 
+const TAB_TITLES: Readonly<Record<AppTab, string>> = {
+  sync: '同步状态',
+  conn: '连接与轮询',
+  rules: '入库规则',
+  bindings: 'Tag 与属性映射',
+};
+
 export interface AppProps {
   readonly controller: PluginController;
   readonly onClose?: () => void;
@@ -567,14 +574,17 @@ export function App(props: AppProps) {
         </aside>
 
         <div class="folio-main-col">
-          <button
-            type="button"
-            class="folio-close-btn"
-            aria-label="关闭面板"
-            onClick={() => onClose?.()}
-          >
-            ×
-          </button>
+          <header class="folio-pane-header">
+            <div class="folio-pane-title">{TAB_TITLES[activeTab]}</div>
+            <button
+              type="button"
+              class="folio-close-btn"
+              aria-label="关闭面板"
+              onClick={() => onClose?.()}
+            >
+              ×
+            </button>
+          </header>
 
           <main class="folio-content">
             {isUnsupported && activeTab !== 'sync' && (

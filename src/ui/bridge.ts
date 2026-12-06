@@ -18,7 +18,9 @@ export interface ToolbarBadgeState {
 
 const HOST_THEME_CSS_PROP_MAP: readonly (readonly [string, string])[] = [
   ['--ls-primary-background-color', '--folio-bg-page'],
+  ['--ls-primary-background-color', '--folio-bg-input'],
   ['--ls-secondary-background-color', '--folio-bg-sidebar'],
+  ['--ls-secondary-background-color', '--folio-bg-footer'],
   ['--ls-tertiary-background-color', '--folio-bg-hover'],
   ['--ls-quaternary-background-color', '--folio-bg-active'],
   ['--ls-border-color', '--folio-border'],
@@ -27,7 +29,9 @@ const HOST_THEME_CSS_PROP_MAP: readonly (readonly [string, string])[] = [
   ['--ls-error-text-color', '--folio-danger-fg'],
 ];
 
-const HOST_THEME_CSS_PROPS: string[] = HOST_THEME_CSS_PROP_MAP.map(([hostProp]) => hostProp);
+const HOST_THEME_CSS_PROPS: string[] = Array.from(
+  new Set(HOST_THEME_CSS_PROP_MAP.map(([hostProp]) => hostProp)),
+);
 
 const HOST_TOOLBAR_STYLE = `
 .logseq-folio-toolbar-btn {

@@ -185,6 +185,10 @@ describe('Preact Main UI & BindingsTab', () => {
     expect(container.textContent).not.toContain('解锁修改');
     expect(container.textContent).not.toContain('（已复用）');
     expect(container.querySelector('.folio-sidebar-graph')?.textContent).toContain('folio-test');
+    expect(container.querySelector('.folio-pane-header .folio-pane-title')?.textContent).toBe(
+      'Tag 与属性映射',
+    );
+    expect(container.querySelector('.folio-pane-header .folio-close-btn')).not.toBeNull();
   });
 
   it('SearchSelect filters by display name and ident, disables incompatible properties, and never shows （已复用）', async () => {
@@ -907,6 +911,9 @@ describe('Preact Main UI & BindingsTab', () => {
     expect(document.documentElement.dataset.theme).toBe('dark');
     expect(mockSdk.UI.resolveThemeCssPropsVals).toHaveBeenCalledTimes(1);
     expect(document.documentElement.style.getPropertyValue('--folio-bg-page')).toBe('#141416');
+    expect(document.documentElement.style.getPropertyValue('--folio-bg-input')).toBe('#141416');
+    expect(document.documentElement.style.getPropertyValue('--folio-bg-sidebar')).toBe('#1c1c1f');
+    expect(document.documentElement.style.getPropertyValue('--folio-bg-footer')).toBe('#1c1c1f');
     expect(document.documentElement.style.getPropertyValue('--folio-fg')).toBe('#f4f4f5');
 
     resolvedThemeVals = {
@@ -919,7 +926,9 @@ describe('Preact Main UI & BindingsTab', () => {
     expect(document.documentElement.dataset.theme).toBe('light');
     expect(mockSdk.UI.resolveThemeCssPropsVals).toHaveBeenCalledTimes(2);
     expect(document.documentElement.style.getPropertyValue('--folio-bg-page')).toBe('#ffffff');
+    expect(document.documentElement.style.getPropertyValue('--folio-bg-input')).toBe('#ffffff');
     expect(document.documentElement.style.getPropertyValue('--folio-bg-sidebar')).toBe('');
+    expect(document.documentElement.style.getPropertyValue('--folio-bg-footer')).toBe('');
     expect(document.documentElement.style.getPropertyValue('--folio-danger-fg')).toBe('');
 
     resolvedThemeVals = {

@@ -228,30 +228,23 @@ export async function fetchAndHydrateReaderBundles(
 
   if (isFullScan) {
     if (rules.excludePureFeed) {
-      for (const location of FULL_SCAN_NON_FEED_LOCATIONS) {
-        await fetchAllPages(
-          client,
-          token,
-          { location },
-          signal,
-          (items) => ingestItems(state, items),
-          onProgress,
-          getTotalFetched,
-        );
+      if (rules.includeWithDocumentNote || rules.syncTags.length > 0) {
+        for (const location of FULL_SCAN_NON_FEED_LOCATIONS) {
+          await fetchAllPages(
+            client,
+            token,
+            { location },
+            signal,
+            (items) => ingestItems(state, items),
+            onProgress,
+            getTotalFetched,
+          );
+        }
       }
       await fetchAllPages(
         client,
         token,
         { category: 'highlight' },
-        signal,
-        (items) => ingestItems(state, items),
-        onProgress,
-        getTotalFetched,
-      );
-      await fetchAllPages(
-        client,
-        token,
-        { category: 'note' },
         signal,
         (items) => ingestItems(state, items),
         onProgress,

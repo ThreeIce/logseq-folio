@@ -35,7 +35,7 @@ function createFakeClient(
 }
 
 describe('fetchAndHydrateReaderBundles', () => {
-  it('full scan queries non-feed locations + highlights + notes, skips pure feed, and hydrates highlighted feed parents', async () => {
+  it('full scan queries non-feed locations + highlights without redundant note sweep, skips pure feed, and hydrates highlighted feed parents', async () => {
     const { client, calls } = createFakeClient((params) => {
       if (params.location === 'later') {
         return {
@@ -109,16 +109,74 @@ describe('fetchAndHydrateReaderBundles', () => {
       'shortlist',
       'archive',
       'highlight',
-      'note',
       'doc_feed_highlighted',
     ]);
     expect(calls.some((c) => c.location === 'feed')).toBe(false);
+    expect(calls.some((c) => c.category === 'note')).toBe(false);
     expect(result.bundles.map((b) => b.doc.remoteDocId).sort()).toEqual([
       'doc_feed_highlighted',
       'doc_later',
     ]);
     expect(result.bundles.every((b) => b.isCompleteChildrenSnapshot)).toBe(true);
     expect(result.maxRemoteUpdatedAt).toBe('2026-12-05T10:05:00.000Z');
+  });
+
+  it('highlights-only full scan skips non-feed location sweeps and hydrates orphan highlight parents directly', async () => {
+    const { client, calls } = createFakeClient((params) => {
+      if (params.category === 'highlight') {
+        return {
+          count: 1,
+          nextPageCursor: null,
+          results: [
+            {
+              id: 'hl_only_1',
+              parent_id: 'doc_hl_only',
+              category: 'highlight',
+              content: 'Highlighted sentence',
+              notes: 'Inline highlight note',
+              updated_at: '2026-12-05T11:00:00Z',
+            },
+          ],
+        };
+      }
+      if (params.id === 'doc_hl_only') {
+        return {
+          count: 1,
+          nextPageCursor: null,
+          results: [
+            {
+              id: 'doc_hl_only',
+              parent_id: null,
+              category: 'article',
+              location: 'later',
+              title: 'Highlighted Only Doc',
+              updated_at: '2026-12-05T10:30:00Z',
+            },
+          ],
+        };
+      }
+      return { count: 0, nextPageCursor: null, results: [] };
+    });
+
+    const result = await fetchAndHydrateReaderBundles({
+      client,
+      token: 'rw_token',
+      updatedAfter: null,
+      rules: {
+        excludePureFeed: true,
+        includeWithHighlights: true,
+        includeWithDocumentNote: false,
+        syncTags: [],
+      },
+      anchoredDocIds: new Set(),
+    });
+
+    expect(result.isFullScan).toBe(true);
+    expect(calls).toEqual([{ category: 'highlight' }, { id: 'doc_hl_only' }]);
+    expect(result.bundles).toHaveLength(1);
+    expect(result.bundles[0]?.doc.remoteDocId).toBe('doc_hl_only');
+    expect(result.bundles[0]?.highlights[0]?.note).toBe('Inline highlight note');
+    expect(result.hydratedParentCount).toBe(1);
   });
 
   it('full scan with excludePureFeed: false queries unfiltered {} and admits tagged pure feed and inline-noted feed docs', async () => {
