@@ -1,4 +1,5 @@
 import type { IBatchBlock, ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
+import { redactError } from '../dev/redact';
 import { INTERNAL_PROPS } from '../domain/schema-specs';
 import type {
   DocumentMutationPlan,
@@ -15,6 +16,62 @@ import {
 } from './codecs';
 
 export const DEFAULT_BATCH_THRESHOLD = 10;
+
+const PREVIEW_MAX_CHARS = 160;
+
+function truncatePreview(text: string): string {
+  if (text.length <= PREVIEW_MAX_CHARS) {
+    return text;
+  }
+  return `${text.slice(0, PREVIEW_MAX_CHARS - 1)}…`;
+}
+
+function previewValue(value: unknown): string {
+  if (typeof value === 'string') {
+    return truncatePreview(value);
+  }
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === 'number' ||
+    typeof value === 'boolean'
+  ) {
+    return String(value);
+  }
+  try {
+    const serialized = JSON.stringify(value);
+    return truncatePreview(serialized ?? String(value));
+  } catch {
+    return truncatePreview(String(value));
+  }
+}
+
+export class MutationStepError extends Error {
+  readonly step: string;
+  readonly detail: Record<string, unknown>;
+
+  constructor(step: string, detail: Record<string, unknown>, cause: unknown) {
+    super(`[${step}] ${redactError(cause)}`, { cause });
+    this.name = 'MutationStepError';
+    this.step = step;
+    this.detail = detail;
+  }
+}
+
+async function runWriteStep<T>(
+  step: string,
+  getDetail: () => Record<string, unknown>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await fn();
+  } catch (error) {
+    if (error instanceof MutationStepError) {
+      throw error;
+    }
+    throw new MutationStepError(step, getDetail(), error);
+  }
+}
 
 export interface ResolvedTempRef {
   readonly entityId: number;
@@ -97,7 +154,11 @@ async function applyAddTags(
 ): Promise<void> {
   for (const tagIdent of tagIdents) {
     const tagId = ctx.tagUuidByIdent.get(tagIdent) ?? tagIdent;
-    await sdk.Editor.addBlockTag(targetUuid, tagId);
+    await runWriteStep(
+      `add-tag(${tagIdent})`,
+      () => ({ targetUuid, tagIdent, tagId }),
+      () => sdk.Editor.addBlockTag(targetUuid, tagId),
+    );
     counters.writeCalls += 1;
   }
 }
@@ -111,43 +172,84 @@ async function applyPropertyWrite(
   counters: MutableExecutionCounters,
 ): Promise<void> {
   if (write.mode === 'node-entity-ids') {
-    const entityIds = write.nodeRefs
-      ? write.nodeRefs.map((ref) => resolveEntityRef(ref, tempRefs).entityId)
-      : [...extractEntityIds(write.value)];
-    await sdk.Editor.upsertBlockProperty(targetUuid, write.propIdent, entityIds, {
-      entityId: true,
-      reset: write.reset ?? true,
-    });
+    let previewTarget: unknown = write.nodeRefs ?? write.value;
+    await runWriteStep(
+      `upsert-property(${write.propIdent})`,
+      () => ({
+        targetUuid,
+        propIdent: write.propIdent,
+        mode: write.mode,
+        valuePreview: previewValue(previewTarget),
+      }),
+      async () => {
+        const entityIds = write.nodeRefs
+          ? write.nodeRefs.map((ref) => resolveEntityRef(ref, tempRefs).entityId)
+          : [...extractEntityIds(write.value)];
+        previewTarget = entityIds;
+        await sdk.Editor.upsertBlockProperty(targetUuid, write.propIdent, entityIds, {
+          entityId: true,
+          reset: write.reset ?? true,
+        });
+      },
+    );
     counters.writeCalls += 1;
     return;
   }
 
   const propType = ctx.propTypesByIdent.get(write.propIdent);
+  const propDetail = (effectiveValue: unknown = write.value) => () => ({
+    targetUuid,
+    propIdent: write.propIdent,
+    ...(propType !== undefined ? { propType } : {}),
+    valuePreview: previewValue(effectiveValue),
+  });
 
   if (propType === 'date') {
     if (typeof write.value === 'string') {
+      const dateStr = write.value;
       const callsBefore = ctx.journalDates.sdkCalls;
-      const resolved = await ctx.journalDates.resolve(write.value);
+      const resolved = await runWriteStep(
+        `upsert-property(${write.propIdent})`,
+        propDetail(dateStr),
+        async () => {
+          const page = await ctx.journalDates.resolve(dateStr);
+          if (!page) {
+            throw new Error(
+              `Failed to resolve journal page for date "${dateStr}" on property "${write.propIdent}"`,
+            );
+          }
+          return page;
+        },
+      );
       counters.writeCalls += ctx.journalDates.sdkCalls - callsBefore;
-      if (!resolved) {
-        throw new Error(
-          `Failed to resolve journal page for date "${write.value}" on property "${write.propIdent}"`,
-        );
-      }
-      await sdk.Editor.upsertBlockProperty(targetUuid, write.propIdent, resolved.entityId, {
-        entityId: true,
-      });
+      await runWriteStep(
+        `upsert-property(${write.propIdent})`,
+        propDetail(resolved.entityId),
+        () =>
+          sdk.Editor.upsertBlockProperty(targetUuid, write.propIdent, resolved.entityId, {
+            entityId: true,
+          }),
+      );
       counters.writeCalls += 1;
       return;
     }
     if (typeof write.value === 'number' && Number.isInteger(write.value)) {
-      await sdk.Editor.upsertBlockProperty(targetUuid, write.propIdent, write.value, {
-        entityId: true,
-      });
+      await runWriteStep(
+        `upsert-property(${write.propIdent})`,
+        propDetail(),
+        () =>
+          sdk.Editor.upsertBlockProperty(targetUuid, write.propIdent, write.value, {
+            entityId: true,
+          }),
+      );
       counters.writeCalls += 1;
       return;
     }
-    throw new Error(`Invalid date property value for "${write.propIdent}"`);
+    throw new MutationStepError(
+      `upsert-property(${write.propIdent})`,
+      propDetail()(),
+      new Error(`Invalid date property value for "${write.propIdent}"`),
+    );
   }
 
   if (propType === 'datetime') {
@@ -158,14 +260,26 @@ async function applyPropertyWrite(
           ? encodeDateTimeValue(write.value)
           : null;
     if (epochMs === null) {
-      throw new Error(`Invalid datetime property value for "${write.propIdent}"`);
+      throw new MutationStepError(
+        `upsert-property(${write.propIdent})`,
+        propDetail()(),
+        new Error(`Invalid datetime property value for "${write.propIdent}"`),
+      );
     }
-    await sdk.Editor.upsertBlockProperty(targetUuid, write.propIdent, epochMs);
+    await runWriteStep(
+      `upsert-property(${write.propIdent})`,
+      propDetail(epochMs),
+      () => sdk.Editor.upsertBlockProperty(targetUuid, write.propIdent, epochMs),
+    );
     counters.writeCalls += 1;
     return;
   }
 
-  await sdk.Editor.upsertBlockProperty(targetUuid, write.propIdent, write.value);
+  await runWriteStep(
+    `upsert-property(${write.propIdent})`,
+    propDetail(),
+    () => sdk.Editor.upsertBlockProperty(targetUuid, write.propIdent, write.value),
+  );
   counters.writeCalls += 1;
 }
 
@@ -176,16 +290,36 @@ async function applyBlockIdentityProperties(
   counters: MutableExecutionCounters,
 ): Promise<void> {
   if (node.sourceAnchor !== null) {
-    await sdk.Editor.upsertBlockProperty(uuid, INTERNAL_PROPS.sourceAnchors.ident, [
-      node.sourceAnchor,
-    ]);
+    await runWriteStep(
+      `upsert-property(${INTERNAL_PROPS.sourceAnchors.ident})`,
+      () => ({
+        targetUuid: uuid,
+        propIdent: INTERNAL_PROPS.sourceAnchors.ident,
+        anchor: node.sourceAnchor,
+        valuePreview: previewValue([node.sourceAnchor]),
+      }),
+      () =>
+        sdk.Editor.upsertBlockProperty(uuid, INTERNAL_PROPS.sourceAnchors.ident, [
+          node.sourceAnchor,
+        ]),
+    );
     counters.writeCalls += 1;
   }
   if (node.containerRole !== null) {
-    await sdk.Editor.upsertBlockProperty(
-      uuid,
-      INTERNAL_PROPS.containerRole.ident,
-      node.containerRole,
+    await runWriteStep(
+      `upsert-property(${INTERNAL_PROPS.containerRole.ident})`,
+      () => ({
+        targetUuid: uuid,
+        propIdent: INTERNAL_PROPS.containerRole.ident,
+        anchor: node.sourceAnchor ?? node.tempId,
+        valuePreview: previewValue(node.containerRole),
+      }),
+      () =>
+        sdk.Editor.upsertBlockProperty(
+          uuid,
+          INTERNAL_PROPS.containerRole.ident,
+          node.containerRole,
+        ),
     );
     counters.writeCalls += 1;
   }
@@ -204,10 +338,20 @@ async function applyBlockContentMetadata(
     await applyPropertyWrite(sdk, uuid, write, ctx, tempRefs, counters);
   }
   if (node.syncFingerprint !== null) {
-    await sdk.Editor.upsertBlockProperty(
-      uuid,
-      INTERNAL_PROPS.syncFingerprint.ident,
-      node.syncFingerprint,
+    await runWriteStep(
+      'commit-fingerprint',
+      () => ({
+        targetUuid: uuid,
+        propIdent: INTERNAL_PROPS.syncFingerprint.ident,
+        anchor: node.sourceAnchor ?? node.tempId,
+        valuePreview: previewValue(node.syncFingerprint),
+      }),
+      () =>
+        sdk.Editor.upsertBlockProperty(
+          uuid,
+          INTERNAL_PROPS.syncFingerprint.ident,
+          node.syncFingerprint,
+        ),
     );
     counters.writeCalls += 1;
   }
@@ -230,16 +374,29 @@ async function insertBlockNodes(
   if (position === 'last' && nodes.length >= batchThreshold) {
     const batch = toBatchBlocks(nodes);
     const flatNodes = flattenPreorder(nodes);
-    const createdEntities = await sdk.Editor.insertBatchBlock(parentUuid, batch, {
-      sibling: false,
-    });
+    const createdEntities = await runWriteStep(
+      `insert-batch-block(${flatNodes.length} nodes)`,
+      () => ({
+        parentUuid,
+        nodeCount: flatNodes.length,
+        nodes: flatNodes.map((n) => ({
+          anchor: n.sourceAnchor ?? n.tempId,
+          titlePreview: truncatePreview(n.title),
+        })),
+      }),
+      async () => {
+        const entities = await sdk.Editor.insertBatchBlock(parentUuid, batch, {
+          sibling: false,
+        });
+        if (!entities || entities.length !== flatNodes.length) {
+          throw new Error(
+            `insertBatchBlock returned ${entities?.length ?? 0} blocks, expected ${flatNodes.length}`,
+          );
+        }
+        return entities;
+      },
+    );
     counters.writeCalls += 1;
-
-    if (!createdEntities || createdEntities.length !== flatNodes.length) {
-      throw new Error(
-        `insertBatchBlock returned ${createdEntities?.length ?? 0} blocks, expected ${flatNodes.length}`,
-      );
-    }
 
     const pairs: Array<{ readonly planned: PlannedBlockNode; readonly uuid: string }> = [];
     for (let i = 0; i < flatNodes.length; i += 1) {
@@ -264,14 +421,28 @@ async function insertBlockNodes(
 
   const orderedNodes = position === 'first' ? [...nodes].reverse() : nodes;
   for (const node of orderedNodes) {
-    const created = await sdk.Editor.insertBlock(parentUuid, node.title, {
-      customUUID: node.customUuid,
-      sibling: false,
-      before: position === 'first',
-    });
-    if (!created) {
-      throw new Error(`insertBlock returned null for tempId "${node.tempId}"`);
-    }
+    const anchor = node.sourceAnchor ?? node.containerRole ?? node.tempId;
+    const created = await runWriteStep(
+      `insert-block(${anchor})`,
+      () => ({
+        parentUuid,
+        anchor,
+        tempId: node.tempId,
+        position,
+        titlePreview: truncatePreview(node.title),
+      }),
+      async () => {
+        const entity = await sdk.Editor.insertBlock(parentUuid, node.title, {
+          customUUID: node.customUuid,
+          sibling: false,
+          before: position === 'first',
+        });
+        if (!entity) {
+          throw new Error(`insertBlock returned null for tempId "${node.tempId}"`);
+        }
+        return entity;
+      },
+    );
     counters.writeCalls += 1;
     counters.createdBlocks += 1;
     tempRefs.set(node.tempId, { entityId: created.id, uuid: created.uuid });
@@ -365,10 +536,21 @@ export async function executeDocumentMutationPlan(
         if (tempRefs.has(op.tempId)) {
           break;
         }
-        const page = await sdk.Editor.createPage(op.title, undefined, { redirect: false });
-        if (!page) {
-          throw new Error(`createPage returned null for node page "${op.title}"`);
-        }
+        const page = await runWriteStep(
+          'create-node-page',
+          () => ({
+            tempId: op.tempId,
+            titlePreview: truncatePreview(op.title),
+            tagIdent: op.tagIdent,
+          }),
+          async () => {
+            const created = await sdk.Editor.createPage(op.title, undefined, { redirect: false });
+            if (!created) {
+              throw new Error(`createPage returned null for node page "${op.title}"`);
+            }
+            return created;
+          },
+        );
         counters.writeCalls += 1;
         counters.createdPages += 1;
         tempRefs.set(op.tempId, { entityId: page.id, uuid: page.uuid });
@@ -379,25 +561,55 @@ export async function executeDocumentMutationPlan(
       }
 
       case 'create-reference-page': {
-        const page = await sdk.Editor.createPage(op.title, undefined, {
-          customUUID: op.customUuid,
-          redirect: false,
-        });
-        if (!page) {
-          throw new Error(`createPage returned null for reference page "${op.title}"`);
-        }
+        const page = await runWriteStep(
+          'create-reference-page',
+          () => ({
+            tempId: op.tempId,
+            anchor: op.sourceAnchor,
+            titlePreview: truncatePreview(op.title),
+          }),
+          async () => {
+            const created = await sdk.Editor.createPage(op.title, undefined, {
+              customUUID: op.customUuid,
+              redirect: false,
+            });
+            if (!created) {
+              throw new Error(`createPage returned null for reference page "${op.title}"`);
+            }
+            return created;
+          },
+        );
         counters.writeCalls += 1;
         if (isKnownPageUuid(page.uuid, ctx, tempRefs)) {
-          throw new Error(
-            `createPage for reference page "${op.title}" collided with existing page UUID "${page.uuid}"`,
+          throw new MutationStepError(
+            'create-reference-page',
+            {
+              tempId: op.tempId,
+              anchor: op.sourceAnchor,
+              titlePreview: truncatePreview(op.title),
+              collidedUuid: page.uuid,
+            },
+            new Error(
+              `createPage for reference page "${op.title}" collided with existing page UUID "${page.uuid}"`,
+            ),
           );
         }
         counters.createdPages += 1;
         tempRefs.set(op.tempId, { entityId: page.id, uuid: page.uuid });
 
-        await sdk.Editor.upsertBlockProperty(page.uuid, INTERNAL_PROPS.sourceAnchors.ident, [
-          op.sourceAnchor,
-        ]);
+        await runWriteStep(
+          `upsert-property(${INTERNAL_PROPS.sourceAnchors.ident})`,
+          () => ({
+            targetUuid: page.uuid,
+            propIdent: INTERNAL_PROPS.sourceAnchors.ident,
+            anchor: op.sourceAnchor,
+            valuePreview: previewValue([op.sourceAnchor]),
+          }),
+          () =>
+            sdk.Editor.upsertBlockProperty(page.uuid, INTERNAL_PROPS.sourceAnchors.ident, [
+              op.sourceAnchor,
+            ]),
+        );
         counters.writeCalls += 1;
 
         await applyAddTags(sdk, page.uuid, op.tagIdents, ctx, counters);
@@ -406,10 +618,20 @@ export async function executeDocumentMutationPlan(
           await applyPropertyWrite(sdk, page.uuid, write, ctx, tempRefs, counters);
         }
 
-        await sdk.Editor.upsertBlockProperty(
-          page.uuid,
-          INTERNAL_PROPS.syncFingerprint.ident,
-          op.syncFingerprint,
+        await runWriteStep(
+          'commit-fingerprint',
+          () => ({
+            targetUuid: page.uuid,
+            propIdent: INTERNAL_PROPS.syncFingerprint.ident,
+            anchor: op.sourceAnchor,
+            valuePreview: previewValue(op.syncFingerprint),
+          }),
+          () =>
+            sdk.Editor.upsertBlockProperty(
+              page.uuid,
+              INTERNAL_PROPS.syncFingerprint.ident,
+              op.syncFingerprint,
+            ),
         );
         counters.writeCalls += 1;
         break;
@@ -449,7 +671,11 @@ export async function executeDocumentMutationPlan(
       case 'remove-properties': {
         const target = resolveEntityRef(op.target, tempRefs);
         for (const propIdent of op.propIdents) {
-          await sdk.Editor.removeBlockProperty(target.uuid, propIdent);
+          await runWriteStep(
+            `remove-property(${propIdent})`,
+            () => ({ targetUuid: target.uuid, propIdent }),
+            () => sdk.Editor.removeBlockProperty(target.uuid, propIdent),
+          );
           counters.writeCalls += 1;
         }
         recordExistingMutation(op.target, 'auto', ctx, counters);
@@ -458,7 +684,11 @@ export async function executeDocumentMutationPlan(
 
       case 'update-block-title': {
         const target = resolveEntityRef(op.target, tempRefs);
-        await sdk.Editor.updateBlock(target.uuid, op.title);
+        await runWriteStep(
+          'update-block-title',
+          () => ({ targetUuid: target.uuid, titlePreview: truncatePreview(op.title) }),
+          () => sdk.Editor.updateBlock(target.uuid, op.title),
+        );
         counters.writeCalls += 1;
         recordExistingMutation(op.target, 'block', ctx, counters);
         break;
@@ -466,10 +696,19 @@ export async function executeDocumentMutationPlan(
 
       case 'commit-fingerprint': {
         const target = resolveEntityRef(op.target, tempRefs);
-        await sdk.Editor.upsertBlockProperty(
-          target.uuid,
-          INTERNAL_PROPS.syncFingerprint.ident,
-          op.fingerprint,
+        await runWriteStep(
+          'commit-fingerprint',
+          () => ({
+            targetUuid: target.uuid,
+            propIdent: INTERNAL_PROPS.syncFingerprint.ident,
+            valuePreview: previewValue(op.fingerprint),
+          }),
+          () =>
+            sdk.Editor.upsertBlockProperty(
+              target.uuid,
+              INTERNAL_PROPS.syncFingerprint.ident,
+              op.fingerprint,
+            ),
         );
         counters.writeCalls += 1;
         recordExistingMutation(op.target, 'auto', ctx, counters);

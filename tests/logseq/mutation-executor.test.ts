@@ -5,6 +5,7 @@ import type { DocumentMutationPlan, PlannedBlockNode } from '../../src/domain/ty
 import { JournalDateResolver } from '../../src/logseq/codecs';
 import {
   executeDocumentMutationPlan,
+  MutationStepError,
   type MutationExecutionContext,
 } from '../../src/logseq/mutation-executor';
 
@@ -552,5 +553,204 @@ describe('mutation-executor', () => {
     expect(upsertBlockProperty).not.toHaveBeenCalled();
     expect(addBlockTag).toHaveBeenCalledTimes(1);
     expect(addBlockTag).toHaveBeenCalledWith('batch-person-uuid', 'tag-author-uuid');
+  });
+
+  it('wraps failing upsertBlockProperty in MutationStepError with propIdent and truncated valuePreview', async () => {
+    const longUrl = `https://example.com/${'a'.repeat(200)}`;
+    const sdk = {
+      Editor: {
+        upsertBlockProperty: vi.fn(async () => {
+          throw new Error('DB write failed with invalid data');
+        }),
+        createJournalPage: vi.fn(),
+      },
+    } as unknown as ILSPluginUser;
+
+    const plan: DocumentMutationPlan = {
+      sourceId: 'readwise-reader',
+      remoteDocId: 'doc-prop-err',
+      docAnchor: 'readwise-reader:doc:doc-prop-err',
+      isNoOp: false,
+      warnings: [],
+      ops: [
+        {
+          kind: 'upsert-properties',
+          target: { kind: 'existing', entityId: 900, uuid: 'ref-prop-err-uuid' },
+          writes: [
+            {
+              propIdent: PROP_SPECS.sourceUrl.defaultIdent,
+              value: longUrl,
+              mode: 'scalar',
+            },
+          ],
+        },
+      ],
+    };
+
+    let caught: unknown;
+    try {
+      await executeDocumentMutationPlan(sdk, plan, createContext(sdk));
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(MutationStepError);
+    const err = caught as MutationStepError;
+    expect(err.step).toBe(`upsert-property(${PROP_SPECS.sourceUrl.defaultIdent})`);
+    expect(err.message).toBe(
+      `[upsert-property(${PROP_SPECS.sourceUrl.defaultIdent})] Error: DB write failed with invalid data`,
+    );
+    expect(err.detail.propIdent).toBe(PROP_SPECS.sourceUrl.defaultIdent);
+    expect(typeof err.detail.valuePreview).toBe('string');
+    expect((err.detail.valuePreview as string).length).toBeLessThanOrEqual(160);
+    expect(err.detail.valuePreview).toBe(`${longUrl.slice(0, 159)}…`);
+  });
+
+  it('wraps failing insertBatchBlock in MutationStepError with node count and per-node anchor/titlePreview', async () => {
+    const longTitle = `Long highlight ${'x'.repeat(200)}`;
+    const sdk = {
+      Editor: {
+        insertBatchBlock: vi.fn(async () => {
+          throw new Error('DB write failed with invalid data');
+        }),
+        createJournalPage: vi.fn(),
+      },
+    } as unknown as ILSPluginUser;
+
+    const nodes: PlannedBlockNode[] = [
+      {
+        tempId: 'hl-0',
+        customUuid: '99999999-9999-5999-8999-000000000000',
+        title: longTitle,
+        sourceAnchor: 'readwise-reader:highlight:h0',
+        containerRole: null,
+        tagIdents: [],
+        propertyWrites: [],
+        syncFingerprint: 'v1:h0:0',
+        children: [
+          {
+            tempId: 'hn-0',
+            customUuid: '99999999-9999-5999-8999-000000000001',
+            title: 'Note for h0',
+            sourceAnchor: 'readwise-reader:highlight-note:h0',
+            containerRole: null,
+            tagIdents: [],
+            propertyWrites: [],
+            syncFingerprint: 'v1:hn0:0',
+            children: [],
+          },
+        ],
+      },
+      {
+        tempId: 'hl-1',
+        customUuid: '99999999-9999-5999-8999-000000000002',
+        title: 'Second highlight',
+        sourceAnchor: 'readwise-reader:highlight:h1',
+        containerRole: null,
+        tagIdents: [],
+        propertyWrites: [],
+        syncFingerprint: 'v1:h1:0',
+        children: [],
+      },
+    ];
+
+    const plan: DocumentMutationPlan = {
+      sourceId: 'readwise-reader',
+      remoteDocId: 'doc-batch-err',
+      docAnchor: 'readwise-reader:doc:doc-batch-err',
+      isNoOp: false,
+      warnings: [],
+      ops: [
+        {
+          kind: 'insert-block-tree',
+          parent: { kind: 'existing', entityId: 901, uuid: 'container-err-uuid' },
+          position: 'last',
+          nodes,
+        },
+      ],
+    };
+
+    let caught: unknown;
+    try {
+      await executeDocumentMutationPlan(sdk, plan, createContext(sdk, 2));
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(MutationStepError);
+    const err = caught as MutationStepError;
+    expect(err.step).toBe('insert-batch-block(3 nodes)');
+    expect(err.message).toBe(
+      '[insert-batch-block(3 nodes)] Error: DB write failed with invalid data',
+    );
+    expect(err.detail.nodes).toEqual([
+      {
+        anchor: 'readwise-reader:highlight:h0',
+        titlePreview: `${longTitle.slice(0, 159)}…`,
+      },
+      {
+        anchor: 'readwise-reader:highlight-note:h0',
+        titlePreview: 'Note for h0',
+      },
+      {
+        anchor: 'readwise-reader:highlight:h1',
+        titlePreview: 'Second highlight',
+      },
+    ]);
+  });
+
+  it('wraps failing single insertBlock in MutationStepError with anchor and titlePreview', async () => {
+    const sdk = {
+      Editor: {
+        insertBlock: vi.fn(async () => {
+          throw new Error('Page name can\'t include "/".');
+        }),
+        createJournalPage: vi.fn(),
+      },
+    } as unknown as ILSPluginUser;
+
+    const plan: DocumentMutationPlan = {
+      sourceId: 'readwise-reader',
+      remoteDocId: 'doc-single-err',
+      docAnchor: 'readwise-reader:doc:doc-single-err',
+      isNoOp: false,
+      warnings: [],
+      ops: [
+        {
+          kind: 'insert-block-tree',
+          parent: { kind: 'existing', entityId: 902, uuid: 'container-single-err-uuid' },
+          position: 'last',
+          nodes: [
+            {
+              tempId: 'hl-single',
+              customUuid: 'aaaaaaaa-aaaa-5aaa-8aaa-000000000001',
+              title: 'Quote mentioning [[foo/bar]]',
+              sourceAnchor: 'readwise-reader:highlight:abc',
+              containerRole: null,
+              tagIdents: [],
+              propertyWrites: [],
+              syncFingerprint: 'v1:abc:0',
+              children: [],
+            },
+          ],
+        },
+      ],
+    };
+
+    let caught: unknown;
+    try {
+      await executeDocumentMutationPlan(sdk, plan, createContext(sdk));
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(MutationStepError);
+    const err = caught as MutationStepError;
+    expect(err.step).toBe('insert-block(readwise-reader:highlight:abc)');
+    expect(err.message).toBe(
+      '[insert-block(readwise-reader:highlight:abc)] Error: Page name can\'t include "/".',
+    );
+    expect(err.detail.anchor).toBe('readwise-reader:highlight:abc');
+    expect(err.detail.titlePreview).toBe('Quote mentioning [[foo/bar]]');
   });
 });

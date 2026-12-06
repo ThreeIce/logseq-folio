@@ -2,7 +2,7 @@ import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
 import { computeAdmissionRuleHash, type GraphSharedConfigV1 } from '../config/graph-config';
 import type { PerGraphLocalState, ReadwiseCursorState } from '../config/local-config';
 import { validateAndResolveConfig } from '../config/validator';
-import { redactError, redactText } from '../dev/redact';
+import { redactError, redactText, redactValue } from '../dev/redact';
 import { parseAnchorKey } from '../domain/anchors';
 import { getActivePropSpecs } from '../domain/schema-specs';
 import type {
@@ -20,6 +20,7 @@ import { loadSharedConfig } from '../logseq/config-page-repo';
 import { checkDbGraph } from '../logseq/db-guard';
 import {
   executeDocumentMutationPlan,
+  MutationStepError,
   type MutationExecutionContext,
   type ResolvedTempRef,
 } from '../logseq/mutation-executor';
@@ -569,12 +570,25 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
         }
       } catch (error) {
         failedDocIds.push(plan.remoteDocId);
+        const rawTitle = bundleTitleByDocId.get(plan.remoteDocId) ?? null;
+        const redactedMessage = redactError(error, secrets);
+        console.error('[logseq-folio] doc mutation failed', {
+          remoteDocId: redactText(plan.remoteDocId, secrets),
+          title: rawTitle !== null ? redactText(rawTitle, secrets) : null,
+          ...(error instanceof MutationStepError
+            ? {
+                step: redactText(error.step, secrets),
+                detail: redactValue(error.detail, secrets),
+              }
+            : {}),
+          message: redactedMessage,
+        });
         docErrors.push({
           sourceId: plan.sourceId,
           remoteDocId: plan.remoteDocId,
-          title: bundleTitleByDocId.get(plan.remoteDocId) ?? null,
+          title: rawTitle,
           code: 'DOC_MUTATION_FAILED',
-          message: redactError(error, secrets),
+          message: redactedMessage,
           occurredAt: new Date(nowFn()).toISOString(),
         });
       }
