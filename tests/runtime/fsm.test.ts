@@ -168,11 +168,17 @@ describe('runtime/fsm', () => {
     });
   });
 
-  it('transitions from syncing to disabled on token_invalidated, config_page_missing, and invalid_config', () => {
+  it('transitions from syncing to disabled on token_invalidated, config_missing (fresh_install), and invalid_config', () => {
     const syncing: PluginLifecycleState = {
       status: 'syncing',
       graphKey: 'graph-a',
       run: SAMPLE_RUN,
+      lastReport: null,
+    };
+    const enabled: PluginLifecycleState = {
+      status: 'enabled',
+      graphKey: 'graph-a',
+      nextPollAt: null,
       lastReport: null,
     };
 
@@ -190,8 +196,17 @@ describe('runtime/fsm', () => {
     ).toEqual({
       status: 'disabled',
       graphKey: 'graph-a',
-      reason: 'config_page_missing',
-      lastError: SAMPLE_ERROR,
+      reason: 'fresh_install',
+      lastError: null,
+    });
+
+    expect(
+      reduceLifecycleState(enabled, { type: 'SYNC_CONFIG_MISSING', error: SAMPLE_ERROR }),
+    ).toEqual({
+      status: 'disabled',
+      graphKey: 'graph-a',
+      reason: 'fresh_install',
+      lastError: null,
     });
 
     expect(

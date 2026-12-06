@@ -186,8 +186,8 @@ export function reduceLifecycleState(
       return {
         status: 'disabled',
         graphKey: state.graphKey,
-        reason: 'config_page_missing',
-        lastError: event.error,
+        reason: 'fresh_install',
+        lastError: null,
       };
 
     case 'SYNC_INVALID_CONFIG':

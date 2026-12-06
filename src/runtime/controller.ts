@@ -128,6 +128,22 @@ function buildTokenSecrets(token: string): readonly string[] {
   return secrets;
 }
 
+function findLocalStateForConfigPage(
+  allSettings: LocalPluginSettings,
+  pageUuid: string,
+): { readonly state: PerGraphLocalState; readonly legacyKey: string | null } | null {
+  const direct = allSettings.byGraphKey[pageUuid];
+  if (direct !== undefined) {
+    return { state: direct, legacyKey: null };
+  }
+  for (const [key, entry] of Object.entries(allSettings.byGraphKey)) {
+    if (entry.knownConfigPageUuid === pageUuid) {
+      return { state: entry, legacyKey: key };
+    }
+  }
+  return null;
+}
+
 let controllerRunSequence = 0;
 
 export class PluginController {
@@ -204,15 +220,27 @@ export class PluginController {
   }
 
   private async persistGraphLocalState(
-    graphKey: string,
+    configPageUuid: string,
     nextState: PerGraphLocalState,
   ): Promise<void> {
     const current = this.settingsAdapter.read();
     await this.settingsAdapter.write({
       byGraphKey: {
         ...current.byGraphKey,
-        [graphKey]: nextState,
+        [configPageUuid]: nextState,
       },
+    });
+  }
+
+  private async removeGraphLocalState(configPageUuid: string): Promise<void> {
+    const current = this.settingsAdapter.read();
+    if (!(configPageUuid in current.byGraphKey)) {
+      return;
+    }
+    const nextByGraphKey = { ...current.byGraphKey };
+    delete nextByGraphKey[configPageUuid];
+    await this.settingsAdapter.write({
+      byGraphKey: nextByGraphKey,
     });
   }
 
@@ -263,12 +291,6 @@ export class PluginController {
       this.graphKey = graphKey;
       this.dispatch({ type: 'BOOT_START', graphKey });
 
-      const allSettings = this.settingsAdapter.read();
-      const existingLocal = allSettings.byGraphKey[graphKey] ?? null;
-      if (existingLocal !== null) {
-        this.localState = existingLocal;
-      }
-
       const [loadedConfig, schemaCatalog] = await Promise.all([
         loadSharedConfig(this.sdk),
         loadSchemaCatalog(this.sdk),
@@ -282,36 +304,23 @@ export class PluginController {
       if (loadedConfig === null) {
         this.graphConfig = null;
         this.configPageUuid = null;
-        if (
-          existingLocal !== null &&
-          (existingLocal.enabled || existingLocal.knownConfigPageUuid !== null)
-        ) {
-          this.localState = existingLocal;
-          this.dispatch({
-            type: 'BOOT_DISABLED',
-            graphKey,
-            reason: 'config_page_missing',
-            error: this.makeError(
-              'CONFIG_PAGE_MISSING',
-              'Shared plugin configuration page is missing from this graph',
-              true,
-            ),
-          });
-        } else {
-          this.localState = existingLocal ?? createDefaultGraphLocalState('fresh_init');
-          this.dispatch({
-            type: 'BOOT_DISABLED',
-            graphKey,
-            reason: 'fresh_install',
-          });
-        }
+        this.localState = createDefaultGraphLocalState('fresh_init');
+        this.dispatch({
+          type: 'BOOT_DISABLED',
+          graphKey,
+          reason: 'fresh_install',
+        });
         return this.getSnapshot();
       }
 
+      const allSettings = this.settingsAdapter.read();
+      const pageUuid = loadedConfig.pageUuid;
+      const matched = findLocalStateForConfigPage(allSettings, pageUuid);
+
       if (loadedConfig.error !== undefined || !loadedConfig.config) {
         this.graphConfig = null;
-        this.configPageUuid = loadedConfig.pageUuid;
-        this.localState = existingLocal ?? createDefaultGraphLocalState('device_join');
+        this.configPageUuid = pageUuid;
+        this.localState = matched?.state ?? createDefaultGraphLocalState('device_join');
         this.dispatch({
           type: 'BOOT_DISABLED',
           graphKey,
@@ -325,13 +334,24 @@ export class PluginController {
         return this.getSnapshot();
       }
 
+      if (matched !== null && matched.legacyKey !== null) {
+        const nextByGraphKey = { ...allSettings.byGraphKey };
+        delete nextByGraphKey[matched.legacyKey];
+        nextByGraphKey[pageUuid] = matched.state;
+        await this.settingsAdapter.write({ byGraphKey: nextByGraphKey });
+        if (epoch !== this.bootEpoch) {
+          return this.getSnapshot();
+        }
+      }
+
       this.graphConfig = loadedConfig.config;
-      this.configPageUuid = loadedConfig.pageUuid;
+      this.configPageUuid = pageUuid;
+      const existingLocal = matched?.state ?? null;
 
       if (existingLocal === null) {
         this.localState = {
           ...createDefaultGraphLocalState('device_join'),
-          knownConfigPageUuid: loadedConfig.pageUuid,
+          knownConfigPageUuid: pageUuid,
         };
         this.dispatch({
           type: 'BOOT_DISABLED',
@@ -537,7 +557,13 @@ export class PluginController {
         readwiseCursor: baseLocal.readwiseCursor,
       };
 
-      await this.persistGraphLocalState(graphKey, nextLocalState);
+      await this.persistGraphLocalState(saved.pageUuid, nextLocalState);
+      if (epoch !== this.bootEpoch) {
+        return {
+          ok: false,
+          error: this.makeError('GRAPH_CHANGED', 'Active graph changed during initialization', true),
+        };
+      }
 
       this.graphConfig = configToSave;
       this.configPageUuid = saved.pageUuid;
@@ -603,7 +629,6 @@ export class PluginController {
       };
     }
 
-    const graphKey = this.graphKey;
     const epoch = this.bootEpoch;
     const nextToken =
       localPrefs?.readwiseAccessToken !== undefined
@@ -694,7 +719,13 @@ export class PluginController {
         knownConfigPageUuid: saved.pageUuid,
       };
 
-      await this.persistGraphLocalState(graphKey, nextLocalState);
+      await this.persistGraphLocalState(saved.pageUuid, nextLocalState);
+      if (epoch !== this.bootEpoch) {
+        return {
+          ok: false,
+          error: this.makeError('GRAPH_CHANGED', 'Active graph changed while saving config', true),
+        };
+      }
 
       this.graphConfig = configToSave;
       this.configPageUuid = saved.pageUuid;
@@ -741,19 +772,20 @@ export class PluginController {
     if (
       this.lifecycle.status !== 'enabled' ||
       this.graphKey === null ||
+      this.configPageUuid === null ||
       this.localState === null
     ) {
       return null;
     }
 
-    const graphKey = this.graphKey;
+    const configPageUuid = this.configPageUuid;
     const epoch = this.bootEpoch;
     const nextLocalState: PerGraphLocalState = {
       ...this.localState,
       autoSyncEnabled: true,
     };
 
-    await this.persistGraphLocalState(graphKey, nextLocalState);
+    await this.persistGraphLocalState(configPageUuid, nextLocalState);
     if (epoch !== this.bootEpoch || this.lifecycle.status !== 'enabled') {
       return null;
     }
@@ -765,13 +797,14 @@ export class PluginController {
   async disableAutoSync(): Promise<void> {
     if (
       this.graphKey === null ||
+      this.configPageUuid === null ||
       this.localState === null ||
       (this.lifecycle.status !== 'enabled' && this.lifecycle.status !== 'syncing')
     ) {
       return;
     }
 
-    const graphKey = this.graphKey;
+    const configPageUuid = this.configPageUuid;
     const epoch = this.bootEpoch;
     this.scheduler.clear();
 
@@ -780,7 +813,7 @@ export class PluginController {
       autoSyncEnabled: false,
     };
     this.localState = nextLocalState;
-    await this.persistGraphLocalState(graphKey, nextLocalState);
+    await this.persistGraphLocalState(configPageUuid, nextLocalState);
 
     if (epoch !== this.bootEpoch) {
       return;
@@ -804,7 +837,9 @@ export class PluginController {
         enabled: false,
       };
       this.localState = nextLocalState;
-      await this.persistGraphLocalState(this.graphKey, nextLocalState);
+      if (this.configPageUuid !== null) {
+        await this.persistGraphLocalState(this.configPageUuid, nextLocalState);
+      }
       this.dispatch({ type: 'USER_DISABLED' });
     }
   }
@@ -823,6 +858,7 @@ export class PluginController {
     }
 
     const graphKey = this.graphKey;
+    const configPageUuid = this.configPageUuid;
     const epoch = this.bootEpoch;
     const localStateAtStart = this.localState;
 
@@ -879,7 +915,12 @@ export class PluginController {
               enabled: false,
             };
             this.localState = disabledLocal;
-            await this.persistGraphLocalState(graphKey, disabledLocal);
+            if (configPageUuid !== null) {
+              await this.persistGraphLocalState(configPageUuid, disabledLocal);
+              if (epoch !== this.bootEpoch) {
+                return outcome;
+              }
+            }
             this.dispatch({ type: 'SYNC_TOKEN_INVALIDATED', error: outcome.error });
             break;
           }
@@ -888,12 +929,13 @@ export class PluginController {
             this.scheduler.clear();
             this.graphConfig = null;
             this.configPageUuid = null;
-            const disabledLocal: PerGraphLocalState = {
-              ...(this.localState ?? localStateAtStart),
-              enabled: false,
-            };
-            this.localState = disabledLocal;
-            await this.persistGraphLocalState(graphKey, disabledLocal);
+            this.localState = createDefaultGraphLocalState('fresh_init');
+            if (configPageUuid !== null) {
+              await this.removeGraphLocalState(configPageUuid);
+              if (epoch !== this.bootEpoch) {
+                return outcome;
+              }
+            }
             this.dispatch({ type: 'SYNC_CONFIG_MISSING', error: outcome.error });
             break;
           }
@@ -905,7 +947,12 @@ export class PluginController {
               enabled: false,
             };
             this.localState = disabledLocal;
-            await this.persistGraphLocalState(graphKey, disabledLocal);
+            if (configPageUuid !== null) {
+              await this.persistGraphLocalState(configPageUuid, disabledLocal);
+              if (epoch !== this.bootEpoch) {
+                return outcome;
+              }
+            }
             this.dispatch({ type: 'SYNC_INVALID_CONFIG', error: outcome.error });
             break;
           }
@@ -927,7 +974,12 @@ export class PluginController {
               readwiseCursor: outcome.nextCursor,
             };
             this.localState = nextLocalState;
-            await this.persistGraphLocalState(graphKey, nextLocalState);
+            if (configPageUuid !== null) {
+              await this.persistGraphLocalState(configPageUuid, nextLocalState);
+              if (epoch !== this.bootEpoch) {
+                return outcome;
+              }
+            }
 
             this.lastReport = outcome.report;
             let nextPollAt: string | null = null;

@@ -495,7 +495,9 @@ describe('runtime/controller', () => {
       lastReport: null,
     });
     expect(snap.localState?.autoSyncEnabled).toBe(false);
-    expect(env.getStoredSettings().byGraphKey['graph-init-manual']?.autoSyncEnabled).toBe(false);
+    expect(snap.configPageUuid).not.toBeNull();
+    expect(env.getStoredSettings().byGraphKey[snap.configPageUuid!]?.autoSyncEnabled).toBe(false);
+    expect(env.getStoredSettings().byGraphKey['graph-init-manual']).toBeUndefined();
     expect(scheduler.getNextPollAt()).toBeNull();
     expect(listPage).not.toHaveBeenCalled();
 
@@ -540,8 +542,10 @@ describe('runtime/controller', () => {
     const callsAfterEnable = listPage.mock.calls.length;
 
     const snapAfterEnable = controller.getSnapshot();
+    const configPageUuid = snapAfterEnable.configPageUuid!;
     expect(snapAfterEnable.localState?.autoSyncEnabled).toBe(true);
-    expect(env.getStoredSettings().byGraphKey['graph-auto-toggle']?.autoSyncEnabled).toBe(true);
+    expect(env.getStoredSettings().byGraphKey[configPageUuid]?.autoSyncEnabled).toBe(true);
+    expect(env.getStoredSettings().byGraphKey['graph-auto-toggle']).toBeUndefined();
     expect(snapAfterEnable.lifecycle).toMatchObject({
       status: 'enabled',
       graphKey: 'graph-auto-toggle',
@@ -552,7 +556,7 @@ describe('runtime/controller', () => {
     await controller.disableAutoSync();
     const snapAfterDisable = controller.getSnapshot();
     expect(snapAfterDisable.localState?.autoSyncEnabled).toBe(false);
-    expect(env.getStoredSettings().byGraphKey['graph-auto-toggle']?.autoSyncEnabled).toBe(false);
+    expect(env.getStoredSettings().byGraphKey[configPageUuid]?.autoSyncEnabled).toBe(false);
     expect(snapAfterDisable.lifecycle).toMatchObject({
       status: 'enabled',
       graphKey: 'graph-auto-toggle',
@@ -589,7 +593,8 @@ describe('runtime/controller', () => {
         lastSuccessAt: '2026-12-05T09:00:00.000Z',
       },
     };
-    const env = createMockControllerEnv(fixture, { byGraphKey: { 'graph-syncing-toggle': local } });
+    const configPageUuid = fixture.configPage!.uuid;
+    const env = createMockControllerEnv(fixture, { byGraphKey: { [configPageUuid]: local } });
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
     const scheduler = new SyncScheduler(clock.api);
 
@@ -623,7 +628,7 @@ describe('runtime/controller', () => {
     const joinedPromise = controller.enableAutoSync();
     await controller.disableAutoSync();
     expect(controller.getSnapshot().localState?.autoSyncEnabled).toBe(false);
-    expect(env.getStoredSettings().byGraphKey['graph-syncing-toggle']?.autoSyncEnabled).toBe(false);
+    expect(env.getStoredSettings().byGraphKey[configPageUuid]?.autoSyncEnabled).toBe(false);
 
     releaseList();
     const [activeOutcome, joinedOutcome] = await Promise.all([activePromise, joinedPromise]);
@@ -710,16 +715,210 @@ describe('runtime/controller', () => {
     expect(env.settingsWriteCalls).toHaveLength(0);
   });
 
-  it('falls back to config_page_missing without recreating when config page was deleted', async () => {
+  it('treats missing config page on boot as fresh_install without inheriting prior state and allows direct initializeAndEnable', async () => {
     const graph = createEmptyGraphFixture('graph-deleted-cfg');
     const priorLocal = {
       ...createDefaultGraphLocalState('fresh_init'),
       readwiseAccessToken: 'rw_valid_token_12345',
       enabled: true,
+      autoSyncEnabled: true,
       knownConfigPageUuid: 'old-deleted-cfg-uuid',
+      readwiseCursor: {
+        lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
+        lastAdmissionRuleHash: 'old-hash',
+        pendingRetryDocIds: ['doc-1'],
+        lastSuccessAt: '2026-12-05T09:00:00.000Z',
+      },
     };
     const env = createMockControllerEnv(graph, {
-      byGraphKey: { 'graph-deleted-cfg': priorLocal },
+      byGraphKey: {
+        'old-deleted-cfg-uuid': priorLocal,
+        'graph-deleted-cfg': priorLocal,
+      },
+    });
+    const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
+    const controller = new PluginController({
+      sdk: env.sdk,
+      readerClient: { verifyAuth: vi.fn(async () => true), listPage: vi.fn() },
+      settingsAdapter: env.settingsAdapter,
+      scheduler: new SyncScheduler(clock.api),
+      now: clock.api.now,
+    });
+
+    const snap = await controller.boot();
+    expect(snap.lifecycle).toEqual({
+      status: 'disabled',
+      graphKey: 'graph-deleted-cfg',
+      reason: 'fresh_install',
+      lastError: null,
+    });
+    expect(snap.graphConfig).toBeNull();
+    expect(snap.configPageUuid).toBeNull();
+    expect(snap.localState).toEqual(createDefaultGraphLocalState('fresh_init'));
+    expect(env.graphWriteCalls).toHaveLength(0);
+    expect(env.settingsWriteCalls).toHaveLength(0);
+
+    const initRes = await controller.initializeAndEnable(createDefaultGraphConfig(), {
+      readwiseAccessToken: 'rw_fresh_token_67890',
+      pollIntervalMinutes: 30,
+    });
+    expect(initRes.ok).toBe(true);
+    if (initRes.ok) {
+      expect(initRes.configPageUuid).not.toBe('old-deleted-cfg-uuid');
+      expect(env.getStoredSettings().byGraphKey[initRes.configPageUuid]).toMatchObject({
+        readwiseAccessToken: 'rw_fresh_token_67890',
+        enabled: true,
+        knownConfigPageUuid: initRes.configPageUuid,
+      });
+    }
+  });
+
+  it('boots cleanly as fresh_install when a same-named graph is deleted and recreated', async () => {
+    const originalGraph = createEmptyGraphFixture('folio test');
+    const env = createMockControllerEnv(originalGraph);
+    const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
+    const listPage = vi.fn(async (): Promise<ReaderListPageResponse> => ({
+      count: 0,
+      nextPageCursor: null,
+      results: [],
+    }));
+    const controller = new PluginController({
+      sdk: env.sdk,
+      readerClient: { verifyAuth: vi.fn(async () => true), listPage },
+      settingsAdapter: env.settingsAdapter,
+      scheduler: new SyncScheduler(clock.api),
+      now: clock.api.now,
+    });
+
+    await controller.boot();
+    const firstInit = await controller.initializeAndEnable(createDefaultGraphConfig(), {
+      readwiseAccessToken: 'rw_old_graph_token',
+      autoSyncEnabled: true,
+      pollIntervalMinutes: 15,
+    });
+    expect(firstInit.ok).toBe(true);
+    const oldUuid = firstInit.ok ? firstInit.configPageUuid : '';
+    expect(env.getStoredSettings().byGraphKey[oldUuid]?.readwiseAccessToken).toBe('rw_old_graph_token');
+    expect(env.getStoredSettings().byGraphKey['folio test']).toBeUndefined();
+
+    const recreatedGraph = createEmptyGraphFixture('folio test');
+    env.switchGraph(recreatedGraph);
+    const writesBeforeBoot = env.graphWriteCalls.length;
+    const settingsWritesBeforeBoot = env.settingsWriteCalls.length;
+
+    const recreatedSnap = await controller.handleGraphChanged();
+    expect(recreatedSnap.lifecycle).toEqual({
+      status: 'disabled',
+      graphKey: 'folio test',
+      reason: 'fresh_install',
+      lastError: null,
+    });
+    expect(recreatedSnap.configPageUuid).toBeNull();
+    expect(recreatedSnap.graphConfig).toBeNull();
+    expect(recreatedSnap.localState).toEqual(createDefaultGraphLocalState('fresh_init'));
+    expect(env.graphWriteCalls.length).toBe(writesBeforeBoot);
+    expect(env.settingsWriteCalls.length).toBe(settingsWritesBeforeBoot);
+
+    const secondInit = await controller.initializeAndEnable(createDefaultGraphConfig(), {
+      readwiseAccessToken: 'rw_new_graph_token',
+      pollIntervalMinutes: 30,
+    });
+    expect(secondInit.ok).toBe(true);
+    if (secondInit.ok) {
+      expect(secondInit.configPageUuid).not.toBe(oldUuid);
+      expect(env.getStoredSettings().byGraphKey[secondInit.configPageUuid]).toMatchObject({
+        readwiseAccessToken: 'rw_new_graph_token',
+        enabled: true,
+        autoSyncEnabled: false,
+        knownConfigPageUuid: secondInit.configPageUuid,
+      });
+      expect(env.getStoredSettings().byGraphKey['folio test']).toBeUndefined();
+    }
+  });
+
+  it('preserves local state seamlessly when graph is renamed with the same configPageUuid', async () => {
+    const { fixture: oldGraph, config } = createProvisionedGraphFixture('logseq_db_old');
+    const sharedConfigPageUuid = 'cfg-uuid-stable-rename';
+    oldGraph.configPage!.uuid = sharedConfigPageUuid;
+
+    const savedCursor = {
+      lastUpdatedAfter: '2026-12-05T09:15:00.000Z',
+      lastAdmissionRuleHash: computeAdmissionRuleHash(config),
+      pendingRetryDocIds: ['doc-pending'],
+      lastSuccessAt: '2026-12-05T09:15:00.000Z',
+    };
+    const local = {
+      ...createDefaultGraphLocalState('fresh_init'),
+      readwiseAccessToken: 'rw_rename_token',
+      enabled: true,
+      autoSyncEnabled: true,
+      pollIntervalMinutes: 15,
+      knownConfigPageUuid: sharedConfigPageUuid,
+      readwiseCursor: savedCursor,
+    };
+
+    const env = createMockControllerEnv(oldGraph, {
+      byGraphKey: { [sharedConfigPageUuid]: local },
+    });
+    const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
+    const controller = new PluginController({
+      sdk: env.sdk,
+      settingsAdapter: env.settingsAdapter,
+      scheduler: new SyncScheduler(clock.api),
+      now: clock.api.now,
+    });
+
+    const snapOld = await controller.boot();
+    expect(snapOld.lifecycle).toMatchObject({
+      status: 'enabled',
+      graphKey: 'logseq_db_old',
+    });
+
+    const { fixture: renamedGraph } = createProvisionedGraphFixture('logseq_db_new');
+    renamedGraph.configPage = { ...oldGraph.configPage! };
+    env.switchGraph(renamedGraph);
+
+    const snapRenamed = await controller.handleGraphChanged();
+    expect(snapRenamed.lifecycle).toMatchObject({
+      status: 'enabled',
+      graphKey: 'logseq_db_new',
+      nextPollAt: '2026-12-05T10:01:00.000Z',
+    });
+    expect(snapRenamed.graphKey).toBe('logseq_db_new');
+    expect(snapRenamed.configPageUuid).toBe(sharedConfigPageUuid);
+    expect(snapRenamed.localState).toEqual(local);
+    expect(env.settingsWriteCalls).toHaveLength(0);
+  });
+
+  it('migrates legacy bare graphKey entry to configPageUuid on boot and never falls back on mismatched knownConfigPageUuid', async () => {
+    const { fixture, config } = createProvisionedGraphFixture('logseq_db_old');
+    const pageUuid = fixture.configPage!.uuid;
+    const legacyLocal = {
+      ...createDefaultGraphLocalState('fresh_init'),
+      readwiseAccessToken: 'rw_legacy_token',
+      enabled: true,
+      autoSyncEnabled: true,
+      pollIntervalMinutes: 20,
+      knownConfigPageUuid: pageUuid,
+      readwiseCursor: {
+        lastUpdatedAfter: '2026-12-05T08:00:00.000Z',
+        lastAdmissionRuleHash: computeAdmissionRuleHash(config),
+        pendingRetryDocIds: [],
+        lastSuccessAt: '2026-12-05T08:00:00.000Z',
+      },
+    };
+    const otherLocal = {
+      ...createDefaultGraphLocalState('fresh_init'),
+      readwiseAccessToken: 'rw_other_token',
+      enabled: true,
+      knownConfigPageUuid: 'cfg-uuid-other',
+    };
+
+    const env = createMockControllerEnv(fixture, {
+      byGraphKey: {
+        logseq_db_old: legacyLocal,
+        'cfg-uuid-other': otherLocal,
+      },
     });
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
     const controller = new PluginController({
@@ -731,11 +930,45 @@ describe('runtime/controller', () => {
 
     const snap = await controller.boot();
     expect(snap.lifecycle).toMatchObject({
-      status: 'disabled',
-      graphKey: 'graph-deleted-cfg',
-      reason: 'config_page_missing',
+      status: 'enabled',
+      graphKey: 'logseq_db_old',
     });
-    expect(env.graphWriteCalls).toHaveLength(0);
+    expect(snap.configPageUuid).toBe(pageUuid);
+    expect(snap.localState).toEqual(legacyLocal);
+    expect(env.settingsWriteCalls).toHaveLength(1);
+    expect(env.getStoredSettings().byGraphKey[pageUuid]).toEqual(legacyLocal);
+    expect(env.getStoredSettings().byGraphKey['logseq_db_old']).toBeUndefined();
+    expect(env.getStoredSettings().byGraphKey['cfg-uuid-other']).toEqual(otherLocal);
+
+    const { fixture: mismatchFixture } = createProvisionedGraphFixture('logseq_db_same_name');
+    mismatchFixture.configPage!.uuid = 'cfg-uuid-brand-new';
+    const mismatchEnv = createMockControllerEnv(mismatchFixture, {
+      byGraphKey: {
+        logseq_db_same_name: {
+          ...createDefaultGraphLocalState('fresh_init'),
+          readwiseAccessToken: 'rw_wrong_graph_token',
+          enabled: true,
+          knownConfigPageUuid: 'cfg-uuid-different',
+        },
+      },
+    });
+    const mismatchController = new PluginController({
+      sdk: mismatchEnv.sdk,
+      settingsAdapter: mismatchEnv.settingsAdapter,
+      scheduler: new SyncScheduler(clock.api),
+      now: clock.api.now,
+    });
+
+    const mismatchSnap = await mismatchController.boot();
+    expect(mismatchSnap.lifecycle).toEqual({
+      status: 'disabled',
+      graphKey: 'logseq_db_same_name',
+      reason: 'device_join',
+      lastError: null,
+    });
+    expect(mismatchSnap.localState?.readwiseAccessToken).toBe('');
+    expect(mismatchSnap.localState?.knownConfigPageUuid).toBe('cfg-uuid-brand-new');
+    expect(mismatchEnv.settingsWriteCalls).toHaveLength(0);
   });
 
   it('transitions to disabled(token_invalidated) on 401 and stays enabled on 403 during sync', async () => {
@@ -754,8 +987,9 @@ describe('runtime/controller', () => {
         lastSuccessAt: '2026-12-05T09:00:00.000Z',
       },
     };
+    const configPageUuid = fixture.configPage!.uuid;
     const env = createMockControllerEnv(fixture, {
-      byGraphKey: { 'graph-auth-test': local },
+      byGraphKey: { [configPageUuid]: local },
     });
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
     const scheduler = new SyncScheduler(clock.api);
@@ -799,7 +1033,7 @@ describe('runtime/controller', () => {
       reason: 'token_invalidated',
     });
     expect(scheduler.getNextPollAt()).toBeNull();
-    expect(env.getStoredSettings().byGraphKey['graph-auth-test']?.enabled).toBe(false);
+    expect(env.getStoredSettings().byGraphKey[configPageUuid]?.enabled).toBe(false);
   });
 
   it('isolates per-graph state and aborts active sync on handleGraphChanged()', async () => {
@@ -820,7 +1054,8 @@ describe('runtime/controller', () => {
       },
     };
 
-    const env = createMockControllerEnv(graphA, { byGraphKey: { 'graph-a': localA } });
+    const graphAUuid = graphA.configPage!.uuid;
+    const env = createMockControllerEnv(graphA, { byGraphKey: { [graphAUuid]: localA } });
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
     const scheduler = new SyncScheduler(clock.api);
 
@@ -870,8 +1105,9 @@ describe('runtime/controller', () => {
     expect(snapAfterSwitch.lifecycle).toMatchObject({
       status: 'unsupported_graph',
     });
-    expect(env.getStoredSettings().byGraphKey['graph-a']?.enabled).toBe(true);
+    expect(env.getStoredSettings().byGraphKey[graphAUuid]?.enabled).toBe(true);
     expect(env.getStoredSettings().byGraphKey['graph-b']).toBeUndefined();
+    expect(Object.keys(env.getStoredSettings().byGraphKey)).toEqual([graphAUuid]);
   });
 
   it('saveConfig provisions newly enabled defaults and disableForCurrentGraph stops scheduler & marks user_disabled', async () => {
@@ -886,7 +1122,8 @@ describe('runtime/controller', () => {
       pollIntervalMinutes: 30,
       knownConfigPageUuid: fixture.configPage!.uuid,
     };
-    const env = createMockControllerEnv(fixture, { byGraphKey: { 'graph-save': local } });
+    const configPageUuid = fixture.configPage!.uuid;
+    const env = createMockControllerEnv(fixture, { byGraphKey: { [configPageUuid]: local } });
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
     const scheduler = new SyncScheduler(clock.api);
     const readerClient: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'> = {
@@ -930,19 +1167,20 @@ describe('runtime/controller', () => {
       reason: 'user_disabled',
       lastError: null,
     });
-    expect(env.getStoredSettings().byGraphKey['graph-save']?.enabled).toBe(false);
+    expect(env.getStoredSettings().byGraphKey[configPageUuid]?.enabled).toBe(false);
   });
 
-  it('transitions to disabled(config_page_missing) when config page is deleted mid-session before sync', async () => {
+  it('resets cleanly to disabled(fresh_install) when config page is deleted mid-session before sync and allows direct re-initialization', async () => {
     const { fixture } = createProvisionedGraphFixture('graph-mid-delete');
+    const oldConfigUuid = fixture.configPage!.uuid;
     const local = {
       ...createDefaultGraphLocalState('fresh_init'),
       readwiseAccessToken: 'rw_token_mid_12345',
       enabled: true,
       autoSyncEnabled: true,
-      knownConfigPageUuid: fixture.configPage!.uuid,
+      knownConfigPageUuid: oldConfigUuid,
     };
-    const env = createMockControllerEnv(fixture, { byGraphKey: { 'graph-mid-delete': local } });
+    const env = createMockControllerEnv(fixture, { byGraphKey: { [oldConfigUuid]: local } });
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
     const scheduler = new SyncScheduler(clock.api);
     const listPage = vi.fn();
@@ -961,12 +1199,32 @@ describe('runtime/controller', () => {
     await controller.triggerSync('manual');
     expect(listPage).not.toHaveBeenCalled();
     expect(scheduler.getNextPollAt()).toBeNull();
-    expect(controller.getSnapshot().lifecycle).toMatchObject({
+    const snap = controller.getSnapshot();
+    expect(snap.lifecycle).toEqual({
       status: 'disabled',
-      reason: 'config_page_missing',
+      graphKey: 'graph-mid-delete',
+      reason: 'fresh_install',
+      lastError: null,
     });
-    expect(env.getStoredSettings().byGraphKey['graph-mid-delete']?.enabled).toBe(false);
+    expect(snap.graphConfig).toBeNull();
+    expect(snap.configPageUuid).toBeNull();
+    expect(snap.localState).toEqual(createDefaultGraphLocalState('fresh_init'));
+    expect(env.getStoredSettings().byGraphKey[oldConfigUuid]).toBeUndefined();
     expect(env.graphWriteCalls).toHaveLength(0);
+
+    const reinitRes = await controller.initializeAndEnable(createDefaultGraphConfig(), {
+      readwiseAccessToken: 'rw_token_reinit_999',
+      pollIntervalMinutes: 30,
+    });
+    expect(reinitRes.ok).toBe(true);
+    if (reinitRes.ok) {
+      expect(reinitRes.configPageUuid).not.toBe(oldConfigUuid);
+      expect(env.getStoredSettings().byGraphKey[reinitRes.configPageUuid]).toMatchObject({
+        readwiseAccessToken: 'rw_token_reinit_999',
+        enabled: true,
+        knownConfigPageUuid: reinitRes.configPageUuid,
+      });
+    }
   });
 
   it('does not hang in booting when datascriptQuery fails during boot', async () => {

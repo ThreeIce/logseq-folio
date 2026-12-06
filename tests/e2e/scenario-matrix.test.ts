@@ -1770,8 +1770,10 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     expect(manualAfterDisable?.kind).toBe('completed');
     expect(reader.calls.length).toBeGreaterThan(callsAfterEnable);
 
-    const cursorA = harness.getSettings().byGraphKey['graph-A']?.readwiseCursor;
+    const configPageUuidA = initA.ok ? initA.configPageUuid : '';
+    const cursorA = harness.getSettings().byGraphKey[configPageUuidA]?.readwiseCursor;
     expect(cursorA?.lastUpdatedAfter).toBe('2026-12-05T10:00:00.000Z');
+    expect(harness.getSettings().byGraphKey['graph-A']).toBeUndefined();
 
     harness.switchDb(dbB);
     const snapB = await harness.controller.boot();
@@ -1783,8 +1785,9 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     });
     expect(dbB.counters.total).toBe(0);
     expect(harness.getSettings().byGraphKey['graph-B']).toBeUndefined();
-    expect(harness.getSettings().byGraphKey['graph-A']?.readwiseAccessToken).toBe('rw_token_A');
-    expect(harness.getSettings().byGraphKey['graph-A']?.readwiseCursor).toEqual(cursorA);
+    expect(Object.keys(harness.getSettings().byGraphKey)).toEqual([configPageUuidA]);
+    expect(harness.getSettings().byGraphKey[configPageUuidA]?.readwiseAccessToken).toBe('rw_token_A');
+    expect(harness.getSettings().byGraphKey[configPageUuidA]?.readwiseCursor).toEqual(cursorA);
 
     const deviceTwoController = new PluginController({
       sdk: dbA.createSdk(),
