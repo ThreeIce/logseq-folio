@@ -35,11 +35,6 @@ const DISABLED_REASON_COPY: Readonly<
     title: '检测到图谱共享配置',
     detail: '已读取共享规则与映射。请在本机填写 Readwise Access Token 后完成初始化。',
   },
-  config_page_missing: {
-    isError: true,
-    title: '图谱专属配置页缺失',
-    detail: '未在当前图谱找到插件配置页，同步已暂停。请核对规则与映射后重新保存。',
-  },
   token_missing: {
     isError: false,
     title: '尚未配置 Readwise Access Token',

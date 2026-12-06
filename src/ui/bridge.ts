@@ -105,7 +105,6 @@ export function getToolbarBadgeState(lifecycle: PluginLifecycleState): ToolbarBa
       const hasError =
         lifecycle.lastError !== null ||
         lifecycle.reason === 'token_invalidated' ||
-        lifecycle.reason === 'config_page_missing' ||
         lifecycle.reason === 'invalid_config';
       if (hasError) {
         return {

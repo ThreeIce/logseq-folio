@@ -154,31 +154,26 @@ export function parseGraphSharedConfig(raw: unknown): ParseGraphConfigResult {
     return { ok: false, error: 'features.importReaderTags must be a boolean' };
   }
 
-  let titleSanitization: TitleSanitizationConfig;
-  if (decoded.titleSanitization === undefined) {
-    titleSanitization = { ...DEFAULT_TITLE_SANITIZATION };
-  } else {
-    if (!isPlainObject(decoded.titleSanitization)) {
-      return { ok: false, error: 'titleSanitization must be an object' };
-    }
-    const { slashReplacement, hashReplacement } = decoded.titleSanitization;
-    if (typeof slashReplacement !== 'string' || typeof hashReplacement !== 'string') {
-      return {
-        ok: false,
-        error: 'titleSanitization.slashReplacement and hashReplacement must be strings',
-      };
-    }
-    if (!isValidTitleReplacement(slashReplacement) || !isValidTitleReplacement(hashReplacement)) {
-      return {
-        ok: false,
-        error: 'titleSanitization replacements cannot contain /, #, [, ], or newlines',
-      };
-    }
-    titleSanitization = {
-      slashReplacement,
-      hashReplacement,
+  if (!isPlainObject(decoded.titleSanitization)) {
+    return { ok: false, error: 'titleSanitization must be an object' };
+  }
+  const { slashReplacement, hashReplacement } = decoded.titleSanitization;
+  if (typeof slashReplacement !== 'string' || typeof hashReplacement !== 'string') {
+    return {
+      ok: false,
+      error: 'titleSanitization.slashReplacement and hashReplacement must be strings',
     };
   }
+  if (!isValidTitleReplacement(slashReplacement) || !isValidTitleReplacement(hashReplacement)) {
+    return {
+      ok: false,
+      error: 'titleSanitization replacements cannot contain /, #, [, ], or newlines',
+    };
+  }
+  const titleSanitization: TitleSanitizationConfig = {
+    slashReplacement,
+    hashReplacement,
+  };
 
   if (
     !isPlainObject(decoded.sources) ||
@@ -190,26 +185,12 @@ export function parseGraphSharedConfig(raw: unknown): ParseGraphConfigResult {
 
   const rawAdmission = decoded.sources.readwiseReader.admission;
   if (
+    typeof rawAdmission.excludePureFeed !== 'boolean' ||
     typeof rawAdmission.includeWithHighlights !== 'boolean' ||
     typeof rawAdmission.includeWithDocumentNote !== 'boolean' ||
     !Array.isArray(rawAdmission.syncTags)
   ) {
     return { ok: false, error: 'Invalid sources.readwiseReader.admission fields' };
-  }
-
-  let excludePureFeed: boolean;
-  if (rawAdmission.excludePureFeed !== undefined) {
-    if (typeof rawAdmission.excludePureFeed !== 'boolean') {
-      return { ok: false, error: 'admission.excludePureFeed must be a boolean' };
-    }
-    excludePureFeed = rawAdmission.excludePureFeed;
-  } else if (rawAdmission.excludeFeed !== undefined) {
-    if (typeof rawAdmission.excludeFeed !== 'boolean') {
-      return { ok: false, error: 'admission.excludeFeed must be a boolean' };
-    }
-    excludePureFeed = rawAdmission.excludeFeed;
-  } else {
-    excludePureFeed = true;
   }
 
   const syncTags: string[] = [];
@@ -282,7 +263,7 @@ export function parseGraphSharedConfig(raw: unknown): ParseGraphConfigResult {
       sources: {
         readwiseReader: {
           admission: {
-            excludePureFeed,
+            excludePureFeed: rawAdmission.excludePureFeed,
             includeWithHighlights: rawAdmission.includeWithHighlights,
             includeWithDocumentNote: rawAdmission.includeWithDocumentNote,
             syncTags,

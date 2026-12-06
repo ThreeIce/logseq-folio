@@ -761,27 +761,26 @@ describe('Preact Main UI & BindingsTab', () => {
     });
   });
 
-  it('shows missing config warning and 确认并重新保存配置 recovery CTA in config_page_missing state', async () => {
+  it('shows invalid config warning and 确认并重新保存配置 recovery CTA in invalid_config state', async () => {
     const container = createContainer();
     const { controller, spies } = createFakeController({
       lifecycle: {
         status: 'disabled',
         graphKey: 'test-db',
-        reason: 'config_page_missing',
+        reason: 'invalid_config',
         lastError: {
-          code: 'CONFIG_PAGE_MISSING',
-          message: 'Shared plugin configuration page is missing from this graph',
+          code: 'INVALID_GRAPH_CONFIG',
+          message: 'Graph shared configuration is malformed',
           recoverable: true,
           occurredAt: '2026-12-05T00:00:00.000Z',
         },
       },
       graphKey: 'test-db',
       graphConfig: null,
-      configPageUuid: null,
+      configPageUuid: 'cfg-invalid-uuid',
       localState: {
         ...createDefaultGraphLocalState('fresh_init'),
         readwiseAccessToken: 'rw_saved_token',
-        knownConfigPageUuid: 'old-uuid',
       },
       schemaCatalog: makeCatalog(),
       lastReport: null,
@@ -790,7 +789,7 @@ describe('Preact Main UI & BindingsTab', () => {
     render(h(App, { controller, initialTab: 'sync' }), container);
     await flushUi();
 
-    expect(container.textContent).toContain('图谱专属配置页缺失');
+    expect(container.textContent).toContain('图谱共享配置异常');
 
     const cta = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('确认并重新保存配置'),

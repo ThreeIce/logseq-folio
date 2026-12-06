@@ -294,7 +294,6 @@ function makeLocalState(overrides: Partial<PerGraphLocalState> = {}): PerGraphLo
     ...base,
     readwiseAccessToken: 'rw_secret_abc123456789',
     enabled: true,
-    knownConfigPageUuid: 'cfg-page-uuid',
     ...overrides,
   };
 }

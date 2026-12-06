@@ -299,7 +299,6 @@ export type DisabledReason =
   | 'device_join'
   | 'token_missing'
   | 'token_invalidated'
-  | 'config_page_missing'
   | 'user_disabled'
   | 'invalid_config';
 

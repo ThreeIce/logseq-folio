@@ -15,7 +15,6 @@ export interface PerGraphLocalState {
   readonly autoSyncEnabled: boolean;
   readonly pollIntervalMinutes: number;
   readonly startupDelaySeconds: number;
-  readonly knownConfigPageUuid: string | null;
   readonly readwiseCursor: ReadwiseCursorState;
 }
 
@@ -47,7 +46,6 @@ export function createDefaultGraphLocalState(
     autoSyncEnabled: false,
     pollIntervalMinutes: DEFAULT_POLL_INTERVAL_MINUTES,
     startupDelaySeconds: DEFAULT_STARTUP_DELAY_SECONDS,
-    knownConfigPageUuid: null,
     readwiseCursor: {
       lastUpdatedAfter: null,
       lastAdmissionRuleHash: null,
@@ -96,7 +94,6 @@ function parsePerGraphLocalState(raw: unknown): PerGraphLocalState | null {
       typeof raw.autoSyncEnabled === 'boolean' ? raw.autoSyncEnabled : defaults.autoSyncEnabled,
     pollIntervalMinutes,
     startupDelaySeconds,
-    knownConfigPageUuid: asNullableNonEmptyString(raw.knownConfigPageUuid),
     readwiseCursor: {
       lastUpdatedAfter: rawCursor ? asNullableNonEmptyString(rawCursor.lastUpdatedAfter) : null,
       lastAdmissionRuleHash: rawCursor

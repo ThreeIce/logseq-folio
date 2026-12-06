@@ -226,16 +226,16 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
     expect(computeAdmissionRuleHash(cfgIncludePureFeed)).not.toBe(h1);
   });
 
-  it('parses excludePureFeed with backward compatibility for legacy excludeFeed and omitted field', () => {
+  it('requires boolean excludePureFeed and rejects omitted or non-boolean values', () => {
     const base = createDefaultGraphConfig('2026-12-05T12:00:00.000Z');
     expect(base.sources.readwiseReader.admission.excludePureFeed).toBe(true);
 
-    const withLegacyFalse = parseGraphSharedConfig({
+    const withFalse = parseGraphSharedConfig({
       ...base,
       sources: {
         readwiseReader: {
           admission: {
-            excludeFeed: false,
+            excludePureFeed: false,
             includeWithHighlights: true,
             includeWithDocumentNote: true,
             syncTags: ['keep'],
@@ -243,20 +243,19 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
         },
       },
     });
-    expect(withLegacyFalse.ok).toBe(true);
-    if (withLegacyFalse.ok) {
-      expect(withLegacyFalse.value.sources.readwiseReader.admission.excludePureFeed).toBe(false);
-      const serialized = serializeGraphSharedConfig(withLegacyFalse.value);
+    expect(withFalse.ok).toBe(true);
+    if (withFalse.ok) {
+      expect(withFalse.value.sources.readwiseReader.admission.excludePureFeed).toBe(false);
+      const serialized = serializeGraphSharedConfig(withFalse.value);
       expect(serialized).toContain('"excludePureFeed":false');
-      expect(serialized).not.toContain('excludeFeed');
     }
 
-    const withLegacyTrue = parseGraphSharedConfig({
+    const withTrue = parseGraphSharedConfig({
       ...base,
       sources: {
         readwiseReader: {
           admission: {
-            excludeFeed: true,
+            excludePureFeed: true,
             includeWithHighlights: true,
             includeWithDocumentNote: true,
             syncTags: [],
@@ -264,9 +263,9 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
         },
       },
     });
-    expect(withLegacyTrue.ok).toBe(true);
-    if (withLegacyTrue.ok) {
-      expect(withLegacyTrue.value.sources.readwiseReader.admission.excludePureFeed).toBe(true);
+    expect(withTrue.ok).toBe(true);
+    if (withTrue.ok) {
+      expect(withTrue.value.sources.readwiseReader.admission.excludePureFeed).toBe(true);
     }
 
     const withOmitted = parseGraphSharedConfig({
@@ -281,29 +280,7 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
         },
       },
     });
-    expect(withOmitted.ok).toBe(true);
-    if (withOmitted.ok) {
-      expect(withOmitted.value.sources.readwiseReader.admission.excludePureFeed).toBe(true);
-    }
-
-    const withBoth = parseGraphSharedConfig({
-      ...base,
-      sources: {
-        readwiseReader: {
-          admission: {
-            excludePureFeed: false,
-            excludeFeed: true,
-            includeWithHighlights: true,
-            includeWithDocumentNote: true,
-            syncTags: [],
-          },
-        },
-      },
-    });
-    expect(withBoth.ok).toBe(true);
-    if (withBoth.ok) {
-      expect(withBoth.value.sources.readwiseReader.admission.excludePureFeed).toBe(false);
-    }
+    expect(withOmitted.ok).toBe(false);
 
     const badExcludePureFeed = parseGraphSharedConfig({
       ...base,
@@ -319,24 +296,9 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
       },
     });
     expect(badExcludePureFeed.ok).toBe(false);
-
-    const badLegacyExcludeFeed = parseGraphSharedConfig({
-      ...base,
-      sources: {
-        readwiseReader: {
-          admission: {
-            excludeFeed: 'no',
-            includeWithHighlights: true,
-            includeWithDocumentNote: true,
-            syncTags: [],
-          },
-        },
-      },
-    });
-    expect(badLegacyExcludeFeed.ok).toBe(false);
   });
 
-  it('parses titleSanitization with backward-compat defaults, allows empty string, rejects unsafe characters, and leaves admissionRuleHash unchanged', () => {
+  it('requires titleSanitization object, allows empty string, rejects unsafe characters, and leaves admissionRuleHash unchanged', () => {
     const base = createDefaultGraphConfig('2026-12-05T12:00:00.000Z');
     expect(base.titleSanitization).toEqual(DEFAULT_TITLE_SANITIZATION);
     expect(isValidTitleReplacement('')).toBe(true);
@@ -352,13 +314,9 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
     expect(isValidTitleReplacement('\n')).toBe(false);
     expect(isValidTitleReplacement('\r')).toBe(false);
 
-    const legacyWithoutField: Record<string, unknown> = { ...base };
-    delete legacyWithoutField.titleSanitization;
-    const parsedLegacy = parseGraphSharedConfig(legacyWithoutField);
-    expect(parsedLegacy.ok).toBe(true);
-    if (parsedLegacy.ok) {
-      expect(parsedLegacy.value.titleSanitization).toEqual(DEFAULT_TITLE_SANITIZATION);
-    }
+    const withoutField: Record<string, unknown> = { ...base };
+    delete withoutField.titleSanitization;
+    expect(parseGraphSharedConfig(withoutField).ok).toBe(false);
 
     const withEmptyAndCustom = parseGraphSharedConfig({
       ...base,
@@ -443,7 +401,6 @@ describe('local-config defaults, parsing, and graphKey derivation', () => {
           autoSyncEnabled: false,
           pollIntervalMinutes: 1,
           startupDelaySeconds: -10,
-          knownConfigPageUuid: 'uuid-cfg',
           readwiseCursor: {
             lastUpdatedAfter: '2026-12-05T00:00:00Z',
             lastAdmissionRuleHash: 'v1:0123456789abcdef',

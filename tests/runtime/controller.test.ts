@@ -585,7 +585,6 @@ describe('runtime/controller', () => {
       enabled: true,
       autoSyncEnabled: true,
       pollIntervalMinutes: 30,
-      knownConfigPageUuid: fixture.configPage!.uuid,
       readwiseCursor: {
         lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
         lastAdmissionRuleHash: computeAdmissionRuleHash(config),
@@ -722,7 +721,6 @@ describe('runtime/controller', () => {
       readwiseAccessToken: 'rw_valid_token_12345',
       enabled: true,
       autoSyncEnabled: true,
-      knownConfigPageUuid: 'old-deleted-cfg-uuid',
       readwiseCursor: {
         lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
         lastAdmissionRuleHash: 'old-hash',
@@ -768,7 +766,6 @@ describe('runtime/controller', () => {
       expect(env.getStoredSettings().byGraphKey[initRes.configPageUuid]).toMatchObject({
         readwiseAccessToken: 'rw_fresh_token_67890',
         enabled: true,
-        knownConfigPageUuid: initRes.configPageUuid,
       });
     }
   });
@@ -830,7 +827,6 @@ describe('runtime/controller', () => {
         readwiseAccessToken: 'rw_new_graph_token',
         enabled: true,
         autoSyncEnabled: false,
-        knownConfigPageUuid: secondInit.configPageUuid,
       });
       expect(env.getStoredSettings().byGraphKey['folio test']).toBeUndefined();
     }
@@ -853,7 +849,6 @@ describe('runtime/controller', () => {
       enabled: true,
       autoSyncEnabled: true,
       pollIntervalMinutes: 15,
-      knownConfigPageUuid: sharedConfigPageUuid,
       readwiseCursor: savedCursor,
     };
 
@@ -890,34 +885,21 @@ describe('runtime/controller', () => {
     expect(env.settingsWriteCalls).toHaveLength(0);
   });
 
-  it('migrates legacy bare graphKey entry to configPageUuid on boot and never falls back on mismatched knownConfigPageUuid', async () => {
-    const { fixture, config } = createProvisionedGraphFixture('logseq_db_old');
-    const pageUuid = fixture.configPage!.uuid;
-    const legacyLocal = {
-      ...createDefaultGraphLocalState('fresh_init'),
-      readwiseAccessToken: 'rw_legacy_token',
-      enabled: true,
-      autoSyncEnabled: true,
-      pollIntervalMinutes: 20,
-      knownConfigPageUuid: pageUuid,
-      readwiseCursor: {
-        lastUpdatedAfter: '2026-12-05T08:00:00.000Z',
-        lastAdmissionRuleHash: computeAdmissionRuleHash(config),
-        pendingRetryDocIds: [],
-        lastSuccessAt: '2026-12-05T08:00:00.000Z',
-      },
-    };
-    const otherLocal = {
-      ...createDefaultGraphLocalState('fresh_init'),
-      readwiseAccessToken: 'rw_other_token',
-      enabled: true,
-      knownConfigPageUuid: 'cfg-uuid-other',
-    };
-
+  it('ignores unrecognized bare graphKey entries and boots as device_join without writing settings', async () => {
+    const { fixture } = createProvisionedGraphFixture('logseq_db_same_name');
+    fixture.configPage!.uuid = 'cfg-uuid-brand-new';
     const env = createMockControllerEnv(fixture, {
       byGraphKey: {
-        logseq_db_old: legacyLocal,
-        'cfg-uuid-other': otherLocal,
+        logseq_db_same_name: {
+          ...createDefaultGraphLocalState('fresh_init'),
+          readwiseAccessToken: 'rw_wrong_graph_token',
+          enabled: true,
+        },
+        'cfg-uuid-other': {
+          ...createDefaultGraphLocalState('fresh_init'),
+          readwiseAccessToken: 'rw_other_token',
+          enabled: true,
+        },
       },
     });
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
@@ -929,46 +911,15 @@ describe('runtime/controller', () => {
     });
 
     const snap = await controller.boot();
-    expect(snap.lifecycle).toMatchObject({
-      status: 'enabled',
-      graphKey: 'logseq_db_old',
-    });
-    expect(snap.configPageUuid).toBe(pageUuid);
-    expect(snap.localState).toEqual(legacyLocal);
-    expect(env.settingsWriteCalls).toHaveLength(1);
-    expect(env.getStoredSettings().byGraphKey[pageUuid]).toEqual(legacyLocal);
-    expect(env.getStoredSettings().byGraphKey['logseq_db_old']).toBeUndefined();
-    expect(env.getStoredSettings().byGraphKey['cfg-uuid-other']).toEqual(otherLocal);
-
-    const { fixture: mismatchFixture } = createProvisionedGraphFixture('logseq_db_same_name');
-    mismatchFixture.configPage!.uuid = 'cfg-uuid-brand-new';
-    const mismatchEnv = createMockControllerEnv(mismatchFixture, {
-      byGraphKey: {
-        logseq_db_same_name: {
-          ...createDefaultGraphLocalState('fresh_init'),
-          readwiseAccessToken: 'rw_wrong_graph_token',
-          enabled: true,
-          knownConfigPageUuid: 'cfg-uuid-different',
-        },
-      },
-    });
-    const mismatchController = new PluginController({
-      sdk: mismatchEnv.sdk,
-      settingsAdapter: mismatchEnv.settingsAdapter,
-      scheduler: new SyncScheduler(clock.api),
-      now: clock.api.now,
-    });
-
-    const mismatchSnap = await mismatchController.boot();
-    expect(mismatchSnap.lifecycle).toEqual({
+    expect(snap.lifecycle).toEqual({
       status: 'disabled',
       graphKey: 'logseq_db_same_name',
       reason: 'device_join',
       lastError: null,
     });
-    expect(mismatchSnap.localState?.readwiseAccessToken).toBe('');
-    expect(mismatchSnap.localState?.knownConfigPageUuid).toBe('cfg-uuid-brand-new');
-    expect(mismatchEnv.settingsWriteCalls).toHaveLength(0);
+    expect(snap.configPageUuid).toBe('cfg-uuid-brand-new');
+    expect(snap.localState).toEqual(createDefaultGraphLocalState('device_join'));
+    expect(env.settingsWriteCalls).toHaveLength(0);
   });
 
   it('transitions to disabled(token_invalidated) on 401 and stays enabled on 403 during sync', async () => {
@@ -979,7 +930,6 @@ describe('runtime/controller', () => {
       enabled: true,
       autoSyncEnabled: true,
       pollIntervalMinutes: 30,
-      knownConfigPageUuid: fixture.configPage!.uuid,
       readwiseCursor: {
         lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
         lastAdmissionRuleHash: computeAdmissionRuleHash(config),
@@ -1045,7 +995,6 @@ describe('runtime/controller', () => {
       readwiseAccessToken: 'rw_token_a_12345',
       enabled: true,
       autoSyncEnabled: true,
-      knownConfigPageUuid: graphA.configPage!.uuid,
       readwiseCursor: {
         lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
         lastAdmissionRuleHash: computeAdmissionRuleHash(configA),
@@ -1120,7 +1069,6 @@ describe('runtime/controller', () => {
       enabled: true,
       autoSyncEnabled: true,
       pollIntervalMinutes: 30,
-      knownConfigPageUuid: fixture.configPage!.uuid,
     };
     const configPageUuid = fixture.configPage!.uuid;
     const env = createMockControllerEnv(fixture, { byGraphKey: { [configPageUuid]: local } });
@@ -1178,7 +1126,6 @@ describe('runtime/controller', () => {
       readwiseAccessToken: 'rw_token_mid_12345',
       enabled: true,
       autoSyncEnabled: true,
-      knownConfigPageUuid: oldConfigUuid,
     };
     const env = createMockControllerEnv(fixture, { byGraphKey: { [oldConfigUuid]: local } });
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
@@ -1222,7 +1169,6 @@ describe('runtime/controller', () => {
       expect(env.getStoredSettings().byGraphKey[reinitRes.configPageUuid]).toMatchObject({
         readwiseAccessToken: 'rw_token_reinit_999',
         enabled: true,
-        knownConfigPageUuid: reinitRes.configPageUuid,
       });
     }
   });

@@ -128,22 +128,6 @@ function buildTokenSecrets(token: string): readonly string[] {
   return secrets;
 }
 
-function findLocalStateForConfigPage(
-  allSettings: LocalPluginSettings,
-  pageUuid: string,
-): { readonly state: PerGraphLocalState; readonly legacyKey: string | null } | null {
-  const direct = allSettings.byGraphKey[pageUuid];
-  if (direct !== undefined) {
-    return { state: direct, legacyKey: null };
-  }
-  for (const [key, entry] of Object.entries(allSettings.byGraphKey)) {
-    if (entry.knownConfigPageUuid === pageUuid) {
-      return { state: entry, legacyKey: key };
-    }
-  }
-  return null;
-}
-
 let controllerRunSequence = 0;
 
 export class PluginController {
@@ -315,12 +299,12 @@ export class PluginController {
 
       const allSettings = this.settingsAdapter.read();
       const pageUuid = loadedConfig.pageUuid;
-      const matched = findLocalStateForConfigPage(allSettings, pageUuid);
+      const existingLocal = allSettings.byGraphKey[pageUuid] ?? null;
 
       if (loadedConfig.error !== undefined || !loadedConfig.config) {
         this.graphConfig = null;
         this.configPageUuid = pageUuid;
-        this.localState = matched?.state ?? createDefaultGraphLocalState('device_join');
+        this.localState = existingLocal ?? createDefaultGraphLocalState('device_join');
         this.dispatch({
           type: 'BOOT_DISABLED',
           graphKey,
@@ -334,25 +318,11 @@ export class PluginController {
         return this.getSnapshot();
       }
 
-      if (matched !== null && matched.legacyKey !== null) {
-        const nextByGraphKey = { ...allSettings.byGraphKey };
-        delete nextByGraphKey[matched.legacyKey];
-        nextByGraphKey[pageUuid] = matched.state;
-        await this.settingsAdapter.write({ byGraphKey: nextByGraphKey });
-        if (epoch !== this.bootEpoch) {
-          return this.getSnapshot();
-        }
-      }
-
       this.graphConfig = loadedConfig.config;
       this.configPageUuid = pageUuid;
-      const existingLocal = matched?.state ?? null;
 
       if (existingLocal === null) {
-        this.localState = {
-          ...createDefaultGraphLocalState('device_join'),
-          knownConfigPageUuid: pageUuid,
-        };
+        this.localState = createDefaultGraphLocalState('device_join');
         this.dispatch({
           type: 'BOOT_DISABLED',
           graphKey,
@@ -553,7 +523,6 @@ export class PluginController {
         startupDelaySeconds: clampStartupDelaySeconds(
           localPrefs.startupDelaySeconds ?? baseLocal.startupDelaySeconds,
         ),
-        knownConfigPageUuid: saved.pageUuid,
         readwiseCursor: baseLocal.readwiseCursor,
       };
 
@@ -716,7 +685,6 @@ export class PluginController {
           localPrefs?.startupDelaySeconds !== undefined
             ? clampStartupDelaySeconds(localPrefs.startupDelaySeconds)
             : this.localState.startupDelaySeconds,
-        knownConfigPageUuid: saved.pageUuid,
       };
 
       await this.persistGraphLocalState(saved.pageUuid, nextLocalState);

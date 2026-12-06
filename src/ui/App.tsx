@@ -84,7 +84,6 @@ function getSidebarDotClass(snapshot: ControllerSnapshot): string {
       const hasError =
         lifecycle.lastError !== null ||
         lifecycle.reason === 'token_invalidated' ||
-        lifecycle.reason === 'config_page_missing' ||
         lifecycle.reason === 'invalid_config';
       return hasError ? 'folio-dot--err' : 'folio-dot--idle';
     }
@@ -109,7 +108,6 @@ function getDisabledPrimaryLabel(
   switch (reason) {
     case 'fresh_install':
       return '初始化';
-    case 'config_page_missing':
     case 'invalid_config':
       return '确认并重新保存配置';
     case 'device_join':
