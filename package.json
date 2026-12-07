@@ -4,7 +4,7 @@
   "description": "One-way pull sync from Readwise Reader API v3 into Logseq DB #Reference pages",
   "license": "MIT",
   "author": "ThreeIce",
-  "homepage": "https://github.com/ThreeIce/logseq-folio#readme",
+  "homepage": "https://github.com/ThreeIce/logseq-folio",
   "repository": {
     "type": "git",
     "url": "https://github.com/ThreeIce/logseq-folio.git"
