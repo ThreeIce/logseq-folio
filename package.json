@@ -1,7 +1,24 @@
 {
   "name": "logseq-folio",
   "version": "0.1.0",
-  "private": true,
+  "description": "One-way pull sync from Readwise Reader API v3 into Logseq DB #Reference pages",
+  "license": "MIT",
+  "author": "ThreeIce",
+  "homepage": "https://github.com/ThreeIce/logseq-folio#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ThreeIce/logseq-folio.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ThreeIce/logseq-folio/issues"
+  },
+  "keywords": [
+    "logseq",
+    "logseq-plugin",
+    "logseq-db",
+    "readwise",
+    "readwise-reader"
+  ],
   "type": "module",
   "main": "dist/index.html",
   "logseq": {
