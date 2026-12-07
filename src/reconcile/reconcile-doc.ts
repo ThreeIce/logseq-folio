@@ -431,13 +431,6 @@ export async function reconcileDocument(
   let refPageRef: EntityRef;
 
   if (!existingPage) {
-    const resolvedTitle = resolveNewReferencePageTitle(
-      doc.title,
-      doc.remoteDocId,
-      ctx.snapshot.pagesByLowerTitle,
-      state.batchReservedLowerTitles,
-      ctx.titleSanitization ?? DEFAULT_TITLE_SANITIZATION,
-    );
     const customUuid = await generateDeterministicUuidV5(docAnchor);
     const propertyWrites: PlannedPropertyWrite[] = [];
     for (const spec of activeDocSpecs) {
@@ -453,6 +446,16 @@ export async function reconcileDocument(
         propertyWrites.push(write);
       }
     }
+    for (const nodeOp of nodePageCreateOps) {
+      state.batchReservedLowerTitles.add(nodeOp.title.toLowerCase());
+    }
+    const resolvedTitle = resolveNewReferencePageTitle(
+      doc.title,
+      doc.remoteDocId,
+      ctx.snapshot.pagesByLowerTitle,
+      state.batchReservedLowerTitles,
+      ctx.titleSanitization ?? DEFAULT_TITLE_SANITIZATION,
+    );
     const pageTempId = `ref-page:${docAnchor}`;
     const pageFingerprint = formatPageFingerprints(new Map([[sourceId, desiredDocFp]]));
     docOps.push({
@@ -832,8 +835,18 @@ export async function reconcileDocument(
   await emitContainerInsert(CONTAINER_ROLES.documentNotes, 'Document Notes', pendingNewDocNotes);
   await emitContainerInsert(CONTAINER_ROLES.highlights, 'Highlights', pendingNewHighlights);
 
+  const dedupedNodePageCreateOps: CreateNodePageOp[] = [];
+  const seenNodeCreateTempIds = new Set<string>();
+  for (const nodeOp of nodePageCreateOps) {
+    state.batchReservedLowerTitles.add(nodeOp.title.toLowerCase());
+    if (!seenNodeCreateTempIds.has(nodeOp.tempId)) {
+      seenNodeCreateTempIds.add(nodeOp.tempId);
+      dedupedNodePageCreateOps.push(nodeOp);
+    }
+  }
+
   const ops: MutationOp[] =
-    nodePageCreateOps.length > 0 ? [...nodePageCreateOps, ...docOps] : docOps;
+    dedupedNodePageCreateOps.length > 0 ? [...dedupedNodePageCreateOps, ...docOps] : docOps;
 
   return {
     sourceId,

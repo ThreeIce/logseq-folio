@@ -5,6 +5,7 @@ import type { DocumentMutationPlan, PlannedBlockNode } from '../../src/domain/ty
 import { JournalDateResolver } from '../../src/logseq/codecs';
 import {
   executeDocumentMutationPlan,
+  MutationAbortError,
   MutationStepError,
   type MutationExecutionContext,
 } from '../../src/logseq/mutation-executor';
@@ -752,5 +753,104 @@ describe('mutation-executor', () => {
     );
     expect(err.detail.anchor).toBe('readwise-reader:highlight:abc');
     expect(err.detail.titlePreview).toBe('Quote mentioning [[foo/bar]]');
+  });
+
+  it('aborts cleanly before executing further ops when signal is aborted mid-plan', async () => {
+    const abortController = new AbortController();
+    const createPage = vi.fn(async () => {
+      abortController.abort();
+      return { id: 401, uuid: 'node-page-uuid-401' };
+    });
+    const addBlockTag = vi.fn(async () => undefined);
+    const sdk = {
+      Editor: {
+        createPage,
+        addBlockTag,
+        upsertBlockProperty: vi.fn(async () => undefined),
+        createJournalPage: vi.fn(),
+      },
+    } as unknown as ILSPluginUser;
+
+    const plan: DocumentMutationPlan = {
+      sourceId: 'readwise-reader',
+      remoteDocId: 'doc-abort-mid',
+      docAnchor: 'readwise-reader:doc:doc-abort-mid',
+      isNoOp: false,
+      warnings: [],
+      ops: [
+        {
+          kind: 'create-node-page',
+          tempId: 'node-page:1',
+          title: 'Author Abort',
+          tagIdent: null,
+        },
+        {
+          kind: 'create-reference-page',
+          tempId: 'ref-page:1',
+          customUuid: 'bbbbbbbb-bbbb-5bbb-8bbb-000000000001',
+          title: 'Should Not Be Created',
+          sourceAnchor: 'readwise-reader:doc:doc-abort-mid',
+          tagIdents: [TAG_SPECS.reference.defaultIdent],
+          propertyWrites: [],
+          syncFingerprint: 'readwise-reader=v1:0000000000000000:0',
+        },
+      ],
+    };
+
+    const ctx: MutationExecutionContext = {
+      ...createContext(sdk),
+      signal: abortController.signal,
+    };
+
+    await expect(executeDocumentMutationPlan(sdk, plan, ctx)).rejects.toBeInstanceOf(
+      MutationAbortError,
+    );
+    expect(createPage).toHaveBeenCalledTimes(1);
+    expect(addBlockTag).not.toHaveBeenCalled();
+  });
+
+  it('does not mutate tags on create-node-page when createPage resolves to an already-known page UUID', async () => {
+    const createPage = vi.fn(async () => ({ id: 500, uuid: 'existing-ref-page-uuid' }));
+    const addBlockTag = vi.fn(async () => undefined);
+    const sdk = {
+      Editor: {
+        createPage,
+        addBlockTag,
+        upsertBlockProperty: vi.fn(async () => undefined),
+        createJournalPage: vi.fn(),
+      },
+    } as unknown as ILSPluginUser;
+
+    const sharedTempRefs = new Map([
+      ['ref-page:earlier', { entityId: 500, uuid: 'existing-ref-page-uuid' }],
+    ]);
+    const plan: DocumentMutationPlan = {
+      sourceId: 'readwise-reader',
+      remoteDocId: 'doc-tag-collision',
+      docAnchor: 'readwise-reader:doc:doc-tag-collision',
+      isNoOp: false,
+      warnings: [],
+      ops: [
+        {
+          kind: 'create-node-page',
+          tempId: 'node-page:1',
+          title: 'Rust',
+          tagIdent: ':user.class/Topic',
+        },
+      ],
+    };
+
+    const result = await executeDocumentMutationPlan(sdk, plan, {
+      ...createContext(sdk),
+      sharedTempRefs,
+    });
+
+    expect(createPage).toHaveBeenCalledTimes(1);
+    expect(addBlockTag).not.toHaveBeenCalled();
+    expect(result.createdPages).toBe(0);
+    expect(result.resolvedTempRefs.get('node-page:1')).toEqual({
+      entityId: 500,
+      uuid: 'existing-ref-page-uuid',
+    });
   });
 });

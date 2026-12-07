@@ -20,6 +20,7 @@ import { loadSharedConfig } from '../logseq/config-page-repo';
 import { checkDbGraph } from '../logseq/db-guard';
 import {
   executeDocumentMutationPlan,
+  MutationAbortError,
   MutationStepError,
   type MutationExecutionContext,
   type ResolvedTempRef,
@@ -143,6 +144,7 @@ function buildExecutionContext(
   sdk: ILSPluginUser,
   snapshot: GraphSnapshot,
   bindings: ResolvedBindings,
+  signal?: AbortSignal,
 ): MutationExecutionContext {
   const propTypesByIdent = new Map<string, PropValueType | (string & {})>();
   for (const [ident, prop] of snapshot.schema.propertiesByIdent) {
@@ -184,7 +186,18 @@ function buildExecutionContext(
     journalDates: new JournalDateResolver(sdk),
     existingPageUuids,
     sharedTempRefs: new Map<string, ResolvedTempRef>(),
+    signal,
   };
+}
+
+function maxIsoTimestamp(a: string | null, b: string | null): string | null {
+  if (a === null) {
+    return b;
+  }
+  if (b === null) {
+    return a;
+  }
+  return a >= b ? a : b;
 }
 
 function mergePendingRetryDocIds(
@@ -533,7 +546,7 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
       cancellable: true,
     });
 
-    const execCtx = buildExecutionContext(params.sdk, snapshot, bindings);
+    const execCtx = buildExecutionContext(params.sdk, snapshot, bindings, params.signal);
     const succeededDocIds = new Set<string>();
     const failedDocIds: string[] = [];
     const docErrors: DocumentSyncError[] = [];
@@ -569,6 +582,10 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
           noOpDocs += 1;
         }
       } catch (error) {
+        if (error instanceof MutationAbortError || params.signal?.aborted) {
+          wasCancelled = true;
+          break;
+        }
         failedDocIds.push(plan.remoteDocId);
         const rawTitle = bundleTitleByDocId.get(plan.remoteDocId) ?? null;
         const redactedMessage = redactError(error, secrets);
@@ -611,9 +628,15 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
     });
 
     const finishedAt = new Date(nowFn()).toISOString();
+    const resolvedRetryDocIds = new Set<string>(succeededDocIds);
+    if (!wasCancelled) {
+      for (const clearedId of hydrated.clearedRetryDocIds) {
+        resolvedRetryDocIds.add(clearedId);
+      }
+    }
     const nextPendingRetryDocIds = mergePendingRetryDocIds(
       prevCursor.pendingRetryDocIds,
-      succeededDocIds,
+      resolvedRetryDocIds,
       failedDocIds,
     );
 
@@ -652,8 +675,10 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
 
     const nextCursor: ReadwiseCursorState = shouldAdvanceCursor
       ? {
-          lastUpdatedAfter:
-            hydrated.maxRemoteUpdatedAt ?? prevCursor.lastUpdatedAfter ?? finishedAt,
+          lastUpdatedAfter: fullRescan
+            ? (hydrated.maxRemoteUpdatedAt ?? prevCursor.lastUpdatedAfter ?? finishedAt)
+            : (maxIsoTimestamp(hydrated.maxRemoteUpdatedAt, prevCursor.lastUpdatedAfter) ??
+              finishedAt),
           lastAdmissionRuleHash: admissionRuleHash,
           pendingRetryDocIds: nextPendingRetryDocIds,
           lastSuccessAt: finishedAt,
@@ -731,17 +756,25 @@ export class SyncRunner {
   }
 
   run(params: Omit<ExecuteSyncRunParams, 'signal'>): Promise<SyncExecutionOutcome> {
-    if (this.inflightPromise !== null) {
+    if (this.inflightPromise !== null && !this.activeAbortController?.signal.aborted) {
       return this.inflightPromise;
     }
 
+    const previousPromise = this.inflightPromise;
     const abortController = new AbortController();
     this.activeAbortController = abortController;
 
-    const promise = executeSyncRun({
-      ...params,
-      signal: abortController.signal,
-    }).finally(() => {
+    const executeFresh = (): Promise<SyncExecutionOutcome> =>
+      executeSyncRun({
+        ...params,
+        signal: abortController.signal,
+      });
+
+    const promise = (
+      previousPromise !== null
+        ? previousPromise.catch(() => undefined).then(executeFresh)
+        : executeFresh()
+    ).finally(() => {
       if (this.inflightPromise === promise) {
         this.inflightPromise = null;
       }

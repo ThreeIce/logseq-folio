@@ -228,6 +228,7 @@ describe('resolveNodeRefs', () => {
       { kind: 'create-node-page', tempId: 'node-page:2', title: 'Systems', tagIdent: ':user.class/Topic' },
     ]);
     expect(second.createOps).toEqual([
+      { kind: 'create-node-page', tempId: 'node-page:1', title: 'AI／ML', tagIdent: ':user.class/Topic' },
       { kind: 'create-node-page', tempId: 'node-page:3', title: 'Distributed', tagIdent: ':user.class/Topic' },
     ]);
     expect(second.refs).toEqual([

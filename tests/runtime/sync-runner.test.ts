@@ -799,4 +799,138 @@ describe('runtime/sync-runner', () => {
       errorSpy.mockRestore();
     }
   });
+
+  it('clears unadmitted or deleted pendingRetryDocIds and never regresses lastUpdatedAfter backward', async () => {
+    const config = buildDefaultProvisionedConfig();
+    const { sdk } = createMockRuntimeSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: 'cfg-page-uuid',
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [],
+      allPages: [],
+      pageTagPairs: [],
+    });
+
+    const listPage = vi.fn(
+      async (_token: string, params?: ReaderListParams): Promise<ReaderListPageResponse> => {
+        if (params?.updatedAfter) {
+          return { count: 0, nextPageCursor: null, results: [] };
+        }
+        if (params?.id === 'doc-old-retry') {
+          return {
+            count: 1,
+            nextPageCursor: null,
+            results: [
+              makeRawDoc({
+                id: 'doc-old-retry',
+                title: 'Old Retried Article',
+                notes: 'Still admitted',
+                updated_at: '2025-01-01T00:00:00.000Z',
+              }),
+            ],
+          };
+        }
+        if (params?.id === 'doc-deleted-retry') {
+          return { count: 0, nextPageCursor: null, results: [] };
+        }
+        return { count: 0, nextPageCursor: null, results: [] };
+      },
+    );
+
+    const outcome = await executeSyncRun({
+      sdk,
+      readerClient: { listPage },
+      localState: makeLocalState({
+        readwiseCursor: {
+          lastUpdatedAfter: '2026-12-06T12:00:00.000Z',
+          lastAdmissionRuleHash: computeAdmissionRuleHash(config),
+          pendingRetryDocIds: ['doc-old-retry', 'doc-deleted-retry'],
+          lastSuccessAt: '2026-12-06T12:00:00.000Z',
+        },
+      }),
+      trigger: 'poll',
+    });
+
+    expect(outcome.kind).toBe('completed');
+    if (outcome.kind === 'completed') {
+      expect(outcome.report.status).toBe('success');
+      expect(outcome.nextCursor.lastUpdatedAfter).toBe('2026-12-06T12:00:00.000Z');
+      expect(outcome.nextCursor.pendingRetryDocIds).toEqual([]);
+    }
+  });
+
+  it('allows Doc B sharing a new Author to succeed when Doc A fails before creating that Author node page', async () => {
+    const config = buildDefaultProvisionedConfig();
+    const { sdk } = createMockRuntimeSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: 'cfg-page-uuid',
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [],
+      allPages: [],
+      pageTagPairs: [],
+      failOnPageTitle: 'Author One',
+    });
+
+    const listPage = vi.fn(
+      async (_token: string, params?: ReaderListParams): Promise<ReaderListPageResponse> => {
+        if (params?.updatedAfter) {
+          return {
+            count: 2,
+            nextPageCursor: null,
+            results: [
+              makeRawDoc({
+                id: 'doc-a',
+                title: 'Doc A',
+                author: ['Author One', 'Shared Author'],
+                notes: 'Note A',
+                updated_at: '2026-12-05T10:01:00.000Z',
+              }),
+              makeRawDoc({
+                id: 'doc-b',
+                title: 'Doc B',
+                author: ['Shared Author'],
+                notes: 'Note B',
+                updated_at: '2026-12-05T10:02:00.000Z',
+              }),
+            ],
+          };
+        }
+        return { count: 0, nextPageCursor: null, results: [] };
+      },
+    );
+
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const outcome = await executeSyncRun({
+        sdk,
+        readerClient: { listPage },
+        localState: makeLocalState({
+          readwiseCursor: {
+            lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
+            lastAdmissionRuleHash: computeAdmissionRuleHash(config),
+            pendingRetryDocIds: [],
+            lastSuccessAt: '2026-12-05T09:00:00.000Z',
+          },
+        }),
+        trigger: 'manual',
+      });
+
+      expect(outcome.kind).toBe('completed');
+      if (outcome.kind === 'completed') {
+        expect(outcome.report.status).toBe('partial_failure');
+        expect(outcome.report.docErrors.map((e) => e.remoteDocId)).toEqual(['doc-a']);
+        expect(outcome.nextCursor.pendingRetryDocIds).toEqual(['doc-a']);
+      }
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
 });

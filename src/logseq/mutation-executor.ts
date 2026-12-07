@@ -46,6 +46,13 @@ function previewValue(value: unknown): string {
   }
 }
 
+export class MutationAbortError extends Error {
+  constructor(message = 'Sync cancelled during mutation execution') {
+    super(message);
+    this.name = 'MutationAbortError';
+  }
+}
+
 export class MutationStepError extends Error {
   readonly step: string;
   readonly detail: Record<string, unknown>;
@@ -85,6 +92,7 @@ export interface MutationExecutionContext {
   readonly batchThreshold?: number;
   readonly existingPageUuids?: ReadonlySet<string>;
   readonly sharedTempRefs?: Map<string, ResolvedTempRef>;
+  readonly signal?: AbortSignal;
 }
 
 export interface MutationExecutionResult {
@@ -421,6 +429,9 @@ async function insertBlockNodes(
 
   const orderedNodes = position === 'first' ? [...nodes].reverse() : nodes;
   for (const node of orderedNodes) {
+    if (ctx.signal?.aborted) {
+      throw new MutationAbortError();
+    }
     const anchor = node.sourceAnchor ?? node.containerRole ?? node.tempId;
     const created = await runWriteStep(
       `insert-block(${anchor})`,
@@ -531,6 +542,9 @@ export async function executeDocumentMutationPlan(
   };
 
   for (const op of plan.ops) {
+    if (ctx.signal?.aborted) {
+      throw new MutationAbortError();
+    }
     switch (op.kind) {
       case 'create-node-page': {
         if (tempRefs.has(op.tempId)) {
@@ -552,10 +566,13 @@ export async function executeDocumentMutationPlan(
           },
         );
         counters.writeCalls += 1;
-        counters.createdPages += 1;
+        const alreadyKnown = isKnownPageUuid(page.uuid, ctx, tempRefs);
         tempRefs.set(op.tempId, { entityId: page.id, uuid: page.uuid });
-        if (op.tagIdent !== null) {
-          await applyAddTags(sdk, page.uuid, [op.tagIdent], ctx, counters);
+        if (!alreadyKnown) {
+          counters.createdPages += 1;
+          if (op.tagIdent !== null) {
+            await applyAddTags(sdk, page.uuid, [op.tagIdent], ctx, counters);
+          }
         }
         break;
       }

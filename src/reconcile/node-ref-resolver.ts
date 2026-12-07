@@ -99,6 +99,7 @@ export function resolveNodeRefs(
   const refs: EntityRef[] = [];
   const createOps: CreateNodePageOp[] = [];
   const seenRefKeys = new Set<string>();
+  const seenCreateTempIds = new Set<string>();
   const seenInputKeys = new Set<string>();
 
   const hasTagConstraint = nodeBinding.allowedBusinessTagIdents.length > 0;
@@ -180,11 +181,14 @@ export function resolveNodeRefs(
           tagIdent: targetTagIdent,
         };
         batchState.plannedByKey.set(batchKey, planned);
+      }
+      if (!seenCreateTempIds.has(planned.tempId)) {
+        seenCreateTempIds.add(planned.tempId);
         createOps.push({
           kind: 'create-node-page',
-          tempId,
-          title: escaped,
-          tagIdent: targetTagIdent,
+          tempId: planned.tempId,
+          title: planned.title,
+          tagIdent: planned.tagIdent,
         });
       }
       resolvedRef = { kind: 'temp', tempId: planned.tempId };

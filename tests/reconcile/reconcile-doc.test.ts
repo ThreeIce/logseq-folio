@@ -1269,7 +1269,8 @@ describe('reconcileBatch — cross-document deduplication and performance', () =
     const allCreateNodeOps = result.plans.flatMap((p) =>
       p.ops.filter((op) => op.kind === 'create-node-page'),
     );
-    expect(allCreateNodeOps).toHaveLength(3);
+    expect(allCreateNodeOps).toHaveLength(5);
+    expect(new Set(allCreateNodeOps.map((op) => op.tempId)).size).toBe(3);
 
     const createPageA = result.plans[0]!.ops.find((op) => op.kind === 'create-reference-page');
     const createPageB = result.plans[1]!.ops.find((op) => op.kind === 'create-reference-page');
@@ -1626,5 +1627,43 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
         title: 'foo:\\: updated',
       },
     ]);
+  });
+
+  it('disambiguates new Reference page title when it collides with a new Author or Tag node page in the same batch', async () => {
+    const features: FeatureFlags = { importReaderTags: true };
+    const bindings = makeDefaultBindings(features);
+    const bundleA: RemoteDocBundle = {
+      doc: makeDocMeta({
+        remoteDocId: 'doc-pg0001',
+        title: 'Paul Graham',
+        authors: ['Paul Graham'],
+        tags: ['AI'],
+      }),
+      documentNotes: [],
+      highlights: [],
+      isCompleteChildrenSnapshot: true,
+    };
+    const bundleB: RemoteDocBundle = {
+      doc: makeDocMeta({
+        remoteDocId: 'doc-ai0002',
+        title: 'AI',
+        authors: [],
+        tags: [],
+      }),
+      documentNotes: [],
+      highlights: [],
+      isCompleteChildrenSnapshot: true,
+    };
+
+    const result = await reconcileBatch([bundleA, bundleB], {
+      snapshot: makeEmptySnapshot(),
+      bindings,
+      features,
+    });
+
+    const refA = result.plans[0]!.ops.find((op) => op.kind === 'create-reference-page');
+    const refB = result.plans[1]!.ops.find((op) => op.kind === 'create-reference-page');
+    expect(refA?.kind === 'create-reference-page' && refA.title).toBe('Paul Graham (pg0001)');
+    expect(refB?.kind === 'create-reference-page' && refB.title).toBe('AI (ai0002)');
   });
 });

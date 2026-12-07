@@ -109,10 +109,11 @@ describe('fetchAndHydrateReaderBundles', () => {
       'shortlist',
       'archive',
       'highlight',
+      'note',
       'doc_feed_highlighted',
     ]);
     expect(calls.some((c) => c.location === 'feed')).toBe(false);
-    expect(calls.some((c) => c.category === 'note')).toBe(false);
+    expect(calls.some((c) => c.category === 'note')).toBe(true);
     expect(result.bundles.map((b) => b.doc.remoteDocId).sort()).toEqual([
       'doc_feed_highlighted',
       'doc_later',
@@ -617,5 +618,101 @@ describe('fetchAndHydrateReaderBundles', () => {
     expect(result.bundles).toHaveLength(1);
     expect(result.bundles[0]?.doc.remoteDocId).toBe('doc_partial_retry');
     expect(result.bundles[0]?.highlights.map((h) => h.remoteHighlightId)).toEqual(['hl_missed_1']);
+  });
+
+  it('hydrates feed items with category=note children during excludePureFeed full scan', async () => {
+    const { client, calls } = createFakeClient((params) => {
+      if (params.category === 'note') {
+        return {
+          count: 1,
+          nextPageCursor: null,
+          results: [
+            {
+              id: 'note_on_feed_doc',
+              parent_id: 'doc_feed_with_note',
+              category: 'note',
+              content: 'Important takeaway from feed article',
+              updated_at: '2026-12-05T10:02:00Z',
+            },
+          ],
+        };
+      }
+      if (params.id === 'doc_feed_with_note') {
+        return {
+          count: 1,
+          nextPageCursor: null,
+          results: [
+            {
+              id: 'doc_feed_with_note',
+              parent_id: null,
+              category: 'rss',
+              location: 'feed',
+              title: 'Feed Doc With Document Note',
+              updated_at: '2026-12-05T10:01:00Z',
+            },
+          ],
+        };
+      }
+      return { count: 0, nextPageCursor: null, results: [] };
+    });
+
+    const result = await fetchAndHydrateReaderBundles({
+      client,
+      token: 'rw_token',
+      updatedAfter: null,
+      rules: DEFAULT_RULES,
+      anchoredDocIds: new Set(),
+    });
+
+    expect(calls.some((c) => c.category === 'note')).toBe(true);
+    expect(result.bundles.map((b) => b.doc.remoteDocId)).toEqual(['doc_feed_with_note']);
+    expect(result.bundles[0]?.documentNotes[0]?.text).toBe('Important takeaway from feed article');
+  });
+
+  it('clears unadmitted or deleted pendingRetryDocIds without regressing maxRemoteUpdatedAt or running highlight scan when disabled', async () => {
+    const { client, calls } = createFakeClient((params) => {
+      if (params.updatedAfter) {
+        return { count: 0, nextPageCursor: null, results: [] };
+      }
+      if (params.id === 'doc_unadmitted_retry') {
+        return {
+          count: 1,
+          nextPageCursor: null,
+          results: [
+            {
+              id: 'doc_unadmitted_retry',
+              parent_id: null,
+              category: 'article',
+              location: 'later',
+              title: 'No Longer Admitted',
+              notes: '',
+              tags: {},
+              updated_at: '2025-01-01T00:00:00Z',
+            },
+          ],
+        };
+      }
+      if (params.id === 'doc_deleted_retry') {
+        return { count: 0, nextPageCursor: null, results: [] };
+      }
+      return { count: 0, nextPageCursor: null, results: [] };
+    });
+
+    const result = await fetchAndHydrateReaderBundles({
+      client,
+      token: 'rw_token',
+      updatedAfter: '2026-12-06T12:00:00.000Z',
+      rules: {
+        ...DEFAULT_RULES,
+        includeWithHighlights: false,
+      },
+      anchoredDocIds: new Set(),
+      pendingRetryDocIds: ['doc_unadmitted_retry', 'doc_deleted_retry'],
+    });
+
+    expect(calls.some((c) => c.category === 'highlight')).toBe(false);
+    expect(result.bundles).toEqual([]);
+    expect(result.clearedRetryDocIds).toEqual(['doc_unadmitted_retry', 'doc_deleted_retry']);
+    expect(result.maxRemoteUpdatedAt).toBeNull();
   });
 });

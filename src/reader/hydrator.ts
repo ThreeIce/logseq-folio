@@ -42,6 +42,7 @@ export interface HydrateReaderBundlesResult {
   readonly fetchedItemCount: number;
   readonly hydratedParentCount: number;
   readonly skippedByAdmissionCount: number;
+  readonly clearedRetryDocIds: readonly string[];
   readonly isFullScan: boolean;
 }
 
@@ -77,11 +78,16 @@ interface CollectorState {
   hydratedParentCount: number;
 }
 
-function ingestItems(state: CollectorState, items: readonly RawReaderItem[]): void {
+function ingestItems(
+  state: CollectorState,
+  items: readonly RawReaderItem[],
+  updateMaxUpdatedAt = true,
+): void {
   state.fetchedItemCount += items.length;
   for (const item of items) {
     const updatedAt = getRawItemUpdatedAt(item);
     if (
+      updateMaxUpdatedAt &&
       updatedAt !== null &&
       (state.maxRemoteUpdatedAt === null || updatedAt > state.maxRemoteUpdatedAt)
     ) {
@@ -198,7 +204,7 @@ async function fetchMissingById(
   }
   state.fetchedById.add(id);
   const page = await client.listPage(token, { id }, signal, hooks);
-  ingestItems(state, page.results);
+  ingestItems(state, page.results, countAsHydratedParent);
   if (countAsHydratedParent) {
     state.hydratedParentCount += 1;
   }
@@ -257,6 +263,17 @@ export async function fetchAndHydrateReaderBundles(
         onProgress,
         getTotalFetched,
       );
+      if (rules.includeWithDocumentNote) {
+        await fetchAllPages(
+          client,
+          token,
+          { category: 'note' },
+          signal,
+          (items) => ingestItems(state, items),
+          onProgress,
+          getTotalFetched,
+        );
+      }
     } else {
       await fetchAllPages(
         client,
@@ -284,9 +301,18 @@ export async function fetchAndHydrateReaderBundles(
   onPhaseChange?.('hydrating_remote');
   const hydrateHooks = createWaitHooks('补全父实体', onProgress);
 
+  const normalizedRetryDocIds: string[] = [];
+  const retryDocIdSet = new Set<string>();
   for (const rawRetryId of pendingRetryDocIds) {
     const retryDocId = rawRetryId.trim();
-    if (retryDocId.length === 0 || state.itemsById.has(retryDocId)) {
+    if (retryDocId.length > 0 && !retryDocIdSet.has(retryDocId)) {
+      retryDocIdSet.add(retryDocId);
+      normalizedRetryDocIds.push(retryDocId);
+    }
+  }
+
+  for (const retryDocId of normalizedRetryDocIds) {
+    if (state.itemsById.has(retryDocId)) {
       continue;
     }
     onProgress?.(`正在重试拉取文档 ${retryDocId}...`);
@@ -335,9 +361,6 @@ export async function fetchAndHydrateReaderBundles(
   });
 
   if (!isFullScan) {
-    const retryDocIdSet = new Set(
-      pendingRetryDocIds.map((id) => id.trim()).filter((id) => id.length > 0),
-    );
     const backfillDocIds = new Set<string>();
     for (const bundle of bundles) {
       const isAnchored = anchoredDocIds.has(bundle.doc.remoteDocId);
@@ -345,7 +368,10 @@ export async function fetchAndHydrateReaderBundles(
       if (isAnchored && !isPendingRetry) {
         continue;
       }
-      if (isPendingRetry || evaluateDocumentAdmission(bundle, rules, false)) {
+      if (
+        (isPendingRetry && (isAnchored || rules.includeWithHighlights)) ||
+        evaluateDocumentAdmission(bundle, rules, isAnchored)
+      ) {
         backfillDocIds.add(bundle.doc.remoteDocId);
       }
     }
@@ -388,16 +414,20 @@ export async function fetchAndHydrateReaderBundles(
   }
 
   const admittedBundles: RemoteDocBundle[] = [];
+  const admittedDocIds = new Set<string>();
   let skippedByAdmissionCount = 0;
 
   for (const bundle of bundles) {
     const isAnchored = anchoredDocIds.has(bundle.doc.remoteDocId);
     if (evaluateDocumentAdmission(bundle, rules, isAnchored)) {
       admittedBundles.push(bundle);
+      admittedDocIds.add(bundle.doc.remoteDocId);
     } else {
       skippedByAdmissionCount += 1;
     }
   }
+
+  const clearedRetryDocIds = normalizedRetryDocIds.filter((id) => !admittedDocIds.has(id));
 
   return {
     bundles: admittedBundles,
@@ -405,6 +435,7 @@ export async function fetchAndHydrateReaderBundles(
     fetchedItemCount: state.fetchedItemCount,
     hydratedParentCount: state.hydratedParentCount,
     skippedByAdmissionCount,
+    clearedRetryDocIds,
     isFullScan,
   };
 }

@@ -228,7 +228,41 @@ export class PluginController {
     });
   }
 
+  private async tryPersistGraphLocalState(
+    configPageUuid: string,
+    nextState: PerGraphLocalState,
+  ): Promise<void> {
+    try {
+      await this.persistGraphLocalState(configPageUuid, nextState);
+    } catch (error) {
+      const secrets = buildTokenSecrets(nextState.readwiseAccessToken);
+      console.error(
+        '[logseq-folio] failed to persist local graph state',
+        redactError(error, secrets),
+      );
+    }
+  }
+
+  private async tryRemoveGraphLocalState(
+    configPageUuid: string,
+    tokenForRedaction: string,
+  ): Promise<void> {
+    try {
+      await this.removeGraphLocalState(configPageUuid);
+    } catch (error) {
+      const secrets = buildTokenSecrets(tokenForRedaction);
+      console.error(
+        '[logseq-folio] failed to remove local graph state',
+        redactError(error, secrets),
+      );
+    }
+  }
+
   private async handleScheduledTrigger(trigger: ScheduledSyncTrigger): Promise<void> {
+    if (this.lifecycle.status !== 'enabled') {
+      this.scheduler.clear();
+      return;
+    }
     await this.triggerSync(trigger);
   }
 
@@ -700,20 +734,24 @@ export class PluginController {
       this.localState = nextLocalState;
       this.schemaCatalog = refreshedCatalog;
 
-      let nextPollAt: string | null = null;
-      if (nextLocalState.autoSyncEnabled) {
-        nextPollAt = this.scheduler.scheduleNextPoll(
-          nextLocalState.pollIntervalMinutes,
-          (trigger) => this.handleScheduledTrigger(trigger),
-        );
-      } else {
-        this.scheduler.clear();
-      }
+      if (this.lifecycle.status === 'enabled') {
+        let nextPollAt: string | null = null;
+        if (nextLocalState.autoSyncEnabled) {
+          nextPollAt = this.scheduler.scheduleNextPoll(
+            nextLocalState.pollIntervalMinutes,
+            (trigger) => this.handleScheduledTrigger(trigger),
+          );
+        } else {
+          this.scheduler.clear();
+        }
 
-      this.dispatch({
-        type: 'SCHEDULE_UPDATED',
-        nextPollAt,
-      });
+        this.dispatch({
+          type: 'SCHEDULE_UPDATED',
+          nextPollAt,
+        });
+      } else {
+        this.notify();
+      }
 
       return {
         ok: true,
@@ -822,6 +860,7 @@ export class PluginController {
       this.graphKey === null ||
       this.localState === null
     ) {
+      this.scheduler.clear();
       return Promise.resolve(null);
     }
 
@@ -874,6 +913,9 @@ export class PluginController {
         if (epoch !== this.bootEpoch || this.lifecycle.status !== 'syncing') {
           return outcome;
         }
+        if (outcome.kind === 'completed' && outcome.report.runId !== runId) {
+          return outcome;
+        }
 
         switch (outcome.kind) {
           case 'token_invalidated': {
@@ -884,7 +926,7 @@ export class PluginController {
             };
             this.localState = disabledLocal;
             if (configPageUuid !== null) {
-              await this.persistGraphLocalState(configPageUuid, disabledLocal);
+              await this.tryPersistGraphLocalState(configPageUuid, disabledLocal);
               if (epoch !== this.bootEpoch) {
                 return outcome;
               }
@@ -899,7 +941,10 @@ export class PluginController {
             this.configPageUuid = null;
             this.localState = createDefaultGraphLocalState('fresh_init');
             if (configPageUuid !== null) {
-              await this.removeGraphLocalState(configPageUuid);
+              await this.tryRemoveGraphLocalState(
+                configPageUuid,
+                localStateAtStart.readwiseAccessToken,
+              );
               if (epoch !== this.bootEpoch) {
                 return outcome;
               }
@@ -916,7 +961,7 @@ export class PluginController {
             };
             this.localState = disabledLocal;
             if (configPageUuid !== null) {
-              await this.persistGraphLocalState(configPageUuid, disabledLocal);
+              await this.tryPersistGraphLocalState(configPageUuid, disabledLocal);
               if (epoch !== this.bootEpoch) {
                 return outcome;
               }
@@ -943,7 +988,7 @@ export class PluginController {
             };
             this.localState = nextLocalState;
             if (configPageUuid !== null) {
-              await this.persistGraphLocalState(configPageUuid, nextLocalState);
+              await this.tryPersistGraphLocalState(configPageUuid, nextLocalState);
               if (epoch !== this.bootEpoch) {
                 return outcome;
               }

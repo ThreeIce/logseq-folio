@@ -1198,4 +1198,180 @@ describe('runtime/controller', () => {
       consoleErrorSpy.mockRestore();
     }
   });
+
+  it('does not leak Graph A cursor into Graph B when switching graphs mid-sync and immediately syncing Graph B', async () => {
+    const { fixture: graphA } = createProvisionedGraphFixture('graph-a');
+    const { fixture: graphB } = createProvisionedGraphFixture('graph-b');
+    const cfgUuidA = graphA.configPage!.uuid;
+    const cfgUuidB = graphB.configPage!.uuid;
+
+    const localA = {
+      ...createDefaultGraphLocalState('fresh_init'),
+      readwiseAccessToken: 'rw_token_a_12345',
+      enabled: true,
+      autoSyncEnabled: false,
+      readwiseCursor: {
+        lastUpdatedAfter: '2026-12-06T12:00:00.000Z',
+        lastAdmissionRuleHash: computeAdmissionRuleHash(createDefaultGraphConfig()),
+        pendingRetryDocIds: ['doc-only-in-a'],
+        lastSuccessAt: '2026-12-06T12:00:00.000Z',
+      },
+    };
+    const localB = {
+      ...createDefaultGraphLocalState('fresh_init'),
+      readwiseAccessToken: 'rw_token_b_12345',
+      enabled: true,
+      autoSyncEnabled: false,
+    };
+
+    const env = createMockControllerEnv(graphA, {
+      byGraphKey: {
+        [cfgUuidA]: localA,
+        [cfgUuidB]: localB,
+      },
+    });
+    const clock = new DeterministicClock('2026-12-07T10:00:00.000Z');
+    const scheduler = new SyncScheduler(clock.api);
+
+    let releaseGraphAList!: () => void;
+    const graphAListGate = new Promise<void>((resolve) => {
+      releaseGraphAList = resolve;
+    });
+    let markGraphAStarted!: () => void;
+    const graphAStarted = new Promise<void>((resolve) => {
+      markGraphAStarted = resolve;
+    });
+
+    const listPage = vi.fn(
+      async (token: string): Promise<ReaderListPageResponse> => {
+        if (token === 'rw_token_a_12345') {
+          markGraphAStarted();
+          await graphAListGate;
+          return { count: 0, nextPageCursor: null, results: [] };
+        }
+        return { count: 0, nextPageCursor: null, results: [] };
+      },
+    );
+
+    const controller = new PluginController({
+      sdk: env.sdk,
+      readerClient: { verifyAuth: vi.fn(async () => true), listPage },
+      settingsAdapter: env.settingsAdapter,
+      scheduler,
+      now: clock.api.now,
+    });
+
+    await controller.boot();
+    const syncAPromise = controller.triggerSync('manual');
+    await graphAStarted;
+
+    env.switchGraph(graphB);
+    await controller.handleGraphChanged();
+    const syncBPromise = controller.triggerSync('manual');
+
+    releaseGraphAList();
+    const [outcomeA, outcomeB] = await Promise.all([syncAPromise, syncBPromise]);
+
+    expect(outcomeA?.kind).toBe('completed');
+    expect(outcomeB?.kind).toBe('completed');
+    if (outcomeB?.kind === 'completed') {
+      expect(outcomeB.report.status).toBe('success');
+      expect(outcomeB.report.fullRescan).toBe(true);
+      expect(outcomeB.nextCursor.pendingRetryDocIds).toEqual([]);
+    }
+
+    const storedB = env.getStoredSettings().byGraphKey[cfgUuidB];
+    expect(storedB?.readwiseCursor.pendingRetryDocIds).toEqual([]);
+    expect(storedB?.readwiseCursor.lastUpdatedAfter).toBe('2026-12-07T10:00:00.000Z');
+    expect(listPage.mock.calls.some((call) => call[0] === 'rw_token_b_12345')).toBe(true);
+  });
+
+  it('does not wedge FSM in syncing when persisting local graph state rejects after sync completion', async () => {
+    const { fixture } = createProvisionedGraphFixture('graph-persist-fail');
+    const cfgUuid = fixture.configPage!.uuid;
+    const local = {
+      ...createDefaultGraphLocalState('fresh_init'),
+      readwiseAccessToken: 'rw_token_persist_12345',
+      enabled: true,
+      autoSyncEnabled: false,
+    };
+    const env = createMockControllerEnv(fixture, { byGraphKey: { [cfgUuid]: local } });
+    const failingAdapter = {
+      read: env.settingsAdapter.read,
+      write: vi.fn(async () => {
+        throw new Error('IPC settings write failed for rw_token_persist_12345');
+      }),
+    };
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    try {
+      const controller = new PluginController({
+        sdk: env.sdk,
+        readerClient: {
+          verifyAuth: vi.fn(async () => true),
+          listPage: vi.fn(async () => ({ count: 0, nextPageCursor: null, results: [] })),
+        },
+        settingsAdapter: failingAdapter,
+      });
+
+      await controller.boot();
+      const outcome = await controller.triggerSync('manual');
+
+      expect(outcome?.kind).toBe('completed');
+      expect(controller.getSnapshot().lifecycle.status).toBe('enabled');
+      expect(errorSpy).toHaveBeenCalled();
+      const logged = JSON.stringify(errorSpy.mock.calls);
+      expect(logged).not.toContain('rw_token_persist_12345');
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('does not schedule a leaked poll timer when saveConfig finishes after controller leaves enabled state', async () => {
+    const { fixture, config } = createProvisionedGraphFixture('graph-save-race');
+    const cfgUuid = fixture.configPage!.uuid;
+    const local = {
+      ...createDefaultGraphLocalState('fresh_init'),
+      readwiseAccessToken: 'rw_token_race_12345',
+      enabled: true,
+      autoSyncEnabled: true,
+      pollIntervalMinutes: 10,
+    };
+    const env = createMockControllerEnv(fixture, { byGraphKey: { [cfgUuid]: local } });
+    const clock = new DeterministicClock('2026-12-07T10:00:00.000Z');
+    const scheduler = new SyncScheduler(clock.api);
+
+    let releaseVerify!: () => void;
+    const verifyGate = new Promise<void>((resolve) => {
+      releaseVerify = resolve;
+    });
+
+    const controller = new PluginController({
+      sdk: env.sdk,
+      readerClient: {
+        verifyAuth: vi.fn(async () => {
+          await verifyGate;
+          return true;
+        }),
+        listPage: vi.fn(async () => ({ count: 0, nextPageCursor: null, results: [] })),
+      },
+      settingsAdapter: env.settingsAdapter,
+      scheduler,
+      now: clock.api.now,
+    });
+
+    await controller.boot();
+    const savePromise = controller.saveConfig(config, {
+      readwiseAccessToken: 'rw_token_race_new_999',
+      autoSyncEnabled: true,
+      pollIntervalMinutes: 10,
+    });
+
+    await controller.disableForCurrentGraph();
+    releaseVerify();
+    await savePromise;
+
+    expect(controller.getSnapshot().lifecycle.status).toBe('disabled');
+    expect(scheduler.getNextPollAt()).toBeNull();
+  });
 });
