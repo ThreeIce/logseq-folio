@@ -19,6 +19,7 @@ export interface Phase0SmokeReport {
 declare global {
   interface Window {
     __FOLIO_SMOKE_REPORT__?: Phase0SmokeReport;
+    __FOLIO_V2_PROBE_REPORT__?: Phase0SmokeReport;
   }
 }
 
@@ -691,6 +692,699 @@ export async function runPhase0SmokeProbe(sdk: ILSPluginUser = logseq): Promise<
   const where = reportPageTitle ? `Open page "${reportPageTitle}" to copy JSON.` : 'See console [logseq-folio:smoke-report].';
   await sdk.UI.showMsg(
     `Logseq Folio Smoke Probe finished: ${passed}/${results.length} probes executed (${failed} errors). ${where}`,
+    failed > 0 ? 'warning' : 'success',
+  );
+
+  return report;
+}
+
+function roundMs(ms: number): number {
+  return Math.round(ms * 100) / 100;
+}
+
+async function pullBlockWithRefs(
+  sdk: ILSPluginUser,
+  entityId: number,
+): Promise<Record<string, unknown> | null> {
+  const rows = await sdk.DB.datascriptQuery<Array<[Record<string, unknown>]>>(
+    '[:find (pull ?e [:db/id :block/uuid :block/title :block/content {:block/refs [:db/id :block/uuid :block/title :block/ident]}]) :in $ ?e :where [?e :block/uuid _]]',
+    entityId,
+  );
+  return rows?.[0]?.[0] ?? null;
+}
+
+function extractEntityId(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw;
+  }
+  if (raw !== null && typeof raw === 'object') {
+    const rec = raw as Record<string, unknown>;
+    const candidate = rec[':db/id'] ?? rec['db/id'] ?? rec['id'];
+    if (typeof candidate === 'number' && Number.isFinite(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function extractRefIds(pulledBlock: Record<string, unknown> | null): number[] {
+  if (!pulledBlock) {
+    return [];
+  }
+  const rawRefs = pulledBlock[':block/refs'] ?? pulledBlock['block/refs'] ?? pulledBlock['refs'];
+  if (!Array.isArray(rawRefs)) {
+    return [];
+  }
+  const ids: number[] = [];
+  for (const item of rawRefs) {
+    const id = extractEntityId(item);
+    if (id !== null) {
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
+function buildOneMegabyteCatalogPayload(runId: string): {
+  payload: string;
+  entryCount: number;
+  byteLength: number;
+} {
+  const targetBytes = 1024 * 1024;
+  const entries: Array<Record<string, unknown>> = [];
+  let index = 0;
+  let estimatedBytes = 128;
+
+  while (estimatedBytes < targetBytes) {
+    entries.push({
+      remoteDocId: `folio-v2-probe-${runId}-doc-${String(index).padStart(5, '0')}`,
+      title: `FolioV2Probe-${runId} Catalog Entry ${index} — Duplicate-Safe Import & Local Cache Benchmark`,
+      authors: ['Ada Lovelace', 'Alan Turing'],
+      publication: 'Folio Probe Journal',
+      sourceUrl: `https://example.com/folio-v2-probe/${runId}/articles/${index}`,
+      readerUrl: `https://read.readwise.io/read/folio-v2-probe-${runId}-${index}`,
+      tags: ['readwise', 'probe', `batch-${index % 10}`],
+      category: 'article',
+      location: 'later',
+      hasHighlight: index % 2 === 0,
+      hasDocumentNote: index % 3 === 0,
+      savedAt: '2026-12-08T00:00:00.000Z',
+      updatedAt: '2026-12-08T00:00:00.000Z',
+      sortTimestampMs: 1796688000000 + index,
+    });
+    estimatedBytes += 430;
+    index += 1;
+  }
+
+  let payload = JSON.stringify({
+    version: 1,
+    probeRunId: runId,
+    includesPureFeed: false,
+    completeness: 'complete',
+    entries,
+  });
+  let byteLength = new TextEncoder().encode(payload).byteLength;
+
+  while (byteLength < targetBytes) {
+    entries.push({
+      remoteDocId: `folio-v2-probe-${runId}-pad-${String(index).padStart(5, '0')}`,
+      title: `FolioV2Probe-${runId} Padding Entry ${index}`,
+      authors: ['Padding Author'],
+      publication: 'Folio Probe Journal',
+      sourceUrl: `https://example.com/folio-v2-probe/${runId}/pad/${index}`,
+      readerUrl: `https://read.readwise.io/read/folio-v2-probe-pad-${index}`,
+      tags: ['probe'],
+      category: 'article',
+      location: 'later',
+      hasHighlight: false,
+      hasDocumentNote: false,
+      savedAt: '2026-12-08T00:00:00.000Z',
+      updatedAt: '2026-12-08T00:00:00.000Z',
+      sortTimestampMs: 1796688000000 + index,
+    });
+    index += 1;
+    payload = JSON.stringify({
+      version: 1,
+      probeRunId: runId,
+      includesPureFeed: false,
+      completeness: 'complete',
+      entries,
+    });
+    byteLength = new TextEncoder().encode(payload).byteLength;
+  }
+
+  return { payload, entryCount: entries.length, byteLength };
+}
+
+export async function runV2ImportContractProbe(
+  sdk: ILSPluginUser = logseq,
+): Promise<Phase0SmokeReport> {
+  const isDbGraph = Boolean(await sdk.App.checkCurrentIsDbGraph());
+  const rawGraph = await sdk.App.getCurrentGraph();
+  const graphInfo = rawGraph ? { ...rawGraph } : null;
+  const derivedGraphKey = rawGraph ? (rawGraph.url || rawGraph.path || rawGraph.name || null) : null;
+  const runId = Date.now().toString(36);
+
+  if (!isDbGraph) {
+    const report: Phase0SmokeReport = {
+      generatedAt: new Date().toISOString(),
+      runId,
+      isDbGraph,
+      graphInfo,
+      derivedGraphKey,
+      results: [
+        {
+          assumption: 'DB_GUARD',
+          status: 'failed',
+          observations: { isDbGraph, graphInfo },
+          error: 'Current graph is not a Logseq DB graph. Aborting v2 contract probe with zero writes.',
+        },
+      ],
+    };
+    console.log('[logseq-folio:v2-probe-report]', JSON.stringify(report, null, 2));
+    if (typeof window !== 'undefined') {
+      window.__FOLIO_V2_PROBE_REPORT__ = report;
+    }
+    await sdk.UI.showMsg(
+      'Logseq Folio v2 Contract Probe aborted: current graph is not a DB graph.',
+      'warning',
+    );
+    return report;
+  }
+
+  const results: AssumptionProbeResult[] = [];
+
+  results.push(
+    await runProbe('A11', async () => {
+      const dupTitle = `FolioV2ProbeDup-${runId}`;
+      const renamedTitle = `FolioV2Probe-${runId}-A11-Renamed`;
+      const uRef = await generateUuidV5(`readwise-reader:v2-probe:a11-ref:${runId}`);
+
+      const pRef = await sdk.Editor.createPage(dupTitle, undefined, {
+        redirect: false,
+        customUUID: uRef,
+      });
+      if (!pRef) {
+        throw new Error('createPage returned null for P_ref in A11');
+      }
+
+      let collidingTag: PageEntity | null = null;
+      let collidingTagError: string | null = null;
+      try {
+        collidingTag = await sdk.Editor.createTag(dupTitle);
+      } catch (e) {
+        collidingTagError = formatError(e);
+      }
+
+      const hostPage = await sdk.Editor.createPage(`FolioV2Probe-${runId}-A11-Host`, undefined, {
+        redirect: false,
+      });
+      if (!hostPage) {
+        throw new Error('createPage returned null for A11 host page');
+      }
+
+      const candidates = [
+        { label: 'uuidPageRef', syntax: `[[${uRef}]]` },
+        { label: 'uuidBlockRef', syntax: `((${uRef}))` },
+        { label: 'titlePageRef', syntax: `[[${dupTitle}]]` },
+      ] as const;
+
+      const insertedBlocks: Array<{ label: string; syntax: string; block: BlockEntity | null }> = [];
+      for (const candidate of candidates) {
+        const block = await sdk.Editor.insertBlock(hostPage.uuid, candidate.syntax, {
+          sibling: false,
+        });
+        insertedBlocks.push({ label: candidate.label, syntax: candidate.syntax, block });
+      }
+
+      const collidingTagId =
+        collidingTag !== null && collidingTag.id !== pRef.id ? collidingTag.id : null;
+
+      const evaluateBlocks = async (): Promise<Record<string, unknown>> => {
+        const evaluations: Record<string, unknown> = {};
+        for (const item of insertedBlocks) {
+          if (!item.block) {
+            evaluations[item.label] = {
+              syntax: item.syntax,
+              blockCreated: false,
+              refIds: [],
+              bindsToPRef: false,
+              bindsStrictlyToPRef: false,
+              bindsToCollidingTag: false,
+            };
+            continue;
+          }
+          const pulled = await pullBlockWithRefs(sdk, item.block.id);
+          const fetched = await sdk.Editor.getBlock(item.block.uuid);
+          const refIds = extractRefIds(pulled);
+          const bindsToPRef = refIds.includes(pRef.id);
+          const bindsStrictlyToPRef = refIds.length === 1 && refIds[0] === pRef.id;
+          const bindsToCollidingTag = collidingTagId !== null && refIds.includes(collidingTagId);
+          evaluations[item.label] = {
+            syntax: item.syntax,
+            blockId: item.block.id,
+            blockUuid: item.block.uuid,
+            refIds,
+            bindsToPRef,
+            bindsStrictlyToPRef,
+            bindsToCollidingTag,
+            blockTitle: fetched?.title ?? null,
+            blockContent: fetched?.content ?? null,
+            pulled,
+          };
+        }
+        return evaluations;
+      };
+
+      const beforeRename = await evaluateBlocks();
+
+      let renameError: string | null = null;
+      try {
+        await sdk.Editor.updateBlock(pRef.id, renamedTitle);
+      } catch (e) {
+        renameError = formatError(e);
+      }
+
+      const pRefAfterRename = await pullEntityById(sdk, pRef.id);
+      const afterRename = await evaluateBlocks();
+
+      const pickStrictLabels = (evals: Record<string, unknown>): string[] =>
+        Object.entries(evals)
+          .filter(([, value]) => {
+            if (value === null || typeof value !== 'object') return false;
+            return (value as Record<string, unknown>)['bindsStrictlyToPRef'] === true;
+          })
+          .map(([label]) => label);
+
+      return {
+        dupTitle,
+        renamedTitle,
+        uRef,
+        pRef: {
+          id: pRef.id,
+          uuid: pRef.uuid,
+          title: pRef.title ?? null,
+          uuidMatched: pRef.uuid === uRef,
+        },
+        collidingTag: collidingTag
+          ? {
+              id: collidingTag.id,
+              uuid: collidingTag.uuid,
+              ident: collidingTag.ident ?? null,
+              title: collidingTag.title ?? null,
+              sameIdAsPRef: collidingTag.id === pRef.id,
+            }
+          : null,
+        collidingTagError,
+        beforeRename,
+        renameError,
+        pRefAfterRename,
+        afterRename,
+        strictlyBoundToPRefBeforeRename: pickStrictLabels(beforeRename),
+        strictlyBoundToPRefAfterRename: pickStrictLabels(afterRename),
+      };
+    }),
+  );
+
+  results.push(
+    await runProbe('A12', async () => {
+      const apiAvailability = {
+        registerSlashCommand: typeof sdk.Editor?.registerSlashCommand === 'function',
+        getEditingCursorPosition: typeof sdk.Editor?.getEditingCursorPosition === 'function',
+        getEditingBlockContent: typeof sdk.Editor?.getEditingBlockContent === 'function',
+        insertAtEditingCursor: typeof sdk.Editor?.insertAtEditingCursor === 'function',
+        restoreEditingCursor: typeof sdk.Editor?.restoreEditingCursor === 'function',
+        editBlock: typeof sdk.Editor?.editBlock === 'function',
+        showMainUI: typeof sdk.showMainUI === 'function',
+        hideMainUI: typeof sdk.hideMainUI === 'function',
+      };
+
+      const hostPage = await sdk.Editor.createPage(`FolioV2Probe-${runId}-A12-Host`, undefined, {
+        redirect: false,
+      });
+      if (!hostPage) {
+        throw new Error('createPage returned null for A12 host page');
+      }
+
+      const initialContent = `FolioV2Probe-${runId} cursor-anchor `;
+      const tempBlock = await sdk.Editor.insertBlock(hostPage.uuid, initialContent, {
+        sibling: false,
+      });
+      if (!tempBlock) {
+        throw new Error('insertBlock returned null for A12 temporary block');
+      }
+
+      const bgPropKey = `folio-v2-probe-a12-${runId}`;
+      let bgPropIdent = bgPropKey;
+      let bgPropSetupError: string | null = null;
+      try {
+        await sdk.Editor.upsertProperty(bgPropKey, {
+          type: 'default',
+          cardinality: 'one',
+          hide: true,
+          public: false,
+        });
+        const bgPropEntity = await sdk.Editor.getProperty(bgPropKey);
+        bgPropIdent = bgPropEntity?.ident ?? bgPropKey;
+      } catch (e) {
+        bgPropSetupError = formatError(e);
+      }
+
+      let editBlockError: string | null = null;
+      if (apiAvailability.editBlock) {
+        try {
+          await sdk.Editor.editBlock(tempBlock.uuid, { pos: initialContent.length });
+        } catch (e) {
+          editBlockError = formatError(e);
+        }
+      }
+
+      let cursorBeforeUi: unknown = null;
+      let cursorBeforeUiError: string | null = null;
+      if (apiAvailability.getEditingCursorPosition) {
+        try {
+          cursorBeforeUi = await sdk.Editor.getEditingCursorPosition();
+        } catch (e) {
+          cursorBeforeUiError = formatError(e);
+        }
+      }
+
+      let editingContentBeforeUi: string | null = null;
+      let editingContentBeforeUiError: string | null = null;
+      if (apiAvailability.getEditingBlockContent) {
+        try {
+          editingContentBeforeUi = await sdk.Editor.getEditingBlockContent();
+        } catch (e) {
+          editingContentBeforeUiError = formatError(e);
+        }
+      }
+
+      const wasMainUIVisibleBefore = Boolean(sdk.isMainUIVisible);
+      let showMainUIError: string | null = null;
+      let didShowMainUI = false;
+      let bgPage: PageEntity | null = null;
+      let bgCreatePageError: string | null = null;
+      let bgUpsertPropertyError: string | null = null;
+      let hideMainUIError: string | null = null;
+
+      const bgPageUuid = await generateUuidV5(`readwise-reader:v2-probe:a12-bg:${runId}`);
+      const bgPageTitle = `FolioV2Probe-${runId}-A12-BgPage`;
+
+      try {
+        if (apiAvailability.showMainUI) {
+          try {
+            sdk.showMainUI({ autoFocus: true });
+            didShowMainUI = true;
+          } catch (e) {
+            showMainUIError = formatError(e);
+          }
+        }
+
+        try {
+          bgPage = await sdk.Editor.createPage(bgPageTitle, undefined, {
+            redirect: false,
+            customUUID: bgPageUuid,
+          });
+        } catch (e) {
+          bgCreatePageError = formatError(e);
+        }
+
+        if (bgPage) {
+          try {
+            await sdk.Editor.upsertBlockProperty(
+              bgPage.uuid,
+              bgPropIdent,
+              `FolioV2Probe-${runId}-bg-prop`,
+            );
+          } catch (e) {
+            bgUpsertPropertyError = formatError(e);
+          }
+        }
+
+        if (apiAvailability.hideMainUI) {
+          try {
+            sdk.hideMainUI({ restoreEditingCursor: true });
+            didShowMainUI = false;
+          } catch (e) {
+            hideMainUIError = formatError(e);
+          }
+        }
+      } finally {
+        if (didShowMainUI && !wasMainUIVisibleBefore && apiAvailability.hideMainUI) {
+          try {
+            sdk.hideMainUI({ restoreEditingCursor: true });
+          } catch (e) {
+            hideMainUIError ??= formatError(e);
+          }
+        }
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      let cursorAfterHideUi: unknown = null;
+      let cursorAfterHideUiError: string | null = null;
+      if (apiAvailability.getEditingCursorPosition) {
+        try {
+          cursorAfterHideUi = await sdk.Editor.getEditingCursorPosition();
+        } catch (e) {
+          cursorAfterHideUiError = formatError(e);
+        }
+      }
+
+      let editingContentAfterHideUi: string | null = null;
+      let editingContentAfterHideUiError: string | null = null;
+      if (apiAvailability.getEditingBlockContent) {
+        try {
+          editingContentAfterHideUi = await sdk.Editor.getEditingBlockContent();
+        } catch (e) {
+          editingContentAfterHideUiError = formatError(e);
+        }
+      }
+
+      const insertedToken = `[[${bgPage?.uuid ?? bgPageUuid}]]`;
+      let insertAtCursorError: string | null = null;
+      if (apiAvailability.insertAtEditingCursor) {
+        try {
+          await sdk.Editor.insertAtEditingCursor(insertedToken);
+        } catch (e) {
+          insertAtCursorError = formatError(e);
+        }
+      }
+
+      let editingContentAfterInsert: string | null = null;
+      let editingContentAfterInsertError: string | null = null;
+      if (apiAvailability.getEditingBlockContent) {
+        try {
+          editingContentAfterInsert = await sdk.Editor.getEditingBlockContent();
+        } catch (e) {
+          editingContentAfterInsertError = formatError(e);
+        }
+      }
+
+      const readBackBlock = await sdk.Editor.getBlock(tempBlock.uuid);
+      const readBackPulled = await pullEntityById(sdk, tempBlock.id);
+      const readBackText = readBackBlock?.content ?? readBackBlock?.title ?? '';
+      const insertedPresentInBlock = readBackText.includes(insertedToken);
+
+      return {
+        apiAvailability,
+        tempBlock: {
+          id: tempBlock.id,
+          uuid: tempBlock.uuid,
+          initialContent,
+        },
+        bgPage: bgPage
+          ? {
+              id: bgPage.id,
+              uuid: bgPage.uuid,
+              title: bgPage.title ?? null,
+              uuidMatched: bgPage.uuid === bgPageUuid,
+            }
+          : null,
+        bgPropIdent,
+        bgPropSetupError,
+        editBlockError,
+        cursorBeforeUi,
+        cursorBeforeUiError,
+        editingContentBeforeUi,
+        editingContentBeforeUiError,
+        showMainUIError,
+        bgCreatePageError,
+        bgUpsertPropertyError,
+        hideMainUIError,
+        cursorAfterHideUi,
+        cursorAfterHideUiError,
+        editingContentAfterHideUi,
+        editingContentAfterHideUiError,
+        insertedToken,
+        insertAtCursorError,
+        editingContentAfterInsert,
+        editingContentAfterInsertError,
+        readBackBlock: readBackBlock
+          ? {
+              id: readBackBlock.id,
+              uuid: readBackBlock.uuid,
+              title: readBackBlock.title,
+              content: readBackBlock.content ?? null,
+            }
+          : null,
+        readBackPulled,
+        insertedPresentInBlock,
+      };
+    }),
+  );
+
+  results.push(
+    await runProbe('A13', async () => {
+      const storageKey = `FolioV2Probe-${runId}-a13-payload.json`;
+      const indexedDbAvailable =
+        typeof globalThis.indexedDB !== 'undefined' && globalThis.indexedDB !== null;
+      const storage = sdk.FileStorage;
+      const fileStorageAvailable = Boolean(
+        storage &&
+          typeof storage.setItem === 'function' &&
+          typeof storage.hasItem === 'function' &&
+          typeof storage.getItem === 'function' &&
+          typeof storage.removeItem === 'function',
+      );
+
+      if (!fileStorageAvailable) {
+        return {
+          storageKey,
+          fileStorageAvailable,
+          indexedDbAvailable,
+          error: 'sdk.FileStorage methods are unavailable',
+        };
+      }
+
+      const { payload, entryCount, byteLength } = buildOneMegabyteCatalogPayload(runId);
+      let writeMs: number | null = null;
+      let hasItemAfterWrite: boolean | null = null;
+      let readMs: number | null = null;
+      let readBackType: string | null = null;
+      let readBackCharLength: number | null = null;
+      let readBackByteLength: number | null = null;
+      let charLengthEqual = false;
+      let byteLengthEqual = false;
+      let exactStringEqual = false;
+      let removeMs: number | null = null;
+      let hasItemAfterRemove: boolean | null = null;
+      let getAfterRemoveReturnedValue = false;
+      let cleanupError: string | null = null;
+
+      let wroteItem = false;
+      try {
+        const writeStart = performance.now();
+        await storage.setItem(storageKey, payload);
+        writeMs = roundMs(performance.now() - writeStart);
+        wroteItem = true;
+
+        hasItemAfterWrite = Boolean(await storage.hasItem(storageKey));
+
+        const readStart = performance.now();
+        const readBackRaw: unknown = await storage.getItem(storageKey);
+        readMs = roundMs(performance.now() - readStart);
+
+        readBackType = readBackRaw === null ? 'null' : typeof readBackRaw;
+        if (typeof readBackRaw === 'string') {
+          readBackCharLength = readBackRaw.length;
+          readBackByteLength = new TextEncoder().encode(readBackRaw).byteLength;
+          charLengthEqual = readBackCharLength === payload.length;
+          byteLengthEqual = readBackByteLength === byteLength;
+          exactStringEqual = readBackRaw === payload;
+        }
+      } finally {
+        if (wroteItem) {
+          try {
+            const removeStart = performance.now();
+            await storage.removeItem(storageKey);
+            removeMs = roundMs(performance.now() - removeStart);
+            hasItemAfterRemove = Boolean(await storage.hasItem(storageKey));
+            try {
+              const afterRemove: unknown = await storage.getItem(storageKey);
+              getAfterRemoveReturnedValue = afterRemove !== undefined && afterRemove !== null;
+            } catch {
+              getAfterRemoveReturnedValue = false;
+            }
+          } catch (e) {
+            cleanupError = formatError(e);
+          }
+        }
+      }
+
+      return {
+        storageKey,
+        fileStorageAvailable,
+        indexedDbAvailable,
+        payloadEntryCount: entryCount,
+        payloadCharLength: payload.length,
+        payloadByteLength: byteLength,
+        writeMs,
+        hasItemAfterWrite,
+        readMs,
+        readBackType,
+        readBackCharLength,
+        readBackByteLength,
+        charLengthEqual,
+        byteLengthEqual,
+        exactStringEqual,
+        removeMs,
+        hasItemAfterRemove,
+        getAfterRemoveReturnedValue,
+        cleanupVerified:
+          hasItemAfterRemove === false && !getAfterRemoveReturnedValue && cleanupError === null,
+        cleanupError,
+      };
+    }),
+  );
+
+  results.push(
+    await runProbe('A14', async () => {
+      const query =
+        '[:find (pull ?p [:db/id :block/uuid :block/title {:plugin.property.logseq-folio/source-anchors [:block/title :block/content]}]) :where [?p :plugin.property.logseq-folio/source-anchors _] [?pt :db/ident :logseq.class/Page] [?p :block/tags ?pt]]';
+      const startedAt = performance.now();
+      const rows = await sdk.DB.datascriptQuery<Array<[Record<string, unknown>]>>(query);
+      const latencyMs = roundMs(performance.now() - startedAt);
+      const matchedRows = Array.isArray(rows) ? rows : [];
+      const samplePages = matchedRows.slice(0, 3).map((row) => {
+        const entity = row?.[0] ?? null;
+        if (!entity) {
+          return null;
+        }
+        return {
+          id: entity[':db/id'] ?? entity['db/id'] ?? entity['id'] ?? null,
+          uuid: entity[':block/uuid'] ?? entity['block/uuid'] ?? entity['uuid'] ?? null,
+          title: entity[':block/title'] ?? entity['block/title'] ?? entity['title'] ?? null,
+          sourceAnchors:
+            entity[':plugin.property.logseq-folio/source-anchors'] ??
+            entity['plugin.property.logseq-folio/source-anchors'] ??
+            null,
+        };
+      });
+
+      return {
+        query,
+        latencyMs,
+        matchedPageCount: matchedRows.length,
+        samplePages,
+      };
+    }),
+  );
+
+  const report: Phase0SmokeReport = {
+    generatedAt: new Date().toISOString(),
+    runId,
+    isDbGraph,
+    graphInfo,
+    derivedGraphKey,
+    results,
+  };
+
+  const reportJson = JSON.stringify(report, null, 2);
+  console.log('[logseq-folio:v2-probe-report]', reportJson);
+  if (typeof window !== 'undefined') {
+    window.__FOLIO_V2_PROBE_REPORT__ = report;
+  }
+
+  let reportPageTitle: string | null = null;
+  try {
+    const pageTitle = `FolioV2Probe-${runId}-Report`;
+    const reportPage = await sdk.Editor.createPage(pageTitle, undefined, { redirect: false });
+    if (reportPage) {
+      await sdk.Editor.insertBlock(reportPage.uuid, `\`\`\`json\n${reportJson}\n\`\`\``);
+      reportPageTitle = pageTitle;
+    }
+  } catch (error) {
+    console.warn('[logseq-folio] failed to write v2 probe report page:', error);
+  }
+
+  const passed = results.filter((r) => r.status === 'passed').length;
+  const failed = results.length - passed;
+  const where = reportPageTitle
+    ? `Open page "${reportPageTitle}" to copy JSON.`
+    : 'See console [logseq-folio:v2-probe-report].';
+  await sdk.UI.showMsg(
+    `Logseq Folio v2 Contract Probe finished: ${passed}/${results.length} probes executed (${failed} errors). ${where}`,
     failed > 0 ? 'warning' : 'success',
   );
 
