@@ -285,10 +285,30 @@ export type MutationOp =
       readonly fingerprint: string;
     };
 
+export type PlannedTargetPage =
+  | {
+      readonly kind: 'existing';
+      readonly entityId: number;
+      readonly uuid: string;
+      readonly title: string;
+    }
+  | {
+      readonly kind: 'created';
+      readonly tempId: string;
+      readonly title: string;
+    };
+
+export interface ReferencePageIdentity {
+  readonly entityId: number;
+  readonly uuid: string;
+  readonly title: string;
+}
+
 export interface DocumentMutationPlan {
   readonly sourceId: SourceId;
   readonly remoteDocId: string;
   readonly docAnchor: AnchorKey;
+  readonly targetPage: PlannedTargetPage;
   readonly isNoOp: boolean;
   readonly ops: readonly MutationOp[];
   readonly warnings: readonly string[];
@@ -361,6 +381,21 @@ export interface SyncReport {
   readonly fatalError: UserFacingError | null;
 }
 
+export type ImportRunPhase =
+  | 'preempting_sync'
+  | 'fetching_doc'
+  | 'writing_graph'
+  | 'inserting_ref';
+
+export interface ActiveImportState {
+  readonly importId: string;
+  readonly remoteDocId: string;
+  readonly title: string;
+  readonly phase: ImportRunPhase;
+  readonly detail?: string;
+  readonly startedAt: string;
+}
+
 export type PluginLifecycleState =
   | { readonly status: 'booting'; readonly graphKey: string | null }
   | {
@@ -385,5 +420,11 @@ export type PluginLifecycleState =
       readonly status: 'syncing';
       readonly graphKey: string;
       readonly run: ActiveSyncRunState;
+      readonly lastReport: SyncReport | null;
+    }
+  | {
+      readonly status: 'importing';
+      readonly graphKey: string;
+      readonly activeImport: ActiveImportState;
       readonly lastReport: SyncReport | null;
     };

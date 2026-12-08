@@ -1,0 +1,308 @@
+import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
+import type { GraphSharedConfigV1 } from '../config/graph-config';
+import { validateAndResolveConfig } from '../config/validator';
+import { redactText } from '../dev/redact';
+import { parseAnchorKey } from '../domain/anchors';
+import { getActivePropSpecs } from '../domain/schema-specs';
+import type {
+  GraphSnapshot,
+  PropValueType,
+  ResolvedBindings,
+  SourceId,
+  UserFacingError,
+} from '../domain/types';
+import { JournalDateResolver } from '../logseq/codecs';
+import { loadSharedConfig } from '../logseq/config-page-repo';
+import { checkDbGraph } from '../logseq/db-guard';
+import type { MutationExecutionContext, ResolvedTempRef } from '../logseq/mutation-executor';
+import { loadGraphSnapshot } from '../logseq/snapshot-loader';
+import { ReaderAbortError } from '../reader/http-client';
+
+export type GraphJobTerminalFailure =
+  | {
+      readonly kind: 'token_invalidated';
+      readonly error: UserFacingError;
+    }
+  | {
+      readonly kind: 'config_missing';
+      readonly error: UserFacingError;
+    }
+  | {
+      readonly kind: 'invalid_config';
+      readonly error: UserFacingError;
+    }
+  | {
+      readonly kind: 'unsupported_graph';
+      readonly reason: string;
+    };
+
+export interface PreparedGraphWriteSession {
+  readonly sharedConfig: GraphSharedConfigV1;
+  readonly snapshot: GraphSnapshot;
+  readonly bindings: ResolvedBindings;
+  readonly warnings: readonly string[];
+  readonly secrets: readonly string[];
+  readonly token: string;
+}
+
+export interface PrepareGraphWriteSessionParams {
+  readonly sdk: ILSPluginUser;
+  readonly token: string;
+  readonly signal?: AbortSignal;
+  readonly now?: () => number;
+  readonly onConfigLoaded?: (config: GraphSharedConfigV1) => void;
+}
+
+export type PrepareGraphWriteSessionResult =
+  | { readonly ok: true; readonly session: PreparedGraphWriteSession }
+  | { readonly ok: false; readonly failure: GraphJobTerminalFailure };
+
+export interface LocalSyncEvidence {
+  readonly anchoredDocIds: ReadonlySet<string>;
+  readonly anchoredHighlightDocIds: ReadonlySet<string>;
+}
+
+export function buildTokenSecrets(token: string): readonly string[] {
+  const trimmed = token.trim();
+  const secrets: string[] = [];
+  if (token.length > 0) {
+    secrets.push(token);
+  }
+  if (trimmed.length > 0 && trimmed !== token) {
+    secrets.push(trimmed);
+  }
+  return secrets;
+}
+
+export function createRedactedUserError(
+  code: string,
+  message: string,
+  recoverable: boolean,
+  nowMs: number,
+  secrets: readonly string[],
+  detail?: string,
+): UserFacingError {
+  return {
+    code,
+    message: redactText(message, secrets),
+    ...(detail !== undefined ? { detail: redactText(detail, secrets) } : {}),
+    recoverable,
+    occurredAt: new Date(nowMs).toISOString(),
+  };
+}
+
+export function collectActiveBoundPropIdents(config: GraphSharedConfigV1): readonly string[] {
+  const activeSpecs = getActivePropSpecs(config.features);
+  const idents: string[] = [];
+  const seen = new Set<string>();
+  for (const spec of activeSpecs) {
+    const binding = config.bindings.props[spec.slot];
+    const ident =
+      binding.mode === 'existing' ? binding.ident : (binding.resolvedIdent ?? spec.defaultIdent);
+    if (ident.length > 0 && !seen.has(ident)) {
+      seen.add(ident);
+      idents.push(ident);
+    }
+  }
+  return idents;
+}
+
+export function extractLocalSyncEvidence(
+  snapshot: GraphSnapshot,
+  sourceId: SourceId = 'readwise-reader',
+): LocalSyncEvidence {
+  const anchoredDocIds = new Set<string>();
+  const docIdsByPageEntityId = new Map<number, Set<string>>();
+
+  for (const [anchor, page] of snapshot.pagesBySourceAnchor.entries()) {
+    const parsed = parseAnchorKey(anchor);
+    if (parsed === null || parsed.source !== sourceId || parsed.kind !== 'doc') {
+      continue;
+    }
+    anchoredDocIds.add(parsed.remoteId);
+    let pageDocIds = docIdsByPageEntityId.get(page.entityId);
+    if (!pageDocIds) {
+      pageDocIds = new Set<string>();
+      docIdsByPageEntityId.set(page.entityId, pageDocIds);
+    }
+    pageDocIds.add(parsed.remoteId);
+  }
+
+  const anchoredHighlightDocIds = new Set<string>();
+  for (const [anchor, block] of snapshot.managedBlocksBySourceAnchor.entries()) {
+    const parsed = parseAnchorKey(anchor);
+    if (parsed === null || parsed.source !== sourceId || parsed.kind !== 'highlight') {
+      continue;
+    }
+    const pageDocIds = docIdsByPageEntityId.get(block.pageEntityId);
+    if (!pageDocIds) {
+      continue;
+    }
+    for (const remoteDocId of pageDocIds) {
+      anchoredHighlightDocIds.add(remoteDocId);
+    }
+  }
+
+  return {
+    anchoredDocIds,
+    anchoredHighlightDocIds,
+  };
+}
+
+export function buildMutationExecutionContext(
+  sdk: ILSPluginUser,
+  snapshot: GraphSnapshot,
+  bindings: ResolvedBindings,
+  signal?: AbortSignal,
+): MutationExecutionContext {
+  const propTypesByIdent = new Map<string, PropValueType | (string & {})>();
+  for (const [ident, prop] of snapshot.schema.propertiesByIdent) {
+    propTypesByIdent.set(ident, prop.type);
+  }
+  for (const boundProp of Object.values(bindings.props)) {
+    if (!propTypesByIdent.has(boundProp.ident)) {
+      propTypesByIdent.set(boundProp.ident, boundProp.type);
+    }
+  }
+
+  const tagUuidByIdent = new Map<string, string>();
+  for (const [ident, tag] of snapshot.schema.tagsByIdent) {
+    if (tag.uuid.length > 0) {
+      tagUuidByIdent.set(ident, tag.uuid);
+    }
+  }
+  for (const boundTag of Object.values(bindings.tags)) {
+    if (boundTag.uuid && !tagUuidByIdent.has(boundTag.ident)) {
+      tagUuidByIdent.set(boundTag.ident, boundTag.uuid);
+    }
+  }
+
+  const existingPageUuids = new Set<string>();
+  for (const page of snapshot.pagesBySourceAnchor.values()) {
+    if (page.uuid.length > 0) {
+      existingPageUuids.add(page.uuid);
+    }
+  }
+  for (const page of snapshot.allPages) {
+    if (page.uuid.length > 0) {
+      existingPageUuids.add(page.uuid);
+    }
+  }
+
+  return {
+    propTypesByIdent,
+    tagUuidByIdent,
+    journalDates: new JournalDateResolver(sdk),
+    existingPageUuids,
+    sharedTempRefs: new Map<string, ResolvedTempRef>(),
+    signal,
+  };
+}
+
+export async function prepareGraphWriteSession(
+  params: PrepareGraphWriteSessionParams,
+): Promise<PrepareGraphWriteSessionResult> {
+  const nowFn = params.now ?? (() => Date.now());
+  const secrets = buildTokenSecrets(params.token);
+
+  const isDb = await checkDbGraph(params.sdk);
+  if (!isDb) {
+    return {
+      ok: false,
+      failure: {
+        kind: 'unsupported_graph',
+        reason: 'Logseq Folio only supports Logseq DB graphs',
+      },
+    };
+  }
+
+  const loadedConfig = await loadSharedConfig(params.sdk);
+  if (loadedConfig === null) {
+    return {
+      ok: false,
+      failure: {
+        kind: 'config_missing',
+        error: createRedactedUserError(
+          'CONFIG_PAGE_MISSING',
+          'Shared plugin configuration page is missing from this graph',
+          true,
+          nowFn(),
+          secrets,
+        ),
+      },
+    };
+  }
+  if (loadedConfig.error !== undefined || !loadedConfig.config) {
+    return {
+      ok: false,
+      failure: {
+        kind: 'invalid_config',
+        error: createRedactedUserError(
+          'INVALID_GRAPH_CONFIG',
+          loadedConfig.error ?? 'Graph shared configuration is malformed',
+          true,
+          nowFn(),
+          secrets,
+        ),
+      },
+    };
+  }
+
+  const sharedConfig = loadedConfig.config;
+  params.onConfigLoaded?.(sharedConfig);
+
+  if (params.signal?.aborted) {
+    throw new ReaderAbortError();
+  }
+
+  const activeBoundPropIdents = collectActiveBoundPropIdents(sharedConfig);
+  const snapshot = await loadGraphSnapshot(params.sdk, activeBoundPropIdents);
+
+  const validation = validateAndResolveConfig(sharedConfig, snapshot.schema, {
+    allowPendingDefaults: false,
+    allowMultiClassFallback: true,
+  });
+  if (!validation.ok) {
+    return {
+      ok: false,
+      failure: {
+        kind: 'invalid_config',
+        error: createRedactedUserError(
+          'INVALID_CONFIG_BINDINGS',
+          validation.issues.map((issue) => issue.message).join('; '),
+          true,
+          nowFn(),
+          secrets,
+        ),
+      },
+    };
+  }
+
+  if (params.token.trim().length === 0) {
+    return {
+      ok: false,
+      failure: {
+        kind: 'token_invalidated',
+        error: createRedactedUserError(
+          'READER_AUTH_INVALID',
+          'Readwise access token is missing',
+          true,
+          nowFn(),
+          secrets,
+        ),
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    session: {
+      sharedConfig,
+      snapshot,
+      bindings: validation.resolved,
+      warnings: [...validation.warnings],
+      secrets,
+      token: params.token,
+    },
+  };
+}

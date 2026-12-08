@@ -189,6 +189,7 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
         features: { importReaderTags },
         sources: {
           readwiseReader: {
+            ...cfg.sources.readwiseReader,
             admission: {
               ...cfg.sources.readwiseReader.admission,
               includeWithHighlights,
@@ -212,18 +213,113 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
     );
     expect(hNoHighlights).not.toBe(h1);
 
-    const cfgIncludePureFeed = {
-      ...makeCfg(['AI', 'Reading', 'to-read']),
+    const baseCfg = makeCfg(['AI', 'Reading', 'to-read']);
+    const cfgIncludePureFeed: GraphSharedConfigV1 = {
+      ...baseCfg,
       sources: {
         readwiseReader: {
+          ...baseCfg.sources.readwiseReader,
           admission: {
-            ...makeCfg(['AI', 'Reading', 'to-read']).sources.readwiseReader.admission,
+            ...baseCfg.sources.readwiseReader.admission,
             excludePureFeed: false,
           },
         },
       },
     };
     expect(computeAdmissionRuleHash(cfgIncludePureFeed)).not.toBe(h1);
+  });
+
+  it('defaults importRules.includePureFeed to false, parses legacy v1 JSON omitting importRules, validates boolean type, and keeps admissionRuleHash unchanged', () => {
+    const base = createDefaultGraphConfig('2026-12-05T12:00:00.000Z');
+    expect(base.sources.readwiseReader.importRules).toEqual({ includePureFeed: false });
+
+    const legacyV1Payload = {
+      ...base,
+      sources: {
+        readwiseReader: {
+          admission: base.sources.readwiseReader.admission,
+        },
+      },
+    };
+    const parsedLegacy = parseGraphSharedConfig(JSON.stringify(legacyV1Payload));
+    expect(parsedLegacy.ok).toBe(true);
+    if (parsedLegacy.ok) {
+      expect(parsedLegacy.value.sources.readwiseReader.importRules).toEqual({
+        includePureFeed: false,
+      });
+      expect(computeAdmissionRuleHash(parsedLegacy.value)).toBe(computeAdmissionRuleHash(base));
+    }
+
+    const withTrue = parseGraphSharedConfig({
+      ...base,
+      sources: {
+        readwiseReader: {
+          ...base.sources.readwiseReader,
+          importRules: { includePureFeed: true },
+        },
+      },
+    });
+    expect(withTrue.ok).toBe(true);
+    if (withTrue.ok) {
+      expect(withTrue.value.sources.readwiseReader.importRules).toEqual({
+        includePureFeed: true,
+      });
+      const serialized = serializeGraphSharedConfig(withTrue.value);
+      expect(serialized).toContain('"importRules":{"includePureFeed":true}');
+      expect(computeAdmissionRuleHash(withTrue.value)).toBe(computeAdmissionRuleHash(base));
+    }
+
+    const withFalse = parseGraphSharedConfig({
+      ...base,
+      sources: {
+        readwiseReader: {
+          ...base.sources.readwiseReader,
+          importRules: { includePureFeed: false },
+        },
+      },
+    });
+    expect(withFalse.ok).toBe(true);
+    if (withFalse.ok) {
+      expect(withFalse.value.sources.readwiseReader.importRules).toEqual({
+        includePureFeed: false,
+      });
+    }
+
+    expect(
+      parseGraphSharedConfig({
+        ...base,
+        sources: {
+          readwiseReader: {
+            ...base.sources.readwiseReader,
+            importRules: 'invalid',
+          },
+        },
+      }).ok,
+    ).toBe(false);
+
+    expect(
+      parseGraphSharedConfig({
+        ...base,
+        sources: {
+          readwiseReader: {
+            ...base.sources.readwiseReader,
+            importRules: { includePureFeed: 'yes' },
+          },
+        },
+      }).ok,
+    ).toBe(false);
+
+    expect(
+      parseGraphSharedConfig({
+        ...base,
+        sources: {
+          readwiseReader: {
+            ...base.sources.readwiseReader,
+            importRules: {},
+          },
+        },
+      }).ok,
+    ).toBe(false);
   });
 
   it('requires boolean excludePureFeed and rejects omitted or non-boolean values', () => {

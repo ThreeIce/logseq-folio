@@ -1,5 +1,7 @@
-import type { ILSPluginUser, PageEntity } from '@logseq/libs/dist/LSPlugin';
+import type { BlockEntity, ILSPluginUser, PageEntity } from '@logseq/libs/dist/LSPlugin';
 import { describe, expect, it, vi } from 'vitest';
+import { CatalogCacheStorage, computeTokenFingerprint } from '../../src/catalog/storage';
+import type { CatalogStoragePort } from '../../src/catalog/types';
 import {
   computeAdmissionRuleHash,
   createDefaultGraphConfig,
@@ -10,6 +12,7 @@ import {
   createDefaultGraphLocalState,
   type LocalPluginSettings,
 } from '../../src/config/local-config';
+import { makeAnchorKey } from '../../src/domain/anchors';
 import {
   BUILTIN_CLASS_IDENTS,
   INTERNAL_PROPS,
@@ -22,8 +25,10 @@ import {
 import {
   ReaderAuthError,
   ReaderTransientError,
+  type RawReaderItem,
   type ReaderHttpClient,
   type ReaderListPageResponse,
+  type ReaderListParams,
 } from '../../src/reader/http-client';
 import { PluginController, type LocalSettingsAdapter } from '../../src/runtime/controller';
 import { SyncScheduler, type SchedulerTimerApi } from '../../src/runtime/scheduler';
@@ -88,6 +93,22 @@ interface GraphFixture {
   configPage: { id: number; uuid: string; title: string; rawConfig: unknown } | null;
   props: Map<string, { id: number; uuid: string; ident: string; key: string; title: string; type: string; cardinality: string }>;
   tags: Map<string, { id: number; uuid: string; ident: string; title: string; extendsIdents: string[]; propertyIdents: string[] }>;
+  anchoredEntities?: Array<Record<string, unknown>>;
+}
+
+function createMemoryCatalogStorage(): CatalogStoragePort {
+  const map = new Map<string, string>();
+  return {
+    async readText(key: string): Promise<string | null> {
+      return map.get(key) ?? null;
+    },
+    async writeText(key: string, content: string): Promise<void> {
+      map.set(key, content);
+    },
+    async remove(key: string): Promise<void> {
+      map.delete(key);
+    },
+  };
 }
 
 function createEmptyGraphFixture(graphKey: string, isDbGraph = true): GraphFixture {
@@ -239,23 +260,53 @@ function createMockControllerEnv(initialGraph: GraphFixture, initialSettings: Lo
           ];
         }
         if (query.includes(INTERNAL_PROPS.sourceAnchors.ident)) {
-          return activeGraph.configPage
-            ? [
-                [
-                  {
-                    ':db/id': activeGraph.configPage.id,
-                    ':block/uuid': activeGraph.configPage.uuid,
-                    ':block/title': activeGraph.configPage.title,
-                    [INTERNAL_PROPS.config.ident]: activeGraph.configPage.rawConfig,
-                  },
-                ],
-              ]
-            : [];
+          const rows = [...(activeGraph.anchoredEntities ?? []).map((e) => [e])];
+          if (activeGraph.configPage && !query.includes(':block/tags ?t')) {
+            rows.push([
+              {
+                ':db/id': activeGraph.configPage.id,
+                ':block/uuid': activeGraph.configPage.uuid,
+                ':block/title': activeGraph.configPage.title,
+                [INTERNAL_PROPS.config.ident]: activeGraph.configPage.rawConfig,
+              },
+            ]);
+          }
+          return rows;
         }
         return [];
       }),
     },
+    hideMainUI: vi.fn(),
+    UI: {
+      showMsg: vi.fn(async () => ''),
+    },
     Editor: {
+      getCurrentBlock: vi.fn(async () => ({ uuid: 'active-editor-blk-1' })),
+      getEditingCursorPosition: vi.fn(async () => ({ pos: 5 })),
+      getEditingBlockContent: vi.fn(async () => 'Notes '),
+      insertAtEditingCursor: vi.fn(async (text: string) => {
+        graphWriteCalls.push(`insertAtEditingCursor:${text}`);
+      }),
+      editBlock: vi.fn(async () => undefined),
+      getBlock: vi.fn(async (uuid: string) => ({ uuid, content: 'Notes ' }) as unknown as BlockEntity),
+      addBlockTag: vi.fn(async (target: unknown, tag: unknown) => {
+        graphWriteCalls.push(`addBlockTag:${String(target)}:${String(tag)}`);
+      }),
+      removeBlockProperty: vi.fn(async (target: unknown, key: string) => {
+        graphWriteCalls.push(`removeBlockProperty:${String(target)}:${key}`);
+      }),
+      insertBatchBlock: vi.fn(async (_parent: unknown, batch: unknown[]) => {
+        graphWriteCalls.push(`insertBatchBlock:${batch.length}`);
+        return batch.map((b) => {
+          const id = nextId++;
+          const node = b as { content: string };
+          return { id, uuid: `batch-${id}`, title: node.content, content: node.content } as unknown as BlockEntity;
+        });
+      }),
+      createJournalPage: vi.fn(async (date: string) => {
+        const id = nextId++;
+        return { id, uuid: `journal-${date}`, title: date } as unknown as PageEntity;
+      }),
       getAllProperties: vi.fn(async () =>
         Array.from(activeGraph.props.values()).map((p) => ({
           id: p.id,
@@ -348,11 +399,13 @@ function createMockControllerEnv(initialGraph: GraphFixture, initialSettings: Lo
         }
         return null;
       }),
-      createPage: vi.fn(async (title: string) => {
+      createPage: vi.fn(async (title: string, _props?: unknown, opts?: { customUUID?: string }) => {
         graphWriteCalls.push(`createPage:${title}`);
         const id = nextId++;
-        const uuid = `cfg-created-${id}`;
-        activeGraph.configPage = { id, uuid, title, rawConfig: null };
+        const uuid = opts?.customUUID ?? `cfg-created-${id}`;
+        if (title === 'Logseq Folio Config' || title.startsWith('Logseq Folio Config ')) {
+          activeGraph.configPage = { id, uuid, title, rawConfig: null };
+        }
         return { id, uuid, title } as unknown as PageEntity;
       }),
       insertBlock: vi.fn(async (_parent: unknown, content: string) => {
@@ -1373,5 +1426,903 @@ describe('runtime/controller', () => {
 
     expect(controller.getSnapshot().lifecycle.status).toBe('disabled');
     expect(scheduler.getNextPollAt()).toBeNull();
+  });
+
+  it('enforces openImportPicker availability guards and opens warm cached picker in 0ms without blocking on background refresh', async () => {
+    const mdGraph = createEmptyGraphFixture('graph-md', false);
+    const mdEnv = createMockControllerEnv(mdGraph);
+    const mdController = new PluginController({
+      sdk: mdEnv.sdk,
+      settingsAdapter: mdEnv.settingsAdapter,
+      catalogStorage: createMemoryCatalogStorage(),
+    });
+    expect(await mdController.openImportPicker()).toMatchObject({
+      ok: false,
+      reason: 'booting',
+    });
+    await mdController.boot();
+    expect(await mdController.openImportPicker()).toMatchObject({
+      ok: false,
+      reason: 'unsupported_graph',
+    });
+
+    const freshGraph = createEmptyGraphFixture('graph-fresh-picker', true);
+    const freshEnv = createMockControllerEnv(freshGraph);
+    const freshController = new PluginController({
+      sdk: freshEnv.sdk,
+      settingsAdapter: freshEnv.settingsAdapter,
+      catalogStorage: createMemoryCatalogStorage(),
+    });
+    await freshController.boot();
+    expect(await freshController.openImportPicker()).toMatchObject({
+      ok: false,
+      reason: 'not_initialized',
+    });
+
+    const { fixture, config } = createProvisionedGraphFixture('graph-warm-picker');
+    const cfgUuid = fixture.configPage!.uuid;
+    const token = 'rw_warm_picker_token_12345';
+    const local = {
+      ...createDefaultGraphLocalState('fresh_init'),
+      readwiseAccessToken: token,
+      enabled: true,
+      autoSyncEnabled: false,
+      readwiseCursor: {
+        lastUpdatedAfter: '2026-12-07T09:00:00.000Z',
+        lastAdmissionRuleHash: computeAdmissionRuleHash(config),
+        pendingRetryDocIds: [],
+        lastSuccessAt: '2026-12-07T09:00:00.000Z',
+      },
+    };
+    const env = createMockControllerEnv(fixture, { byGraphKey: { [cfgUuid]: local } });
+    const catalogStorage = createMemoryCatalogStorage();
+    const cache = new CatalogCacheStorage(catalogStorage);
+    const fp = await computeTokenFingerprint(token);
+    await cache.writeDocs(cfgUuid, {
+      version: 1,
+      tokenFingerprint: fp,
+      includesPureFeed: false,
+      completeness: 'complete',
+      lastUpdatedAfter: '2026-12-07T09:00:00.000Z',
+      lastSyncedAt: '2026-12-07T09:00:00.000Z',
+      entries: [
+        {
+          remoteDocId: 'doc-warm-1',
+          title: 'Cached Article Ready Instantly',
+          authors: ['Ada'],
+          publication: 'Journal',
+          sourceUrl: 'https://example.com/1',
+          readerUrl: 'https://read.readwise.io/read/doc-warm-1',
+          tags: [],
+          category: 'article',
+          location: 'later',
+          hasHighlight: false,
+          hasDocumentNote: false,
+          savedAt: '2026-12-07T08:00:00.000Z',
+          updatedAt: '2026-12-07T09:00:00.000Z',
+          sortTimestampMs: Date.parse('2026-12-07T09:00:00.000Z'),
+        },
+      ],
+    });
+
+    let releaseBgRefresh!: () => void;
+    const bgRefreshGate = new Promise<void>((resolve) => {
+      releaseBgRefresh = resolve;
+    });
+    const listPage = vi.fn(async (): Promise<ReaderListPageResponse> => {
+      await bgRefreshGate;
+      return { count: 0, nextPageCursor: null, results: [] };
+    });
+
+    const controller = new PluginController({
+      sdk: env.sdk,
+      readerClient: { verifyAuth: vi.fn(async () => true), listPage },
+      settingsAdapter: env.settingsAdapter,
+      catalogStorage,
+      settleInsert: async () => undefined,
+    });
+
+    await controller.boot();
+    expect(controller.getSnapshot().catalog.entries.map((e) => e.remoteDocId)).toEqual([
+      'doc-warm-1',
+    ]);
+
+    const openResult = await controller.openImportPicker('slash-block-uuid');
+    expect(openResult).toEqual({ ok: true });
+
+    const snap = controller.getSnapshot();
+    expect(snap.uiSurface).toEqual({
+      kind: 'import_picker',
+      editorContext: {
+        blockUuid: 'slash-block-uuid',
+        cursorPos: 5,
+        blockContentBefore: 'Notes ',
+      },
+    });
+    expect(snap.catalog.entries.map((e) => e.remoteDocId)).toEqual(['doc-warm-1']);
+
+    releaseBgRefresh();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    controller.dispose();
+  });
+
+  it('preempts live Sync on confirmImport, inserts [[uuid]] strictly before Sync auto-resumes, and preserves Sync cursor until resumed Sync completes', async () => {
+    const { fixture, config } = createProvisionedGraphFixture('graph-preempt-order');
+    const cfgUuid = fixture.configPage!.uuid;
+    const token = 'rw_preempt_token_12345';
+    const ruleHash = computeAdmissionRuleHash(config);
+    const local = {
+      ...createDefaultGraphLocalState('fresh_init'),
+      readwiseAccessToken: token,
+      enabled: true,
+      autoSyncEnabled: false,
+      readwiseCursor: {
+        lastUpdatedAfter: '2026-12-07T09:00:00.000Z',
+        lastAdmissionRuleHash: ruleHash,
+        pendingRetryDocIds: [],
+        lastSuccessAt: '2026-12-07T09:00:00.000Z',
+      },
+    };
+    const env = createMockControllerEnv(fixture, { byGraphKey: { [cfgUuid]: local } });
+    const catalogStorage = createMemoryCatalogStorage();
+    const cache = new CatalogCacheStorage(catalogStorage);
+    const fp = await computeTokenFingerprint(token);
+    await cache.writeHighlights(cfgUuid, {
+      version: 1,
+      tokenFingerprint: fp,
+      highlightsSyncedThrough: '2026-12-07T09:00:00.000Z',
+      byDocId: {},
+    });
+
+    const timeline: string[] = [];
+    let markDoc1Writing!: () => void;
+    const doc1Writing = new Promise<void>((resolve) => {
+      markDoc1Writing = resolve;
+    });
+    let releaseDoc1Write!: () => void;
+    const doc1WriteGate = new Promise<void>((resolve) => {
+      releaseDoc1Write = resolve;
+    });
+
+    let syncFetchCount = 0;
+    let markResumedSyncStarted!: () => void;
+    const resumedSyncStarted = new Promise<void>((resolve) => {
+      markResumedSyncStarted = resolve;
+    });
+
+    const origCreatePage = env.sdk.Editor.createPage;
+    env.sdk.Editor.createPage = vi.fn(async (title: string, props?: unknown, opts?: unknown) => {
+      timeline.push(`createPage:${title}`);
+      if (title === 'Sync Doc 1') {
+        markDoc1Writing();
+        await doc1WriteGate;
+      }
+      return await origCreatePage(title, props as never, opts as never);
+    }) as typeof env.sdk.Editor.createPage;
+
+    env.sdk.Editor.insertAtEditingCursor = vi.fn(async (text: string) => {
+      timeline.push(`insertRef:${text}`);
+    });
+
+    const syncDocs: RawReaderItem[] = [
+      {
+        id: 'sync-doc-1',
+        category: 'article',
+        location: 'later',
+        parent_id: null,
+        title: 'Sync Doc 1',
+        notes: 'Sync note 1',
+        tags: {},
+        saved_at: '2026-12-07T09:05:00.000Z',
+        updated_at: '2026-12-07T09:05:00.000Z',
+      },
+      {
+        id: 'sync-doc-2',
+        category: 'article',
+        location: 'later',
+        parent_id: null,
+        title: 'Sync Doc 2',
+        notes: 'Sync note 2',
+        tags: {},
+        saved_at: '2026-12-07T09:06:00.000Z',
+        updated_at: '2026-12-07T09:06:00.000Z',
+      },
+    ];
+
+    const listPage = vi.fn(
+      async (_tok: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
+        if (params.id === 'import-doc-99') {
+          timeline.push('import:fetch_doc');
+          return {
+            count: 1,
+            nextPageCursor: null,
+            results: [
+              {
+                id: 'import-doc-99',
+                category: 'article',
+                location: 'later',
+                parent_id: null,
+                title: 'Manual Import Target',
+                notes: '',
+                tags: {},
+                saved_at: '2026-12-07T09:10:00.000Z',
+                updated_at: '2026-12-07T09:10:00.000Z',
+              },
+            ],
+          };
+        }
+        if (params.category === 'highlight' || params.category === 'note' || params.location) {
+          return { count: 0, nextPageCursor: null, results: [] };
+        }
+        if (params.updatedAfter) {
+          syncFetchCount += 1;
+          timeline.push(`sync:fetch:${syncFetchCount}`);
+          if (syncFetchCount === 2) {
+            markResumedSyncStarted();
+          }
+          return { count: syncDocs.length, nextPageCursor: null, results: syncDocs };
+        }
+        return { count: 0, nextPageCursor: null, results: [] };
+      },
+    );
+
+    const controller = new PluginController({
+      sdk: env.sdk,
+      readerClient: { verifyAuth: vi.fn(async () => true), listPage },
+      settingsAdapter: env.settingsAdapter,
+      catalogStorage,
+      settleInsert: async () => undefined,
+      now: () => Date.parse('2026-12-07T10:00:00.000Z'),
+    });
+
+    await controller.boot();
+    const firstSyncPromise = controller.triggerSync('manual');
+    await doc1Writing;
+
+    const openRes = await controller.openImportPicker('editor-block-uuid');
+    expect(openRes).toEqual({ ok: true });
+
+    const importPromise = controller.confirmImport('import-doc-99', 'Manual Import Target');
+    releaseDoc1Write();
+
+    const firstSyncOutcome = await firstSyncPromise;
+    expect(firstSyncOutcome?.kind).toBe('completed');
+    if (firstSyncOutcome?.kind === 'completed') {
+      expect(firstSyncOutcome.preempted).toBe(true);
+      expect(firstSyncOutcome.nextCursor.lastUpdatedAfter).toBe('2026-12-07T09:00:00.000Z');
+    }
+
+    const importRes = await importPromise;
+    expect(importRes.ok).toBe(true);
+    if (importRes.ok) {
+      expect(importRes.insertOutcome.ok).toBe(true);
+      expect(timeline.some((e) => e === `insertRef:[[${importRes.page.uuid}]]`)).toBe(true);
+    }
+
+    await resumedSyncStarted;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const insertIdx = timeline.findIndex((e) => e.startsWith('insertRef:[['));
+    const resumeFetchIdx = timeline.indexOf('sync:fetch:2');
+    expect(insertIdx).toBeGreaterThan(-1);
+    expect(resumeFetchIdx).toBeGreaterThan(insertIdx);
+    expect(controller.getSnapshot().uiSurface).toEqual({ kind: 'closed' });
+    expect(env.getStoredSettings().byGraphKey[cfgUuid]?.readwiseCursor.lastUpdatedAfter).toBe(
+      '2026-12-07T09:06:00.000Z',
+    );
+    controller.dispose();
+  });
+
+  it('does NOT auto-resume Sync when Sync finishes its final doc before preemption takes effect', async () => {
+    const { fixture, config } = createProvisionedGraphFixture('graph-no-spurious-resume');
+    const cfgUuid = fixture.configPage!.uuid;
+    const token = 'rw_no_resume_token_12345';
+    const local = {
+      ...createDefaultGraphLocalState('fresh_init'),
+      readwiseAccessToken: token,
+      enabled: true,
+      autoSyncEnabled: false,
+      readwiseCursor: {
+        lastUpdatedAfter: '2026-12-07T09:00:00.000Z',
+        lastAdmissionRuleHash: computeAdmissionRuleHash(config),
+        pendingRetryDocIds: [],
+        lastSuccessAt: '2026-12-07T09:00:00.000Z',
+      },
+    };
+    const env = createMockControllerEnv(fixture, { byGraphKey: { [cfgUuid]: local } });
+    const catalogStorage = createMemoryCatalogStorage();
+    const cache = new CatalogCacheStorage(catalogStorage);
+    const fp = await computeTokenFingerprint(token);
+    await cache.writeHighlights(cfgUuid, {
+      version: 1,
+      tokenFingerprint: fp,
+      highlightsSyncedThrough: '2026-12-07T09:00:00.000Z',
+      byDocId: {},
+    });
+
+    let markOnlyDocWriting!: () => void;
+    const onlyDocWriting = new Promise<void>((resolve) => {
+      markOnlyDocWriting = resolve;
+    });
+    let releaseOnlyDocWrite!: () => void;
+    const onlyDocGate = new Promise<void>((resolve) => {
+      releaseOnlyDocWrite = resolve;
+    });
+
+    const origCreatePage = env.sdk.Editor.createPage;
+    env.sdk.Editor.createPage = vi.fn(async (title: string, props?: unknown, opts?: unknown) => {
+      if (title === 'Final Sync Doc') {
+        markOnlyDocWriting();
+        await onlyDocGate;
+      }
+      return await origCreatePage(title, props as never, opts as never);
+    }) as typeof env.sdk.Editor.createPage;
+
+    let syncFetchCount = 0;
+    const listPage = vi.fn(
+      async (_tok: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
+        if (params.id === 'import-doc-after-final') {
+          return {
+            count: 1,
+            nextPageCursor: null,
+            results: [
+              {
+                id: 'import-doc-after-final',
+                category: 'article',
+                location: 'later',
+                parent_id: null,
+                title: 'Imported After Sync Done',
+                notes: '',
+                tags: {},
+                saved_at: '2026-12-07T09:10:00.000Z',
+                updated_at: '2026-12-07T09:10:00.000Z',
+              },
+            ],
+          };
+        }
+        if (params.category === 'highlight' || params.category === 'note') {
+          return { count: 0, nextPageCursor: null, results: [] };
+        }
+        syncFetchCount += 1;
+        return {
+          count: 1,
+          nextPageCursor: null,
+          results: [
+            {
+              id: 'final-sync-doc',
+              category: 'article',
+              location: 'later',
+              parent_id: null,
+              title: 'Final Sync Doc',
+              notes: 'Note',
+              tags: {},
+              saved_at: '2026-12-07T09:05:00.000Z',
+              updated_at: '2026-12-07T09:05:00.000Z',
+            },
+          ],
+        };
+      },
+    );
+
+    const controller = new PluginController({
+      sdk: env.sdk,
+      readerClient: { verifyAuth: vi.fn(async () => true), listPage },
+      settingsAdapter: env.settingsAdapter,
+      catalogStorage,
+      settleInsert: async () => undefined,
+    });
+
+    await controller.boot();
+    const syncPromise = controller.triggerSync('manual');
+    await onlyDocWriting;
+
+    const importPromise = controller.confirmImport('import-doc-after-final');
+    releaseOnlyDocWrite();
+
+    const syncOutcome = await syncPromise;
+    expect(syncOutcome?.kind).toBe('completed');
+    if (syncOutcome?.kind === 'completed') {
+      expect(syncOutcome.preempted).toBe(false);
+    }
+
+    const importRes = await importPromise;
+    expect(importRes.ok).toBe(true);
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(syncFetchCount).toBe(1);
+    controller.dispose();
+  });
+
+  it('coalesces scheduled poll fired during Import and executes it after Import inserts reference', async () => {
+    const { fixture, config } = createProvisionedGraphFixture('graph-poll-coalesce');
+    const cfgUuid = fixture.configPage!.uuid;
+    const token = 'rw_poll_coalesce_12345';
+    const local = {
+      ...createDefaultGraphLocalState('fresh_init'),
+      readwiseAccessToken: token,
+      enabled: true,
+      autoSyncEnabled: true,
+      startupDelaySeconds: 60,
+      pollIntervalMinutes: 30,
+      readwiseCursor: {
+        lastUpdatedAfter: '2026-12-07T09:00:00.000Z',
+        lastAdmissionRuleHash: computeAdmissionRuleHash(config),
+        pendingRetryDocIds: [],
+        lastSuccessAt: '2026-12-07T09:00:00.000Z',
+      },
+    };
+    const env = createMockControllerEnv(fixture, { byGraphKey: { [cfgUuid]: local } });
+    const clock = new DeterministicClock('2026-12-07T10:00:00.000Z');
+    const scheduler = new SyncScheduler(clock.api);
+    const catalogStorage = createMemoryCatalogStorage();
+    const cache = new CatalogCacheStorage(catalogStorage);
+    const fp = await computeTokenFingerprint(token);
+    await cache.writeHighlights(cfgUuid, {
+      version: 1,
+      tokenFingerprint: fp,
+      highlightsSyncedThrough: '2026-12-07T09:00:00.000Z',
+      byDocId: {},
+    });
+
+    const events: string[] = [];
+    let markImportInFlight!: () => void;
+    const importInFlight = new Promise<void>((resolve) => {
+      markImportInFlight = resolve;
+    });
+    let releaseImportFetch!: () => void;
+    const importFetchGate = new Promise<void>((resolve) => {
+      releaseImportFetch = resolve;
+    });
+    let markDeferredSyncStarted!: () => void;
+    const deferredSyncStarted = new Promise<void>((resolve) => {
+      markDeferredSyncStarted = resolve;
+    });
+
+    env.sdk.Editor.insertAtEditingCursor = vi.fn(async (text: string) => {
+      events.push(`insert:${text}`);
+    });
+
+    const listPage = vi.fn(
+      async (_tok: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
+        if (params.id === 'doc-during-poll') {
+          markImportInFlight();
+          await importFetchGate;
+          return {
+            count: 1,
+            nextPageCursor: null,
+            results: [
+              {
+                id: 'doc-during-poll',
+                category: 'article',
+                location: 'later',
+                parent_id: null,
+                title: 'Import During Poll',
+                notes: '',
+                tags: {},
+                saved_at: '2026-12-07T09:50:00.000Z',
+                updated_at: '2026-12-07T09:50:00.000Z',
+              },
+            ],
+          };
+        }
+        if (params.category === 'highlight' || params.category === 'note') {
+          return { count: 0, nextPageCursor: null, results: [] };
+        }
+        events.push('sync:deferred_poll');
+        markDeferredSyncStarted();
+        return { count: 0, nextPageCursor: null, results: [] };
+      },
+    );
+
+    const controller = new PluginController({
+      sdk: env.sdk,
+      readerClient: { verifyAuth: vi.fn(async () => true), listPage },
+      settingsAdapter: env.settingsAdapter,
+      scheduler,
+      catalogStorage,
+      settleInsert: async () => undefined,
+      now: clock.api.now,
+    });
+
+    await controller.boot();
+    const importPromise = controller.confirmImport('doc-during-poll');
+    await importInFlight;
+    expect(controller.getSnapshot().lifecycle.status).toBe('importing');
+
+    await clock.advanceBy(60_000);
+    expect(events).toEqual([]);
+
+    releaseImportFetch();
+    const importRes = await importPromise;
+    expect(importRes.ok).toBe(true);
+
+    await deferredSyncStarted;
+    expect(events[0]).toMatch(/^insert:\[\[/);
+    expect(events[1]).toBe('sync:deferred_poll');
+    controller.dispose();
+  });
+
+  it('saveConfig aligns includePureFeed (0-API prune on true->false and location=feed widen on false->true) and supports rebuildCatalogCache & loadLocalAnchoredReferences', async () => {
+    const { fixture, config } = createProvisionedGraphFixture('graph-feed-align');
+    const cfgUuid = fixture.configPage!.uuid;
+    const token = 'rw_feed_align_12345';
+    fixture.anchoredEntities = [
+      {
+        ':db/id': 901,
+        ':block/uuid': 'anchored-ref-uuid-901',
+        ':block/title': 'Local Renamed Reference',
+        [INTERNAL_PROPS.sourceAnchors.ident]: [
+          makeAnchorKey('readwise-reader', 'doc', 'doc-lib-1'),
+        ],
+      },
+    ];
+    const configWithFeed: GraphSharedConfigV1 = {
+      ...config,
+      sources: {
+        readwiseReader: {
+          ...config.sources.readwiseReader,
+          importRules: { includePureFeed: true },
+        },
+      },
+    };
+    fixture.configPage!.rawConfig = serializeGraphSharedConfig(configWithFeed);
+
+    const local = {
+      ...createDefaultGraphLocalState('fresh_init'),
+      readwiseAccessToken: token,
+      enabled: true,
+      autoSyncEnabled: false,
+    };
+    const env = createMockControllerEnv(fixture, { byGraphKey: { [cfgUuid]: local } });
+    const catalogStorage = createMemoryCatalogStorage();
+    const cache = new CatalogCacheStorage(catalogStorage);
+    const fp = await computeTokenFingerprint(token);
+
+    await cache.writeDocs(cfgUuid, {
+      version: 1,
+      tokenFingerprint: fp,
+      includesPureFeed: true,
+      completeness: 'complete',
+      lastUpdatedAfter: '2026-12-07T09:00:00.000Z',
+      lastSyncedAt: '2026-12-07T09:00:00.000Z',
+      entries: [
+        {
+          remoteDocId: 'doc-lib-1',
+          title: 'Library Article',
+          authors: [],
+          publication: null,
+          sourceUrl: null,
+          readerUrl: null,
+          tags: [],
+          category: 'article',
+          location: 'later',
+          hasHighlight: false,
+          hasDocumentNote: false,
+          savedAt: '2026-12-07T08:00:00.000Z',
+          updatedAt: '2026-12-07T09:00:00.000Z',
+          sortTimestampMs: Date.parse('2026-12-07T09:00:00.000Z'),
+        },
+        {
+          remoteDocId: 'doc-pure-feed-1',
+          title: 'Pure Feed Post',
+          authors: [],
+          publication: null,
+          sourceUrl: null,
+          readerUrl: null,
+          tags: [],
+          category: 'rss',
+          location: 'feed',
+          hasHighlight: false,
+          hasDocumentNote: false,
+          savedAt: '2026-12-07T08:30:00.000Z',
+          updatedAt: '2026-12-07T08:30:00.000Z',
+          sortTimestampMs: Date.parse('2026-12-07T08:30:00.000Z'),
+        },
+      ],
+    });
+
+    const requestedParams: ReaderListParams[] = [];
+    const listPage = vi.fn(
+      async (_tok: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
+        requestedParams.push(params);
+        if (params.location === 'feed') {
+          return {
+            count: 1,
+            nextPageCursor: null,
+            results: [
+              {
+                id: 'doc-pure-feed-2',
+                category: 'rss',
+                location: 'feed',
+                parent_id: null,
+                title: 'Widened Feed Post',
+                notes: '',
+                tags: {},
+                saved_at: '2026-12-07T09:30:00.000Z',
+                updated_at: '2026-12-07T09:30:00.000Z',
+              },
+            ],
+          };
+        }
+        return {
+          count: 1,
+          nextPageCursor: null,
+          results: [
+            {
+              id: 'doc-rebuilt',
+              category: 'article',
+              location: 'later',
+              parent_id: null,
+              title: 'Rebuilt Article',
+              notes: '',
+              tags: {},
+              saved_at: '2026-12-07T10:00:00.000Z',
+              updated_at: '2026-12-07T10:00:00.000Z',
+            },
+          ],
+        };
+      },
+    );
+
+    const controller = new PluginController({
+      sdk: env.sdk,
+      readerClient: { verifyAuth: vi.fn(async () => true), listPage },
+      settingsAdapter: env.settingsAdapter,
+      catalogStorage,
+    });
+
+    await controller.boot();
+    expect(controller.getSnapshot().catalog.entries.map((e) => e.remoteDocId)).toEqual([
+      'doc-lib-1',
+      'doc-pure-feed-1',
+    ]);
+
+    const anchored = await controller.loadLocalAnchoredReferences();
+    expect(anchored.get('doc-lib-1')).toEqual({
+      entityId: 901,
+      uuid: 'anchored-ref-uuid-901',
+      title: 'Local Renamed Reference',
+    });
+
+    const pruneRes = await controller.saveConfig({
+      ...configWithFeed,
+      sources: {
+        readwiseReader: {
+          ...configWithFeed.sources.readwiseReader,
+          importRules: { includePureFeed: false },
+        },
+      },
+    });
+    expect(pruneRes.ok).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(listPage).not.toHaveBeenCalled();
+    expect(controller.getSnapshot().catalog.entries.map((e) => e.remoteDocId)).toEqual([
+      'doc-lib-1',
+    ]);
+
+    const widenRes = await controller.saveConfig({
+      ...configWithFeed,
+      sources: {
+        readwiseReader: {
+          ...configWithFeed.sources.readwiseReader,
+          importRules: { includePureFeed: true },
+        },
+      },
+    });
+    expect(widenRes.ok).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(requestedParams).toEqual([{ location: 'feed' }]);
+    expect(controller.getSnapshot().catalog.entries.map((e) => e.remoteDocId)).toEqual([
+      'doc-pure-feed-2',
+      'doc-lib-1',
+    ]);
+
+    requestedParams.length = 0;
+    await controller.rebuildCatalogCache();
+    expect(requestedParams).toEqual([{}]);
+    expect(controller.getSnapshot().catalog.entries.map((e) => e.remoteDocId)).toEqual([
+      'doc-rebuilt',
+    ]);
+    controller.dispose();
+  });
+
+  it('disables graph with token_invalidated on 401 during confirmImport and fences active import on handleGraphChanged', async () => {
+    const { fixture } = createProvisionedGraphFixture('graph-import-401');
+    const cfgUuid = fixture.configPage!.uuid;
+    const token = 'rw_import_401_secret_999';
+    const local = {
+      ...createDefaultGraphLocalState('fresh_init'),
+      readwiseAccessToken: token,
+      enabled: true,
+      autoSyncEnabled: true,
+    };
+    const env = createMockControllerEnv(fixture, { byGraphKey: { [cfgUuid]: local } });
+    const clock = new DeterministicClock('2026-12-07T10:00:00.000Z');
+    const scheduler = new SyncScheduler(clock.api);
+
+    const controller = new PluginController({
+      sdk: env.sdk,
+      readerClient: {
+        verifyAuth: vi.fn(async () => true),
+        listPage: vi.fn(async () => {
+          throw new ReaderAuthError(`Expired token ${token}`);
+        }),
+      },
+      settingsAdapter: env.settingsAdapter,
+      scheduler,
+      catalogStorage: createMemoryCatalogStorage(),
+      now: clock.api.now,
+    });
+
+    await controller.boot();
+    const res401 = await controller.confirmImport('doc-any');
+    expect(res401.ok).toBe(false);
+    if (!res401.ok) {
+      expect(res401.kind).toBe('token_invalidated');
+      expect(res401.message).not.toContain(token);
+    }
+    expect(controller.getSnapshot().lifecycle).toMatchObject({
+      status: 'disabled',
+      reason: 'token_invalidated',
+    });
+    expect(scheduler.getNextPollAt()).toBeNull();
+    expect(env.getStoredSettings().byGraphKey[cfgUuid]?.enabled).toBe(false);
+    controller.dispose();
+
+    const { fixture: graphA } = createProvisionedGraphFixture('graph-import-a');
+    const graphB = createEmptyGraphFixture('graph-import-b', true);
+    const cfgUuidA = graphA.configPage!.uuid;
+    const envSwitch = createMockControllerEnv(graphA, {
+      byGraphKey: {
+        [cfgUuidA]: {
+          ...createDefaultGraphLocalState('fresh_init'),
+          readwiseAccessToken: 'rw_switch_token_a',
+          enabled: true,
+          autoSyncEnabled: false,
+        },
+      },
+    });
+
+    let markImportStarted!: () => void;
+    const importStarted = new Promise<void>((resolve) => {
+      markImportStarted = resolve;
+    });
+    let capturedAbortSignal: AbortSignal | undefined;
+
+    const controllerSwitch = new PluginController({
+      sdk: envSwitch.sdk,
+      readerClient: {
+        verifyAuth: vi.fn(async () => true),
+        listPage: vi.fn(async (_tok, _params, signal): Promise<ReaderListPageResponse> => {
+          capturedAbortSignal = signal;
+          markImportStarted();
+          return await new Promise<ReaderListPageResponse>((_resolve, reject) => {
+            signal?.addEventListener('abort', () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          });
+        }),
+      },
+      settingsAdapter: envSwitch.settingsAdapter,
+      catalogStorage: createMemoryCatalogStorage(),
+    });
+
+    await controllerSwitch.boot();
+    const importPromise = controllerSwitch.confirmImport('doc-fence');
+    await importStarted;
+
+    envSwitch.switchGraph(graphB);
+    const snapAfterSwitch = await controllerSwitch.handleGraphChanged();
+    const fencedResult = await importPromise;
+
+    expect(capturedAbortSignal?.aborted).toBe(true);
+    expect(fencedResult).toMatchObject({ ok: false, kind: 'cancelled' });
+    expect(snapAfterSwitch.lifecycle).toMatchObject({
+      status: 'disabled',
+      graphKey: 'graph-import-b',
+      reason: 'fresh_install',
+    });
+    expect(snapAfterSwitch.uiSurface).toEqual({ kind: 'closed' });
+    expect(snapAfterSwitch.catalog.freshness).toEqual({ kind: 'empty' });
+    controllerSwitch.dispose();
+  });
+
+  it('guards openImportPicker on busy_importing, token_invalidated, invalid_config, and disables graph on catalog refresh 401', async () => {
+    const { fixture } = createProvisionedGraphFixture('graph-picker-guards');
+    const cfgUuid = fixture.configPage!.uuid;
+    const token = 'rw_guard_token_12345';
+    const env = createMockControllerEnv(fixture, {
+      byGraphKey: {
+        [cfgUuid]: {
+          ...createDefaultGraphLocalState('fresh_init'),
+          readwiseAccessToken: token,
+          enabled: true,
+          autoSyncEnabled: true,
+        },
+      },
+    });
+    const clock = new DeterministicClock('2026-12-07T10:00:00.000Z');
+    const scheduler = new SyncScheduler(clock.api);
+
+    let markImportRunning!: () => void;
+    const importRunning = new Promise<void>((resolve) => {
+      markImportRunning = resolve;
+    });
+    let releaseImport!: () => void;
+    const importGate = new Promise<void>((resolve) => {
+      releaseImport = resolve;
+    });
+    let authFailOnCatalog = false;
+
+    const controller = new PluginController({
+      sdk: env.sdk,
+      readerClient: {
+        verifyAuth: vi.fn(async () => true),
+        listPage: vi.fn(async (_tok, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
+          if (params.id === 'doc-busy') {
+            markImportRunning();
+            await importGate;
+            return { count: 0, nextPageCursor: null, results: [] };
+          }
+          if (authFailOnCatalog) {
+            throw new ReaderAuthError(`Catalog 401 for ${token}`);
+          }
+          return { count: 0, nextPageCursor: null, results: [] };
+        }),
+      },
+      settingsAdapter: env.settingsAdapter,
+      scheduler,
+      catalogStorage: createMemoryCatalogStorage(),
+      now: clock.api.now,
+    });
+
+    await controller.boot();
+    const importPromise = controller.confirmImport('doc-busy');
+    await importRunning;
+
+    expect(await controller.openImportPicker()).toMatchObject({
+      ok: false,
+      reason: 'busy_importing',
+    });
+
+    releaseImport();
+    await importPromise;
+
+    authFailOnCatalog = true;
+    await controller.openImportPicker();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(controller.getSnapshot().lifecycle).toMatchObject({
+      status: 'disabled',
+      reason: 'token_invalidated',
+    });
+    expect(scheduler.getNextPollAt()).toBeNull();
+    expect(await controller.openImportPicker()).toMatchObject({
+      ok: false,
+      reason: 'token_invalidated',
+    });
+    controller.dispose();
+
+    const invalidGraph = createEmptyGraphFixture('graph-invalid-cfg', true);
+    invalidGraph.configPage = {
+      id: 99,
+      uuid: 'cfg-bad-json',
+      title: 'Logseq Folio Config',
+      rawConfig: '{not-valid-json',
+    };
+    const invalidEnv = createMockControllerEnv(invalidGraph);
+    const invalidController = new PluginController({
+      sdk: invalidEnv.sdk,
+      settingsAdapter: invalidEnv.settingsAdapter,
+      catalogStorage: createMemoryCatalogStorage(),
+    });
+    await invalidController.boot();
+    expect(await invalidController.openImportPicker()).toMatchObject({
+      ok: false,
+      reason: 'invalid_config',
+    });
+    invalidController.dispose();
   });
 });

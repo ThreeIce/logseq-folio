@@ -1,6 +1,8 @@
 import type {
+  ActiveImportState,
   ActiveSyncRunState,
   DisabledReason,
+  ImportRunPhase,
   PluginLifecycleState,
   SyncReport,
   SyncRunPhase,
@@ -47,9 +49,18 @@ export type LifecycleEvent =
       readonly report: SyncReport;
       readonly nextPollAt: string | null;
     }
-  | { readonly type: 'SYNC_TOKEN_INVALIDATED'; readonly error: UserFacingError }
-  | { readonly type: 'SYNC_CONFIG_MISSING'; readonly error: UserFacingError }
-  | { readonly type: 'SYNC_INVALID_CONFIG'; readonly error: UserFacingError }
+  | { readonly type: 'SYNC_PREEMPTED' }
+  | { readonly type: 'IMPORT_STARTED'; readonly activeImport: ActiveImportState }
+  | {
+      readonly type: 'IMPORT_PROGRESS';
+      readonly phase: ImportRunPhase;
+      readonly title?: string;
+      readonly detail?: string;
+    }
+  | { readonly type: 'IMPORT_COMPLETED'; readonly nextPollAt: string | null }
+  | { readonly type: 'JOB_TOKEN_INVALIDATED'; readonly error: UserFacingError }
+  | { readonly type: 'JOB_CONFIG_MISSING'; readonly error: UserFacingError }
+  | { readonly type: 'JOB_INVALID_CONFIG'; readonly error: UserFacingError }
   | { readonly type: 'SCHEDULE_UPDATED'; readonly nextPollAt: string | null }
   | { readonly type: 'USER_DISABLED' }
   | { readonly type: 'GRAPH_CHANGED'; readonly graphKey: string | null };
@@ -168,8 +179,67 @@ export function reduceLifecycleState(
         lastReport: event.report,
       };
 
-    case 'SYNC_TOKEN_INVALIDATED':
-      if (state.status !== 'syncing' && state.status !== 'enabled') {
+    case 'SYNC_PREEMPTED':
+      if (state.status !== 'syncing') {
+        return state;
+      }
+      return {
+        status: 'enabled',
+        graphKey: state.graphKey,
+        nextPollAt: null,
+        lastReport: state.lastReport,
+      };
+
+    case 'IMPORT_STARTED':
+      if (state.status !== 'enabled') {
+        return state;
+      }
+      return {
+        status: 'importing',
+        graphKey: state.graphKey,
+        activeImport: event.activeImport,
+        lastReport: state.lastReport,
+      };
+
+    case 'IMPORT_PROGRESS': {
+      if (state.status !== 'importing') {
+        return state;
+      }
+      const { detail: prevDetail, ...restImport } = state.activeImport;
+      const nextDetail =
+        event.detail !== undefined
+          ? event.detail
+          : event.phase === state.activeImport.phase
+            ? prevDetail
+            : undefined;
+      return {
+        ...state,
+        activeImport: {
+          ...restImport,
+          phase: event.phase,
+          ...(event.title !== undefined ? { title: event.title } : {}),
+          ...(nextDetail !== undefined ? { detail: nextDetail } : {}),
+        },
+      };
+    }
+
+    case 'IMPORT_COMPLETED':
+      if (state.status !== 'importing') {
+        return state;
+      }
+      return {
+        status: 'enabled',
+        graphKey: state.graphKey,
+        nextPollAt: event.nextPollAt,
+        lastReport: state.lastReport,
+      };
+
+    case 'JOB_TOKEN_INVALIDATED':
+      if (
+        state.status !== 'syncing' &&
+        state.status !== 'importing' &&
+        state.status !== 'enabled'
+      ) {
         return state;
       }
       return {
@@ -179,8 +249,12 @@ export function reduceLifecycleState(
         lastError: event.error,
       };
 
-    case 'SYNC_CONFIG_MISSING':
-      if (state.status !== 'syncing' && state.status !== 'enabled') {
+    case 'JOB_CONFIG_MISSING':
+      if (
+        state.status !== 'syncing' &&
+        state.status !== 'importing' &&
+        state.status !== 'enabled'
+      ) {
         return state;
       }
       return {
@@ -190,8 +264,12 @@ export function reduceLifecycleState(
         lastError: null,
       };
 
-    case 'SYNC_INVALID_CONFIG':
-      if (state.status !== 'syncing' && state.status !== 'enabled') {
+    case 'JOB_INVALID_CONFIG':
+      if (
+        state.status !== 'syncing' &&
+        state.status !== 'importing' &&
+        state.status !== 'enabled'
+      ) {
         return state;
       }
       return {
@@ -214,6 +292,7 @@ export function reduceLifecycleState(
       if (
         state.status !== 'enabled' &&
         state.status !== 'syncing' &&
+        state.status !== 'importing' &&
         state.status !== 'initializing' &&
         state.status !== 'disabled'
       ) {

@@ -1,8 +1,11 @@
 import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
 import { h, render } from 'preact';
+import { useEffect, useState } from 'preact/hooks';
+import { redactError } from '../dev/redact';
 import type { PluginLifecycleState } from '../domain/types';
-import type { PluginController } from '../runtime/controller';
+import type { PluginController, UiSurfaceState } from '../runtime/controller';
 import { App } from './App';
+import { ImportPicker } from './ImportPicker';
 
 export type ToolbarBadgeStatus =
   | 'disabled'
@@ -24,8 +27,11 @@ const HOST_THEME_CSS_PROP_MAP: readonly (readonly [string, string])[] = [
   ['--ls-tertiary-background-color', '--folio-bg-hover'],
   ['--ls-quaternary-background-color', '--folio-bg-active'],
   ['--ls-border-color', '--folio-border'],
+  ['--ls-border-color', '--folio-border-strong'],
   ['--ls-primary-text-color', '--folio-fg'],
   ['--ls-secondary-text-color', '--folio-fg-muted'],
+  ['--ls-link-text-color', '--folio-accent'],
+  ['--ls-selection-background-color', '--folio-mark-bg'],
   ['--ls-error-text-color', '--folio-danger-fg'],
 ];
 
@@ -90,6 +96,11 @@ export function getToolbarBadgeState(lifecycle: PluginLifecycleState): ToolbarBa
       return {
         status: 'syncing',
         tooltip: `Logseq Folio: 正在同步（${lifecycle.run.processedDocs}/${lifecycle.run.totalDocs}）`,
+      };
+    case 'importing':
+      return {
+        status: 'syncing',
+        tooltip: `Logseq Folio: 正在导入《${lifecycle.activeImport.title}》...`,
       };
     case 'initializing':
       return {
@@ -167,20 +178,43 @@ function applyResolvedThemeTokens(values: Record<string, string | undefined> | n
   }
 }
 
+function RootSurface(props: {
+  readonly controller: PluginController;
+  readonly focusToken: number;
+}) {
+  const { controller, focusToken } = props;
+  const [surface, setSurface] = useState<UiSurfaceState>(() => controller.getSnapshot().uiSurface);
+
+  useEffect(() => {
+    setSurface(controller.getSnapshot().uiSurface);
+    return controller.subscribe((snapshot) => {
+      setSurface(snapshot.uiSurface);
+    });
+  }, [controller]);
+
+  if (surface.kind === 'closed') {
+    return null;
+  }
+  if (surface.kind === 'panel') {
+    return h(App, {
+      controller,
+      initialTab: surface.initialTab,
+      onClose: () => controller.closeUiSurface(),
+    });
+  }
+  return h(ImportPicker, {
+    controller,
+    focusToken,
+    onOpenSettings: (tab) => controller.openSettingsPanel(tab),
+  });
+}
+
 export function mountPluginUI(sdk: ILSPluginUser, controller: PluginController): () => void {
   let disposed = false;
   let themeSyncSeq = 0;
 
   const openPanel = () => {
-    if (typeof sdk.showMainUI === 'function') {
-      sdk.showMainUI({ autoFocus: true });
-    }
-  };
-
-  const closePanel = () => {
-    if (typeof sdk.hideMainUI === 'function') {
-      sdk.hideMainUI({ restoreEditingCursor: true });
-    }
+    controller.openSettingsPanel('sync');
   };
 
   const syncHostThemeTokens = () => {
@@ -202,6 +236,14 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: PluginController):
         applyResolvedThemeTokens(resolved);
       })
       .catch(() => undefined);
+  };
+
+  const triggerSchemaRefreshIfReady = (lifecycle: PluginLifecycleState) => {
+    if (lifecycle.status !== 'unsupported_graph' && lifecycle.status !== 'booting') {
+      void controller.refreshSchemaCatalog().catch((error: unknown) => {
+        console.error('[logseq-folio] schema refresh failed:', redactError(error));
+      });
+    }
   };
 
   if (typeof sdk.provideStyle === 'function') {
@@ -256,9 +298,64 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: PluginController):
     });
   };
 
-  syncToolbar(controller.getSnapshot().lifecycle);
+  const initialSnapshot = controller.getSnapshot();
+  let prevSurfaceKind: UiSurfaceState['kind'] = initialSnapshot.uiSurface.kind;
+  let mountedRoot: HTMLElement | null = null;
+  let pickerFocusToken = 0;
+
+  const renderRoot = () => {
+    if (mountedRoot) {
+      render(h(RootSurface, { controller, focusToken: pickerFocusToken }), mountedRoot);
+    }
+  };
+
+  syncToolbar(initialSnapshot.lifecycle);
+
   const unsubscribeController = controller.subscribe((snapshot) => {
     syncToolbar(snapshot.lifecycle);
+    const nextKind = snapshot.uiSurface.kind;
+    if (nextKind === prevSurfaceKind) {
+      return;
+    }
+    const prevKind = prevSurfaceKind;
+    prevSurfaceKind = nextKind;
+
+    if (prevKind === 'closed' && nextKind === 'panel') {
+      if (typeof sdk.showMainUI === 'function') {
+        sdk.showMainUI({ autoFocus: true });
+      }
+      syncHostThemeTokens();
+      triggerSchemaRefreshIfReady(snapshot.lifecycle);
+      return;
+    }
+
+    if (nextKind === 'import_picker') {
+      if (prevKind === 'closed' && typeof sdk.showMainUI === 'function') {
+        sdk.showMainUI({ autoFocus: true });
+      }
+      syncHostThemeTokens();
+      pickerFocusToken += 1;
+      renderRoot();
+      return;
+    }
+
+    if (prevKind === 'import_picker' && nextKind === 'panel') {
+      triggerSchemaRefreshIfReady(snapshot.lifecycle);
+      return;
+    }
+
+    if (prevKind === 'import_picker' && nextKind === 'closed') {
+      if (typeof sdk.hideMainUI === 'function') {
+        sdk.hideMainUI({ restoreEditingCursor: true });
+      }
+      return;
+    }
+
+    if (prevKind === 'panel' && nextKind === 'closed') {
+      if (typeof sdk.hideMainUI === 'function') {
+        sdk.hideMainUI();
+      }
+    }
   });
 
   if (typeof sdk.App?.getUserConfigs === 'function') {
@@ -297,11 +394,13 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: PluginController):
   const handleUiVisibleChanged = (payload: { visible: boolean }) => {
     if (payload?.visible === true) {
       syncHostThemeTokens();
-      const snap = controller.getSnapshot();
-      if (snap.lifecycle.status !== 'unsupported_graph' && snap.lifecycle.status !== 'booting') {
-        void controller.refreshSchemaCatalog().catch((error: unknown) => {
-          console.error('[logseq-folio] schema refresh failed:', error);
-        });
+      if (controller.getSnapshot().uiSurface.kind === 'import_picker') {
+        pickerFocusToken += 1;
+        renderRoot();
+      }
+    } else if (payload?.visible === false) {
+      if (controller.getSnapshot().uiSurface.kind !== 'closed') {
+        controller.closeUiSurface();
       }
     }
   };
@@ -310,21 +409,14 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: PluginController):
     sdk.on('ui:visible:changed', handleUiVisibleChanged);
   }
 
-  let mountedRoot: HTMLElement | null = null;
-  let keydownHandler: ((event: KeyboardEvent) => void) | null = null;
-
   if (typeof document !== 'undefined') {
-    keydownHandler = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !event.defaultPrevented) {
-        closePanel();
-      }
-    };
-    document.addEventListener('keydown', keydownHandler);
-
     const appRoot = document.getElementById('app');
     if (appRoot) {
       mountedRoot = appRoot;
-      render(h(App, { controller, onClose: closePanel }), appRoot);
+      if (initialSnapshot.uiSurface.kind === 'import_picker') {
+        pickerFocusToken += 1;
+      }
+      renderRoot();
     }
   }
 
@@ -339,9 +431,6 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: PluginController):
     }
     if (typeof sdk.off === 'function') {
       sdk.off('ui:visible:changed', handleUiVisibleChanged);
-    }
-    if (keydownHandler && typeof document !== 'undefined') {
-      document.removeEventListener('keydown', keydownHandler);
     }
     if (mountedRoot) {
       render(null, mountedRoot);

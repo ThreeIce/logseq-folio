@@ -22,6 +22,7 @@ import type {
   NodePropSlot,
   PlannedBlockNode,
   PlannedPropertyWrite,
+  PlannedTargetPage,
   PropValueType,
   RemoteDocBundle,
   ResolvedBindings,
@@ -429,6 +430,7 @@ export async function reconcileDocument(
   const refTagIdent = ctx.bindings.tags.reference.ident;
 
   let refPageRef: EntityRef;
+  let targetPage: PlannedTargetPage;
 
   if (!existingPage) {
     const customUuid = await generateDeterministicUuidV5(docAnchor);
@@ -469,11 +471,22 @@ export async function reconcileDocument(
       syncFingerprint: pageFingerprint,
     });
     refPageRef = { kind: 'temp', tempId: pageTempId };
+    targetPage = {
+      kind: 'created',
+      tempId: pageTempId,
+      title: resolvedTitle,
+    };
   } else {
     refPageRef = {
       kind: 'existing',
       entityId: existingPage.entityId,
       uuid: existingPage.uuid,
+    };
+    targetPage = {
+      kind: 'existing',
+      entityId: existingPage.entityId,
+      uuid: existingPage.uuid,
+      title: existingPage.title,
     };
     const existingFpMap = parsePageFingerprints(existingPage.syncFingerprint);
     const storedSourceFp = existingFpMap.get(sourceId);
@@ -852,6 +865,7 @@ export async function reconcileDocument(
     sourceId,
     remoteDocId: doc.remoteDocId,
     docAnchor,
+    targetPage,
     isNoOp: ops.length === 0,
     ops,
     warnings,

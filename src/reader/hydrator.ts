@@ -1,27 +1,30 @@
 import type { ReadwiseAdmissionRules } from '../config/graph-config';
 import type { RemoteDocBundle } from '../domain/types';
-import { evaluateDocumentAdmission } from './admission';
-import type {
-  RawReaderItem,
-  ReaderHttpClient,
-  ReaderListHooks,
-  ReaderListParams,
-  ReaderLocationFilter,
-} from './http-client';
+import { evaluateSyncScope } from './admission';
+import type { RawReaderItem, ReaderHttpClient, ReaderListHooks } from './http-client';
+import {
+  FULL_SCAN_NON_FEED_LOCATIONS,
+  createWaitHooks,
+  fetchAllListPages,
+  fetchItemById,
+  subtractSeconds,
+} from './list-pager';
 import {
   assembleDocumentBundles,
   classifyRawItem,
   normalizeIsoTimestamp,
+  readNonEmptyString,
 } from './parser';
+
+export { subtractSeconds };
 
 const DEFAULT_OVERLAP_SECONDS = 60;
 
-const FULL_SCAN_NON_FEED_LOCATIONS: readonly ReaderLocationFilter[] = [
-  'new',
-  'later',
-  'shortlist',
-  'archive',
-];
+export type SyncCatalogCoverage =
+  | 'full_all'
+  | 'full_non_feed_and_annotated'
+  | 'partial_highlights_only'
+  | 'incremental';
 
 export interface HydrateReaderBundlesParams {
   readonly client: Pick<ReaderHttpClient, 'listPage'>;
@@ -29,15 +32,20 @@ export interface HydrateReaderBundlesParams {
   readonly updatedAfter: string | null;
   readonly rules: ReadwiseAdmissionRules;
   readonly anchoredDocIds: ReadonlySet<string>;
+  readonly anchoredHighlightDocIds: ReadonlySet<string>;
   readonly pendingRetryDocIds?: readonly string[];
   readonly overlapSeconds?: number;
   readonly signal?: AbortSignal;
+  readonly now?: () => number;
   readonly onPhaseChange?: (phase: 'fetching_remote' | 'hydrating_remote') => void;
   readonly onProgress?: (detail: string) => void;
 }
 
 export interface HydrateReaderBundlesResult {
   readonly bundles: readonly RemoteDocBundle[];
+  readonly rawItems: readonly RawReaderItem[];
+  readonly scanStartedAt: string;
+  readonly catalogCoverage: SyncCatalogCoverage;
   readonly maxRemoteUpdatedAt: string | null;
   readonly fetchedItemCount: number;
   readonly hydratedParentCount: number;
@@ -46,21 +54,7 @@ export interface HydrateReaderBundlesResult {
   readonly isFullScan: boolean;
 }
 
-export function subtractSeconds(isoTimestamp: string, seconds: number): string {
-  const parsedMs = Date.parse(isoTimestamp);
-  if (Number.isNaN(parsedMs)) {
-    return isoTimestamp;
-  }
-  return new Date(parsedMs - seconds * 1000).toISOString();
-}
-
-function getTrimmedString(raw: unknown): string | null {
-  if (typeof raw !== 'string') {
-    return null;
-  }
-  const trimmed = raw.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
+export type HydratedBatchResult = HydrateReaderBundlesResult;
 
 function getRawItemUpdatedAt(raw: RawReaderItem): string | null {
   return (
@@ -94,7 +88,7 @@ function ingestItems(
       state.maxRemoteUpdatedAt = updatedAt;
     }
 
-    const id = getTrimmedString(item.id);
+    const id = readNonEmptyString(item.id);
     if (id === null) {
       continue;
     }
@@ -107,86 +101,6 @@ function ingestItems(
     if (updatedAt !== null && (existingUpdatedAt === null || updatedAt >= existingUpdatedAt)) {
       state.itemsById.set(id, item);
     }
-  }
-}
-
-function describeListScope(params: ReaderListParams): string {
-  if (params.location) {
-    return `location=${params.location}`;
-  }
-  if (params.category) {
-    return `category=${params.category}`;
-  }
-  if (params.updatedAfter) {
-    return '增量列表';
-  }
-  return '全量列表';
-}
-
-function createWaitHooks(
-  scopeLabel: string,
-  onProgress?: (detail: string) => void,
-): ReaderListHooks | undefined {
-  if (!onProgress) {
-    return undefined;
-  }
-  return {
-    onWait: ({ reason, waitMs, detail }) => {
-      const secs = Math.max(1, Math.ceil(waitMs / 1000));
-      if (reason === 'rate_limit') {
-        onProgress(`${scopeLabel} 触发 Readwise 429 限流，等待 ${secs} 秒后重试...`);
-      } else if (reason === 'retry') {
-        const trimmedDetail = detail?.trim();
-        if (trimmedDetail) {
-          onProgress(
-            `${scopeLabel} 请求异常（${trimmedDetail.slice(0, 80)}），等待 ${secs} 秒后重试...`,
-          );
-        } else {
-          onProgress(`${scopeLabel} 请求异常，等待 ${secs} 秒后重试...`);
-        }
-      } else {
-        onProgress(`${scopeLabel} 遵循速率限制，等待 ${secs} 秒后继续...`);
-      }
-    },
-  };
-}
-
-async function fetchAllPages(
-  client: Pick<ReaderHttpClient, 'listPage'>,
-  token: string,
-  baseParams: ReaderListParams,
-  signal: AbortSignal | undefined,
-  onItems: (items: readonly RawReaderItem[]) => void,
-  onProgress?: (detail: string) => void,
-  getTotalFetched?: () => number,
-): Promise<void> {
-  let cursor: string | undefined = baseParams.pageCursor;
-  const seenCursors = new Set<string>();
-  const scopeLabel = describeListScope(baseParams);
-  const hooks = createWaitHooks(scopeLabel, onProgress);
-  let pageNumber = 0;
-
-  while (true) {
-    pageNumber += 1;
-    onProgress?.(
-      `正在拉取 ${scopeLabel} 第 ${pageNumber} 页（累计 ${getTotalFetched?.() ?? 0} 条）...`,
-    );
-    const page = await client.listPage(
-      token,
-      cursor ? { ...baseParams, pageCursor: cursor } : baseParams,
-      signal,
-      hooks,
-    );
-    onItems(page.results);
-    onProgress?.(
-      `已拉取 ${scopeLabel} 第 ${pageNumber} 页（本页 ${page.results.length} 条，累计 ${getTotalFetched?.() ?? 0} 条）`,
-    );
-
-    if (!page.nextPageCursor || seenCursors.has(page.nextPageCursor)) {
-      break;
-    }
-    seenCursors.add(page.nextPageCursor);
-    cursor = page.nextPageCursor;
   }
 }
 
@@ -203,11 +117,33 @@ async function fetchMissingById(
     return;
   }
   state.fetchedById.add(id);
-  const page = await client.listPage(token, { id }, signal, hooks);
-  ingestItems(state, page.results, countAsHydratedParent);
+  const results = await fetchItemById({
+    client,
+    token,
+    id,
+    signal,
+    hooks,
+  });
+  ingestItems(state, results, countAsHydratedParent);
   if (countAsHydratedParent) {
     state.hydratedParentCount += 1;
   }
+}
+
+function resolveCatalogCoverage(
+  isFullScan: boolean,
+  rules: ReadwiseAdmissionRules,
+): SyncCatalogCoverage {
+  if (!isFullScan) {
+    return 'incremental';
+  }
+  if (!rules.excludePureFeed) {
+    return 'full_all';
+  }
+  if (rules.includeWithDocumentNote) {
+    return 'full_non_feed_and_annotated';
+  }
+  return 'partial_highlights_only';
 }
 
 export async function fetchAndHydrateReaderBundles(
@@ -219,14 +155,19 @@ export async function fetchAndHydrateReaderBundles(
     updatedAfter,
     rules,
     anchoredDocIds,
+    anchoredHighlightDocIds,
     pendingRetryDocIds = [],
     overlapSeconds = DEFAULT_OVERLAP_SECONDS,
     signal,
+    now = () => Date.now(),
     onPhaseChange,
     onProgress,
   } = params;
 
   const isFullScan = updatedAfter === null || updatedAfter.trim().length === 0;
+  const catalogCoverage = resolveCatalogCoverage(isFullScan, rules);
+  const scanStartedAt = new Date(now()).toISOString();
+
   const state: CollectorState = {
     itemsById: new Map<string, RawReaderItem>(),
     fetchedById: new Set<string>(),
@@ -243,59 +184,59 @@ export async function fetchAndHydrateReaderBundles(
     if (rules.excludePureFeed) {
       if (rules.includeWithDocumentNote || rules.syncTags.length > 0) {
         for (const location of FULL_SCAN_NON_FEED_LOCATIONS) {
-          await fetchAllPages(
+          await fetchAllListPages({
             client,
             token,
-            { location },
+            baseParams: { location },
             signal,
-            (items) => ingestItems(state, items),
+            onPage: (items) => ingestItems(state, items),
             onProgress,
             getTotalFetched,
-          );
+          });
         }
       }
-      await fetchAllPages(
+      await fetchAllListPages({
         client,
         token,
-        { category: 'highlight' },
+        baseParams: { category: 'highlight' },
         signal,
-        (items) => ingestItems(state, items),
+        onPage: (items) => ingestItems(state, items),
         onProgress,
         getTotalFetched,
-      );
+      });
       if (rules.includeWithDocumentNote) {
-        await fetchAllPages(
+        await fetchAllListPages({
           client,
           token,
-          { category: 'note' },
+          baseParams: { category: 'note' },
           signal,
-          (items) => ingestItems(state, items),
+          onPage: (items) => ingestItems(state, items),
           onProgress,
           getTotalFetched,
-        );
+        });
       }
     } else {
-      await fetchAllPages(
+      await fetchAllListPages({
         client,
         token,
-        {},
+        baseParams: {},
         signal,
-        (items) => ingestItems(state, items),
+        onPage: (items) => ingestItems(state, items),
         onProgress,
         getTotalFetched,
-      );
+      });
     }
   } else {
     const effectiveUpdatedAfter = subtractSeconds(updatedAfter, overlapSeconds);
-    await fetchAllPages(
+    await fetchAllListPages({
       client,
       token,
-      { updatedAfter: effectiveUpdatedAfter },
+      baseParams: { updatedAfter: effectiveUpdatedAfter },
       signal,
-      (items) => ingestItems(state, items),
+      onPage: (items) => ingestItems(state, items),
       onProgress,
       getTotalFetched,
-    );
+    });
   }
 
   onPhaseChange?.('hydrating_remote');
@@ -324,7 +265,7 @@ export async function fetchAndHydrateReaderBundles(
     if (classifyRawItem(item) !== 'note') {
       continue;
     }
-    const parentId = getTrimmedString(item.parent_id);
+    const parentId = readNonEmptyString(item.parent_id);
     if (parentId !== null && !state.itemsById.has(parentId) && !state.fetchedById.has(parentId)) {
       hop1MissingParentIds.add(parentId);
     }
@@ -342,7 +283,7 @@ export async function fetchAndHydrateReaderBundles(
     if (classifyRawItem(item) !== 'highlight') {
       continue;
     }
-    const parentId = getTrimmedString(item.parent_id);
+    const parentId = readNonEmptyString(item.parent_id);
     if (parentId !== null && !state.itemsById.has(parentId) && !state.fetchedById.has(parentId)) {
       hop2MissingDocIds.add(parentId);
     }
@@ -363,30 +304,32 @@ export async function fetchAndHydrateReaderBundles(
   if (!isFullScan) {
     const backfillDocIds = new Set<string>();
     for (const bundle of bundles) {
-      const isAnchored = anchoredDocIds.has(bundle.doc.remoteDocId);
-      const isPendingRetry = retryDocIdSet.has(bundle.doc.remoteDocId);
+      const docId = bundle.doc.remoteDocId;
+      const isAnchored = anchoredDocIds.has(docId);
+      const localHasHighlights = anchoredHighlightDocIds.has(docId);
+      const isPendingRetry = retryDocIdSet.has(docId);
       if (isAnchored && !isPendingRetry) {
         continue;
       }
       if (
-        (isPendingRetry && (isAnchored || rules.includeWithHighlights)) ||
-        evaluateDocumentAdmission(bundle, rules, isAnchored)
+        (isPendingRetry && rules.includeWithHighlights) ||
+        evaluateSyncScope(bundle, rules, { localHasHighlights })
       ) {
-        backfillDocIds.add(bundle.doc.remoteDocId);
+        backfillDocIds.add(docId);
       }
     }
 
     if (backfillDocIds.size > 0) {
       const matchedHistoricalHighlights: RawReaderItem[] = [];
-      await fetchAllPages(
+      await fetchAllListPages({
         client,
         token,
-        { category: 'highlight' },
+        baseParams: { category: 'highlight' },
         signal,
-        (items) => {
+        onPage: (items) => {
           state.fetchedItemCount += items.length;
           for (const item of items) {
-            const parentId = getTrimmedString(item.parent_id);
+            const parentId = readNonEmptyString(item.parent_id);
             if (parentId !== null && backfillDocIds.has(parentId)) {
               matchedHistoricalHighlights.push(item);
             }
@@ -394,11 +337,11 @@ export async function fetchAndHydrateReaderBundles(
         },
         onProgress,
         getTotalFetched,
-      );
+      });
 
       if (matchedHistoricalHighlights.length > 0) {
         for (const highlight of matchedHistoricalHighlights) {
-          const id = getTrimmedString(highlight.id);
+          const id = readNonEmptyString(highlight.id);
           if (id === null || state.itemsById.has(id)) {
             continue;
           }
@@ -418,8 +361,8 @@ export async function fetchAndHydrateReaderBundles(
   let skippedByAdmissionCount = 0;
 
   for (const bundle of bundles) {
-    const isAnchored = anchoredDocIds.has(bundle.doc.remoteDocId);
-    if (evaluateDocumentAdmission(bundle, rules, isAnchored)) {
+    const localHasHighlights = anchoredHighlightDocIds.has(bundle.doc.remoteDocId);
+    if (evaluateSyncScope(bundle, rules, { localHasHighlights })) {
       admittedBundles.push(bundle);
       admittedDocIds.add(bundle.doc.remoteDocId);
     } else {
@@ -431,6 +374,9 @@ export async function fetchAndHydrateReaderBundles(
 
   return {
     bundles: admittedBundles,
+    rawItems: Array.from(state.itemsById.values()),
+    scanStartedAt,
+    catalogCoverage,
     maxRemoteUpdatedAt: state.maxRemoteUpdatedAt,
     fetchedItemCount: state.fetchedItemCount,
     hydratedParentCount: state.hydratedParentCount,

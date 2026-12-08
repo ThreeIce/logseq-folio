@@ -1,14 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import sampleFixture from './fixtures/reader-v3-sample.json';
-import { evaluateDocumentAdmission } from '../../src/reader/admission';
+import { evaluateSyncScope } from '../../src/reader/admission';
 import {
   assembleDocumentBundles,
   classifyRawItem,
+  computeSortTimestampMs,
+  extractTagNames,
   normalizeAuthors,
   normalizeIsoTimestamp,
   normalizeMultilineText,
   normalizePublishedDate,
   normalizeTags,
+  normalizeTimestamp,
+  parseCachedHighlightRecord,
+  parseRemoteDocumentMeta,
+  readNonEmptyString,
+  readString,
 } from '../../src/reader/parser';
 import type { RawReaderItem } from '../../src/reader/http-client';
 
@@ -329,16 +336,12 @@ describe('Reader v3 parser', () => {
       const ghostDoc = bundles.find((b) => b.doc.remoteDocId === 'doc_feed_ghost')!;
       expect(ghostDoc.highlights).toEqual([]);
       expect(
-        evaluateDocumentAdmission(
-          ghostDoc,
-          {
-            includeWithHighlights: true,
-            includeWithDocumentNote: true,
-            syncTags: [],
-            excludePureFeed: true,
-          },
-          false,
-        ),
+        evaluateSyncScope(ghostDoc, {
+          includeWithHighlights: true,
+          includeWithDocumentNote: true,
+          syncTags: [],
+          excludePureFeed: true,
+        }),
       ).toBe(false);
 
       const keptDoc = bundles.find((b) => b.doc.remoteDocId === 'doc_kept')!;
@@ -347,6 +350,82 @@ describe('Reader v3 parser', () => {
         'hl_note_only',
         'hl_child_note_only',
       ]);
+    });
+  });
+
+  describe('exported catalog & parser helpers', () => {
+    it('exports string, tag, timestamp, and sortTimestampMs helpers', () => {
+      expect(readString('  hi  ')).toBe('  hi  ');
+      expect(readString(123)).toBeNull();
+      expect(readNonEmptyString('  hi  ')).toBe('hi');
+      expect(readNonEmptyString('   ')).toBeNull();
+      expect(extractTagNames({ a: { name: 'Beta' }, b: { name: 'Alpha' } })).toEqual([
+        'Alpha',
+        'Beta',
+      ]);
+      expect(normalizeTimestamp('2026-12-05T10:00:00Z')).toBe('2026-12-05T10:00:00.000Z');
+      expect(
+        computeSortTimestampMs('2026-12-06T00:00:00.000Z', '2026-12-01T00:00:00.000Z'),
+      ).toBe(Date.parse('2026-12-06T00:00:00.000Z'));
+      expect(
+        computeSortTimestampMs('1970-01-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'),
+      ).toBe(Date.parse('2026-12-01T00:00:00.000Z'));
+      expect(computeSortTimestampMs('invalid', null)).toBe(0);
+    });
+
+    it('parses remote document meta and cached highlight records directly', () => {
+      expect(parseRemoteDocumentMeta({})).toBeNull();
+      const meta = parseRemoteDocumentMeta({
+        id: 'doc_x',
+        title: 'Direct Meta',
+        author: 'Ada',
+        site_name: 'Blog',
+        location: 'Archive',
+        category: 'Article',
+        tags: { k: { name: 'Tech' } },
+        saved_at: '2026-12-01T00:00:00Z',
+        updated_at: '2026-12-05T00:00:00Z',
+      });
+      expect(meta?.remoteDocId).toBe('doc_x');
+      expect(meta?.location).toBe('archive');
+      expect(meta?.tags).toEqual(['Tech']);
+
+      expect(parseCachedHighlightRecord({ id: 'doc_x', category: 'article' })).toBeNull();
+      const hl = parseCachedHighlightRecord(
+        {
+          id: 'hl_x',
+          parent_id: 'doc_x',
+          category: 'highlight',
+          content: 'Quote\r\nLine 2',
+          notes: 'Inline note',
+          location_offset: 42,
+          url: 'https://read.readwise.io/read/hl_x',
+          tags: ['Tag1'],
+          created_at: '2026-12-01T00:00:00Z',
+          updated_at: '2026-12-02T00:00:00Z',
+        },
+        [
+          {
+            id: 'note_x',
+            parent_id: 'hl_x',
+            category: 'note',
+            content: 'Extra child note',
+            created_at: '2026-12-03T00:00:00Z',
+            updated_at: '2026-12-04T00:00:00Z',
+          },
+        ],
+      );
+      expect(hl).toEqual({
+        id: 'hl_x',
+        parentDocId: 'doc_x',
+        content: 'Quote\nLine 2',
+        notes: 'Inline note\n\nExtra child note',
+        tags: ['Tag1'],
+        url: 'https://read.readwise.io/read/hl_x',
+        locationOffset: 42,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-04T00:00:00.000Z',
+      });
     });
   });
 });

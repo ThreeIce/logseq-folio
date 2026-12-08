@@ -1,0 +1,285 @@
+import type { ReferencePageIdentity } from '../domain/types';
+import type { CatalogEntry } from './types';
+
+export interface CatalogSearchResultItem {
+  readonly entry: CatalogEntry;
+  readonly localPage: ReferencePageIdentity | null;
+}
+
+export interface HighlightSpan {
+  readonly text: string;
+  readonly matched: boolean;
+}
+
+function compareLex(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+export function extractSourceDomain(url: string | null): string | null {
+  if (url === null) {
+    return null;
+  }
+  const trimmed = url.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    return host.length > 0 ? host : null;
+  } catch {
+    return null;
+  }
+}
+
+export function formatRelativeTimeZh(isoOrMs: string | number, nowMs: number): string {
+  const targetMs = typeof isoOrMs === 'number' ? isoOrMs : Date.parse(isoOrMs);
+  if (!Number.isFinite(targetMs)) {
+    return '';
+  }
+  const diffMs = nowMs - targetMs;
+  if (diffMs < 60_000) {
+    return '刚刚';
+  }
+  if (diffMs < 3_600_000) {
+    return `${Math.floor(diffMs / 60_000)} 分钟前`;
+  }
+  if (diffMs < 86_400_000) {
+    return `${Math.floor(diffMs / 3_600_000)} 小时前`;
+  }
+  if (diffMs < 30 * 86_400_000) {
+    return `${Math.floor(diffMs / 86_400_000)} 天前`;
+  }
+  return new Date(targetMs).toISOString().slice(0, 10);
+}
+
+function tokenizeQuery(rawQuery: string): readonly string[] {
+  const trimmed = rawQuery.trim().toLowerCase();
+  if (trimmed.length === 0) {
+    return [];
+  }
+  return trimmed.split(/\s+/).filter((token) => token.length > 0);
+}
+
+interface IndexedMetadata {
+  readonly titleLower: string;
+  readonly localTitleLower: string | null;
+  readonly metaFieldsLower: readonly string[];
+  readonly urlFieldsLower: readonly string[];
+}
+
+function buildIndexedMetadata(
+  entry: CatalogEntry,
+  localPage: ReferencePageIdentity | null,
+): IndexedMetadata {
+  const metaFieldsLower: string[] = [];
+  for (const author of entry.authors) {
+    if (author.length > 0) {
+      metaFieldsLower.push(author.toLowerCase());
+    }
+  }
+  if (entry.publication !== null && entry.publication.length > 0) {
+    metaFieldsLower.push(entry.publication.toLowerCase());
+  }
+  const domain = extractSourceDomain(entry.sourceUrl);
+  if (domain !== null) {
+    metaFieldsLower.push(domain);
+  }
+  for (const tag of entry.tags) {
+    if (tag.length > 0) {
+      metaFieldsLower.push(tag.toLowerCase());
+    }
+  }
+
+  const urlFieldsLower: string[] = [];
+  if (entry.sourceUrl !== null && entry.sourceUrl.length > 0) {
+    urlFieldsLower.push(entry.sourceUrl.toLowerCase());
+  }
+  if (entry.readerUrl !== null && entry.readerUrl.length > 0) {
+    urlFieldsLower.push(entry.readerUrl.toLowerCase());
+  }
+
+  return {
+    titleLower: entry.title.toLowerCase(),
+    localTitleLower: localPage ? localPage.title.toLowerCase() : null,
+    metaFieldsLower,
+    urlFieldsLower,
+  };
+}
+
+function scoreToken(token: string, meta: IndexedMetadata): number | null {
+  if (meta.titleLower === token || meta.localTitleLower === token) {
+    return 0;
+  }
+  if (
+    meta.titleLower.startsWith(token) ||
+    (meta.localTitleLower !== null && meta.localTitleLower.startsWith(token))
+  ) {
+    return 1;
+  }
+  if (
+    meta.titleLower.includes(token) ||
+    (meta.localTitleLower !== null && meta.localTitleLower.includes(token))
+  ) {
+    return 2;
+  }
+  if (meta.metaFieldsLower.some((field) => field.includes(token))) {
+    return 3;
+  }
+  if (meta.urlFieldsLower.some((field) => field.includes(token))) {
+    return 4;
+  }
+  return null;
+}
+
+interface ScoredResult {
+  readonly item: CatalogSearchResultItem;
+  readonly primaryTier: number;
+  readonly tokenTierSum: number;
+}
+
+export function filterAndRankCatalog(
+  entries: readonly CatalogEntry[],
+  localPagesByDocId: ReadonlyMap<string, ReferencePageIdentity>,
+  rawQuery: string,
+  limit?: number,
+): readonly CatalogSearchResultItem[] {
+  const tokens = tokenizeQuery(rawQuery);
+  const maxItems = limit !== undefined && limit >= 0 ? limit : undefined;
+
+  if (tokens.length === 0) {
+    const items: CatalogSearchResultItem[] = entries.map((entry) => ({
+      entry,
+      localPage: localPagesByDocId.get(entry.remoteDocId) ?? null,
+    }));
+    items.sort((a, b) => {
+      const timeDiff = b.entry.sortTimestampMs - a.entry.sortTimestampMs;
+      if (timeDiff !== 0) {
+        return timeDiff;
+      }
+      return compareLex(a.entry.remoteDocId, b.entry.remoteDocId);
+    });
+    return maxItems !== undefined ? items.slice(0, maxItems) : items;
+  }
+
+  const normalizedQuery = tokens.join(' ');
+  const scored: ScoredResult[] = [];
+
+  for (const entry of entries) {
+    const localPage = localPagesByDocId.get(entry.remoteDocId) ?? null;
+    const meta = buildIndexedMetadata(entry, localPage);
+
+    let maxTokenTier = 0;
+    let tokenTierSum = 0;
+    let matchedAll = true;
+
+    for (const token of tokens) {
+      const tier = scoreToken(token, meta);
+      if (tier === null) {
+        matchedAll = false;
+        break;
+      }
+      if (tier > maxTokenTier) {
+        maxTokenTier = tier;
+      }
+      tokenTierSum += tier;
+    }
+
+    if (!matchedAll) {
+      continue;
+    }
+
+    let primaryTier = maxTokenTier;
+    if (meta.titleLower === normalizedQuery || meta.localTitleLower === normalizedQuery) {
+      primaryTier = 0;
+    } else if (
+      meta.titleLower.startsWith(normalizedQuery) ||
+      (meta.localTitleLower !== null && meta.localTitleLower.startsWith(normalizedQuery))
+    ) {
+      primaryTier = 1;
+    }
+
+    scored.push({
+      item: { entry, localPage },
+      primaryTier,
+      tokenTierSum,
+    });
+  }
+
+  scored.sort((a, b) => {
+    if (a.primaryTier !== b.primaryTier) {
+      return a.primaryTier - b.primaryTier;
+    }
+    if (a.tokenTierSum !== b.tokenTierSum) {
+      return a.tokenTierSum - b.tokenTierSum;
+    }
+    const timeDiff = b.item.entry.sortTimestampMs - a.item.entry.sortTimestampMs;
+    if (timeDiff !== 0) {
+      return timeDiff;
+    }
+    return compareLex(a.item.entry.remoteDocId, b.item.entry.remoteDocId);
+  });
+
+  const ranked = scored.map((entry) => entry.item);
+  return maxItems !== undefined ? ranked.slice(0, maxItems) : ranked;
+}
+
+export function computeHighlightSpans(text: string, rawQuery: string): readonly HighlightSpan[] {
+  if (text.length === 0) {
+    return [];
+  }
+  const tokens = Array.from(new Set(tokenizeQuery(rawQuery)));
+  if (tokens.length === 0) {
+    return [{ text, matched: false }];
+  }
+
+  const lower = text.toLowerCase();
+  const ranges: Array<[number, number]> = [];
+
+  for (const token of tokens) {
+    let searchFrom = 0;
+    while (searchFrom < lower.length) {
+      const idx = lower.indexOf(token, searchFrom);
+      if (idx === -1) {
+        break;
+      }
+      const end = Math.min(text.length, idx + token.length);
+      if (end > idx) {
+        ranges.push([idx, end]);
+      }
+      searchFrom = idx + 1;
+    }
+  }
+
+  if (ranges.length === 0) {
+    return [{ text, matched: false }];
+  }
+
+  ranges.sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : b[1] - a[1]));
+
+  const merged: Array<[number, number]> = [];
+  for (const range of ranges) {
+    const last = merged[merged.length - 1];
+    if (!last || range[0] > last[1]) {
+      merged.push([range[0], range[1]]);
+    } else if (range[1] > last[1]) {
+      last[1] = range[1];
+    }
+  }
+
+  const spans: HighlightSpan[] = [];
+  let cursor = 0;
+  for (const [start, end] of merged) {
+    if (start > cursor) {
+      spans.push({ text: text.slice(cursor, start), matched: false });
+    }
+    spans.push({ text: text.slice(start, end), matched: true });
+    cursor = end;
+  }
+  if (cursor < text.length) {
+    spans.push({ text: text.slice(cursor), matched: false });
+  }
+  return spans;
+}

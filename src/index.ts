@@ -1,5 +1,6 @@
 import '@logseq/libs';
 import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
+import { redactError } from './dev/redact';
 import { PluginController, type ControllerSnapshot } from './runtime/controller';
 import { mountPluginUI } from './ui/bridge';
 
@@ -41,6 +42,24 @@ export async function initializePlugin(sdk: ILSPluginUser = logseq): Promise<Plu
     },
   );
 
+  if (typeof sdk.Editor?.registerSlashCommand === 'function') {
+    sdk.Editor.registerSlashCommand('import from readwise', async (event) => {
+      const result = await controller.openImportPicker(
+        typeof event?.uuid === 'string' ? event.uuid : undefined,
+      );
+      if (!result.ok) {
+        if (typeof sdk.UI?.showMsg === 'function') {
+          await Promise.resolve(sdk.UI.showMsg(result.message, 'warning')).catch(() => undefined);
+        }
+        if (result.reason === 'token_invalidated' || result.reason === 'not_initialized') {
+          controller.openSettingsPanel('readwise');
+        } else if (result.reason === 'invalid_config') {
+          controller.openSettingsPanel('sync');
+        }
+      }
+    });
+  }
+
   let devProbeRegistered = false;
   if (import.meta.env.DEV || import.meta.env.VITE_FOLIO_DEV_PROBE === 'true') {
     sdk.App.registerCommandPalette(
@@ -51,6 +70,16 @@ export async function initializePlugin(sdk: ILSPluginUser = logseq): Promise<Plu
       async () => {
         const { runPhase0SmokeProbe } = await import('./dev/smoke-probe');
         await runPhase0SmokeProbe(sdk);
+      },
+    );
+    sdk.App.registerCommandPalette(
+      {
+        key: 'logseq-folio-dev-v2-probe',
+        label: 'Logseq Folio [Dev]: Run v2 Import Contract Probe',
+      },
+      async () => {
+        const { runV2ImportContractProbe } = await import('./dev/smoke-probe');
+        await runV2ImportContractProbe(sdk);
       },
     );
     devProbeRegistered = true;
@@ -97,5 +126,5 @@ export function bootstrapPlugin(
 }
 
 void bootstrapPlugin()?.catch((error: unknown) => {
-  console.error('[logseq-folio] plugin bootstrap failed:', error);
+  console.error('[logseq-folio] plugin bootstrap failed:', redactError(error));
 });

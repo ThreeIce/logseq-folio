@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
+import type { CatalogFreshnessState } from '../catalog/types';
 import {
   createDefaultGraphConfig,
+  serializeGraphSharedConfig,
   type BindingTarget,
   type GraphSharedConfigV1,
   type ReadwiseAdmissionRules,
+  type ReadwiseImportRules,
   type TitleSanitizationConfig,
 } from '../config/graph-config';
 import {
@@ -25,20 +28,22 @@ import type {
   PublicPropSlot,
   PublicTagSlot,
 } from '../domain/types';
-import type { ControllerSnapshot, PluginController } from '../runtime/controller';
-import { BindingsTab } from './BindingsTab';
-import { ConnectionTab } from './ConnectionTab';
-import { RulesTab } from './RulesTab';
+import type {
+  ControllerSnapshot,
+  PluginController,
+  SettingsTabId,
+} from '../runtime/controller';
+import { ReadwiseTab } from './ReadwiseTab';
+import { SchemaTab } from './SchemaTab';
 import { SyncStatusTab } from './SyncStatusTab';
 import './styles.css';
 
-export type AppTab = 'sync' | 'conn' | 'rules' | 'bindings';
+export type AppTab = SettingsTabId;
 
 const TAB_TITLES: Readonly<Record<AppTab, string>> = {
   sync: '同步状态',
-  conn: '连接与轮询',
-  rules: '入库规则',
-  bindings: 'Tag 与属性映射',
+  readwise: 'Readwise',
+  schema: 'Schema',
 };
 
 export interface AppProps {
@@ -60,6 +65,23 @@ function isNodePropSlot(slot: PublicPropSlot): slot is NodePropSlot {
   return (NODE_PROP_SLOTS as readonly string[]).includes(slot);
 }
 
+function isCatalogActiveScan(kind: CatalogFreshnessState['kind']): boolean {
+  return (
+    kind === 'rebuilding' ||
+    kind === 'cold_phase1_library' ||
+    kind === 'cold_phase2_annotations' ||
+    kind === 'cold_full_all' ||
+    kind === 'expanding_feed'
+  );
+}
+
+function areConfigsEqual(a: GraphSharedConfigV1, b: GraphSharedConfigV1): boolean {
+  return (
+    serializeGraphSharedConfig({ ...a, updatedAt: '' }) ===
+    serializeGraphSharedConfig({ ...b, updatedAt: '' })
+  );
+}
+
 function formatShortGraphName(graphKey: string | null): string {
   if (!graphKey) {
     return '未检测到图谱';
@@ -79,6 +101,7 @@ function getSidebarDotClass(snapshot: ControllerSnapshot): string {
       return 'folio-dot--err';
     case 'initializing':
     case 'syncing':
+    case 'importing':
       return 'folio-dot--run';
     case 'disabled': {
       const hasError =
@@ -128,6 +151,8 @@ function getPrimaryActionLabel(lifecycle: PluginLifecycleState): string {
       return '正在初始化...';
     case 'syncing':
       return '同步中...';
+    case 'importing':
+      return '导入中...';
     case 'enabled':
       return '保存设置';
     case 'disabled':
@@ -196,16 +221,45 @@ export function App(props: AppProps) {
   const [draftLocal, setDraftLocal] = useState<LocalPrefsDraft>(() =>
     extractLocalDraft(snapshot.localState),
   );
-  const [isConfigDirty, setIsConfigDirty] = useState(false);
-  const [isLocalDirty, setIsLocalDirty] = useState(false);
+  const [isConfigEdited, setIsConfigEdited] = useState(false);
+  const [isLocalEdited, setIsLocalEdited] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isRefreshingSchema, setIsRefreshingSchema] = useState(false);
   const [saveConfirmOpen, setSaveConfirmOpen] = useState(false);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
 
+  const prevInitialTabRef = useRef<AppTab>(initialTab);
   const prevGraphKeyRef = useRef<string | null>(snapshot.graphKey);
   const prevGraphConfigRef = useRef<GraphSharedConfigV1 | null>(snapshot.graphConfig);
   const prevLocalStateRef = useRef(snapshot.localState);
+
+  useLayoutEffect(() => {
+    if (prevInitialTabRef.current !== initialTab) {
+      prevInitialTabRef.current = initialTab;
+      setActiveTab(initialTab);
+      setSaveConfirmOpen(false);
+      setFeedback(null);
+    }
+  }, [initialTab]);
+
+  const hasConfigChanges = useMemo(() => {
+    if (snapshot.graphConfig === null) {
+      return isConfigEdited;
+    }
+    return !areConfigsEqual(snapshot.graphConfig, draftConfig);
+  }, [snapshot.graphConfig, draftConfig, isConfigEdited]);
+
+  const hasLocalChanges = useMemo(() => {
+    if (snapshot.localState === null) {
+      return isLocalEdited;
+    }
+    return (
+      draftLocal.readwiseAccessToken !== snapshot.localState.readwiseAccessToken ||
+      draftLocal.pollIntervalMinutes !== snapshot.localState.pollIntervalMinutes
+    );
+  }, [snapshot.localState, draftLocal, isLocalEdited]);
+
+  const hasUnsavedChanges = hasConfigChanges || hasLocalChanges;
 
   useEffect(() => {
     if (prevGraphKeyRef.current !== snapshot.graphKey) {
@@ -214,8 +268,8 @@ export function App(props: AppProps) {
       prevLocalStateRef.current = snapshot.localState;
       setDraftConfig(snapshot.graphConfig ?? createDefaultGraphConfig());
       setDraftLocal(extractLocalDraft(snapshot.localState));
-      setIsConfigDirty(false);
-      setIsLocalDirty(false);
+      setIsConfigEdited(false);
+      setIsLocalEdited(false);
       setSaveConfirmOpen(false);
       setFeedback(null);
       return;
@@ -223,18 +277,40 @@ export function App(props: AppProps) {
 
     if (prevGraphConfigRef.current !== snapshot.graphConfig) {
       prevGraphConfigRef.current = snapshot.graphConfig;
-      if (!isConfigDirty && snapshot.graphConfig !== null) {
+      if (!hasConfigChanges && snapshot.graphConfig !== null) {
         setDraftConfig(snapshot.graphConfig);
       }
     }
 
     if (prevLocalStateRef.current !== snapshot.localState) {
       prevLocalStateRef.current = snapshot.localState;
-      if (!isLocalDirty && snapshot.localState !== null) {
+      if (!hasLocalChanges && snapshot.localState !== null) {
         setDraftLocal(extractLocalDraft(snapshot.localState));
       }
     }
-  }, [snapshot.graphKey, snapshot.graphConfig, snapshot.localState, isConfigDirty, isLocalDirty]);
+  }, [
+    snapshot.graphKey,
+    snapshot.graphConfig,
+    snapshot.localState,
+    hasConfigChanges,
+    hasLocalChanges,
+  ]);
+
+  useEffect(() => {
+    if (saveConfirmOpen || !onClose) {
+      return;
+    }
+    const handlePanelEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented) {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener('keydown', handlePanelEscape);
+    return () => {
+      document.removeEventListener('keydown', handlePanelEscape);
+    };
+  }, [saveConfirmOpen, onClose]);
 
   useEffect(() => {
     if (!saveConfirmOpen) {
@@ -266,13 +342,22 @@ export function App(props: AppProps) {
   const { lifecycle } = snapshot;
   const isUnsupported = lifecycle.status === 'unsupported_graph';
   const isBusy =
-    isSubmitting || lifecycle.status === 'initializing' || lifecycle.status === 'syncing';
+    isSubmitting ||
+    lifecycle.status === 'initializing' ||
+    lifecycle.status === 'syncing' ||
+    lifecycle.status === 'importing';
   const primaryLabel = getPrimaryActionLabel(lifecycle);
   const canSubmit =
     !isUnsupported &&
     !isBusy &&
     lifecycle.status !== 'booting' &&
     (validation === null || validation.ok);
+  const canRebuildCatalog =
+    lifecycle.status === 'enabled' &&
+    !isBusy &&
+    draftLocal.readwiseAccessToken.trim().length > 0 &&
+    (snapshot.localState?.readwiseAccessToken.trim().length ?? 0) > 0 &&
+    !isCatalogActiveScan(snapshot.catalog.freshness.kind);
 
   const handleSelectTab = (nextTab: AppTab) => {
     setActiveTab(nextTab);
@@ -295,7 +380,7 @@ export function App(props: AppProps) {
   };
 
   const handleAdmissionChange = (nextAdmission: ReadwiseAdmissionRules) => {
-    setIsConfigDirty(true);
+    setIsConfigEdited(true);
     setDraftConfig((prev) => ({
       ...prev,
       sources: {
@@ -308,8 +393,22 @@ export function App(props: AppProps) {
     }));
   };
 
+  const handleImportRulesChange = (nextImportRules: ReadwiseImportRules) => {
+    setIsConfigEdited(true);
+    setDraftConfig((prev) => ({
+      ...prev,
+      sources: {
+        ...prev.sources,
+        readwiseReader: {
+          ...prev.sources.readwiseReader,
+          importRules: nextImportRules,
+        },
+      },
+    }));
+  };
+
   const handleImportReaderTagsChange = (importReaderTags: boolean) => {
-    setIsConfigDirty(true);
+    setIsConfigEdited(true);
     setDraftConfig((prev) => ({
       ...prev,
       features: {
@@ -320,7 +419,7 @@ export function App(props: AppProps) {
   };
 
   const handleTitleSanitizationChange = (titleSanitization: TitleSanitizationConfig) => {
-    setIsConfigDirty(true);
+    setIsConfigEdited(true);
     setDraftConfig((prev) => ({
       ...prev,
       titleSanitization,
@@ -328,7 +427,7 @@ export function App(props: AppProps) {
   };
 
   const handleTagBindingChange = (slot: PublicTagSlot, target: BindingTarget) => {
-    setIsConfigDirty(true);
+    setIsConfigEdited(true);
     setDraftConfig((prev) => ({
       ...prev,
       bindings: {
@@ -342,7 +441,7 @@ export function App(props: AppProps) {
   };
 
   const handlePropBindingChange = (slot: PublicPropSlot, target: BindingTarget) => {
-    setIsConfigDirty(true);
+    setIsConfigEdited(true);
     setDraftConfig((prev) => {
       let nextMultiClass = prev.bindings.multiClassDefaultTagIdents;
       if (isNodePropSlot(slot)) {
@@ -379,7 +478,7 @@ export function App(props: AppProps) {
   };
 
   const handleMultiClassDefaultChange = (slot: NodePropSlot, tagIdent: string | null) => {
-    setIsConfigDirty(true);
+    setIsConfigEdited(true);
     setDraftConfig((prev) => {
       const next = { ...prev.bindings.multiClassDefaultTagIdents };
       if (tagIdent === null) {
@@ -413,7 +512,7 @@ export function App(props: AppProps) {
       lifecycle.reason === 'fresh_install' &&
       draftLocal.readwiseAccessToken.trim().length === 0
     ) {
-      setActiveTab('conn');
+      setActiveTab('readwise');
       setFeedback({
         tone: 'error',
         message: '请先填写 Readwise Access Token 后再执行初始化。',
@@ -427,8 +526,8 @@ export function App(props: AppProps) {
       const result = await controller.initializeAndEnable(draftConfig, buildLocalPrefsPayload());
       if (result.ok) {
         setDraftConfig(result.config);
-        setIsConfigDirty(false);
-        setIsLocalDirty(false);
+        setIsConfigEdited(false);
+        setIsLocalEdited(false);
         setActiveTab('sync');
       } else {
         setFeedback({
@@ -452,8 +551,8 @@ export function App(props: AppProps) {
       const result = await controller.saveConfig(draftConfig, buildLocalPrefsPayload());
       if (result.ok) {
         setDraftConfig(result.config);
-        setIsConfigDirty(false);
-        setIsLocalDirty(false);
+        setIsConfigEdited(false);
+        setIsLocalEdited(false);
         setFeedback({
           tone: 'success',
           message: '设置已保存。',
@@ -551,26 +650,18 @@ export function App(props: AppProps) {
               <button
                 type="button"
                 class="folio-nav-item"
-                aria-current={activeTab === 'conn' ? 'page' : undefined}
-                onClick={() => handleSelectTab('conn')}
+                aria-current={activeTab === 'readwise' ? 'page' : undefined}
+                onClick={() => handleSelectTab('readwise')}
               >
-                连接与轮询
+                Readwise
               </button>
               <button
                 type="button"
                 class="folio-nav-item"
-                aria-current={activeTab === 'rules' ? 'page' : undefined}
-                onClick={() => handleSelectTab('rules')}
+                aria-current={activeTab === 'schema' ? 'page' : undefined}
+                onClick={() => handleSelectTab('schema')}
               >
-                入库规则
-              </button>
-              <button
-                type="button"
-                class="folio-nav-item"
-                aria-current={activeTab === 'bindings' ? 'page' : undefined}
-                onClick={() => handleSelectTab('bindings')}
-              >
-                Tag 与属性映射
+                Schema
               </button>
             </nav>
           </div>
@@ -610,7 +701,8 @@ export function App(props: AppProps) {
                 isBusy={isBusy}
                 canInitialize={canSubmit}
                 initActionLabel={primaryLabel}
-                onGoToConnection={() => handleSelectTab('conn')}
+                onGoToReadwise={() => handleSelectTab('readwise')}
+                onGoToSchema={() => handleSelectTab('schema')}
                 onInitialize={executeInitialize}
                 onTriggerSync={handleTriggerSync}
                 onEnableAutoSync={handleEnableAutoSync}
@@ -621,42 +713,39 @@ export function App(props: AppProps) {
               />
             )}
 
-            {activeTab === 'conn' && (
-              <ConnectionTab
+            {activeTab === 'readwise' && (
+              <ReadwiseTab
                 graphKey={snapshot.graphKey}
                 token={draftLocal.readwiseAccessToken}
                 pollIntervalMinutes={draftLocal.pollIntervalMinutes}
+                admission={draftConfig.sources.readwiseReader.admission}
+                importRules={draftConfig.sources.readwiseReader.importRules}
+                catalog={snapshot.catalog}
                 disabled={isUnsupported || isBusy}
+                canRebuildCatalog={canRebuildCatalog}
                 onTokenChange={(next) => {
-                  setIsLocalDirty(true);
+                  setIsLocalEdited(true);
                   setDraftLocal((prev) => ({ ...prev, readwiseAccessToken: next }));
                 }}
                 onPollIntervalChange={(next) => {
-                  setIsLocalDirty(true);
+                  setIsLocalEdited(true);
                   setDraftLocal((prev) => ({ ...prev, pollIntervalMinutes: next }));
                 }}
                 onTestToken={(token) => controller.testToken(token)}
-              />
-            )}
-
-            {activeTab === 'rules' && (
-              <RulesTab
-                admission={draftConfig.sources.readwiseReader.admission}
-                importReaderTags={draftConfig.features.importReaderTags}
-                titleSanitization={draftConfig.titleSanitization}
-                disabled={isUnsupported || isBusy}
                 onAdmissionChange={handleAdmissionChange}
-                onImportReaderTagsChange={handleImportReaderTagsChange}
-                onTitleSanitizationChange={handleTitleSanitizationChange}
+                onImportRulesChange={handleImportRulesChange}
+                onRebuildCatalogCache={() => controller.rebuildCatalogCache()}
               />
             )}
 
-            {activeTab === 'bindings' && (
-              <BindingsTab
+            {activeTab === 'schema' && (
+              <SchemaTab
                 draftConfig={draftConfig}
                 schemaCatalog={snapshot.schemaCatalog}
                 disabled={isUnsupported || isBusy}
                 isRefreshingSchema={isRefreshingSchema}
+                onImportReaderTagsChange={handleImportReaderTagsChange}
+                onTitleSanitizationChange={handleTitleSanitizationChange}
                 onRefreshSchema={handleRefreshSchema}
                 onTagBindingChange={handleTagBindingChange}
                 onPropBindingChange={handlePropBindingChange}
@@ -692,7 +781,12 @@ export function App(props: AppProps) {
           )}
 
           {showFooter && (
-            <footer class="folio-footer">
+            <footer class="folio-footer" data-dirty={hasUnsavedChanges ? 'true' : 'false'}>
+              {lifecycle.status === 'enabled' && hasUnsavedChanges && (
+                <span class="folio-footer-dirty" role="status">
+                  有未保存更改
+                </span>
+              )}
               <button
                 type="button"
                 class="folio-btn folio-btn--primary"
@@ -721,7 +815,7 @@ export function App(props: AppProps) {
               <div class="folio-confirm-dialog">
                 <div class="folio-confirm-title">确认修改 Tag 或属性映射？</div>
                 <div class="folio-confirm-body">
-                  保存后不会迁移历史页面，也不会删除旧页面上的原 Tag 或属性。新映射仅在后续同步触达对应文章时按需补齐。
+                  保存后不会迁移历史页面，也不会删除旧页面上的原 Tag 或属性。新映射仅在后续同步与导入触达对应文章时按需补齐。
                 </div>
                 <div class="folio-confirm-actions">
                   <button

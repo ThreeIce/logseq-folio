@@ -16,6 +16,19 @@ export interface ReadwiseAdmissionRules {
   readonly syncTags: readonly string[];
 }
 
+export interface ReadwiseImportRules {
+  readonly includePureFeed: boolean;
+}
+
+export interface ReadwiseSourceConfig {
+  readonly admission: ReadwiseAdmissionRules;
+  readonly importRules: ReadwiseImportRules;
+}
+
+export const DEFAULT_READWISE_IMPORT_RULES: ReadwiseImportRules = {
+  includePureFeed: false,
+};
+
 export interface TitleSanitizationConfig {
   readonly slashReplacement: string;
   readonly hashReplacement: string;
@@ -38,9 +51,7 @@ export interface GraphSharedConfigV1 {
   };
   readonly titleSanitization: TitleSanitizationConfig;
   readonly sources: {
-    readonly readwiseReader: {
-      readonly admission: ReadwiseAdmissionRules;
-    };
+    readonly readwiseReader: ReadwiseSourceConfig;
   };
   readonly bindings: {
     readonly tags: Readonly<Record<PublicTagSlot, BindingTarget>>;
@@ -118,6 +129,7 @@ export function createDefaultGraphConfig(now: string = new Date().toISOString())
           includeWithDocumentNote: true,
           syncTags: [],
         },
+        importRules: { ...DEFAULT_READWISE_IMPORT_RULES },
       },
     },
     bindings: {
@@ -204,6 +216,23 @@ export function parseGraphSharedConfig(raw: unknown): ParseGraphConfigResult {
     }
   }
 
+  const rawImportRules = decoded.sources.readwiseReader.importRules;
+  let importRules: ReadwiseImportRules = { ...DEFAULT_READWISE_IMPORT_RULES };
+  if (rawImportRules !== undefined) {
+    if (!isPlainObject(rawImportRules)) {
+      return { ok: false, error: 'sources.readwiseReader.importRules must be an object' };
+    }
+    if (typeof rawImportRules.includePureFeed !== 'boolean') {
+      return {
+        ok: false,
+        error: 'sources.readwiseReader.importRules.includePureFeed must be a boolean',
+      };
+    }
+    importRules = {
+      includePureFeed: rawImportRules.includePureFeed,
+    };
+  }
+
   if (
     !isPlainObject(decoded.bindings) ||
     !isPlainObject(decoded.bindings.tags) ||
@@ -268,6 +297,7 @@ export function parseGraphSharedConfig(raw: unknown): ParseGraphConfigResult {
             includeWithDocumentNote: rawAdmission.includeWithDocumentNote,
             syncTags,
           },
+          importRules,
         },
       },
       bindings: {
@@ -323,6 +353,9 @@ export function serializeGraphSharedConfig(config: GraphSharedConfigV1): string 
           syncTags: config.sources.readwiseReader.admission.syncTags
             .map((t) => t.trim())
             .filter((t) => t.length > 0),
+        },
+        importRules: {
+          includePureFeed: Boolean(config.sources.readwiseReader.importRules?.includePureFeed),
         },
       },
     },

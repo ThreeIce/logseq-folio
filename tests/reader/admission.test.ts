@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ReadwiseAdmissionRules } from '../../src/config/graph-config';
 import type { RemoteDocBundle } from '../../src/domain/types';
 import {
-  evaluateDocumentAdmission,
+  evaluateSyncScope,
   hasCaseInsensitiveTagMatch,
 } from '../../src/reader/admission';
 
@@ -11,6 +11,7 @@ function makeBundle(overrides: {
   tags?: readonly string[];
   hasHighlight?: boolean;
   documentNoteText?: string | null;
+  isCompleteChildrenSnapshot?: boolean;
 }): RemoteDocBundle {
   return {
     doc: {
@@ -58,7 +59,7 @@ function makeBundle(overrides: {
           },
         ]
       : [],
-    isCompleteChildrenSnapshot: true,
+    isCompleteChildrenSnapshot: overrides.isCompleteChildrenSnapshot ?? true,
   };
 }
 
@@ -69,26 +70,100 @@ const DEFAULT_RULES: ReadwiseAdmissionRules = {
   syncTags: ['Logseq', 'Evergreen'],
 };
 
-describe('evaluateDocumentAdmission', () => {
-  it('unconditionally admits already-anchored documents even if pure feed or empty', () => {
-    const emptyFeedBundle = makeBundle({
-      location: 'feed',
+describe('evaluateSyncScope', () => {
+  it('skips manually imported out-of-scope documents with no highlights, no document note, and no sync tag', () => {
+    const manuallyImportedDoc = makeBundle({
+      location: 'later',
+      tags: ['ordinary-tag'],
+      hasHighlight: false,
+      documentNoteText: null,
+      isCompleteChildrenSnapshot: false,
+    });
+    expect(
+      evaluateSyncScope(manuallyImportedDoc, DEFAULT_RULES, { localHasHighlights: false }),
+    ).toBe(false);
+    expect(evaluateSyncScope(manuallyImportedDoc, DEFAULT_RULES)).toBe(false);
+  });
+
+  it('admits a previously out-of-scope document once it gains a highlight under includeWithHighlights', () => {
+    const docWithNewHighlight = makeBundle({
+      location: 'later',
+      tags: ['ordinary-tag'],
+      hasHighlight: true,
+      documentNoteText: null,
+      isCompleteChildrenSnapshot: false,
+    });
+    expect(
+      evaluateSyncScope(docWithNewHighlight, DEFAULT_RULES, { localHasHighlights: false }),
+    ).toBe(true);
+  });
+
+  it('skips a document whose sole Document Note was cleared when it has no highlights or sync tags', () => {
+    const clearedDocNote = makeBundle({
+      location: 'later',
+      tags: [],
+      hasHighlight: false,
+      documentNoteText: '',
+      isCompleteChildrenSnapshot: false,
+    });
+    expect(
+      evaluateSyncScope(clearedDocNote, DEFAULT_RULES, { localHasHighlights: false }),
+    ).toBe(false);
+
+    const noDocNote = makeBundle({
+      location: 'later',
       tags: [],
       hasHighlight: false,
       documentNoteText: null,
+      isCompleteChildrenSnapshot: false,
     });
-    expect(evaluateDocumentAdmission(emptyFeedBundle, DEFAULT_RULES, true)).toBe(true);
-    expect(evaluateDocumentAdmission(emptyFeedBundle, DEFAULT_RULES, false)).toBe(false);
+    expect(
+      evaluateSyncScope(noDocNote, DEFAULT_RULES, { localHasHighlights: false }),
+    ).toBe(false);
   });
 
-  it('excludePureFeed: true blocks pure feed items even with syncTags, but NEVER blocks feed items with highlights or non-empty document notes', () => {
+  it('admits incremental title-only updates for locally highlighted docs via localHasHighlights, but trusts full snapshots when remote highlights are empty', () => {
+    const incrementalTitleUpdate = makeBundle({
+      location: 'later',
+      tags: [],
+      hasHighlight: false,
+      documentNoteText: null,
+      isCompleteChildrenSnapshot: false,
+    });
+    expect(
+      evaluateSyncScope(incrementalTitleUpdate, DEFAULT_RULES, { localHasHighlights: true }),
+    ).toBe(true);
+    expect(
+      evaluateSyncScope(
+        incrementalTitleUpdate,
+        { ...DEFAULT_RULES, includeWithHighlights: false },
+        { localHasHighlights: true },
+      ),
+    ).toBe(false);
+
+    const fullSnapshotNoHighlights = makeBundle({
+      location: 'later',
+      tags: [],
+      hasHighlight: false,
+      documentNoteText: null,
+      isCompleteChildrenSnapshot: true,
+    });
+    expect(
+      evaluateSyncScope(fullSnapshotNoHighlights, DEFAULT_RULES, { localHasHighlights: true }),
+    ).toBe(false);
+  });
+
+  it('excludePureFeed: true blocks pure feed items even when anchored or tagged, while admitting feed items with highlights (remote or local incremental) or non-empty document notes', () => {
     const pureFeedBundle = makeBundle({
       location: 'feed',
       tags: [],
       hasHighlight: false,
       documentNoteText: null,
+      isCompleteChildrenSnapshot: false,
     });
-    expect(evaluateDocumentAdmission(pureFeedBundle, DEFAULT_RULES, false)).toBe(false);
+    expect(
+      evaluateSyncScope(pureFeedBundle, DEFAULT_RULES, { localHasHighlights: false }),
+    ).toBe(false);
 
     const taggedPureFeedBundle = makeBundle({
       location: 'feed',
@@ -96,7 +171,7 @@ describe('evaluateDocumentAdmission', () => {
       hasHighlight: false,
       documentNoteText: null,
     });
-    expect(evaluateDocumentAdmission(taggedPureFeedBundle, DEFAULT_RULES, false)).toBe(false);
+    expect(evaluateSyncScope(taggedPureFeedBundle, DEFAULT_RULES)).toBe(false);
 
     const whitespaceNoteTaggedFeedBundle = makeBundle({
       location: 'feed',
@@ -104,9 +179,20 @@ describe('evaluateDocumentAdmission', () => {
       hasHighlight: false,
       documentNoteText: '   \n\t  ',
     });
-    expect(evaluateDocumentAdmission(whitespaceNoteTaggedFeedBundle, DEFAULT_RULES, false)).toBe(
-      false,
-    );
+    expect(evaluateSyncScope(whitespaceNoteTaggedFeedBundle, DEFAULT_RULES)).toBe(false);
+
+    const incrementalLocallyHighlightedFeed = makeBundle({
+      location: 'feed',
+      tags: [],
+      hasHighlight: false,
+      documentNoteText: null,
+      isCompleteChildrenSnapshot: false,
+    });
+    expect(
+      evaluateSyncScope(incrementalLocallyHighlightedFeed, DEFAULT_RULES, {
+        localHasHighlights: true,
+      }),
+    ).toBe(true);
 
     const highlightedFeedBundle = makeBundle({
       location: 'feed',
@@ -114,7 +200,7 @@ describe('evaluateDocumentAdmission', () => {
       hasHighlight: true,
       documentNoteText: null,
     });
-    expect(evaluateDocumentAdmission(highlightedFeedBundle, DEFAULT_RULES, false)).toBe(true);
+    expect(evaluateSyncScope(highlightedFeedBundle, DEFAULT_RULES)).toBe(true);
 
     const highlightedTaggedFeedBundle = makeBundle({
       location: 'feed',
@@ -123,16 +209,12 @@ describe('evaluateDocumentAdmission', () => {
       documentNoteText: null,
     });
     expect(
-      evaluateDocumentAdmission(
-        highlightedTaggedFeedBundle,
-        {
-          excludePureFeed: true,
-          includeWithHighlights: false,
-          includeWithDocumentNote: false,
-          syncTags: ['Logseq'],
-        },
-        false,
-      ),
+      evaluateSyncScope(highlightedTaggedFeedBundle, {
+        excludePureFeed: true,
+        includeWithHighlights: false,
+        includeWithDocumentNote: false,
+        syncTags: ['Logseq'],
+      }),
     ).toBe(true);
 
     const notedFeedBundle = makeBundle({
@@ -141,7 +223,7 @@ describe('evaluateDocumentAdmission', () => {
       hasHighlight: false,
       documentNoteText: 'Important note',
     });
-    expect(evaluateDocumentAdmission(notedFeedBundle, DEFAULT_RULES, false)).toBe(true);
+    expect(evaluateSyncScope(notedFeedBundle, DEFAULT_RULES)).toBe(true);
 
     const notedTaggedFeedBundle = makeBundle({
       location: 'feed',
@@ -150,16 +232,12 @@ describe('evaluateDocumentAdmission', () => {
       documentNoteText: 'Important note',
     });
     expect(
-      evaluateDocumentAdmission(
-        notedTaggedFeedBundle,
-        {
-          excludePureFeed: true,
-          includeWithHighlights: false,
-          includeWithDocumentNote: false,
-          syncTags: ['Logseq'],
-        },
-        false,
-      ),
+      evaluateSyncScope(notedTaggedFeedBundle, {
+        excludePureFeed: true,
+        includeWithHighlights: false,
+        includeWithDocumentNote: false,
+        syncTags: ['Logseq'],
+      }),
     ).toBe(true);
   });
 
@@ -175,7 +253,7 @@ describe('evaluateDocumentAdmission', () => {
       hasHighlight: false,
       documentNoteText: null,
     });
-    expect(evaluateDocumentAdmission(taggedPureFeedBundle, rules, false)).toBe(true);
+    expect(evaluateSyncScope(taggedPureFeedBundle, rules)).toBe(true);
 
     const untaggedPureFeedBundle = makeBundle({
       location: 'feed',
@@ -183,65 +261,47 @@ describe('evaluateDocumentAdmission', () => {
       hasHighlight: false,
       documentNoteText: null,
     });
-    expect(evaluateDocumentAdmission(untaggedPureFeedBundle, rules, false)).toBe(false);
+    expect(evaluateSyncScope(untaggedPureFeedBundle, rules)).toBe(false);
   });
 
   it('admits when any of the 3 OR rules match', () => {
     expect(
-      evaluateDocumentAdmission(
-        makeBundle({ hasHighlight: true }),
-        {
-          excludePureFeed: true,
-          includeWithHighlights: true,
-          includeWithDocumentNote: false,
-          syncTags: [],
-        },
-        false,
-      ),
+      evaluateSyncScope(makeBundle({ hasHighlight: true }), {
+        excludePureFeed: true,
+        includeWithHighlights: true,
+        includeWithDocumentNote: false,
+        syncTags: [],
+      }),
     ).toBe(true);
 
     expect(
-      evaluateDocumentAdmission(
-        makeBundle({ documentNoteText: 'A doc note' }),
-        {
-          excludePureFeed: true,
-          includeWithHighlights: false,
-          includeWithDocumentNote: true,
-          syncTags: [],
-        },
-        false,
-      ),
+      evaluateSyncScope(makeBundle({ documentNoteText: 'A doc note' }), {
+        excludePureFeed: true,
+        includeWithHighlights: false,
+        includeWithDocumentNote: true,
+        syncTags: [],
+      }),
     ).toBe(true);
 
     expect(
-      evaluateDocumentAdmission(
-        makeBundle({ documentNoteText: '   ' }),
-        {
-          excludePureFeed: true,
-          includeWithHighlights: false,
-          includeWithDocumentNote: true,
-          syncTags: [],
-        },
-        false,
-      ),
+      evaluateSyncScope(makeBundle({ documentNoteText: '   ' }), {
+        excludePureFeed: true,
+        includeWithHighlights: false,
+        includeWithDocumentNote: true,
+        syncTags: [],
+      }),
     ).toBe(false);
 
     expect(
-      evaluateDocumentAdmission(
-        makeBundle({ tags: ['EVERGREEN'] }),
-        {
-          excludePureFeed: true,
-          includeWithHighlights: false,
-          includeWithDocumentNote: false,
-          syncTags: ['evergreen'],
-        },
-        false,
-      ),
+      evaluateSyncScope(makeBundle({ tags: ['EVERGREEN'] }), {
+        excludePureFeed: true,
+        includeWithHighlights: false,
+        includeWithDocumentNote: false,
+        syncTags: ['evergreen'],
+      }),
     ).toBe(true);
 
-    expect(
-      evaluateDocumentAdmission(makeBundle({ tags: ['unrelated'] }), DEFAULT_RULES, false),
-    ).toBe(false);
+    expect(evaluateSyncScope(makeBundle({ tags: ['unrelated'] }), DEFAULT_RULES)).toBe(false);
   });
 
   it('matches syncTags case-insensitively with trimming', () => {

@@ -53,6 +53,7 @@ describe('plugin shell', () => {
     }));
     const getAllProperties = vi.fn(async () => []);
     const getAllTags = vi.fn(async () => []);
+    const registerSlashCommand = vi.fn(() => false);
     const datascriptQuery = vi.fn(async () => []);
     const writeTrap = vi.fn();
 
@@ -74,6 +75,7 @@ describe('plugin shell', () => {
         {
           getAllProperties,
           getAllTags,
+          registerSlashCommand,
         },
         {
           get: (target, prop) =>
@@ -98,6 +100,7 @@ describe('plugin shell', () => {
     expect(checkCurrentIsDbGraph).toHaveBeenCalledTimes(1);
     expect(onCurrentGraphChanged).toHaveBeenCalledTimes(1);
     expect(beforeunload).toHaveBeenCalledTimes(1);
+    expect(registerSlashCommand).toHaveBeenCalledWith('import from readwise', expect.any(Function));
     expect(writeTrap).not.toHaveBeenCalled();
     expect(mod.getActiveController()?.getSnapshot().lifecycle).toMatchObject({
       status: 'disabled',
@@ -132,8 +135,10 @@ describe('production bundle tree-shaking', () => {
         const text = item.type === 'chunk' ? item.code : String(item.source);
         expect(item.fileName).not.toContain('smoke-probe');
         expect(text).not.toContain('runPhase0SmokeProbe');
+        expect(text).not.toContain('runV2ImportContractProbe');
         expect(text).not.toContain('FOLIO-SMOKE');
         expect(text).not.toContain('Logseq Folio [Dev]: Run Phase-0 Smoke Probe');
+        expect(text).not.toContain('Logseq Folio [Dev]: Run v2 Import Contract Probe');
       }
     } finally {
       if (prevProbeEnv !== undefined) {

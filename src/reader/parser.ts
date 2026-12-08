@@ -19,6 +19,18 @@ export interface AssembleDocumentBundlesParams {
   readonly isCompleteChildrenSnapshot?: boolean;
 }
 
+export interface CachedHighlightRecord {
+  readonly id: string;
+  readonly parentDocId: string;
+  readonly content: string;
+  readonly notes: string;
+  readonly tags: readonly string[];
+  readonly url: string | null;
+  readonly locationOffset: number | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -29,12 +41,20 @@ function compareLex(a: string, b: string): number {
   return 0;
 }
 
-function extractNonEmptyString(raw: unknown): string | null {
+export function readString(raw: unknown): string | null {
+  return typeof raw === 'string' ? raw : null;
+}
+
+export function readNonEmptyString(raw: unknown): string | null {
   if (typeof raw !== 'string') {
     return null;
   }
   const trimmed = raw.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+function extractNonEmptyString(raw: unknown): string | null {
+  return readNonEmptyString(raw);
 }
 
 export function normalizeMultilineText(raw: unknown): string {
@@ -92,6 +112,10 @@ export function normalizeTags(rawTags: unknown): readonly string[] {
   }
 
   return Array.from(collected).sort(compareLex);
+}
+
+export function extractTagNames(rawTags: unknown): readonly string[] {
+  return normalizeTags(rawTags);
 }
 
 export function normalizeAuthors(rawAuthor: unknown): readonly string[] {
@@ -193,6 +217,25 @@ export function normalizeIsoTimestamp(raw: unknown): string | null {
   return new Date(parsedMs).toISOString();
 }
 
+export function normalizeTimestamp(raw: unknown): string | null {
+  return normalizeIsoTimestamp(raw);
+}
+
+export function computeSortTimestampMs(
+  updatedAt: string | null | undefined,
+  savedAt: string | null | undefined,
+): number {
+  const updatedMs = typeof updatedAt === 'string' ? Date.parse(updatedAt) : Number.NaN;
+  if (Number.isFinite(updatedMs) && updatedAt !== FALLBACK_EPOCH_ISO) {
+    return updatedMs;
+  }
+  const savedMs = typeof savedAt === 'string' ? Date.parse(savedAt) : Number.NaN;
+  if (Number.isFinite(savedMs)) {
+    return savedMs;
+  }
+  return Number.isFinite(updatedMs) ? updatedMs : 0;
+}
+
 export function classifyRawItem(raw: RawReaderItem): RawItemClassification {
   const id = extractNonEmptyString(raw.id);
   if (id === null) {
@@ -259,18 +302,27 @@ function deduplicateNotes(primary: string, extras: readonly string[]): string {
   return parts.join('\n\n');
 }
 
-function parseRemoteDocumentMeta(raw: RawReaderItem, id: string): RemoteDocumentMeta {
+export function parseRemoteDocumentMeta(raw: RawReaderItem, id: string): RemoteDocumentMeta;
+export function parseRemoteDocumentMeta(raw: RawReaderItem): RemoteDocumentMeta | null;
+export function parseRemoteDocumentMeta(
+  raw: RawReaderItem,
+  id?: string,
+): RemoteDocumentMeta | null {
+  const resolvedId = id ?? extractNonEmptyString(raw.id);
+  if (resolvedId === null) {
+    return null;
+  }
   const title =
     extractNonEmptyString(raw.title) ??
     extractNonEmptyString(raw.source_url) ??
-    `Untitled (${id})`;
+    `Untitled (${resolvedId})`;
   const summaryText = normalizeMultilineText(raw.summary);
   const location = extractNonEmptyString(raw.location)?.toLowerCase() ?? null;
   const category = extractNonEmptyString(raw.category)?.toLowerCase() ?? null;
 
   return {
     sourceId: READWISE_READER_SOURCE_ID,
-    remoteDocId: id,
+    remoteDocId: resolvedId,
     title,
     authors: normalizeAuthors(raw.author),
     sourceUrl: extractNonEmptyString(raw.source_url),
@@ -283,6 +335,53 @@ function parseRemoteDocumentMeta(raw: RawReaderItem, id: string): RemoteDocument
     location,
     category,
     updatedAt: getItemUpdatedAt(raw),
+  };
+}
+
+export function parseCachedHighlightRecord(
+  raw: RawReaderItem,
+  childNotes: readonly RawReaderItem[] = [],
+): CachedHighlightRecord | null {
+  if (classifyRawItem(raw) !== 'highlight') {
+    return null;
+  }
+  const id = extractNonEmptyString(raw.id);
+  const parentDocId = extractNonEmptyString(raw.parent_id);
+  if (id === null || parentDocId === null) {
+    return null;
+  }
+
+  const sortedNotes =
+    childNotes.length > 1
+      ? [...childNotes].sort((a, b) => {
+          const createdDiff = compareLex(getItemCreatedAt(a), getItemCreatedAt(b));
+          if (createdDiff !== 0) {
+            return createdDiff;
+          }
+          return compareLex(extractNonEmptyString(a.id) ?? '', extractNonEmptyString(b.id) ?? '');
+        })
+      : childNotes;
+
+  const content = normalizeMultilineText(raw.content);
+  const inlineNote = normalizeMultilineText(raw.notes);
+  const childNoteTexts = sortedNotes.map((n) => normalizeMultilineText(n.content));
+  const notes = deduplicateNotes(inlineNote, childNoteTexts);
+
+  let updatedAt = getItemUpdatedAt(raw);
+  for (const childNote of sortedNotes) {
+    updatedAt = maxIsoTimestamp(updatedAt, getItemUpdatedAt(childNote));
+  }
+
+  return {
+    id,
+    parentDocId,
+    content,
+    notes,
+    tags: normalizeTags(raw.tags),
+    url: extractNonEmptyString(raw.url),
+    locationOffset: extractLocationOffset(raw),
+    createdAt: getItemCreatedAt(raw),
+    updatedAt,
   };
 }
 

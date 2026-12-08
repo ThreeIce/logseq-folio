@@ -2,7 +2,11 @@ import type { ILSPluginUser, PageEntity } from '@logseq/libs/dist/LSPlugin';
 import { describe, expect, it, vi } from 'vitest';
 import { makeContainerMapKey } from '../../src/domain/anchors';
 import { BUILTIN_CLASS_IDENTS, INTERNAL_PROPS, PROP_SPECS, TAG_SPECS } from '../../src/domain/schema-specs';
-import { loadGraphSnapshot, loadSchemaCatalog } from '../../src/logseq/snapshot-loader';
+import {
+  loadAnchoredReferenceIndex,
+  loadGraphSnapshot,
+  loadSchemaCatalog,
+} from '../../src/logseq/snapshot-loader';
 
 describe('snapshot-loader', () => {
   it('loads schema catalog and graph snapshot in <= 4 Datalog queries without :block/type or wildcard pull', async () => {
@@ -489,5 +493,68 @@ describe('snapshot-loader', () => {
 
     const container = snapshot.containersByPageAndRole.get(makeContainerMapKey(335, 'highlights'));
     expect(container?.entityId).toBe(344);
+  });
+
+  it('loads lightweight anchored reference index in 1 Datalog query supporting :db.type/ref anchors, duplicate priority, and non-doc filtering', async () => {
+    const capturedQueries: string[] = [];
+    const sdk = {
+      DB: {
+        datascriptQuery: vi.fn(async (query: string) => {
+          capturedQueries.push(query);
+          return [
+            [
+              {
+                'db/id': 402,
+                'block/uuid': 'ref-later-uuid',
+                'block/title': 'Duplicate Later Page',
+                'block/created-at': 2000,
+                'plugin.property.logseq-folio/source-anchors': [
+                  { 'db/id': 901, 'block/title': 'readwise-reader:doc:doc-1' },
+                ],
+              },
+            ],
+            [
+              {
+                'db/id': 401,
+                'block/uuid': 'ref-winner-uuid',
+                'block/title': 'Renamed Local Title',
+                'block/created-at': 1000,
+                'plugin.property.logseq-folio/source-anchors': [
+                  { 'db/id': 902, 'block/title': 'readwise-reader:doc:doc-1' },
+                  { 'db/id': 903, 'block/content': 'readwise-reader:highlight:hl-ignored' },
+                ],
+              },
+            ],
+            [
+              {
+                ':db/id': 403,
+                ':block/uuid': 'ref-plain-uuid',
+                ':block/title': 'Plain Anchor Page',
+                [INTERNAL_PROPS.sourceAnchors.ident]: ['readwise-reader:doc:doc-2'],
+              },
+            ],
+          ];
+        }),
+      },
+    } as unknown as ILSPluginUser;
+
+    const index = await loadAnchoredReferenceIndex(sdk);
+
+    expect(capturedQueries).toHaveLength(1);
+    expect(capturedQueries[0]).toContain(BUILTIN_CLASS_IDENTS.page);
+    expect(capturedQueries[0]).toContain(
+      `{${INTERNAL_PROPS.sourceAnchors.ident} [:db/id :block/title :block/content]}`,
+    );
+    expect(index.size).toBe(2);
+    expect(index.get('doc-1')).toEqual({
+      entityId: 401,
+      uuid: 'ref-winner-uuid',
+      title: 'Renamed Local Title',
+    });
+    expect(index.get('doc-2')).toEqual({
+      entityId: 403,
+      uuid: 'ref-plain-uuid',
+      title: 'Plain Anchor Page',
+    });
   });
 });

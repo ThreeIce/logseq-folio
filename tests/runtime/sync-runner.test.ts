@@ -20,7 +20,7 @@ import {
   TAG_SPECS,
   getUniqueDefaultPropSpecs,
 } from '../../src/domain/schema-specs';
-import type { RemoteDocumentMeta } from '../../src/domain/types';
+import type { GraphSnapshot, RemoteDocumentMeta } from '../../src/domain/types';
 import {
   ReaderAuthError,
   ReaderTransientError,
@@ -33,7 +33,9 @@ import {
   computeDocFingerprint,
   formatPageFingerprints,
 } from '../../src/reconcile/fingerprint';
-import { SyncRunner, executeSyncRun } from '../../src/runtime/sync-runner';
+import { executeSyncRun, type SyncExecutionOutcome } from '../../src/runtime/sync-runner';
+import { GraphTaskCoordinator, type SyncRunControl } from '../../src/runtime/task-coordinator';
+import { extractLocalSyncEvidence } from '../../src/runtime/write-session';
 
 interface MockGraphState {
   isDbGraph: boolean;
@@ -325,7 +327,7 @@ describe('runtime/sync-runner', () => {
     expect(listPage).not.toHaveBeenCalled();
   });
 
-  it('enforces single-flight lock so concurrent SyncRunner.run calls share one execution and supports cancel()', async () => {
+  it('aborts network fetch immediately when control.networkSignal is cancelled via GraphTaskCoordinator', async () => {
     const config = buildDefaultProvisionedConfig();
     const { sdk } = createMockRuntimeSdk({
       isDbGraph: true,
@@ -350,7 +352,11 @@ describe('runtime/sync-runner', () => {
     });
 
     const listPage = vi.fn(
-      async (_token: string, _params?: ReaderListParams, signal?: AbortSignal): Promise<ReaderListPageResponse> => {
+      async (
+        _token: string,
+        _params?: ReaderListParams,
+        signal?: AbortSignal,
+      ): Promise<ReaderListPageResponse> => {
         markFetchStarted();
         await fetchGate;
         if (signal?.aborted) {
@@ -362,42 +368,230 @@ describe('runtime/sync-runner', () => {
       },
     );
 
-    const runner = new SyncRunner();
-    const p1 = runner.run({
+    const coordinator = new GraphTaskCoordinator();
+    let capturedOutcome: SyncExecutionOutcome | null = null;
+    const syncRun = coordinator.runSync('sync-cancel', 'manual', async (control) => {
+      capturedOutcome = await executeSyncRun({
+        sdk,
+        readerClient: { listPage },
+        localState: makeLocalState({
+          readwiseCursor: {
+            lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
+            lastAdmissionRuleHash: computeAdmissionRuleHash(config),
+            pendingRetryDocIds: [],
+            lastSuccessAt: '2026-12-05T09:00:00.000Z',
+          },
+        }),
+        trigger: 'manual',
+        control,
+      });
+      return capturedOutcome.kind === 'completed' && capturedOutcome.preempted
+        ? 'preempted'
+        : 'cancelled';
+    });
+
+    const coalesced = await coordinator.runSync('sync-dup', 'poll', async () => 'completed');
+    expect(coalesced).toBe('coalesced');
+
+    await fetchStarted;
+    expect(coordinator.cancelActiveSync('user')).toBe(true);
+    releaseFetch();
+
+    const settlement = await syncRun;
+    expect(settlement).toBe('cancelled');
+    expect(listPage).toHaveBeenCalledTimes(1);
+    expect(capturedOutcome).not.toBeNull();
+    const outcome = capturedOutcome!;
+    expect(outcome.kind).toBe('completed');
+    if (outcome.kind === 'completed') {
+      expect(outcome.report.status).toBe('cancelled');
+      expect(outcome.preempted).toBe(false);
+      expect(outcome.catalogIngest).toBeUndefined();
+      expect(outcome.nextCursor.lastUpdatedAfter).toBe('2026-12-05T09:00:00.000Z');
+    }
+  });
+
+  it('preempts at document boundary: finishes active doc atomically through commit-fingerprint, skips next doc, preserves cursor, and returns catalogIngest', async () => {
+    const config = buildDefaultProvisionedConfig();
+    const ruleHash = computeAdmissionRuleHash(config);
+    const { sdk, writeCalls } = createMockRuntimeSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: 'cfg-page-uuid',
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [],
+      allPages: [],
+      pageTagPairs: [],
+    });
+
+    const docs: RawReaderItem[] = [
+      makeRawDoc({
+        id: 'doc-1',
+        title: 'Doc One',
+        notes: 'Note 1',
+        updated_at: '2026-12-05T10:01:00.000Z',
+      }),
+      makeRawDoc({
+        id: 'doc-2',
+        title: 'Doc Two',
+        notes: 'Note 2',
+        updated_at: '2026-12-05T10:02:00.000Z',
+      }),
+    ];
+
+    const listPage = vi.fn(
+      async (_token: string, params?: ReaderListParams): Promise<ReaderListPageResponse> => {
+        if (params?.updatedAfter) {
+          return { count: docs.length, nextPageCursor: null, results: docs };
+        }
+        return { count: 0, nextPageCursor: null, results: [] };
+      },
+    );
+
+    const networkController = new AbortController();
+    const hardController = new AbortController();
+    let abortReason: 'preempted_by_import' | null = null;
+    const control: SyncRunControl = {
+      networkSignal: networkController.signal,
+      hardAbortSignal: hardController.signal,
+      shouldStopBeforeNextDoc: () => abortReason !== null,
+      getAbortReason: () => abortReason,
+    };
+
+    const origCreatePage = sdk.Editor.createPage;
+    sdk.Editor.createPage = vi.fn(async (title: string, props?: unknown, opts?: unknown) => {
+      const created = await origCreatePage(title, props as never, opts as never);
+      if (title === 'Doc One') {
+        abortReason = 'preempted_by_import';
+        networkController.abort('preempted_by_import');
+      }
+      return created;
+    }) as typeof sdk.Editor.createPage;
+
+    const outcome = await executeSyncRun({
       sdk,
       readerClient: { listPage },
       localState: makeLocalState({
         readwiseCursor: {
           lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
-          lastAdmissionRuleHash: computeAdmissionRuleHash(config),
+          lastAdmissionRuleHash: ruleHash,
+          pendingRetryDocIds: ['doc-1', 'doc-keep'],
+          lastSuccessAt: '2026-12-05T09:00:00.000Z',
+        },
+      }),
+      trigger: 'poll',
+      control,
+      now: () => Date.parse('2026-12-05T10:15:00.000Z'),
+    });
+
+    expect(outcome.kind).toBe('completed');
+    if (outcome.kind !== 'completed') {
+      return;
+    }
+
+    expect(outcome.preempted).toBe(true);
+    expect(outcome.report.status).toBe('cancelled');
+    expect(outcome.nextCursor.lastUpdatedAfter).toBe('2026-12-05T09:00:00.000Z');
+    expect(outcome.nextCursor.lastAdmissionRuleHash).toBe(ruleHash);
+    expect(outcome.nextCursor.pendingRetryDocIds).toEqual(['doc-keep']);
+
+    const createdTitles = writeCalls
+      .filter((c) => c.method === 'createPage')
+      .map((c) => c.args[0]);
+    expect(createdTitles).toContain('Doc One');
+    expect(createdTitles).not.toContain('Doc Two');
+
+    const fingerprintCommits = writeCalls.filter(
+      (c) => c.method === 'upsertBlockProperty' && c.args[1] === INTERNAL_PROPS.syncFingerprint.ident,
+    );
+    expect(fingerprintCommits.length).toBeGreaterThanOrEqual(1);
+
+    expect(outcome.catalogIngest).toBeDefined();
+    expect(outcome.catalogIngest?.coverage).toBe('incremental');
+    expect(outcome.catalogIngest?.rawItems.map((i) => i.id)).toEqual(
+      expect.arrayContaining(['doc-1', 'doc-2']),
+    );
+    expect(outcome.catalogIngest?.updatedAfterUsed).toBe('2026-12-05T08:59:00.000Z');
+    expect(outcome.catalogIngest?.includePureFeed).toBe(false);
+  });
+
+  it('completes normally with preempted=false when preemption arrives during the final document', async () => {
+    const config = buildDefaultProvisionedConfig();
+    const ruleHash = computeAdmissionRuleHash(config);
+    const { sdk } = createMockRuntimeSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: 'cfg-page-uuid',
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [],
+      allPages: [],
+      pageTagPairs: [],
+    });
+
+    const docs: RawReaderItem[] = [
+      makeRawDoc({
+        id: 'doc-only',
+        title: 'Only Doc',
+        notes: 'Note',
+        updated_at: '2026-12-05T10:05:00.000Z',
+      }),
+    ];
+
+    const listPage = vi.fn(
+      async (_token: string, params?: ReaderListParams): Promise<ReaderListPageResponse> => {
+        if (params?.updatedAfter) {
+          return { count: 1, nextPageCursor: null, results: docs };
+        }
+        return { count: 0, nextPageCursor: null, results: [] };
+      },
+    );
+
+    const networkController = new AbortController();
+    const hardController = new AbortController();
+    let abortReason: 'preempted_by_import' | null = null;
+    const control: SyncRunControl = {
+      networkSignal: networkController.signal,
+      hardAbortSignal: hardController.signal,
+      shouldStopBeforeNextDoc: () => abortReason !== null,
+      getAbortReason: () => abortReason,
+    };
+
+    const origCreatePage = sdk.Editor.createPage;
+    sdk.Editor.createPage = vi.fn(async (title: string, props?: unknown, opts?: unknown) => {
+      const created = await origCreatePage(title, props as never, opts as never);
+      if (title === 'Only Doc') {
+        abortReason = 'preempted_by_import';
+        networkController.abort('preempted_by_import');
+      }
+      return created;
+    }) as typeof sdk.Editor.createPage;
+
+    const outcome = await executeSyncRun({
+      sdk,
+      readerClient: { listPage },
+      localState: makeLocalState({
+        readwiseCursor: {
+          lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
+          lastAdmissionRuleHash: ruleHash,
           pendingRetryDocIds: [],
           lastSuccessAt: '2026-12-05T09:00:00.000Z',
         },
       }),
-      trigger: 'manual',
-    });
-
-    const p2 = runner.run({
-      sdk,
-      readerClient: { listPage },
-      localState: makeLocalState(),
       trigger: 'poll',
+      control,
     });
 
-    expect(p1).toBe(p2);
-    expect(runner.isRunning()).toBe(true);
-
-    await fetchStarted;
-    expect(runner.cancel()).toBe(true);
-    releaseFetch();
-
-    const outcome = await p1;
-    expect(runner.isRunning()).toBe(false);
-    expect(listPage).toHaveBeenCalledTimes(1);
     expect(outcome.kind).toBe('completed');
     if (outcome.kind === 'completed') {
-      expect(outcome.report.status).toBe('cancelled');
-      expect(outcome.nextCursor.lastUpdatedAfter).toBe('2026-12-05T09:00:00.000Z');
+      expect(outcome.preempted).toBe(false);
+      expect(outcome.report.status).toBe('success');
+      expect(outcome.nextCursor.lastUpdatedAfter).toBe('2026-12-05T10:05:00.000Z');
     }
   });
 
@@ -646,6 +840,16 @@ describe('runtime/sync-runner', () => {
           [PROP_SPECS.summary.defaultIdent]: docMeta.summary,
           [PROP_SPECS.savedAt.defaultIdent]: Date.parse(docMeta.savedAt!),
           [PROP_SPECS.docReaderUrl.defaultIdent]: docMeta.sourceItemUrl,
+        },
+        {
+          ':db/id': 502,
+          ':block/uuid': 'hl-uuid-noop',
+          ':block/title': 'Existing highlight',
+          ':block/page': { ':db/id': 501 },
+          ':block/parent': { ':db/id': 501 },
+          [INTERNAL_PROPS.sourceAnchors.ident]: [
+            makeAnchorKey('readwise-reader', 'highlight', 'hl-noop-1'),
+          ],
         },
       ],
       allPages: [
@@ -932,5 +1136,113 @@ describe('runtime/sync-runner', () => {
     } finally {
       errorSpy.mockRestore();
     }
+  });
+
+  it('extractLocalSyncEvidence derives anchoredDocIds and anchoredHighlightDocIds from snapshot pages and highlight blocks', () => {
+    const docWithHlAnchor = makeAnchorKey('readwise-reader', 'doc', 'doc-with-hl');
+    const docNoteOnlyAnchor = makeAnchorKey('readwise-reader', 'doc', 'doc-note-only');
+    const docManualAnchor = makeAnchorKey('readwise-reader', 'doc', 'doc-manual');
+    const hlAnchor = makeAnchorKey('readwise-reader', 'highlight', 'hl-1');
+    const docNoteBlockAnchor = makeAnchorKey('readwise-reader', 'doc-note', 'doc-note-only');
+    const hlNoteAnchor = makeAnchorKey('readwise-reader', 'highlight-note', 'hl-1');
+
+    const snapshot: GraphSnapshot = {
+      schema: { propertiesByIdent: new Map(), tagsByIdent: new Map() },
+      configPage: null,
+      pagesBySourceAnchor: new Map([
+        [
+          docWithHlAnchor,
+          {
+            entityId: 101,
+            uuid: 'p-101',
+            title: 'Highlighted Page',
+            sourceAnchors: [docWithHlAnchor],
+            tagIdents: [],
+            syncFingerprint: null,
+            publicProps: new Map(),
+          },
+        ],
+        [
+          docNoteOnlyAnchor,
+          {
+            entityId: 102,
+            uuid: 'p-102',
+            title: 'Note Only Page',
+            sourceAnchors: [docNoteOnlyAnchor],
+            tagIdents: [],
+            syncFingerprint: null,
+            publicProps: new Map(),
+          },
+        ],
+        [
+          docManualAnchor,
+          {
+            entityId: 103,
+            uuid: 'p-103',
+            title: 'Manually Imported Page',
+            sourceAnchors: [docManualAnchor],
+            tagIdents: [],
+            syncFingerprint: null,
+            publicProps: new Map(),
+          },
+        ],
+      ]),
+      managedBlocksBySourceAnchor: new Map([
+        [
+          hlAnchor,
+          {
+            entityId: 201,
+            uuid: 'b-201',
+            pageEntityId: 101,
+            parentEntityId: 101,
+            title: 'Quote',
+            sourceAnchors: [hlAnchor],
+            tagIdents: [],
+            syncFingerprint: null,
+            publicProps: new Map(),
+          },
+        ],
+        [
+          docNoteBlockAnchor,
+          {
+            entityId: 202,
+            uuid: 'b-202',
+            pageEntityId: 102,
+            parentEntityId: 102,
+            title: 'Document Note',
+            sourceAnchors: [docNoteBlockAnchor],
+            tagIdents: [],
+            syncFingerprint: null,
+            publicProps: new Map(),
+          },
+        ],
+        [
+          hlNoteAnchor,
+          {
+            entityId: 203,
+            uuid: 'b-203',
+            pageEntityId: 103,
+            parentEntityId: 103,
+            title: 'Orphan Highlight Note',
+            sourceAnchors: [hlNoteAnchor],
+            tagIdents: [],
+            syncFingerprint: null,
+            publicProps: new Map(),
+          },
+        ],
+      ]),
+      containersByPageAndRole: new Map(),
+      allPages: [],
+      pagesByLowerTitle: new Map(),
+      pagesByLowerAlias: new Map(),
+    };
+
+    const evidence = extractLocalSyncEvidence(snapshot);
+    expect(Array.from(evidence.anchoredDocIds).sort()).toEqual([
+      'doc-manual',
+      'doc-note-only',
+      'doc-with-hl',
+    ]);
+    expect(Array.from(evidence.anchoredHighlightDocIds)).toEqual(['doc-with-hl']);
   });
 });

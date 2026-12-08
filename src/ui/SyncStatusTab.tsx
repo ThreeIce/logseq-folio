@@ -1,6 +1,7 @@
 import type { PerGraphLocalState } from '../config/local-config';
 import type {
   DisabledReason,
+  ImportRunPhase,
   PluginLifecycleState,
   SyncReport,
   SyncRunPhase,
@@ -14,7 +15,8 @@ export interface SyncStatusTabProps {
   readonly isBusy: boolean;
   readonly canInitialize: boolean;
   readonly initActionLabel: string;
-  readonly onGoToConnection: () => void;
+  readonly onGoToReadwise: () => void;
+  readonly onGoToSchema: () => void;
   readonly onInitialize: () => Promise<void>;
   readonly onTriggerSync: () => Promise<void>;
   readonly onEnableAutoSync: () => Promise<void>;
@@ -23,27 +25,30 @@ export interface SyncStatusTabProps {
 }
 
 const DISABLED_REASON_COPY: Readonly<
-  Record<DisabledReason, { readonly isError: boolean; readonly title: string; readonly detail: string }>
+  Record<
+    DisabledReason,
+    { readonly isError: boolean; readonly title: string; readonly detail: string }
+  >
 > = {
   fresh_install: {
     isError: false,
     title: '尚未初始化',
-    detail: '当前对图谱零写入。请先配置 Token、入库规则与映射，再执行初始化。',
+    detail: '当前对图谱零写入。请先在 Readwise 与 Schema 页完成配置，再执行初始化。',
   },
   device_join: {
     isError: false,
     title: '检测到图谱共享配置',
-    detail: '已读取共享规则与映射。请在本机填写 Readwise Access Token 后完成初始化。',
+    detail: '已读取共享规则与映射。请在本机 Readwise 页填写 Access Token 后完成初始化。',
   },
   token_missing: {
     isError: false,
     title: '尚未配置 Readwise Access Token',
-    detail: '请前往连接与轮询页填写本机 Access Token，再执行初始化。',
+    detail: '请前往 Readwise 页填写本机 Access Token，再执行初始化。',
   },
   token_invalidated: {
     isError: true,
     title: 'Readwise Access Token 已失效',
-    detail: '后台轮询已停止且现有图谱配置已保留。请更新有效 Token 后重新初始化。',
+    detail: '后台轮询已停止且现有图谱配置已保留。请前往 Readwise 页更新有效 Token 后重新初始化。',
   },
   user_disabled: {
     isError: false,
@@ -53,7 +58,7 @@ const DISABLED_REASON_COPY: Readonly<
   invalid_config: {
     isError: true,
     title: '图谱共享配置异常',
-    detail: '共享配置校验未通过或格式损坏。请核对规则与映射后重新保存。',
+    detail: '共享配置校验未通过或格式损坏。请核对 Schema 映射与规则后重新保存。',
   },
 };
 
@@ -65,6 +70,13 @@ const SYNC_PHASE_LABELS: Readonly<Record<SyncRunPhase, string>> = {
   reconciling: '计算差异与写入计划',
   applying_mutations: '写入 Logseq DB',
   finalizing: '保存本机同步游标',
+};
+
+const IMPORT_PHASE_LABELS: Readonly<Record<ImportRunPhase, string>> = {
+  preempting_sync: '正在安全暂停后台同步',
+  fetching_doc: '正在拉取最新文档与高亮',
+  writing_graph: '正在写入 Logseq DB 图谱',
+  inserting_ref: '正在光标处插入页面引用',
 };
 
 function formatShortTime(iso: string | null | undefined): string {
@@ -120,7 +132,8 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
     isBusy,
     canInitialize,
     initActionLabel,
-    onGoToConnection,
+    onGoToReadwise,
+    onGoToSchema,
     onInitialize,
     onTriggerSync,
     onEnableAutoSync,
@@ -169,6 +182,8 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
   if (lifecycle.status === 'disabled') {
     const copy = DISABLED_REASON_COPY[lifecycle.reason];
     const hasError = copy.isError || lifecycle.lastError !== null;
+    const handleGoToConfig =
+      lifecycle.reason === 'invalid_config' ? onGoToSchema : onGoToReadwise;
     return (
       <div class="folio-row">
         <div class="folio-row-text">
@@ -188,7 +203,7 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
             type="button"
             class="folio-btn"
             disabled={isBusy}
-            onClick={onGoToConnection}
+            onClick={handleGoToConfig}
           >
             前往配置
           </button>
@@ -243,6 +258,9 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
     );
   }
 
+  const isImporting = lifecycle.status === 'importing';
+  const controlsDisabled = isBusy || isImporting;
+  const nextPollAt = lifecycle.status === 'enabled' ? lifecycle.nextPollAt : null;
   const isAuto = localState?.autoSyncEnabled === true;
   const effectivePollMinutes = localState?.pollIntervalMinutes ?? pollIntervalMinutes;
   const hasReportError =
@@ -254,6 +272,19 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
 
   return (
     <>
+      {isImporting && (
+        <div class="folio-notice folio-import-banner" role="status">
+          <div class="folio-row-title">
+            <span class="folio-dot folio-dot--run" />
+            <span>正在导入单篇文档</span>
+            <span class="folio-badge folio-badge--run">单篇导入占用写通道</span>
+          </div>
+          <div class="folio-row-desc">
+            《{lifecycle.activeImport.title}》 · {IMPORT_PHASE_LABELS[lifecycle.activeImport.phase]}
+          </div>
+        </div>
+      )}
+
       {isAuto ? (
         <div class="folio-row">
           <div class="folio-row-text">
@@ -263,14 +294,14 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
             </div>
             <div class="folio-row-desc">
               每 {effectivePollMinutes} 分钟自动增量同步
-              {lifecycle.nextPollAt ? ` · 下次同步 ${formatShortTime(lifecycle.nextPollAt)}` : ''}
+              {nextPollAt ? ` · 下次同步 ${formatShortTime(nextPollAt)}` : ''}
             </div>
           </div>
           <div class="folio-row-actions">
             <button
               type="button"
               class="folio-btn folio-btn--danger"
-              disabled={isBusy}
+              disabled={controlsDisabled}
               onClick={() => void onDisableAutoSync()}
             >
               停用自动同步
@@ -278,7 +309,7 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
             <button
               type="button"
               class="folio-btn folio-btn--primary"
-              disabled={isBusy}
+              disabled={controlsDisabled}
               onClick={() => void onTriggerSync()}
             >
               立即同步
@@ -300,7 +331,7 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
             <button
               type="button"
               class="folio-btn"
-              disabled={isBusy}
+              disabled={controlsDisabled}
               onClick={() => void onTriggerSync()}
             >
               立即同步
@@ -308,7 +339,7 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
             <button
               type="button"
               class="folio-btn folio-btn--primary"
-              disabled={isBusy}
+              disabled={controlsDisabled}
               onClick={() => void onEnableAutoSync()}
             >
               启用自动同步

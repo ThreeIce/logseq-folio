@@ -1,0 +1,1262 @@
+import type { BlockEntity, ILSPluginUser, PageEntity } from '@logseq/libs/dist/LSPlugin';
+import { describe, expect, it, vi } from 'vitest';
+import { CatalogManager } from '../../src/catalog/catalog-manager';
+import {
+  CatalogCacheStorage,
+  computeTokenFingerprint,
+} from '../../src/catalog/storage';
+import type {
+  CatalogDocsCacheV1,
+  CatalogHighlightsCacheV1,
+  CatalogStoragePort,
+} from '../../src/catalog/types';
+import {
+  createDefaultGraphConfig,
+  serializeGraphSharedConfig,
+  type GraphSharedConfigV1,
+} from '../../src/config/graph-config';
+import { makeAnchorKey } from '../../src/domain/anchors';
+import {
+  BUILTIN_CLASS_IDENTS,
+  INTERNAL_PROPS,
+  PROP_SPECS,
+  PUBLIC_PROP_SLOTS,
+  PUBLIC_TAG_SLOTS,
+  TAG_SPECS,
+  getUniqueDefaultPropSpecs,
+} from '../../src/domain/schema-specs';
+import type { RemoteDocumentMeta } from '../../src/domain/types';
+import {
+  ReaderAuthError,
+  ReaderTransientError,
+  type RawReaderItem,
+  type ReaderListHooks,
+  type ReaderListPageResponse,
+  type ReaderListParams,
+} from '../../src/reader/http-client';
+import {
+  computeDocFingerprint,
+  computeHighlightFingerprint,
+  computeTextBlockFingerprint,
+  formatPageFingerprints,
+} from '../../src/reconcile/fingerprint';
+import { executeImportRun } from '../../src/runtime/import-runner';
+
+const TEST_TOKEN = 'rw_import_secret_token_987654';
+const CONFIG_PAGE_UUID = 'cfg-import-page-uuid';
+
+interface MockImportGraphState {
+  isDbGraph: boolean;
+  configPage: { id: number; uuid: string; title: string; rawConfig: unknown } | null;
+  anchoredEntities: Array<Record<string, unknown>>;
+  allPages: Array<Record<string, unknown>>;
+  pageTagPairs: Array<[number, string]>;
+}
+
+function buildProvisionedConfig(): GraphSharedConfigV1 {
+  const base = createDefaultGraphConfig('2026-12-07T00:00:00.000Z');
+  const tags = { ...base.bindings.tags };
+  for (const slot of PUBLIC_TAG_SLOTS) {
+    tags[slot] = { mode: 'default', resolvedIdent: TAG_SPECS[slot].defaultIdent };
+  }
+  const props = { ...base.bindings.props };
+  for (const slot of PUBLIC_PROP_SLOTS) {
+    props[slot] = { mode: 'default', resolvedIdent: PROP_SPECS[slot].defaultIdent };
+  }
+  return {
+    ...base,
+    bindings: { ...base.bindings, tags, props },
+  };
+}
+
+function createMemoryStoragePort(): {
+  readonly port: CatalogStoragePort;
+  readonly files: Map<string, string>;
+} {
+  const files = new Map<string, string>();
+  const port: CatalogStoragePort = {
+    async readText(key: string): Promise<string | null> {
+      return files.get(key) ?? null;
+    },
+    async writeText(key: string, content: string): Promise<void> {
+      files.set(key, content);
+    },
+    async remove(key: string): Promise<void> {
+      files.delete(key);
+    },
+  };
+  return { port, files };
+}
+
+function createMockSdk(state: MockImportGraphState) {
+  let nextEntityId = 2000;
+  const uniqueProps = getUniqueDefaultPropSpecs(Object.values(PROP_SPECS));
+
+  const propEntities: PageEntity[] = uniqueProps.map((spec, idx) => ({
+    id: 100 + idx,
+    uuid: `prop-uuid-${spec.defaultKey}`,
+    ident: spec.defaultIdent,
+    title: spec.defaultDisplayName,
+    name: spec.defaultKey,
+    ':logseq.property/type': spec.type,
+    cardinality: spec.cardinality === 'many' ? ':db.cardinality/many' : ':db.cardinality/one',
+  })) as unknown as PageEntity[];
+
+  const tagEntities: PageEntity[] = PUBLIC_TAG_SLOTS.map((slot, idx) => ({
+    id: 200 + idx,
+    uuid: `tag-uuid-${slot}`,
+    ident: TAG_SPECS[slot].defaultIdent,
+    title: TAG_SPECS[slot].defaultName,
+    name: TAG_SPECS[slot].defaultName,
+  })) as unknown as PageEntity[];
+
+  const q1Rows = [
+    ...propEntities.map((p, idx) => [
+      {
+        ':db/id': p.id,
+        ':db/ident': p.ident,
+        ':block/uuid': p.uuid,
+        ':block/title': p.title,
+        ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.property }],
+        ':db/cardinality':
+          uniqueProps[idx]?.cardinality === 'many' ? ':db.cardinality/many' : ':db.cardinality/one',
+        ':logseq.property/type': uniqueProps[idx]?.type ?? 'default',
+        ':logseq.property/classes': [],
+      },
+    ]),
+    ...tagEntities.map((t, idx) => {
+      const slot = PUBLIC_TAG_SLOTS[idx];
+      const extendsSlot = slot ? TAG_SPECS[slot].extendsSlot : null;
+      return [
+        {
+          ':db/id': t.id,
+          ':db/ident': t.ident,
+          ':block/uuid': t.uuid,
+          ':block/title': t.title,
+          ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.tag }],
+          ':logseq.property.class/extends': extendsSlot
+            ? [{ ':db/ident': TAG_SPECS[extendsSlot].defaultIdent }]
+            : [],
+          ':logseq.property.class/properties': [],
+        },
+      ];
+    }),
+  ];
+
+  const writeCalls: Array<{ method: string; args: unknown[] }> = [];
+
+  const sdk = {
+    App: {
+      checkCurrentIsDbGraph: vi.fn(async () => state.isDbGraph),
+      getCurrentGraph: vi.fn(async () => ({
+        url: 'logseq_db_import_test',
+        name: 'import_test',
+        path: '/graphs/import_test',
+      })),
+    },
+    DB: {
+      datascriptQuery: vi.fn(async (query: string) => {
+        if (
+          query.includes(INTERNAL_PROPS.config.ident) &&
+          !query.includes(INTERNAL_PROPS.sourceAnchors.ident)
+        ) {
+          if (!state.configPage) {
+            return [];
+          }
+          return [
+            [
+              {
+                ':db/id': state.configPage.id,
+                ':block/uuid': state.configPage.uuid,
+                ':block/title': state.configPage.title,
+                [INTERNAL_PROPS.config.ident]: state.configPage.rawConfig,
+              },
+            ],
+          ];
+        }
+        if (query.includes(BUILTIN_CLASS_IDENTS.property) && query.includes(BUILTIN_CLASS_IDENTS.tag)) {
+          return q1Rows;
+        }
+        if (query.includes(INTERNAL_PROPS.sourceAnchors.ident)) {
+          const rows = [...state.anchoredEntities.map((e) => [e])];
+          if (state.configPage) {
+            rows.push([
+              {
+                ':db/id': state.configPage.id,
+                ':block/uuid': state.configPage.uuid,
+                ':block/title': state.configPage.title,
+                [INTERNAL_PROPS.config.ident]: state.configPage.rawConfig,
+              },
+            ]);
+          }
+          return rows;
+        }
+        if (query.includes(':logseq.property/alias')) {
+          return state.allPages.map((p) => [p]);
+        }
+        if (query.includes('?tagIdent')) {
+          return state.pageTagPairs;
+        }
+        return [];
+      }),
+    },
+    Editor: {
+      getAllProperties: vi.fn(async () => propEntities),
+      getAllTags: vi.fn(async () => tagEntities),
+      createPage: vi.fn(
+        async (title: string, _props?: unknown, opts?: { customUUID?: string }) => {
+          writeCalls.push({ method: 'createPage', args: [title, opts] });
+          const id = nextEntityId++;
+          const uuid = opts?.customUUID ?? `created-page-uuid-${id}`;
+          return { id, uuid, title, name: title } as unknown as PageEntity;
+        },
+      ),
+      insertBlock: vi.fn(
+        async (parent: unknown, content: string, opts?: { customUUID?: string }) => {
+          writeCalls.push({ method: 'insertBlock', args: [parent, content, opts] });
+          const id = nextEntityId++;
+          const uuid = opts?.customUUID ?? `created-block-uuid-${id}`;
+          return { id, uuid, title: content, content } as unknown as BlockEntity;
+        },
+      ),
+      insertBatchBlock: vi.fn(async (parent: unknown, batch: unknown[]) => {
+        writeCalls.push({ method: 'insertBatchBlock', args: [parent, batch] });
+        const created: BlockEntity[] = [];
+        const visit = (nodes: unknown[]): void => {
+          for (const item of nodes) {
+            const node = item as { content: string; children?: unknown[] };
+            const id = nextEntityId++;
+            created.push({
+              id,
+              uuid: `batch-uuid-${id}`,
+              title: node.content,
+              content: node.content,
+            } as unknown as BlockEntity);
+            if (node.children) {
+              visit(node.children);
+            }
+          }
+        };
+        visit(batch);
+        return created;
+      }),
+      addBlockTag: vi.fn(async (target: unknown, tag: unknown) => {
+        writeCalls.push({ method: 'addBlockTag', args: [target, tag] });
+      }),
+      upsertBlockProperty: vi.fn(
+        async (target: unknown, key: string, value: unknown, opts?: unknown) => {
+          writeCalls.push({ method: 'upsertBlockProperty', args: [target, key, value, opts] });
+        },
+      ),
+      removeBlockProperty: vi.fn(async (target: unknown, key: string) => {
+        writeCalls.push({ method: 'removeBlockProperty', args: [target, key] });
+      }),
+      updateBlock: vi.fn(async (target: unknown, content: string) => {
+        writeCalls.push({ method: 'updateBlock', args: [target, content] });
+      }),
+      createJournalPage: vi.fn(async (date: string) => {
+        writeCalls.push({ method: 'createJournalPage', args: [date] });
+        const id = nextEntityId++;
+        return { id, uuid: `journal-${date}`, title: date } as unknown as PageEntity;
+      }),
+    },
+  } as unknown as ILSPluginUser;
+
+  return { sdk, writeCalls };
+}
+
+function makeRawDoc(
+  overrides: Partial<RawReaderItem> & { id: string; title: string },
+): RawReaderItem {
+  return {
+    category: 'article',
+    location: 'later',
+    parent_id: null,
+    author: 'Ada Lovelace',
+    source_url: `https://example.com/${overrides.id}`,
+    site_name: 'Example Press',
+    summary: 'Article summary',
+    published_date: null,
+    saved_at: '2026-12-07T09:00:00.000Z',
+    created_at: '2026-12-07T09:00:00.000Z',
+    updated_at: '2026-12-07T10:00:00.000Z',
+    url: `https://read.readwise.io/read/${overrides.id}`,
+    notes: '',
+    tags: {},
+    ...overrides,
+  };
+}
+
+describe('runtime/import-runner', () => {
+  it('performs warm 3-request O(1) import using highlightsSyncedThrough - 60s delta and merges cached + live highlights', async () => {
+    const config = buildProvisionedConfig();
+    const { sdk, writeCalls } = createMockSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: CONFIG_PAGE_UUID,
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [],
+      allPages: [],
+      pageTagPairs: [],
+    });
+
+    const { port } = createMemoryStoragePort();
+    const storage = new CatalogCacheStorage(port);
+    const fp = await computeTokenFingerprint(TEST_TOKEN);
+
+    const warmHighlights: CatalogHighlightsCacheV1 = {
+      version: 1,
+      tokenFingerprint: fp,
+      highlightsSyncedThrough: '2026-12-07T10:00:00.000Z',
+      byDocId: {
+        'doc-warm': [
+          {
+            id: 'hl-cached-1',
+            parentDocId: 'doc-warm',
+            content: 'Cached historical quote',
+            notes: '',
+            tags: [],
+            url: 'https://read.readwise.io/read/hl-cached-1',
+            locationOffset: 10,
+            createdAt: '2026-12-07T08:00:00.000Z',
+            updatedAt: '2026-12-07T08:00:00.000Z',
+          },
+        ],
+      },
+    };
+    await storage.writeHighlights(CONFIG_PAGE_UUID, warmHighlights);
+
+    const requestedParams: ReaderListParams[] = [];
+    const listPage = vi.fn(
+      async (_token: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
+        requestedParams.push(params);
+        if (params.id === 'doc-warm') {
+          return {
+            count: 1,
+            nextPageCursor: null,
+            results: [
+              makeRawDoc({
+                id: 'doc-warm',
+                title: 'Warm Cached Article',
+                notes: 'Fresh live document note',
+              }),
+            ],
+          };
+        }
+        if (params.category === 'highlight') {
+          return {
+            count: 1,
+            nextPageCursor: null,
+            results: [
+              {
+                id: 'hl-live-2',
+                category: 'highlight',
+                parent_id: 'doc-warm',
+                content: 'Newly added live highlight',
+                notes: 'Fresh highlight note',
+                tags: {},
+                url: 'https://read.readwise.io/read/hl-live-2',
+                location_offset: 25,
+                created_at: '2026-12-07T10:01:00.000Z',
+                updated_at: '2026-12-07T10:01:00.000Z',
+              },
+            ],
+          };
+        }
+        if (params.category === 'note') {
+          return { count: 0, nextPageCursor: null, results: [] };
+        }
+        return { count: 0, nextPageCursor: null, results: [] };
+      },
+    );
+
+    const catalogManager = new CatalogManager({
+      readerClient: { listPage },
+      storage,
+      now: () => Date.parse('2026-12-07T10:05:00.000Z'),
+    });
+    await catalogManager.bindGraph({
+      configPageUuid: CONFIG_PAGE_UUID,
+      token: TEST_TOKEN,
+      includePureFeed: false,
+    });
+
+    const phaseEvents: Array<{ phase: string; detail?: string }> = [];
+    const outcome = await executeImportRun({
+      sdk,
+      readerClient: { listPage },
+      catalogManager,
+      token: TEST_TOKEN,
+      remoteDocId: 'doc-warm',
+      now: () => Date.parse('2026-12-07T10:05:00.000Z'),
+      onPhase: (phase, detail) => phaseEvents.push({ phase, detail }),
+    });
+
+    expect(requestedParams).toEqual([
+      { id: 'doc-warm' },
+      { category: 'highlight', updatedAfter: '2026-12-07T09:59:00.000Z' },
+      { category: 'note', updatedAfter: '2026-12-07T09:59:00.000Z' },
+    ]);
+    expect(phaseEvents[0]).toEqual({ phase: 'fetching_doc', detail: undefined });
+    expect(phaseEvents[phaseEvents.length - 1]).toEqual({ phase: 'writing_graph', detail: undefined });
+    expect(
+      phaseEvents.some(
+        (e) => e.phase === 'fetching_doc' && e.detail?.includes('category=highlight'),
+      ),
+    ).toBe(true);
+    expect(
+      phaseEvents.some((e) => e.phase === 'fetching_doc' && e.detail?.includes('category=note')),
+    ).toBe(true);
+
+    expect(outcome.kind).toBe('imported');
+    if (outcome.kind !== 'imported') {
+      return;
+    }
+    expect(outcome.action).toBe('created');
+    expect(outcome.page.title).toBe('Warm Cached Article');
+    expect(outcome.page.entityId).toBeGreaterThan(0);
+    expect(outcome.page.uuid.length).toBeGreaterThan(0);
+
+    const insertedTexts = writeCalls
+      .filter((c) => c.method === 'insertBlock')
+      .map((c) => c.args[1]);
+    expect(insertedTexts).toContain('Fresh live document note');
+    expect(insertedTexts).toContain('Cached historical quote');
+    expect(insertedTexts).toContain('Newly added live highlight');
+    expect(insertedTexts).toContain('Fresh highlight note');
+  });
+
+  it('skips full category=note scan when highlights cache is cold (preserving inline notes), then uses 3 O(1) incremental requests on next import', async () => {
+    const config = buildProvisionedConfig();
+    const { sdk, writeCalls } = createMockSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: CONFIG_PAGE_UUID,
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [],
+      allPages: [],
+      pageTagPairs: [],
+    });
+
+    const { port } = createMemoryStoragePort();
+    const storage = new CatalogCacheStorage(port);
+    const requestedParams: ReaderListParams[] = [];
+
+    const listPage = vi.fn(
+      async (_token: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
+        requestedParams.push(params);
+        if (params.id === 'doc-cold-1') {
+          return {
+            count: 1,
+            nextPageCursor: null,
+            results: [
+              makeRawDoc({
+                id: 'doc-cold-1',
+                title: 'Cold First',
+                notes: 'Inline cold doc note',
+              }),
+            ],
+          };
+        }
+        if (params.category === 'highlight' && params.updatedAfter === undefined) {
+          return {
+            count: 1,
+            nextPageCursor: null,
+            results: [
+              {
+                id: 'hl-cold-1',
+                category: 'highlight',
+                parent_id: 'doc-cold-1',
+                content: 'Cold highlight quote',
+                notes: 'Inline cold highlight note',
+                tags: {},
+                url: 'https://read.readwise.io/read/hl-cold-1',
+                location_offset: 12,
+                created_at: '2026-12-07T10:30:00.000Z',
+                updated_at: '2026-12-07T10:30:00.000Z',
+              },
+            ],
+          };
+        }
+        if (params.id === 'doc-cold-2') {
+          return {
+            count: 1,
+            nextPageCursor: null,
+            results: [makeRawDoc({ id: 'doc-cold-2', title: 'Cold Second' })],
+          };
+        }
+        return { count: 0, nextPageCursor: null, results: [] };
+      },
+    );
+
+    const catalogManager = new CatalogManager({
+      readerClient: { listPage },
+      storage,
+      now: () => Date.parse('2026-12-07T11:00:00.000Z'),
+    });
+    await catalogManager.bindGraph({
+      configPageUuid: CONFIG_PAGE_UUID,
+      token: TEST_TOKEN,
+      includePureFeed: false,
+    });
+
+    const first = await executeImportRun({
+      sdk,
+      readerClient: { listPage },
+      catalogManager,
+      token: TEST_TOKEN,
+      remoteDocId: 'doc-cold-1',
+      now: () => Date.parse('2026-12-07T11:00:00.000Z'),
+    });
+    expect(first.kind).toBe('imported');
+    expect(requestedParams).toEqual([
+      { id: 'doc-cold-1' },
+      { category: 'highlight' },
+    ]);
+    const insertedTexts = writeCalls
+      .filter((c) => c.method === 'insertBlock')
+      .map((c) => c.args[1]);
+    expect(insertedTexts).toContain('Inline cold doc note');
+    expect(insertedTexts).toContain('Cold highlight quote');
+    expect(insertedTexts).toContain('Inline cold highlight note');
+
+    requestedParams.length = 0;
+
+    const second = await executeImportRun({
+      sdk,
+      readerClient: { listPage },
+      catalogManager,
+      token: TEST_TOKEN,
+      remoteDocId: 'doc-cold-2',
+      now: () => Date.parse('2026-12-07T11:05:00.000Z'),
+    });
+    expect(second.kind).toBe('imported');
+    expect(requestedParams).toEqual([
+      { id: 'doc-cold-2' },
+      { category: 'highlight', updatedAfter: '2026-12-07T10:59:00.000Z' },
+      { category: 'note', updatedAfter: '2026-12-07T10:59:00.000Z' },
+    ]);
+  });
+
+  it('bypasses Sync Scope completely (imports pure feed doc with no highlights, notes, or sync tags)', async () => {
+    const config = buildProvisionedConfig();
+    const { sdk, writeCalls } = createMockSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: CONFIG_PAGE_UUID,
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [],
+      allPages: [],
+      pageTagPairs: [],
+    });
+
+    const { port } = createMemoryStoragePort();
+    const listPage = vi.fn(
+      async (_token: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
+        if (params.id === 'doc-pure-feed') {
+          return {
+            count: 1,
+            nextPageCursor: null,
+            results: [
+              makeRawDoc({
+                id: 'doc-pure-feed',
+                title: 'Pure Feed Item',
+                location: 'feed',
+                notes: '',
+                tags: {},
+              }),
+            ],
+          };
+        }
+        return { count: 0, nextPageCursor: null, results: [] };
+      },
+    );
+
+    const catalogManager = new CatalogManager({
+      readerClient: { listPage },
+      storage: port,
+    });
+
+    const outcome = await executeImportRun({
+      sdk,
+      readerClient: { listPage },
+      catalogManager,
+      token: TEST_TOKEN,
+      remoteDocId: 'doc-pure-feed',
+    });
+
+    expect(outcome.kind).toBe('imported');
+    if (outcome.kind === 'imported') {
+      expect(outcome.action).toBe('created');
+      expect(outcome.page.title).toBe('Pure Feed Item');
+    }
+    expect(writeCalls.some((c) => c.method === 'createPage' && c.args[0] === 'Pure Feed Item')).toBe(
+      true,
+    );
+  });
+
+  it('evicts doc from CatalogManager and returns not_found when ?id= returns empty results', async () => {
+    const config = buildProvisionedConfig();
+    const { sdk, writeCalls } = createMockSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: CONFIG_PAGE_UUID,
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [],
+      allPages: [],
+      pageTagPairs: [],
+    });
+
+    const { port } = createMemoryStoragePort();
+    const storage = new CatalogCacheStorage(port);
+    const fp = await computeTokenFingerprint(TEST_TOKEN);
+
+    const cachedDocs: CatalogDocsCacheV1 = {
+      version: 1,
+      tokenFingerprint: fp,
+      includesPureFeed: false,
+      completeness: 'complete',
+      lastUpdatedAfter: '2026-12-07T09:00:00.000Z',
+      lastSyncedAt: '2026-12-07T09:00:00.000Z',
+      entries: [
+        {
+          remoteDocId: 'doc-deleted',
+          title: 'Deleted Upstream',
+          authors: [],
+          publication: null,
+          sourceUrl: null,
+          readerUrl: null,
+          tags: [],
+          category: 'article',
+          location: 'later',
+          hasHighlight: true,
+          hasDocumentNote: false,
+          savedAt: '2026-12-07T08:00:00.000Z',
+          updatedAt: '2026-12-07T09:00:00.000Z',
+          sortTimestampMs: Date.parse('2026-12-07T09:00:00.000Z'),
+        },
+      ],
+    };
+    await storage.writeDocs(CONFIG_PAGE_UUID, cachedDocs);
+    await storage.writeHighlights(CONFIG_PAGE_UUID, {
+      version: 1,
+      tokenFingerprint: fp,
+      highlightsSyncedThrough: '2026-12-07T09:00:00.000Z',
+      byDocId: {
+        'doc-deleted': [
+          {
+            id: 'hl-del',
+            parentDocId: 'doc-deleted',
+            content: 'Gone',
+            notes: '',
+            tags: [],
+            url: null,
+            locationOffset: 1,
+            createdAt: '2026-12-07T08:00:00.000Z',
+            updatedAt: '2026-12-07T08:00:00.000Z',
+          },
+        ],
+      },
+    });
+
+    const listPage = vi.fn(async (): Promise<ReaderListPageResponse> => ({
+      count: 0,
+      nextPageCursor: null,
+      results: [],
+    }));
+
+    const catalogManager = new CatalogManager({
+      readerClient: { listPage },
+      storage,
+    });
+    await catalogManager.bindGraph({
+      configPageUuid: CONFIG_PAGE_UUID,
+      token: TEST_TOKEN,
+      includePureFeed: false,
+    });
+    expect(catalogManager.getView().entries).toHaveLength(1);
+
+    const outcome = await executeImportRun({
+      sdk,
+      readerClient: { listPage },
+      catalogManager,
+      token: TEST_TOKEN,
+      remoteDocId: 'doc-deleted',
+    });
+
+    expect(outcome).toEqual({ kind: 'not_found', remoteDocId: 'doc-deleted' });
+    expect(catalogManager.getView().entries).toHaveLength(0);
+    const hlAfter = await catalogManager.getHighlightsForImport(TEST_TOKEN);
+    expect(hlAfter.byDocId['doc-deleted']).toBeUndefined();
+    expect(writeCalls).toHaveLength(0);
+  });
+
+  it('performs idempotent No-op re-import with 0 DB writes and returns renamed local page identity', async () => {
+    const config = buildProvisionedConfig();
+    const docMeta: RemoteDocumentMeta = {
+      sourceId: 'readwise-reader',
+      remoteDocId: 'doc-existing',
+      title: 'Original Remote Title',
+      authors: ['Ada Lovelace'],
+      sourceUrl: 'https://example.com/doc-existing',
+      publication: 'Example Press',
+      summary: 'Article summary',
+      publishedDate: null,
+      savedAt: '2026-12-07T09:00:00.000Z',
+      tags: [],
+      sourceItemUrl: 'https://read.readwise.io/read/doc-existing',
+      location: 'later',
+      category: 'article',
+      updatedAt: '2026-12-07T10:00:00.000Z',
+    };
+
+    const docFp = formatPageFingerprints(
+      new Map([['readwise-reader', computeDocFingerprint(docMeta, config.features)]]),
+    );
+    const docAnchor = makeAnchorKey('readwise-reader', 'doc', 'doc-existing');
+
+    const { sdk, writeCalls } = createMockSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: CONFIG_PAGE_UUID,
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [
+        {
+          ':db/id': 777,
+          ':block/uuid': 'existing-renamed-page-uuid',
+          ':block/title': 'My Custom Local Page Title',
+          ':block/tags': [
+            { ':db/ident': BUILTIN_CLASS_IDENTS.page },
+            { ':db/ident': TAG_SPECS.reference.defaultIdent },
+          ],
+          [INTERNAL_PROPS.sourceAnchors.ident]: [docAnchor],
+          [INTERNAL_PROPS.syncFingerprint.ident]: docFp,
+          [PROP_SPECS.title.defaultIdent]: docMeta.title,
+          [PROP_SPECS.author.defaultIdent]: [{ ':db/id': 888 }],
+          [PROP_SPECS.sourceUrl.defaultIdent]: docMeta.sourceUrl,
+          [PROP_SPECS.publication.defaultIdent]: docMeta.publication,
+          [PROP_SPECS.summary.defaultIdent]: docMeta.summary,
+          [PROP_SPECS.savedAt.defaultIdent]: Date.parse(docMeta.savedAt!),
+          [PROP_SPECS.docReaderUrl.defaultIdent]: docMeta.sourceItemUrl,
+        },
+      ],
+      allPages: [
+        {
+          ':db/id': 777,
+          ':block/uuid': 'existing-renamed-page-uuid',
+          ':block/title': 'My Custom Local Page Title',
+        },
+        {
+          ':db/id': 888,
+          ':block/uuid': 'author-ada-uuid',
+          ':block/title': 'Ada Lovelace',
+        },
+      ],
+      pageTagPairs: [
+        [777, BUILTIN_CLASS_IDENTS.page],
+        [777, TAG_SPECS.reference.defaultIdent],
+        [888, BUILTIN_CLASS_IDENTS.page],
+      ],
+    });
+
+    const { port } = createMemoryStoragePort();
+    const listPage = vi.fn(
+      async (_token: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
+        if (params.id === 'doc-existing') {
+          return {
+            count: 1,
+            nextPageCursor: null,
+            results: [
+              makeRawDoc({
+                id: 'doc-existing',
+                title: 'Original Remote Title',
+              }),
+            ],
+          };
+        }
+        return { count: 0, nextPageCursor: null, results: [] };
+      },
+    );
+
+    const catalogManager = new CatalogManager({
+      readerClient: { listPage },
+      storage: port,
+    });
+
+    const outcome = await executeImportRun({
+      sdk,
+      readerClient: { listPage },
+      catalogManager,
+      token: TEST_TOKEN,
+      remoteDocId: 'doc-existing',
+    });
+
+    expect(outcome.kind).toBe('imported');
+    if (outcome.kind === 'imported') {
+      expect(outcome.action).toBe('noop');
+      expect(outcome.page).toEqual({
+        entityId: 777,
+        uuid: 'existing-renamed-page-uuid',
+        title: 'My Custom Local Page Title',
+      });
+    }
+    expect(writeCalls).toHaveLength(0);
+  });
+
+  it('prevents cleared highlight note resurrection when stale category=note overlaps newer cleared highlight', async () => {
+    const config = buildProvisionedConfig();
+    const docAnchor = makeAnchorKey('readwise-reader', 'doc', 'doc-hl-clear');
+    const hlAnchor = makeAnchorKey('readwise-reader', 'highlight', 'hl-clear-1');
+    const hlNoteAnchor = makeAnchorKey('readwise-reader', 'highlight-note', 'hl-clear-1');
+
+    const docMeta: RemoteDocumentMeta = {
+      sourceId: 'readwise-reader',
+      remoteDocId: 'doc-hl-clear',
+      title: 'Highlight Note Clear Doc',
+      authors: ['Ada Lovelace'],
+      sourceUrl: 'https://example.com/doc-hl-clear',
+      publication: 'Example Press',
+      summary: 'Article summary',
+      publishedDate: null,
+      savedAt: '2026-12-07T09:00:00.000Z',
+      tags: [],
+      sourceItemUrl: 'https://read.readwise.io/read/doc-hl-clear',
+      location: 'later',
+      category: 'article',
+      updatedAt: '2026-12-07T10:00:00.000Z',
+    };
+    const docFp = formatPageFingerprints(
+      new Map([['readwise-reader', computeDocFingerprint(docMeta, config.features)]]),
+    );
+    const hlFp = computeHighlightFingerprint(
+      {
+        sourceId: 'readwise-reader',
+        remoteHighlightId: 'hl-clear-1',
+        text: 'Quoted text',
+        note: 'Old highlight note',
+        tags: [],
+        sourceItemUrl: 'https://read.readwise.io/read/hl-clear-1',
+        sortOrder: {
+          locationOffset: 5,
+          createdAt: '2026-12-07T09:10:00.000Z',
+          remoteHighlightId: 'hl-clear-1',
+        },
+        updatedAt: '2026-12-07T09:10:00.000Z',
+      },
+      config.features,
+    );
+
+    const { sdk, writeCalls } = createMockSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: CONFIG_PAGE_UUID,
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [
+        {
+          ':db/id': 701,
+          ':block/uuid': 'page-clear-uuid',
+          ':block/title': 'Highlight Note Clear Doc',
+          ':block/tags': [
+            { ':db/ident': BUILTIN_CLASS_IDENTS.page },
+            { ':db/ident': TAG_SPECS.reference.defaultIdent },
+          ],
+          [INTERNAL_PROPS.sourceAnchors.ident]: [docAnchor],
+          [INTERNAL_PROPS.syncFingerprint.ident]: docFp,
+          [PROP_SPECS.title.defaultIdent]: docMeta.title,
+          [PROP_SPECS.author.defaultIdent]: [{ ':db/id': 888 }],
+          [PROP_SPECS.sourceUrl.defaultIdent]: docMeta.sourceUrl,
+          [PROP_SPECS.publication.defaultIdent]: docMeta.publication,
+          [PROP_SPECS.summary.defaultIdent]: docMeta.summary,
+          [PROP_SPECS.savedAt.defaultIdent]: Date.parse(docMeta.savedAt!),
+          [PROP_SPECS.docReaderUrl.defaultIdent]: docMeta.sourceItemUrl,
+        },
+        {
+          ':db/id': 702,
+          ':block/uuid': 'hl-clear-uuid',
+          ':block/title': 'Quoted text',
+          ':block/page': { ':db/id': 701 },
+          ':block/parent': { ':db/id': 701 },
+          ':block/tags': [{ ':db/ident': TAG_SPECS.readwiseHighlight.defaultIdent }],
+          [INTERNAL_PROPS.sourceAnchors.ident]: [hlAnchor],
+          [INTERNAL_PROPS.syncFingerprint.ident]: hlFp,
+          [PROP_SPECS.highlightReaderUrl.defaultIdent]: 'https://read.readwise.io/read/hl-clear-1',
+        },
+        {
+          ':db/id': 703,
+          ':block/uuid': 'hl-note-clear-uuid',
+          ':block/title': 'Old highlight note',
+          ':block/page': { ':db/id': 701 },
+          ':block/parent': { ':db/id': 702 },
+          [INTERNAL_PROPS.sourceAnchors.ident]: [hlNoteAnchor],
+          [INTERNAL_PROPS.syncFingerprint.ident]: computeTextBlockFingerprint('Old highlight note'),
+        },
+      ],
+      allPages: [
+        { ':db/id': 701, ':block/uuid': 'page-clear-uuid', ':block/title': 'Highlight Note Clear Doc' },
+        { ':db/id': 888, ':block/uuid': 'author-ada-uuid', ':block/title': 'Ada Lovelace' },
+      ],
+      pageTagPairs: [
+        [701, BUILTIN_CLASS_IDENTS.page],
+        [701, TAG_SPECS.reference.defaultIdent],
+        [888, BUILTIN_CLASS_IDENTS.page],
+      ],
+    });
+
+    const { port } = createMemoryStoragePort();
+    const storage = new CatalogCacheStorage(port);
+    const fp = await computeTokenFingerprint(TEST_TOKEN);
+    await storage.writeHighlights(CONFIG_PAGE_UUID, {
+      version: 1,
+      tokenFingerprint: fp,
+      highlightsSyncedThrough: '2026-12-07T09:15:00.000Z',
+      byDocId: {
+        'doc-hl-clear': [
+          {
+            id: 'hl-clear-1',
+            parentDocId: 'doc-hl-clear',
+            content: 'Quoted text',
+            notes: 'Old highlight note',
+            tags: [],
+            url: 'https://read.readwise.io/read/hl-clear-1',
+            locationOffset: 5,
+            createdAt: '2026-12-07T09:10:00.000Z',
+            updatedAt: '2026-12-07T09:10:00.000Z',
+          },
+        ],
+      },
+    });
+
+    const listPage = vi.fn(
+      async (_token: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
+        if (params.id === 'doc-hl-clear') {
+          return {
+            count: 1,
+            nextPageCursor: null,
+            results: [makeRawDoc({ id: 'doc-hl-clear', title: 'Highlight Note Clear Doc' })],
+          };
+        }
+        if (params.category === 'highlight') {
+          return {
+            count: 1,
+            nextPageCursor: null,
+            results: [
+              {
+                id: 'hl-clear-1',
+                category: 'highlight',
+                parent_id: 'doc-hl-clear',
+                content: 'Quoted text',
+                notes: '',
+                tags: {},
+                url: 'https://read.readwise.io/read/hl-clear-1',
+                location_offset: 5,
+                created_at: '2026-12-07T09:10:00.000Z',
+                updated_at: '2026-12-07T09:20:00.000Z',
+              },
+            ],
+          };
+        }
+        if (params.category === 'note') {
+          return {
+            count: 1,
+            nextPageCursor: null,
+            results: [
+              {
+                id: 'note-stale-1',
+                category: 'note',
+                parent_id: 'hl-clear-1',
+                content: 'Old highlight note',
+                created_at: '2026-12-07T09:10:00.000Z',
+                updated_at: '2026-12-07T09:10:00.000Z',
+              },
+            ],
+          };
+        }
+        return { count: 0, nextPageCursor: null, results: [] };
+      },
+    );
+
+    const catalogManager = new CatalogManager({
+      readerClient: { listPage },
+      storage,
+    });
+    await catalogManager.bindGraph({
+      configPageUuid: CONFIG_PAGE_UUID,
+      token: TEST_TOKEN,
+      includePureFeed: false,
+    });
+
+    const outcome = await executeImportRun({
+      sdk,
+      readerClient: { listPage },
+      catalogManager,
+      token: TEST_TOKEN,
+      remoteDocId: 'doc-hl-clear',
+      now: () => Date.parse('2026-12-07T09:25:00.000Z'),
+    });
+
+    expect(outcome.kind).toBe('imported');
+    if (outcome.kind === 'imported') {
+      expect(outcome.action).toBe('updated');
+    }
+
+    const hlCacheAfter = await catalogManager.getHighlightsForImport(TEST_TOKEN);
+    expect(hlCacheAfter.byDocId['doc-hl-clear']?.[0]?.notes).toBe('');
+
+    const noteBlockUpdate = writeCalls.find(
+      (c) => c.method === 'updateBlock' && c.args[0] === 'hl-note-clear-uuid',
+    );
+    expect(noteBlockUpdate).toBeDefined();
+    expect(noteBlockUpdate?.args[1]).toBe('');
+  });
+
+  it('resolves disambiguated ReferencePageIdentity when a non-anchored duplicate title already exists', async () => {
+    const config = buildProvisionedConfig();
+    const { sdk } = createMockSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: CONFIG_PAGE_UUID,
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [],
+      allPages: [
+        {
+          ':db/id': 501,
+          ':block/uuid': 'user-notes-dup-uuid',
+          ':block/title': 'Design Systems',
+        },
+      ],
+      pageTagPairs: [[501, BUILTIN_CLASS_IDENTS.page]],
+    });
+
+    const { port } = createMemoryStoragePort();
+    const listPage = vi.fn(
+      async (_token: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
+        if (params.id === 'doc-dup-xyz123') {
+          return {
+            count: 1,
+            nextPageCursor: null,
+            results: [makeRawDoc({ id: 'doc-dup-xyz123', title: 'Design Systems' })],
+          };
+        }
+        return { count: 0, nextPageCursor: null, results: [] };
+      },
+    );
+
+    const catalogManager = new CatalogManager({
+      readerClient: { listPage },
+      storage: port,
+    });
+
+    const outcome = await executeImportRun({
+      sdk,
+      readerClient: { listPage },
+      catalogManager,
+      token: TEST_TOKEN,
+      remoteDocId: 'doc-dup-xyz123',
+    });
+
+    expect(outcome.kind).toBe('imported');
+    if (outcome.kind === 'imported') {
+      expect(outcome.action).toBe('created');
+      expect(outcome.page.title).not.toBe('Design Systems');
+      expect(outcome.page.title).toContain('Design Systems');
+      expect(outcome.page.uuid).not.toBe('user-notes-dup-uuid');
+      expect(outcome.page.entityId).not.toBe(501);
+    }
+  });
+
+  it('returns redacted token_invalidated on 401 and redacted transient_error on 503', async () => {
+    const config = buildProvisionedConfig();
+    const { sdk } = createMockSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: CONFIG_PAGE_UUID,
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [],
+      allPages: [],
+      pageTagPairs: [],
+    });
+
+    const { port } = createMemoryStoragePort();
+    const client401 = {
+      listPage: vi.fn(async () => {
+        throw new ReaderAuthError(`Rejected Token ${TEST_TOKEN}`);
+      }),
+    };
+    const cm401 = new CatalogManager({ readerClient: client401, storage: port });
+
+    const res401 = await executeImportRun({
+      sdk,
+      readerClient: client401,
+      catalogManager: cm401,
+      token: TEST_TOKEN,
+      remoteDocId: 'doc-any',
+    });
+    expect(res401.kind).toBe('token_invalidated');
+    if (res401.kind === 'token_invalidated') {
+      expect(res401.error.message).not.toContain(TEST_TOKEN);
+      expect(res401.error.message).toContain('[REDACTED]');
+    }
+
+    const client503 = {
+      listPage: vi.fn(async () => {
+        throw new ReaderTransientError(`Upstream 503 with ${TEST_TOKEN}`, {
+          status: 503,
+          code: 'READER_HTTP_503',
+        });
+      }),
+    };
+    const cm503 = new CatalogManager({ readerClient: client503, storage: port });
+
+    const res503 = await executeImportRun({
+      sdk,
+      readerClient: client503,
+      catalogManager: cm503,
+      token: TEST_TOKEN,
+      remoteDocId: 'doc-any',
+    });
+    expect(res503.kind).toBe('transient_error');
+    if (res503.kind === 'transient_error') {
+      expect(res503.error.code).toBe('READER_HTTP_503');
+      expect(res503.error.message).not.toContain(TEST_TOKEN);
+    }
+  });
+
+  it('runs prepareGraphWriteSession and Readwise fetch concurrently, streams wait-hook details, and returns session failure immediately without mutating cache', async () => {
+    const config = buildProvisionedConfig();
+    const { sdk } = createMockSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: CONFIG_PAGE_UUID,
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [],
+      allPages: [],
+      pageTagPairs: [],
+    });
+
+    let releaseDb!: () => void;
+    const dbGate = new Promise<void>((resolve) => {
+      releaseDb = resolve;
+    });
+    const origCheckDb = sdk.App.checkCurrentIsDbGraph as ReturnType<typeof vi.fn>;
+    sdk.App.checkCurrentIsDbGraph = vi.fn(async () => {
+      await dbGate;
+      return origCheckDb();
+    });
+
+    let fetchStarted = false;
+    const details: string[] = [];
+    const listPage = vi.fn(
+      async (
+        _token: string,
+        params: ReaderListParams = {},
+        _signal?: AbortSignal,
+        hooks?: ReaderListHooks,
+      ): Promise<ReaderListPageResponse> => {
+        fetchStarted = true;
+        if (params.id === 'doc-parallel') {
+          hooks?.onWait?.({ reason: 'rate_limit', waitMs: 4200 });
+          return {
+            count: 1,
+            nextPageCursor: null,
+            results: [makeRawDoc({ id: 'doc-parallel', title: 'Parallel Doc' })],
+          };
+        }
+        return { count: 0, nextPageCursor: null, results: [] };
+      },
+    );
+
+    const { port } = createMemoryStoragePort();
+    const catalogManager = new CatalogManager({ readerClient: { listPage }, storage: port });
+
+    const runPromise = executeImportRun({
+      sdk,
+      readerClient: { listPage },
+      catalogManager,
+      token: TEST_TOKEN,
+      remoteDocId: 'doc-parallel',
+      onPhase: (_phase, detail) => {
+        if (detail) {
+          details.push(detail);
+        }
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fetchStarted).toBe(true);
+    releaseDb();
+
+    const outcome = await runPromise;
+    expect(outcome.kind).toBe('imported');
+    expect(details.some((d) => d.includes('429 限流') && d.includes('5 秒'))).toBe(true);
+
+    const { sdk: missingConfigSdk } = createMockSdk({
+      isDbGraph: true,
+      configPage: null,
+      anchoredEntities: [],
+      allPages: [],
+      pageTagPairs: [],
+    });
+
+    let capturedSignal: AbortSignal | undefined;
+    const slowRejectingClient = {
+      listPage: vi.fn(
+        async (
+          _token: string,
+          _params?: ReaderListParams,
+          signal?: AbortSignal,
+        ): Promise<ReaderListPageResponse> => {
+          capturedSignal = signal;
+          return new Promise<ReaderListPageResponse>((_resolve, reject) => {
+            signal?.addEventListener(
+              'abort',
+              () => reject(new Error('Aborted after session failure')),
+              { once: true },
+            );
+          });
+        },
+      ),
+    };
+
+    const cmFail = new CatalogManager({ readerClient: slowRejectingClient, storage: port });
+    const mergeSpy = vi.spyOn(cmFail, 'mergeImportDelta');
+
+    const failOutcome = await executeImportRun({
+      sdk: missingConfigSdk,
+      readerClient: slowRejectingClient,
+      catalogManager: cmFail,
+      token: TEST_TOKEN,
+      remoteDocId: 'doc-fail',
+    });
+
+    expect(failOutcome.kind).toBe('config_missing');
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(mergeSpy).not.toHaveBeenCalled();
+  });
+});

@@ -1666,4 +1666,74 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
     expect(refA?.kind === 'create-reference-page' && refA.title).toBe('Paul Graham (pg0001)');
     expect(refB?.kind === 'create-reference-page' && refB.title).toBe('AI (ai0002)');
   });
+
+  it('populates targetPage for both newly created and existing anchored Reference pages', async () => {
+    const features: FeatureFlags = { importReaderTags: false };
+    const bindings = makeDefaultBindings(features);
+    const createdBundle: RemoteDocBundle = {
+      doc: makeDocMeta({
+        remoteDocId: 'doc-new-target',
+        title: 'Fresh Article',
+      }),
+      documentNotes: [],
+      highlights: [],
+      isCompleteChildrenSnapshot: true,
+    };
+
+    const createdPlan = await reconcileDocument(createdBundle, {
+      snapshot: makeEmptySnapshot(),
+      bindings,
+      features,
+    });
+    expect(createdPlan.targetPage).toEqual({
+      kind: 'created',
+      tempId: 'ref-page:readwise-reader:doc:doc-new-target',
+      title: 'Fresh Article',
+    });
+
+    const docAnchor = makeAnchorKey('readwise-reader', 'doc', 'doc-existing-target');
+    const existingPage: SnapshotAnchoredPage = {
+      entityId: 777,
+      uuid: 'existing-ref-uuid-777',
+      title: 'User Renamed Local Title',
+      sourceAnchors: [docAnchor],
+      tagIdents: [TAG_SPECS.reference.defaultIdent],
+      syncFingerprint: formatPageFingerprints(
+        new Map([
+          [
+            'readwise-reader',
+            computeDocFingerprint(
+              makeDocMeta({ remoteDocId: 'doc-existing-target', title: 'Remote Title' }),
+              features,
+            ),
+          ],
+        ]),
+      ),
+      publicProps: new Map<string, unknown>([
+        [PROP_SPECS.title.defaultIdent, 'Remote Title'],
+      ]),
+    };
+
+    const existingPlan = await reconcileDocument(
+      {
+        doc: makeDocMeta({ remoteDocId: 'doc-existing-target', title: 'Remote Title' }),
+        documentNotes: [],
+        highlights: [],
+        isCompleteChildrenSnapshot: true,
+      },
+      {
+        snapshot: makeEmptySnapshot({
+          pagesBySourceAnchor: new Map<AnchorKey, SnapshotAnchoredPage>([[docAnchor, existingPage]]),
+        }),
+        bindings,
+        features,
+      },
+    );
+    expect(existingPlan.targetPage).toEqual({
+      kind: 'existing',
+      entityId: 777,
+      uuid: 'existing-ref-uuid-777',
+      title: 'User Renamed Local Title',
+    });
+  });
 });

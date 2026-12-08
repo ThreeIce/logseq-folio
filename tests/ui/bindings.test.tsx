@@ -2,6 +2,7 @@
 import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
 import { h, render } from 'preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { CatalogEntry, CatalogFreshnessState } from '../../src/catalog/types';
 import {
   createDefaultGraphConfig,
   type GraphSharedConfigV1,
@@ -45,12 +46,47 @@ function makeCatalog(options?: {
   return { propertiesByIdent, tagsByIdent };
 }
 
-function createFakeController(initial: ControllerSnapshot) {
-  let snapshot = initial;
+function makeCatalogEntry(id: string): CatalogEntry {
+  return {
+    remoteDocId: id,
+    title: `Doc ${id}`,
+    authors: [],
+    publication: null,
+    sourceUrl: null,
+    readerUrl: null,
+    tags: [],
+    category: 'article',
+    location: 'archive',
+    hasHighlight: false,
+    hasDocumentNote: false,
+    savedAt: '2026-12-06T00:00:00.000Z',
+    updatedAt: '2026-12-06T00:00:00.000Z',
+    sortTimestampMs: Date.parse('2026-12-06T00:00:00.000Z'),
+  };
+}
+
+type PartialControllerSnapshot = Omit<ControllerSnapshot, 'catalog' | 'uiSurface'> &
+  Partial<Pick<ControllerSnapshot, 'catalog' | 'uiSurface'>>;
+
+function completeSnapshot(partial: PartialControllerSnapshot): ControllerSnapshot {
+  return {
+    ...partial,
+    catalog: partial.catalog ?? {
+      freshness: { kind: 'empty' },
+      entries: [],
+      includesPureFeed: false,
+      lastSyncedAt: null,
+    },
+    uiSurface: partial.uiSurface ?? { kind: 'closed' },
+  };
+}
+
+function createFakeController(initial: PartialControllerSnapshot) {
+  let snapshot = completeSnapshot(initial);
   const listeners = new Set<ControllerListener>();
 
-  const emit = (next: ControllerSnapshot) => {
-    snapshot = next;
+  const emit = (next: PartialControllerSnapshot) => {
+    snapshot = completeSnapshot(next);
     for (const listener of listeners) {
       listener(snapshot);
     }
@@ -84,11 +120,27 @@ function createFakeController(initial: ControllerSnapshot) {
         configPageUuid: 'cfg-page-uuid',
       }),
     ),
+    rebuildCatalogCache: vi.fn(async () => undefined),
     enableAutoSync: vi.fn(async () => null),
     disableAutoSync: vi.fn(async () => undefined),
     disableForCurrentGraph: vi.fn(async () => undefined),
     triggerSync: vi.fn(async () => null),
     cancelSync: vi.fn(() => true),
+    openSettingsPanel: vi.fn((initialTab: 'sync' | 'readwise' | 'schema' = 'sync') => {
+      emit({ ...snapshot, uiSurface: { kind: 'panel', initialTab } });
+    }),
+    closeUiSurface: vi.fn(() => {
+      if (snapshot.uiSurface.kind === 'closed') {
+        return;
+      }
+      emit({ ...snapshot, uiSurface: { kind: 'closed' } });
+    }),
+    openImportPicker: vi.fn(async () => {
+      emit({ ...snapshot, uiSurface: { kind: 'import_picker', editorContext: null } });
+      return { ok: true as const };
+    }),
+    confirmImport: vi.fn(),
+    loadLocalAnchoredReferences: vi.fn(async () => new Map()),
   };
 
   return {
@@ -117,7 +169,7 @@ function selectValue(select: HTMLSelectElement, value: string): void {
   select.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
-describe('Preact Main UI & BindingsTab', () => {
+describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () => {
   const containers: HTMLElement[] = [];
 
   function createContainer(): HTMLElement {
@@ -138,7 +190,7 @@ describe('Preact Main UI & BindingsTab', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders all 5 Tag slots and 11 Property slots without lock/unlock gate', async () => {
+  it('renders 3 sidebar tabs and navigates across 同步状态, Readwise sections, and Schema rules/bindings', async () => {
     const container = createContainer();
     const savedConfig = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
     const { controller } = createFakeController({
@@ -160,7 +212,100 @@ describe('Preact Main UI & BindingsTab', () => {
       lastReport: null,
     });
 
-    render(h(App, { controller, initialTab: 'bindings' }), container);
+    render(h(App, { controller, initialTab: 'sync' }), container);
+    await flushUi();
+
+    const navButtons = Array.from(container.querySelectorAll('.folio-nav-item'));
+    expect(navButtons.map((btn) => btn.textContent?.trim())).toEqual([
+      '同步状态',
+      'Readwise',
+      'Schema',
+    ]);
+    expect(container.querySelector('.folio-pane-title')?.textContent).toBe('同步状态');
+
+    clickElement(navButtons[1]!);
+    await flushUi();
+
+    expect(container.querySelector('.folio-pane-title')?.textContent).toBe('Readwise');
+    const sectionTitles = Array.from(container.querySelectorAll('.folio-section-title')).map((el) =>
+      el.textContent?.trim(),
+    );
+    expect(sectionTitles).toEqual(['连接', '同步设置', '导入设置']);
+    expect(container.querySelector('#folio-readwise-token')).not.toBeNull();
+    expect(container.querySelector('#folio-poll-interval')).not.toBeNull();
+    expect(container.querySelector('input[aria-label="排除纯 Feed 信息流"]')).not.toBeNull();
+    expect(container.querySelector('input[aria-label="包含纯 Feed 信息流"]')).not.toBeNull();
+
+    clickElement(navButtons[2]!);
+    await flushUi();
+
+    expect(container.querySelector('.folio-pane-title')?.textContent).toBe('Schema');
+    expect(container.querySelector('input[aria-label="写入 Reader 标签"]')).not.toBeNull();
+    expect(container.querySelector('#folio-slash-replacement')).not.toBeNull();
+    expect(container.querySelector('#folio-hash-replacement')).not.toBeNull();
+    expect(container.querySelectorAll('[data-slot-kind="tag"]').length).toBe(
+      PUBLIC_TAG_SLOTS.length,
+    );
+    expect(container.querySelectorAll('[data-slot-kind="prop"]').length).toBe(
+      PUBLIC_PROP_SLOTS.length,
+    );
+  });
+
+  it('syncs activeTab when initialTab prop changes', async () => {
+    const container = createContainer();
+    const savedConfig = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
+    const { controller } = createFakeController({
+      lifecycle: {
+        status: 'enabled',
+        graphKey: 'logseq_db_folio-test',
+        nextPollAt: null,
+        lastReport: null,
+      },
+      graphKey: 'logseq_db_folio-test',
+      graphConfig: savedConfig,
+      configPageUuid: 'cfg-1',
+      localState: {
+        ...createDefaultGraphLocalState('fresh_init'),
+        enabled: true,
+        readwiseAccessToken: 'rw_tok',
+      },
+      schemaCatalog: makeCatalog(),
+      lastReport: null,
+    });
+
+    render(h(App, { controller, initialTab: 'sync' }), container);
+    await flushUi();
+    expect(container.querySelector('.folio-pane-title')?.textContent).toBe('同步状态');
+
+    render(h(App, { controller, initialTab: 'readwise' }), container);
+    await flushUi();
+    expect(container.querySelector('.folio-pane-title')?.textContent).toBe('Readwise');
+    expect(container.querySelector('#folio-readwise-token')).not.toBeNull();
+  });
+
+  it('renders all 5 Tag slots and 11 Property slots without lock/unlock gate under Schema tab', async () => {
+    const container = createContainer();
+    const savedConfig = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
+    const { controller } = createFakeController({
+      lifecycle: {
+        status: 'enabled',
+        graphKey: 'logseq_db_folio-test',
+        nextPollAt: null,
+        lastReport: null,
+      },
+      graphKey: 'logseq_db_folio-test',
+      graphConfig: savedConfig,
+      configPageUuid: 'cfg-1',
+      localState: {
+        ...createDefaultGraphLocalState('fresh_init'),
+        enabled: true,
+        readwiseAccessToken: 'rw_tok',
+      },
+      schemaCatalog: makeCatalog(),
+      lastReport: null,
+    });
+
+    render(h(App, { controller, initialTab: 'schema' }), container);
     await flushUi();
 
     const tagRows = container.querySelectorAll('[data-slot-kind="tag"]');
@@ -186,7 +331,7 @@ describe('Preact Main UI & BindingsTab', () => {
     expect(container.textContent).not.toContain('（已复用）');
     expect(container.querySelector('.folio-sidebar-graph')?.textContent).toContain('folio-test');
     expect(container.querySelector('.folio-pane-header .folio-pane-title')?.textContent).toBe(
-      'Tag 与属性映射',
+      'Schema',
     );
     expect(container.querySelector('.folio-pane-header .folio-close-btn')).not.toBeNull();
   });
@@ -240,7 +385,7 @@ describe('Preact Main UI & BindingsTab', () => {
       lastReport: null,
     });
 
-    render(h(App, { controller, initialTab: 'bindings' }), container);
+    render(h(App, { controller, initialTab: 'schema' }), container);
     await flushUi();
 
     const authorTrigger = container.querySelector('#folio-prop-select-author') as HTMLButtonElement;
@@ -359,7 +504,7 @@ describe('Preact Main UI & BindingsTab', () => {
       lastReport: null,
     });
 
-    render(h(App, { controller, initialTab: 'bindings' }), container);
+    render(h(App, { controller, initialTab: 'schema' }), container);
     await flushUi();
 
     const multiSelect = container.querySelector(
@@ -490,7 +635,7 @@ describe('Preact Main UI & BindingsTab', () => {
       lastReport: null,
     });
 
-    render(h(App, { controller, initialTab: 'bindings' }), container);
+    render(h(App, { controller, initialTab: 'schema' }), container);
     await flushUi();
 
     expect(container.querySelector('#folio-multiclass-select-author')).toBeNull();
@@ -525,7 +670,7 @@ describe('Preact Main UI & BindingsTab', () => {
     expect(multiSelect.value).toBe(':user.class/Person');
   });
 
-  it('supports decoupled lifecycle UI on 同步状态 with no footer and auto-sync controls', async () => {
+  it('supports decoupled lifecycle UI on 同步状态 with no footer and navigates to Readwise when token is missing', async () => {
     const container = createContainer();
     const { controller, spies, emit } = createFakeController({
       lifecycle: {
@@ -556,6 +701,7 @@ describe('Preact Main UI & BindingsTab', () => {
     clickElement(initBtn);
     await flushUi();
     expect(spies.initializeAndEnable).not.toHaveBeenCalled();
+    expect(container.querySelector('.folio-pane-title')?.textContent).toBe('Readwise');
     expect(container.querySelector('#folio-readwise-token')).not.toBeNull();
     expect(container.querySelector('.folio-footer')).not.toBeNull();
     expect(container.textContent).toContain('Readwise Access Token');
@@ -651,7 +797,68 @@ describe('Preact Main UI & BindingsTab', () => {
     expect(spies.disableAutoSync).toHaveBeenCalledTimes(1);
   });
 
-  it('renders 排除纯 Feed 信息流 toggle on 入库规则 bound to admission.excludePureFeed and saves directly', async () => {
+  it('renders active import banner and disables sync/auto-sync/save controls while lifecycle is importing', async () => {
+    const container = createContainer();
+    const savedConfig = createDefaultGraphConfig('2026-12-06T00:00:00.000Z');
+    const { controller } = createFakeController({
+      lifecycle: {
+        status: 'importing',
+        graphKey: 'test-db',
+        activeImport: {
+          importId: 'imp-1',
+          remoteDocId: 'doc-1',
+          title: 'Designing Data-Intensive Applications',
+          phase: 'writing_graph',
+          startedAt: '2026-12-06T10:00:00.000Z',
+        },
+        lastReport: null,
+      },
+      graphKey: 'test-db',
+      graphConfig: savedConfig,
+      configPageUuid: 'cfg-1',
+      localState: {
+        ...createDefaultGraphLocalState('fresh_init'),
+        enabled: true,
+        autoSyncEnabled: true,
+        readwiseAccessToken: 'rw_tok',
+      },
+      schemaCatalog: makeCatalog(),
+      lastReport: null,
+    });
+
+    render(h(App, { controller, initialTab: 'sync' }), container);
+    await flushUi();
+
+    expect(container.textContent).toContain('正在导入单篇文档');
+    expect(container.textContent).toContain('Designing Data-Intensive Applications');
+    expect(container.textContent).toContain('正在写入 Logseq DB 图谱');
+
+    const manualSyncBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent === '立即同步',
+    ) as HTMLButtonElement;
+    const disableAutoBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent === '停用自动同步',
+    ) as HTMLButtonElement;
+    expect(manualSyncBtn.disabled).toBe(true);
+    expect(disableAutoBtn.disabled).toBe(true);
+
+    const readwiseNav = Array.from(container.querySelectorAll('.folio-nav-item')).find(
+      (btn) => btn.textContent?.trim() === 'Readwise',
+    ) as HTMLButtonElement;
+    clickElement(readwiseNav);
+    await flushUi();
+
+    const saveBtn = container.querySelector('.folio-footer .folio-btn--primary') as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(true);
+    expect(saveBtn.textContent).toBe('导入中...');
+
+    const rebuildBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent === '重建本地缓存',
+    ) as HTMLButtonElement;
+    expect(rebuildBtn.disabled).toBe(true);
+  });
+
+  it('renders 排除纯 Feed 信息流 toggle on Readwise tab bound to admission.excludePureFeed and saves directly', async () => {
     const container = createContainer();
     const savedConfig = createDefaultGraphConfig('2026-12-06T00:00:00.000Z');
     const { controller, spies } = createFakeController({
@@ -673,7 +880,7 @@ describe('Preact Main UI & BindingsTab', () => {
       lastReport: null,
     });
 
-    render(h(App, { controller, initialTab: 'rules' }), container);
+    render(h(App, { controller, initialTab: 'readwise' }), container);
     await flushUi();
 
     const feedToggle = container.querySelector(
@@ -697,7 +904,7 @@ describe('Preact Main UI & BindingsTab', () => {
     );
   });
 
-  it('renders titleSanitization inputs on 入库规则, allows empty string save without modal, and blocks raw / or #', async () => {
+  it('toggles includePureFeed, tracks dirty state, and persists sources.readwiseReader.importRules.includePureFeed on Save', async () => {
     const container = createContainer();
     const savedConfig = createDefaultGraphConfig('2026-12-06T00:00:00.000Z');
     const { controller, spies } = createFakeController({
@@ -719,7 +926,263 @@ describe('Preact Main UI & BindingsTab', () => {
       lastReport: null,
     });
 
-    render(h(App, { controller, initialTab: 'rules' }), container);
+    render(h(App, { controller, initialTab: 'readwise' }), container);
+    await flushUi();
+
+    const footer = container.querySelector('.folio-footer') as HTMLElement;
+    expect(footer.getAttribute('data-dirty')).toBe('false');
+    expect(container.textContent).not.toContain('有未保存更改');
+
+    const importPureFeedToggle = container.querySelector(
+      'input[aria-label="包含纯 Feed 信息流"]',
+    ) as HTMLInputElement;
+    expect(importPureFeedToggle).not.toBeNull();
+    expect(importPureFeedToggle.checked).toBe(false);
+
+    toggleCheckbox(importPureFeedToggle, true);
+    await flushUi();
+    expect(importPureFeedToggle.checked).toBe(true);
+    expect(footer.getAttribute('data-dirty')).toBe('true');
+    expect(container.textContent).toContain('有未保存更改');
+
+    toggleCheckbox(importPureFeedToggle, false);
+    await flushUi();
+    expect(footer.getAttribute('data-dirty')).toBe('false');
+    expect(container.textContent).not.toContain('有未保存更改');
+
+    toggleCheckbox(importPureFeedToggle, true);
+    await flushUi();
+    expect(footer.getAttribute('data-dirty')).toBe('true');
+
+    const saveBtn = container.querySelector('.folio-footer .folio-btn--primary') as HTMLButtonElement;
+    clickElement(saveBtn);
+    await flushUi();
+
+    expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(spies.saveConfig).toHaveBeenCalledTimes(1);
+    expect(
+      spies.saveConfig.mock.calls[0]?.[0].sources.readwiseReader.importRules.includePureFeed,
+    ).toBe(true);
+  });
+
+  it('displays local Catalog Cache status across empty/ready/rebuilding/scanning and gates 重建本地缓存 button', async () => {
+    const container = createContainer();
+    const savedConfig = createDefaultGraphConfig('2026-12-06T00:00:00.000Z');
+    const baseEnabled = {
+      lifecycle: {
+        status: 'enabled' as const,
+        graphKey: 'test-db',
+        nextPollAt: null,
+        lastReport: null,
+      },
+      graphKey: 'test-db',
+      graphConfig: savedConfig,
+      configPageUuid: 'cfg-1',
+      localState: {
+        ...createDefaultGraphLocalState('fresh_init'),
+        enabled: true,
+        readwiseAccessToken: 'rw_tok',
+      },
+      schemaCatalog: makeCatalog(),
+      lastReport: null,
+    };
+
+    const { controller, spies, emit } = createFakeController({
+      ...baseEnabled,
+      catalog: {
+        freshness: { kind: 'empty' },
+        entries: [],
+        includesPureFeed: false,
+        lastSyncedAt: null,
+      },
+    });
+
+    render(h(App, { controller, initialTab: 'readwise' }), container);
+    await flushUi();
+
+    expect(container.textContent).toContain('未建立');
+    expect(container.textContent).toContain('已缓存 0 篇');
+    expect(container.textContent).toContain('范围：不含纯 Feed');
+
+    const findRebuildBtn = () =>
+      Array.from(container.querySelectorAll('button')).find(
+        (b) => b.textContent === '重建本地缓存' || b.textContent === '重建中...',
+      ) as HTMLButtonElement;
+
+    const rebuildBtn = findRebuildBtn();
+    expect(rebuildBtn).toBeDefined();
+    expect(rebuildBtn.disabled).toBe(false);
+
+    clickElement(rebuildBtn);
+    await flushUi();
+    expect(spies.rebuildCatalogCache).toHaveBeenCalledTimes(1);
+
+    emit({
+      ...baseEnabled,
+      catalog: {
+        freshness: {
+          kind: 'ready',
+          completeness: 'complete',
+          loadedCount: 3,
+          lastSyncedAt: '2026-12-06T09:15:00.000Z',
+          lastError: null,
+        },
+        entries: [makeCatalogEntry('d1'), makeCatalogEntry('d2'), makeCatalogEntry('d3')],
+        includesPureFeed: true,
+        lastSyncedAt: '2026-12-06T09:15:00.000Z',
+      },
+    });
+    await flushUi();
+
+    expect(container.textContent).toContain('已就绪');
+    expect(container.textContent).toContain('已缓存 3 篇');
+    expect(container.textContent).toContain('范围：包含纯 Feed');
+    expect(findRebuildBtn().disabled).toBe(false);
+
+    emit({
+      ...baseEnabled,
+      catalog: {
+        freshness: {
+          kind: 'rebuilding',
+          phase: 'library',
+          loadedCount: 42,
+          detail: '正在重建主体目录（42 篇）',
+        },
+        entries: [],
+        includesPureFeed: false,
+        lastSyncedAt: null,
+      },
+    });
+    await flushUi();
+
+    expect(container.textContent).toContain('正在重建...');
+    expect(container.textContent).toContain('正在重建主体目录（42 篇）');
+    expect(findRebuildBtn().disabled).toBe(true);
+    expect(findRebuildBtn().textContent).toBe('重建中...');
+
+    const activeScanStates: CatalogFreshnessState[] = [
+      {
+        kind: 'cold_phase1_library',
+        loadedCount: 10,
+        currentLocation: 'new',
+        detail: '正在拉取新收件箱',
+      },
+      {
+        kind: 'cold_phase2_annotations',
+        loadedCount: 15,
+        detail: '正在补全带批注文档',
+      },
+      {
+        kind: 'cold_full_all',
+        loadedCount: 25,
+        detail: '正在全量拉取目录',
+      },
+      {
+        kind: 'expanding_feed',
+        loadedCount: 30,
+        detail: '正在补拉 Feed 目录',
+      },
+    ];
+
+    for (const freshness of activeScanStates) {
+      emit({
+        ...baseEnabled,
+        catalog: {
+          freshness,
+          entries: [],
+          includesPureFeed: false,
+          lastSyncedAt: null,
+        },
+      });
+      await flushUi();
+      expect(container.textContent).toContain('正在拉取...');
+      expect(findRebuildBtn().disabled).toBe(true);
+    }
+
+    emit({
+      ...baseEnabled,
+      lifecycle: {
+        status: 'disabled',
+        graphKey: 'test-db',
+        reason: 'fresh_install',
+        lastError: null,
+      },
+      catalog: {
+        freshness: { kind: 'empty' },
+        entries: [],
+        includesPureFeed: false,
+        lastSyncedAt: null,
+      },
+    });
+    await flushUi();
+    expect(findRebuildBtn().disabled).toBe(true);
+
+    emit({
+      ...baseEnabled,
+      lifecycle: {
+        status: 'syncing',
+        graphKey: 'test-db',
+        run: {
+          runId: 'sync-1',
+          trigger: 'manual',
+          phase: 'fetching_remote',
+          startedAt: '2026-12-06T09:00:00.000Z',
+          processedDocs: 1,
+          totalDocs: 5,
+          cancellable: true,
+        },
+        lastReport: null,
+      },
+      catalog: {
+        freshness: { kind: 'empty' },
+        entries: [],
+        includesPureFeed: false,
+        lastSyncedAt: null,
+      },
+    });
+    await flushUi();
+    expect(findRebuildBtn().disabled).toBe(true);
+
+    emit({
+      ...baseEnabled,
+      localState: {
+        ...baseEnabled.localState,
+        readwiseAccessToken: '',
+      },
+      catalog: {
+        freshness: { kind: 'empty' },
+        entries: [],
+        includesPureFeed: false,
+        lastSyncedAt: null,
+      },
+    });
+    await flushUi();
+    expect(findRebuildBtn().disabled).toBe(true);
+  });
+
+  it('renders titleSanitization inputs on Schema tab, allows empty string save without modal, and blocks raw / or #', async () => {
+    const container = createContainer();
+    const savedConfig = createDefaultGraphConfig('2026-12-06T00:00:00.000Z');
+    const { controller, spies } = createFakeController({
+      lifecycle: {
+        status: 'enabled',
+        graphKey: 'test-db',
+        nextPollAt: null,
+        lastReport: null,
+      },
+      graphKey: 'test-db',
+      graphConfig: savedConfig,
+      configPageUuid: 'cfg-1',
+      localState: {
+        ...createDefaultGraphLocalState('fresh_init'),
+        enabled: true,
+        readwiseAccessToken: 'rw_tok',
+      },
+      schemaCatalog: makeCatalog(),
+      lastReport: null,
+    });
+
+    render(h(App, { controller, initialTab: 'schema' }), container);
     await flushUi();
 
     const slashInput = container.querySelector('#folio-slash-replacement') as HTMLInputElement;
@@ -761,7 +1224,7 @@ describe('Preact Main UI & BindingsTab', () => {
     });
   });
 
-  it('shows invalid config warning and 确认并重新保存配置 recovery CTA in invalid_config state', async () => {
+  it('shows invalid config warning, routes 前往配置 to Schema, and supports 确认并重新保存配置 recovery CTA', async () => {
     const container = createContainer();
     const { controller, spies } = createFakeController({
       lifecycle: {
@@ -791,6 +1254,19 @@ describe('Preact Main UI & BindingsTab', () => {
 
     expect(container.textContent).toContain('图谱共享配置异常');
 
+    const goConfigBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent === '前往配置',
+    ) as HTMLButtonElement;
+    clickElement(goConfigBtn);
+    await flushUi();
+    expect(container.querySelector('.folio-pane-title')?.textContent).toBe('Schema');
+
+    const syncNav = Array.from(container.querySelectorAll('.folio-nav-item')).find(
+      (b) => b.textContent?.trim() === '同步状态',
+    ) as HTMLButtonElement;
+    clickElement(syncNav);
+    await flushUi();
+
     const cta = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('确认并重新保存配置'),
     ) as HTMLButtonElement;
@@ -805,7 +1281,7 @@ describe('Preact Main UI & BindingsTab', () => {
     expect(callArgs?.[1]?.readwiseAccessToken).toBe('rw_saved_token');
   });
 
-  it('renders 500 properties + 200 tags and filters within performance budget (<150ms render, <30ms filter)', async () => {
+  it('renders 500 properties + 200 tags under Schema tab and filters within performance budget (<150ms render, <30ms filter)', async () => {
     const tags: SnapshotTagSchema[] = [];
     for (let i = 0; i < 200; i += 1) {
       tags.push({
@@ -847,7 +1323,7 @@ describe('Preact Main UI & BindingsTab', () => {
     });
 
     const renderStart = performance.now();
-    render(h(App, { controller, initialTab: 'bindings' }), container);
+    render(h(App, { controller, initialTab: 'schema' }), container);
     const renderElapsedMs = performance.now() - renderStart;
     await flushUi();
 
@@ -893,6 +1369,8 @@ describe('Preact Main UI & BindingsTab', () => {
       '--ls-border-color': '#2d2d31',
       '--ls-primary-text-color': '#f4f4f5',
       '--ls-secondary-text-color': '#a1a1aa',
+      '--ls-link-text-color': '#60a5fa',
+      '--ls-selection-background-color': 'rgba(96, 165, 250, 0.25)',
       '--ls-error-text-color': '#f87171',
     };
 
@@ -977,7 +1455,13 @@ describe('Preact Main UI & BindingsTab', () => {
     expect(document.documentElement.style.getPropertyValue('--folio-bg-input')).toBe('#141416');
     expect(document.documentElement.style.getPropertyValue('--folio-bg-sidebar')).toBe('#1c1c1f');
     expect(document.documentElement.style.getPropertyValue('--folio-bg-footer')).toBe('#1c1c1f');
+    expect(document.documentElement.style.getPropertyValue('--folio-border')).toBe('#2d2d31');
+    expect(document.documentElement.style.getPropertyValue('--folio-border-strong')).toBe('#2d2d31');
     expect(document.documentElement.style.getPropertyValue('--folio-fg')).toBe('#f4f4f5');
+    expect(document.documentElement.style.getPropertyValue('--folio-accent')).toBe('#60a5fa');
+    expect(document.documentElement.style.getPropertyValue('--folio-mark-bg')).toBe(
+      'rgba(96, 165, 250, 0.25)',
+    );
 
     resolvedThemeVals = {
       '--ls-primary-background-color': '#ffffff',
@@ -993,6 +1477,9 @@ describe('Preact Main UI & BindingsTab', () => {
     expect(document.documentElement.style.getPropertyValue('--folio-bg-sidebar')).toBe('');
     expect(document.documentElement.style.getPropertyValue('--folio-bg-footer')).toBe('');
     expect(document.documentElement.style.getPropertyValue('--folio-danger-fg')).toBe('');
+    expect(document.documentElement.style.getPropertyValue('--folio-border-strong')).toBe('');
+    expect(document.documentElement.style.getPropertyValue('--folio-accent')).toBe('');
+    expect(document.documentElement.style.getPropertyValue('--folio-mark-bg')).toBe('');
 
     resolvedThemeVals = {
       '--ls-primary-background-color': '#f5f2eb',
@@ -1021,15 +1508,85 @@ describe('Preact Main UI & BindingsTab', () => {
       }),
     );
 
+    expect(appRoot.innerHTML).toBe('');
+
+    const modelArg = (mockSdk.provideModel as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as {
+      openFolioPanel: () => void;
+    };
+    modelArg.openFolioPanel();
+    await flushUi();
+    expect(spies.openSettingsPanel).toHaveBeenCalledWith('sync');
+    expect(mockSdk.showMainUI).toHaveBeenCalledWith({ autoFocus: true });
+    expect(spies.refreshSchemaCatalog).toHaveBeenCalledTimes(1);
+    expect(appRoot.querySelector('.folio-shell')).not.toBeNull();
+
     for (const cb of visibleHandlers) {
       cb({ visible: true });
     }
     await flushUi();
-    expect(mockSdk.UI.resolveThemeCssPropsVals).toHaveBeenCalledTimes(4);
-    expect(spies.refreshSchemaCatalog).toHaveBeenCalledTimes(1);
+    expect(mockSdk.UI.resolveThemeCssPropsVals).toHaveBeenCalledTimes(5);
 
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
-    expect(mockSdk.hideMainUI).toHaveBeenCalledWith({ restoreEditingCursor: true });
+    await flushUi();
+    expect(spies.closeUiSurface).toHaveBeenCalledTimes(1);
+    expect(mockSdk.hideMainUI).toHaveBeenLastCalledWith();
+    expect(appRoot.innerHTML).toBe('');
+
+    await spies.openImportPicker();
+    await flushUi();
+    expect(mockSdk.showMainUI).toHaveBeenCalledTimes(2);
+    expect(spies.refreshSchemaCatalog).toHaveBeenCalledTimes(1);
+    expect(appRoot.querySelector('.folio-picker')).not.toBeNull();
+    const pickerInput = appRoot.querySelector<HTMLInputElement>('.folio-picker-input')!;
+    expect(document.activeElement).toBe(pickerInput);
+    pickerInput.blur();
+    expect(document.activeElement).not.toBe(pickerInput);
+    for (const cb of visibleHandlers) {
+      cb({ visible: true });
+    }
+    await flushUi();
+    expect(document.activeElement).toBe(pickerInput);
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    await flushUi();
+    expect(mockSdk.hideMainUI).toHaveBeenLastCalledWith({ restoreEditingCursor: true });
+    expect(appRoot.innerHTML).toBe('');
+
+    await spies.openImportPicker();
+    await flushUi();
+    spies.openSettingsPanel('readwise');
+    await flushUi();
+    expect(spies.refreshSchemaCatalog).toHaveBeenCalledTimes(2);
+    expect(appRoot.querySelector('.folio-pane-title')?.textContent).toBe('Readwise');
+
+    for (const cb of visibleHandlers) {
+      cb({ visible: false });
+    }
+    await flushUi();
+    expect(spies.getSnapshot().uiSurface).toEqual({ kind: 'closed' });
+
+    emit({
+      ...spies.getSnapshot(),
+      lifecycle: {
+        status: 'importing',
+        graphKey: 'bridge-db',
+        activeImport: {
+          importId: 'imp-badge-1',
+          remoteDocId: 'doc-1',
+          title: 'Badge Doc',
+          phase: 'writing_graph',
+          startedAt: '2026-12-07T00:00:00.000Z',
+        },
+        lastReport: null,
+      },
+    });
+    expect(mockSdk.App.registerUIItem).toHaveBeenLastCalledWith(
+      'toolbar',
+      expect.objectContaining({
+        key: 'logseq-folio-toolbar',
+        template: expect.stringContaining('logseq-folio-dot--syncing'),
+      }),
+    );
 
     dispose();
     expect(offThemeModeSpy).toHaveBeenCalledTimes(1);

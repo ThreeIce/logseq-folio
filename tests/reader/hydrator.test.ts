@@ -94,15 +94,31 @@ describe('fetchAndHydrateReaderBundles', () => {
       return { count: 0, nextPageCursor: null, results: [] };
     });
 
+    let clockMs = Date.parse('2026-12-05T10:10:00.000Z');
     const result = await fetchAndHydrateReaderBundles({
-      client,
+      client: {
+        async listPage(token, params, signal, hooks) {
+          clockMs += 5000;
+          return client.listPage(token, params, signal, hooks);
+        },
+      },
       token: 'rw_token',
       updatedAfter: null,
       rules: DEFAULT_RULES,
       anchoredDocIds: new Set(),
+      anchoredHighlightDocIds: new Set(),
+      now: () => clockMs,
     });
 
     expect(result.isFullScan).toBe(true);
+    expect(result.catalogCoverage).toBe('full_non_feed_and_annotated');
+    expect(result.scanStartedAt).toBe('2026-12-05T10:10:00.000Z');
+    expect(result.rawItems.map((i) => i.id).sort()).toEqual([
+      'doc_feed_highlighted',
+      'doc_later',
+      'hl_1',
+      'hl_feed',
+    ]);
     expect(calls.map((c) => c.location ?? c.category ?? c.id ?? 'unfiltered')).toEqual([
       'new',
       'later',
@@ -170,9 +186,11 @@ describe('fetchAndHydrateReaderBundles', () => {
         syncTags: [],
       },
       anchoredDocIds: new Set(),
+      anchoredHighlightDocIds: new Set(),
     });
 
     expect(result.isFullScan).toBe(true);
+    expect(result.catalogCoverage).toBe('partial_highlights_only');
     expect(calls).toEqual([{ category: 'highlight' }, { id: 'doc_hl_only' }]);
     expect(result.bundles).toHaveLength(1);
     expect(result.bundles[0]?.doc.remoteDocId).toBe('doc_hl_only');
@@ -228,9 +246,12 @@ describe('fetchAndHydrateReaderBundles', () => {
         excludePureFeed: false,
       },
       anchoredDocIds: new Set(),
+      anchoredHighlightDocIds: new Set(),
     });
 
     expect(result.isFullScan).toBe(true);
+    expect(result.catalogCoverage).toBe('full_all');
+    expect(result.rawItems).toHaveLength(3);
     expect(calls).toEqual([{}]);
     expect(result.bundles.map((b) => b.doc.remoteDocId).sort()).toEqual([
       'doc_feed_inline_note',
@@ -348,10 +369,12 @@ describe('fetchAndHydrateReaderBundles', () => {
       updatedAfter,
       rules: DEFAULT_RULES,
       anchoredDocIds: new Set(['doc_retry_1']),
+      anchoredHighlightDocIds: new Set(),
       pendingRetryDocIds: ['doc_retry_1', 'doc_retry_1'],
     });
 
     expect(result.isFullScan).toBe(false);
+    expect(result.catalogCoverage).toBe('incremental');
     expect(calls[0]).toEqual({ updatedAfter: '2026-12-05T11:59:00.000Z' });
 
     const idCalls = calls.filter((c) => c.id !== undefined).map((c) => c.id);
@@ -434,6 +457,7 @@ describe('fetchAndHydrateReaderBundles', () => {
       updatedAfter: '2026-12-05T12:00:00.000Z',
       rules: DEFAULT_RULES,
       anchoredDocIds: new Set(['doc_already_anchored']),
+      anchoredHighlightDocIds: new Set(),
     });
 
     const highlightSweeps = calls.filter((c) => c.category === 'highlight');
@@ -517,6 +541,7 @@ describe('fetchAndHydrateReaderBundles', () => {
       updatedAfter: '2026-12-05T09:00:00.000Z',
       rules: DEFAULT_RULES,
       anchoredDocIds: new Set(),
+      anchoredHighlightDocIds: new Set(),
     });
     const elapsedMs = performance.now() - start;
 
@@ -555,6 +580,7 @@ describe('fetchAndHydrateReaderBundles', () => {
       updatedAfter: '2026-12-05T12:00:00.000Z',
       rules: DEFAULT_RULES,
       anchoredDocIds: new Set(),
+      anchoredHighlightDocIds: new Set(),
       onProgress: (msg) => progressMessages.push(msg),
     });
 
@@ -611,6 +637,7 @@ describe('fetchAndHydrateReaderBundles', () => {
       updatedAfter: '2026-12-05T12:00:00.000Z',
       rules: DEFAULT_RULES,
       anchoredDocIds: new Set(['doc_partial_retry']),
+      anchoredHighlightDocIds: new Set(),
       pendingRetryDocIds: ['doc_partial_retry'],
     });
 
@@ -662,6 +689,7 @@ describe('fetchAndHydrateReaderBundles', () => {
       updatedAfter: null,
       rules: DEFAULT_RULES,
       anchoredDocIds: new Set(),
+      anchoredHighlightDocIds: new Set(),
     });
 
     expect(calls.some((c) => c.category === 'note')).toBe(true);
@@ -707,6 +735,7 @@ describe('fetchAndHydrateReaderBundles', () => {
         includeWithHighlights: false,
       },
       anchoredDocIds: new Set(),
+      anchoredHighlightDocIds: new Set(),
       pendingRetryDocIds: ['doc_unadmitted_retry', 'doc_deleted_retry'],
     });
 
@@ -714,5 +743,54 @@ describe('fetchAndHydrateReaderBundles', () => {
     expect(result.bundles).toEqual([]);
     expect(result.clearedRetryDocIds).toEqual(['doc_unadmitted_retry', 'doc_deleted_retry']);
     expect(result.maxRemoteUpdatedAt).toBeNull();
+  });
+
+  it('uses anchoredHighlightDocIds to admit title-only incremental updates for highlighted docs while skipping manually imported out-of-scope anchored docs', async () => {
+    const { client, calls } = createFakeClient((params) => {
+      if (params.updatedAfter) {
+        return {
+          count: 2,
+          nextPageCursor: null,
+          results: [
+            {
+              id: 'doc_with_local_hl',
+              parent_id: null,
+              category: 'article',
+              location: 'later',
+              title: 'Renamed Highlighted Doc',
+              notes: '',
+              updated_at: '2026-12-06T12:05:00Z',
+            },
+            {
+              id: 'doc_manual_no_hl',
+              parent_id: null,
+              category: 'article',
+              location: 'later',
+              title: 'Renamed Manual Doc',
+              notes: '',
+              updated_at: '2026-12-06T12:06:00Z',
+            },
+          ],
+        };
+      }
+      return { count: 0, nextPageCursor: null, results: [] };
+    });
+
+    const result = await fetchAndHydrateReaderBundles({
+      client,
+      token: 'rw_token',
+      updatedAfter: '2026-12-06T12:00:00.000Z',
+      rules: DEFAULT_RULES,
+      anchoredDocIds: new Set(['doc_with_local_hl', 'doc_manual_no_hl']),
+      anchoredHighlightDocIds: new Set(['doc_with_local_hl']),
+    });
+
+    expect(calls.some((c) => c.category === 'highlight')).toBe(false);
+    expect(result.bundles.map((b) => b.doc.remoteDocId)).toEqual(['doc_with_local_hl']);
+    expect(result.skippedByAdmissionCount).toBe(1);
+    expect(result.rawItems.map((i) => i.id).sort()).toEqual([
+      'doc_manual_no_hl',
+      'doc_with_local_hl',
+    ]);
   });
 });

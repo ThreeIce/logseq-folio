@@ -1,6 +1,10 @@
 import type { ReadwiseAdmissionRules } from '../config/graph-config';
 import type { RemoteDocBundle } from '../domain/types';
 
+export interface SyncScopeContext {
+  readonly localHasHighlights: boolean;
+}
+
 export function hasCaseInsensitiveTagMatch(
   docTags: readonly string[],
   syncTags: readonly string[],
@@ -21,28 +25,22 @@ export function hasCaseInsensitiveTagMatch(
   return docTags.some((tag) => normalizedTargets.has(tag.trim().toLowerCase()));
 }
 
-export function evaluateDocumentAdmission(
+export function evaluateSyncScope(
   bundle: RemoteDocBundle,
   rules: ReadwiseAdmissionRules,
-  isAlreadyAnchored: boolean,
+  localContext?: SyncScopeContext,
 ): boolean {
-  if (isAlreadyAnchored) {
-    return true;
-  }
-  const hasHighlight = bundle.highlights.length > 0;
+  const hasHighlight =
+    bundle.highlights.length > 0 ||
+    (!bundle.isCompleteChildrenSnapshot && Boolean(localContext?.localHasHighlights));
   const hasDocumentNote = bundle.documentNotes.some((note) => note.text.trim().length > 0);
   const isPureFeed = bundle.doc.location === 'feed' && !hasHighlight && !hasDocumentNote;
   if (rules.excludePureFeed && isPureFeed) {
     return false;
   }
-  if (rules.includeWithHighlights && hasHighlight) {
-    return true;
-  }
-  if (rules.includeWithDocumentNote && hasDocumentNote) {
-    return true;
-  }
-  if (rules.syncTags.length > 0 && hasCaseInsensitiveTagMatch(bundle.doc.tags, rules.syncTags)) {
-    return true;
-  }
-  return false;
+  return (
+    (rules.includeWithHighlights && hasHighlight) ||
+    (rules.includeWithDocumentNote && hasDocumentNote) ||
+    hasCaseInsensitiveTagMatch(bundle.doc.tags, rules.syncTags)
+  );
 }

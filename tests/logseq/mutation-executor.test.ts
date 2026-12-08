@@ -57,6 +57,7 @@ describe('mutation-executor', () => {
       sourceId: 'readwise-reader',
       remoteDocId: 'doc-noop',
       docAnchor: 'readwise-reader:doc:doc-noop',
+      targetPage: { kind: 'existing', entityId: 1, uuid: 'ref-noop-uuid', title: 'No-op' },
       isNoOp: true,
       ops: [],
       warnings: [],
@@ -108,6 +109,7 @@ describe('mutation-executor', () => {
       sourceId: 'readwise-reader',
       remoteDocId: 'doc-1',
       docAnchor: 'readwise-reader:doc:doc-1',
+      targetPage: { kind: 'created', tempId: 'ref-1', title: 'Notes on the Analytical Engine' },
       isNoOp: false,
       warnings: [],
       ops: [
@@ -206,6 +208,7 @@ describe('mutation-executor', () => {
       sourceId: 'readwise-reader',
       remoteDocId: 'doc-fail',
       docAnchor: 'readwise-reader:doc:doc-fail',
+      targetPage: { kind: 'created', tempId: 'ref-fail', title: 'Failing Doc' },
       isNoOp: false,
       warnings: [],
       ops: [
@@ -257,6 +260,7 @@ describe('mutation-executor', () => {
       sourceId: 'readwise-reader',
       remoteDocId: 'doc-2',
       docAnchor: 'readwise-reader:doc:doc-2',
+      targetPage: { kind: 'existing', entityId: 200, uuid: 'ref-existing-uuid', title: 'Doc 2' },
       isNoOp: false,
       warnings: [],
       ops: [
@@ -405,6 +409,7 @@ describe('mutation-executor', () => {
       sourceId: 'readwise-reader',
       remoteDocId: 'doc-batch',
       docAnchor: 'readwise-reader:doc:doc-batch',
+      targetPage: { kind: 'existing', entityId: 500, uuid: 'ref-batch-uuid', title: 'Doc Batch' },
       isNoOp: false,
       warnings: [],
       ops: [
@@ -466,6 +471,7 @@ describe('mutation-executor', () => {
       sourceId: 'readwise-reader',
       remoteDocId: 'doc-hijack-1',
       docAnchor: 'readwise-reader:doc:doc-hijack-1',
+      targetPage: { kind: 'created', tempId: 'ref-hijack-1', title: 'AIGC Weekly ＃88' },
       isNoOp: false,
       warnings: [],
       ops: [
@@ -524,6 +530,7 @@ describe('mutation-executor', () => {
       sourceId: 'readwise-reader',
       remoteDocId: 'doc-hijack-2',
       docAnchor: 'readwise-reader:doc:doc-hijack-2',
+      targetPage: { kind: 'created', tempId: 'ref-hijack-2', title: 'AIGC Weekly #88' },
       isNoOp: false,
       warnings: [],
       ops: [
@@ -571,6 +578,7 @@ describe('mutation-executor', () => {
       sourceId: 'readwise-reader',
       remoteDocId: 'doc-prop-err',
       docAnchor: 'readwise-reader:doc:doc-prop-err',
+      targetPage: { kind: 'existing', entityId: 900, uuid: 'ref-prop-err-uuid', title: 'Doc Prop Err' },
       isNoOp: false,
       warnings: [],
       ops: [
@@ -659,6 +667,7 @@ describe('mutation-executor', () => {
       sourceId: 'readwise-reader',
       remoteDocId: 'doc-batch-err',
       docAnchor: 'readwise-reader:doc:doc-batch-err',
+      targetPage: { kind: 'existing', entityId: 901, uuid: 'ref-batch-err-uuid', title: 'Doc Batch Err' },
       isNoOp: false,
       warnings: [],
       ops: [
@@ -714,6 +723,7 @@ describe('mutation-executor', () => {
       sourceId: 'readwise-reader',
       remoteDocId: 'doc-single-err',
       docAnchor: 'readwise-reader:doc:doc-single-err',
+      targetPage: { kind: 'existing', entityId: 902, uuid: 'ref-single-err-uuid', title: 'Doc Single Err' },
       isNoOp: false,
       warnings: [],
       ops: [
@@ -775,6 +785,7 @@ describe('mutation-executor', () => {
       sourceId: 'readwise-reader',
       remoteDocId: 'doc-abort-mid',
       docAnchor: 'readwise-reader:doc:doc-abort-mid',
+      targetPage: { kind: 'created', tempId: 'ref-page:1', title: 'Should Not Be Created' },
       isNoOp: false,
       warnings: [],
       ops: [
@@ -828,6 +839,7 @@ describe('mutation-executor', () => {
       sourceId: 'readwise-reader',
       remoteDocId: 'doc-tag-collision',
       docAnchor: 'readwise-reader:doc:doc-tag-collision',
+      targetPage: { kind: 'existing', entityId: 500, uuid: 'existing-ref-page-uuid', title: 'Collision' },
       isNoOp: false,
       warnings: [],
       ops: [

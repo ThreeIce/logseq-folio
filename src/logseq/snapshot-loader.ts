@@ -11,6 +11,7 @@ import type {
   ContainerRole,
   GraphSchemaCatalog,
   GraphSnapshot,
+  ReferencePageIdentity,
   SnapshotAnchoredPage,
   SnapshotConfigPage,
   SnapshotContainerBlock,
@@ -18,6 +19,7 @@ import type {
   SnapshotPageCandidate,
   SnapshotPropertySchema,
   SnapshotTagSchema,
+  SourceId,
 } from '../domain/types';
 import {
   decodeDateTimeValue,
@@ -62,6 +64,19 @@ const Q4_PAGE_TAGS_QUERY = `[:find ?p ?tagIdent
 [?p :block/tags ?t]
 [?p :block/tags ?tag]
 [?tag :db/ident ?tagIdent]]`;
+
+const ANCHORED_REFERENCE_INDEX_QUERY = `[:find (pull ?p [
+  :db/id
+  :block/uuid
+  :block/title
+  :block/created-at
+  :logseq.property/created-at
+  {${INTERNAL_PROPS.sourceAnchors.ident} [:db/id :block/title :block/content]}
+])
+:where
+[?t :db/ident ${BUILTIN_CLASS_IDENTS.page}]
+[?p :block/tags ?t]
+[?p ${INTERNAL_PROPS.sourceAnchors.ident} _]]`;
 
 const SAFE_DATALOG_ATTR_PATTERN = /^:[A-Za-z0-9._/+*-]+$/;
 
@@ -940,4 +955,72 @@ export async function loadGraphSnapshot(
     pagesByLowerTitle,
     pagesByLowerAlias,
   };
+}
+
+export async function loadAnchoredReferenceIndex(
+  sdk: ILSPluginUser,
+  sourceId: SourceId = 'readwise-reader',
+): Promise<ReadonlyMap<string, ReferencePageIdentity>> {
+  const rawRows = await sdk.DB.datascriptQuery<unknown>(ANCHORED_REFERENCE_INDEX_QUERY);
+  const pulledRows = extractPulledRows(rawRows);
+
+  interface AnchoredIndexCandidate {
+    readonly entityId: number;
+    readonly uuid: string;
+    readonly title: string;
+    readonly createdAt?: number;
+    readonly remoteDocIds: readonly string[];
+  }
+
+  const candidates: AnchoredIndexCandidate[] = [];
+  for (const row of pulledRows) {
+    const entityId = readEntityId(row);
+    const uuid = readUuid(row);
+    if (entityId === null || uuid.length === 0) {
+      continue;
+    }
+    const anchors = parseValidAnchors(readAttr(row, INTERNAL_PROPS.sourceAnchors.ident));
+    const remoteDocIds: string[] = [];
+    for (const anchor of anchors) {
+      const parsed = parseAnchorKey(anchor);
+      if (parsed !== null && parsed.source === sourceId && parsed.kind === 'doc') {
+        remoteDocIds.push(parsed.remoteId);
+      }
+    }
+    if (remoteDocIds.length === 0) {
+      continue;
+    }
+    const title = readString(row, ':block/title', 'title') ?? '';
+    const createdAt = readOptionalNumber(
+      row,
+      ':logseq.property/created-at',
+      ':block/created-at',
+      'created-at',
+      'createdAt',
+    );
+    candidates.push({
+      entityId,
+      uuid,
+      title,
+      ...(createdAt !== undefined ? { createdAt } : {}),
+      remoteDocIds,
+    });
+  }
+
+  candidates.sort(compareEntityPriority);
+  const index = new Map<string, ReferencePageIdentity>();
+  for (const candidate of candidates) {
+    const identity: ReferencePageIdentity = {
+      entityId: candidate.entityId,
+      uuid: candidate.uuid,
+      title: candidate.title,
+    };
+    for (const remoteDocId of candidate.remoteDocIds) {
+      if (!index.has(remoteDocId)) {
+        index.set(remoteDocId, identity);
+      }
+    }
+  }
+
+  return index;
 }
