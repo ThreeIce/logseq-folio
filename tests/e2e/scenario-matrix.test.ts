@@ -4,7 +4,7 @@ import type {
   ILSPluginUser,
   PageEntity,
 } from '@logseq/libs/dist/LSPlugin';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createDefaultGraphConfig, type GraphSharedConfigV1 } from '../../src/config/graph-config';
 import type { LocalPluginSettings } from '../../src/config/local-config';
 import { makeAnchorKey } from '../../src/domain/anchors';
@@ -14,7 +14,9 @@ import {
   PROP_SPECS,
   TAG_SPECS,
 } from '../../src/domain/schema-specs';
+import { initializePlugin } from '../../src/index';
 import {
+  ReaderAbortError,
   ReaderAuthError,
   type RawReaderItem,
   type ReaderHttpClient,
@@ -23,6 +25,8 @@ import {
 } from '../../src/reader/http-client';
 import { PluginController, type LocalSettingsAdapter } from '../../src/runtime/controller';
 import { SyncScheduler, type SchedulerTimerApi } from '../../src/runtime/scheduler';
+
+vi.mock('@logseq/libs', () => ({}));
 
 interface FakeTimer {
   id: number;
@@ -133,6 +137,12 @@ class InMemoryLogseqDb {
   readonly entitiesById = new Map<number, StoredEntity>();
   readonly entitiesByUuid = new Map<string, StoredEntity>();
   readonly counters: WriteCounter = { total: 0, byOp: {}, datascriptQueries: 0 };
+  editingBlockUuid: string | null = null;
+  editingCursorPos: number | null = null;
+  readonly uiMessages: Array<{ readonly content: string; readonly status?: string }> = [];
+  readonly slashCommands = new Map<string, (e: { uuid: string }) => Promise<void> | void>();
+  onHideMainUI?: (opts?: { restoreEditingCursor?: boolean }) => void;
+  onInsertAtCursor?: (text: string) => void;
 
   constructor(graphKey: string, isDbGraph = true) {
     this.graphKey = graphKey;
@@ -470,8 +480,12 @@ class InMemoryLogseqDb {
     }
 
     if (query.includes(INTERNAL_PROPS.sourceAnchors.ident)) {
+      const onlyPages = query.includes(BUILTIN_CLASS_IDENTS.page);
       const rows: unknown[] = [];
       for (const entity of this.entitiesById.values()) {
+        if (onlyPages && !entity.isPage) {
+          continue;
+        }
         const isManaged =
           entity.props.has(INTERNAL_PROPS.config.ident) ||
           entity.props.has(INTERNAL_PROPS.sourceAnchors.ident) ||
@@ -548,6 +562,19 @@ class InMemoryLogseqDb {
 
   createSdk(): ILSPluginUser {
     return {
+      settings: {},
+      updateSettings: async () => undefined,
+      showMainUI: () => undefined,
+      hideMainUI: (opts?: { restoreEditingCursor?: boolean }) => {
+        this.onHideMainUI?.(opts);
+      },
+      beforeunload: () => undefined,
+      UI: {
+        showMsg: async (content: string, status?: string) => {
+          this.uiMessages.push({ content, status });
+          return '';
+        },
+      },
       App: {
         checkCurrentIsDbGraph: async () => this.isDbGraph,
         getCurrentGraph: async () => ({
@@ -555,11 +582,64 @@ class InMemoryLogseqDb {
           name: this.graphKey,
           path: `/graphs/${this.graphKey}`,
         }),
+        registerCommandPalette: () => false,
+        onCurrentGraphChanged: () => () => undefined,
       },
       DB: {
         datascriptQuery: async (query: string) => this.handleDatascriptQuery(query),
       },
       Editor: {
+        registerSlashCommand: (tag: string, action: (e: { uuid: string }) => Promise<void> | void) => {
+          this.slashCommands.set(tag, action);
+          return () => {
+            this.slashCommands.delete(tag);
+          };
+        },
+        getCurrentBlock: async () => {
+          if (!this.editingBlockUuid) {
+            return null;
+          }
+          const block = this.entitiesByUuid.get(this.editingBlockUuid);
+          return block
+            ? ({ id: block.id, uuid: block.uuid, content: block.title, title: block.title } as unknown as BlockEntity)
+            : null;
+        },
+        getEditingCursorPosition: async () =>
+          this.editingCursorPos !== null ? { pos: this.editingCursorPos } : null,
+        getEditingBlockContent: async () => {
+          if (!this.editingBlockUuid) {
+            return null;
+          }
+          return this.entitiesByUuid.get(this.editingBlockUuid)?.title ?? null;
+        },
+        getBlock: async (uuid: string) => {
+          const block = this.entitiesByUuid.get(uuid);
+          return block
+            ? ({ id: block.id, uuid: block.uuid, content: block.title, title: block.title } as unknown as BlockEntity)
+            : null;
+        },
+        editBlock: async (uuid: string, opts?: { pos?: number }) => {
+          this.editingBlockUuid = uuid;
+          if (opts?.pos !== undefined) {
+            this.editingCursorPos = opts.pos;
+          }
+        },
+        insertAtEditingCursor: async (text: string) => {
+          this.onInsertAtCursor?.(text);
+          if (!this.editingBlockUuid) {
+            throw new Error('No active editing block');
+          }
+          const block = this.entitiesByUuid.get(this.editingBlockUuid);
+          if (!block) {
+            throw new Error(`Editing block ${this.editingBlockUuid} not found`);
+          }
+          const pos =
+            this.editingCursorPos !== null
+              ? Math.max(0, Math.min(block.title.length, this.editingCursorPos))
+              : block.title.length;
+          block.title = `${block.title.slice(0, pos)}${text}${block.title.slice(pos)}`;
+          this.editingCursorPos = pos + text.length;
+        },
         getAllProperties: async () =>
           Array.from(this.propsByIdent.values()).map((p) => ({
             id: p.id,
@@ -884,6 +964,7 @@ class MockReaderServer implements Pick<ReaderHttpClient, 'verifyAuth' | 'listPag
   readonly itemsById = new Map<string, RawReaderItem>();
   readonly validTokens = new Set<string>(['rw_valid_token']);
   readonly calls: ReaderListParams[] = [];
+  onListPage?: (params: ReaderListParams, signal?: AbortSignal) => Promise<void> | void;
 
   upsert(item: RawReaderItem): void {
     const id = String(item.id);
@@ -897,9 +978,22 @@ class MockReaderServer implements Pick<ReaderHttpClient, 'verifyAuth' | 'listPag
     return true;
   }
 
-  async listPage(token: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> {
+  async listPage(
+    token: string,
+    params: ReaderListParams = {},
+    signal?: AbortSignal,
+  ): Promise<ReaderListPageResponse> {
+    if (signal?.aborted) {
+      throw new ReaderAbortError();
+    }
     if (!this.validTokens.has(token.trim())) {
       throw new ReaderAuthError('Unauthorized (HTTP 401)');
+    }
+    if (this.onListPage) {
+      await this.onListPage(params, signal);
+    }
+    if (signal?.aborted) {
+      throw new ReaderAbortError();
     }
     this.calls.push(params);
     const all = Array.from(this.itemsById.values());
@@ -981,6 +1075,7 @@ function createE2eHarness(
     readerClient: reader,
     settingsAdapter,
     scheduler,
+    settleInsert: async () => undefined,
     now: clock.api.now,
   });
 
@@ -1661,6 +1756,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
       ...base,
       sources: {
         readwiseReader: {
+          ...base.sources.readwiseReader,
           admission: {
             ...base.sources.readwiseReader.admission,
             excludePureFeed: true,
@@ -1701,6 +1797,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
       ...cfg,
       sources: {
         readwiseReader: {
+          ...cfg.sources.readwiseReader,
           admission: {
             ...cfg.sources.readwiseReader.admission,
             excludePureFeed: false,
@@ -1811,5 +1908,343 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     expect(deviceTwoSnap.localState?.readwiseAccessToken).toBe('');
     expect(deviceTwoSnap.localState?.autoSyncEnabled).toBe(false);
     expect(dbA.counters.total).toBe(0);
+  });
+});
+
+describe('v2 manual import, Sync Scope isolation, preemption, and slash command E2E matrix', () => {
+  it('1. Out-of-scope manual Import -> subsequent Sync skips it -> adding a highlight brings it into Sync Scope and Sync updates it', async () => {
+    const db = new InMemoryLogseqDb('graph-v2-out-of-scope');
+    const notePage = db.createUserPage('Daily Reading');
+    const editBlock = db.addLocalBlock(notePage.uuid, 'Reading ');
+    db.editingBlockUuid = editBlock.uuid;
+    db.editingCursorPos = editBlock.title.length;
+
+    const reader = new MockReaderServer();
+    reader.upsert({
+      id: 'doc_plain',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Out Of Scope Article v1',
+      summary: 'Initial summary',
+      tags: { casual: { name: 'casual' } },
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+
+    const harness = createE2eHarness(db, reader);
+    await bootAndInitDefault(harness);
+
+    const openRes = await harness.controller.openImportPicker(editBlock.uuid);
+    expect(openRes.ok).toBe(true);
+    const importRes = await harness.controller.confirmImport('doc_plain', 'Out Of Scope Article v1');
+    expect(importRes.ok).toBe(true);
+
+    const importedPages = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_plain'));
+    expect(importedPages).toHaveLength(1);
+    const refPage = importedPages[0]!;
+    expect(refPage.props.get(PROP_SPECS.title.defaultIdent)).toBe('Out Of Scope Article v1');
+    expect(editBlock.title).toBe(`Reading [[${refPage.uuid}]]`);
+
+    reader.upsert({
+      id: 'doc_plain',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Out Of Scope Article v2',
+      summary: 'Updated summary while still out of scope',
+      tags: { casual: { name: 'casual' }, another: { name: 'another' } },
+      updated_at: '2026-12-05T10:10:00.000Z',
+    });
+
+    db.resetCounters();
+    const skippedSync = await harness.controller.triggerSync('manual');
+    expect(skippedSync?.kind).toBe('completed');
+    if (skippedSync?.kind === 'completed') {
+      expect(skippedSync.report.admittedDocCount).toBe(0);
+    }
+    expect(db.counters.total).toBe(0);
+    expect(refPage.props.get(PROP_SPECS.title.defaultIdent)).toBe('Out Of Scope Article v1');
+
+    reader.upsert({
+      id: 'hl_plain_1',
+      parent_id: 'doc_plain',
+      category: 'highlight',
+      content: 'Now this article has a highlight',
+      created_at: '2026-12-05T10:15:00.000Z',
+      updated_at: '2026-12-05T10:20:00.000Z',
+    });
+    reader.upsert({
+      id: 'doc_plain',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Out Of Scope Article v3',
+      summary: 'Updated summary with highlight',
+      tags: { casual: { name: 'casual' } },
+      updated_at: '2026-12-05T10:20:00.000Z',
+    });
+
+    const admittedSync = await harness.controller.triggerSync('manual');
+    expect(admittedSync?.kind).toBe('completed');
+    if (admittedSync?.kind === 'completed') {
+      expect(admittedSync.report.admittedDocCount).toBe(1);
+    }
+    expect(refPage.props.get(PROP_SPECS.title.defaultIdent)).toBe('Out Of Scope Article v3');
+    expect(
+      db.findByAnchor(makeAnchorKey('readwise-reader', 'highlight', 'hl_plain_1')),
+    ).toHaveLength(1);
+  });
+
+  it('2. Previously synced doc clearing sole Document Note -> subsequent Sync skips it without writing', async () => {
+    const db = new InMemoryLogseqDb('graph-v2-clear-note');
+    const reader = new MockReaderServer();
+    reader.upsert({
+      id: 'doc_note_only',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Note Only Article v1',
+      notes: 'Only reason this doc entered Sync Scope',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+
+    const harness = createE2eHarness(db, reader);
+    await bootAndInitDefault(harness);
+
+    const first = await harness.controller.triggerSync('manual');
+    expect(first?.kind).toBe('completed');
+    const refPage = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_note_only'))[0]!;
+    expect(refPage.props.get(PROP_SPECS.title.defaultIdent)).toBe('Note Only Article v1');
+
+    reader.upsert({
+      id: 'doc_note_only',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Note Only Article v2 (note cleared)',
+      notes: '',
+      updated_at: '2026-12-05T10:20:00.000Z',
+    });
+
+    db.resetCounters();
+    const second = await harness.controller.triggerSync('manual');
+    expect(second?.kind).toBe('completed');
+    if (second?.kind === 'completed') {
+      expect(second.report.admittedDocCount).toBe(0);
+    }
+    expect(db.counters.total).toBe(0);
+    expect(refPage.props.get(PROP_SPECS.title.defaultIdent)).toBe('Note Only Article v1');
+  });
+
+  it('3. Incremental title-only update on locally highlighted doc -> Sync admits & updates it via local highlight evidence', async () => {
+    const db = new InMemoryLogseqDb('graph-v2-local-hl-evidence');
+    const reader = new MockReaderServer();
+    reader.upsert({
+      id: 'doc_hl_ev',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Original Highlighted Title',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+    reader.upsert({
+      id: 'hl_ev_old',
+      parent_id: 'doc_hl_ev',
+      category: 'highlight',
+      content: 'Historical highlight from earlier session',
+      created_at: '2026-12-05T08:00:00.000Z',
+      updated_at: '2026-12-05T09:00:00.000Z',
+    });
+
+    const harness = createE2eHarness(db, reader);
+    await bootAndInitDefault(harness);
+
+    const first = await harness.controller.triggerSync('manual');
+    expect(first?.kind).toBe('completed');
+    const refPage = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_hl_ev'))[0]!;
+    expect(refPage.props.get(PROP_SPECS.title.defaultIdent)).toBe('Original Highlighted Title');
+
+    reader.upsert({
+      id: 'doc_hl_ev',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Renamed Title Without New Highlights',
+      updated_at: '2026-12-05T10:20:00.000Z',
+    });
+
+    const incrementalResponses: Array<readonly RawReaderItem[]> = [];
+    const origListPage = reader.listPage.bind(reader);
+    reader.listPage = async (token, params, signal) => {
+      const res = await origListPage(token, params, signal);
+      if (params?.updatedAfter) {
+        incrementalResponses.push(res.results);
+      }
+      return res;
+    };
+
+    const second = await harness.controller.triggerSync('manual');
+    expect(second?.kind).toBe('completed');
+    if (second?.kind === 'completed') {
+      expect(second.report.fullRescan).toBe(false);
+      expect(second.report.admittedDocCount).toBe(1);
+    }
+    expect(incrementalResponses.length).toBeGreaterThan(0);
+    expect(
+      incrementalResponses.flat().some((item) => item.category === 'highlight'),
+    ).toBe(false);
+    expect(refPage.props.get(PROP_SPECS.title.defaultIdent)).toBe(
+      'Renamed Title Without New Highlights',
+    );
+  });
+
+  it('4. Import preempting active Sync closes picker + inserts [[<uuid>]] BEFORE Sync auto-resumes, then resumed Sync finishes with intact cursor', async () => {
+    const db = new InMemoryLogseqDb('graph-v2-preempt');
+    const sameNameDistractor = db.createUserPage('Urgent Paper');
+    const notesPage = db.createUserPage('Workbench');
+    const editBlock = db.addLocalBlock(notesPage.uuid, 'See ');
+    db.editingBlockUuid = editBlock.uuid;
+    db.editingCursorPos = editBlock.title.length;
+
+    const reader = new MockReaderServer();
+    reader.upsert({
+      id: 'doc_sync_bg',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Background Sync Doc',
+      notes: 'Sync scope note',
+      updated_at: '2026-12-05T10:05:00.000Z',
+    });
+    reader.upsert({
+      id: 'doc_urgent_import',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Urgent Paper',
+      updated_at: '2026-12-05T10:06:00.000Z',
+    });
+
+    const harness = createE2eHarness(db, reader);
+    await bootAndInitDefault(harness);
+
+    const timeline: string[] = [];
+    let markSyncEntered!: () => void;
+    const syncEntered = new Promise<void>((resolve) => {
+      markSyncEntered = resolve;
+    });
+    let pauseFirstSyncFetch = true;
+
+    reader.onListPage = async (_params, signal) => {
+      if (pauseFirstSyncFetch && harness.controller.getSnapshot().lifecycle.status === 'syncing') {
+        pauseFirstSyncFetch = false;
+        markSyncEntered();
+        await new Promise<void>((_resolve, reject) => {
+          if (signal?.aborted) {
+            reject(new ReaderAbortError());
+            return;
+          }
+          signal?.addEventListener(
+            'abort',
+            () => reject(new ReaderAbortError()),
+            { once: true },
+          );
+        });
+      }
+    };
+
+    let sawPickerClose = false;
+    let sawImportStart = false;
+    let sawSyncResumed = false;
+    harness.controller.subscribe((snap) => {
+      if (snap.lifecycle.status === 'importing') {
+        sawImportStart = true;
+        if (!sawPickerClose && snap.uiSurface.kind === 'closed') {
+          sawPickerClose = true;
+          timeline.push('picker_closed');
+        }
+      }
+      if (sawImportStart && !sawSyncResumed && snap.lifecycle.status === 'syncing') {
+        sawSyncResumed = true;
+        timeline.push('sync_resumed');
+      }
+    });
+
+    db.onInsertAtCursor = (text) => {
+      timeline.push(`ref_inserted:${text}`);
+    };
+
+    const firstSyncPromise = harness.controller.triggerSync('manual');
+    await syncEntered;
+    expect(harness.controller.getSnapshot().lifecycle.status).toBe('syncing');
+
+    const openRes = await harness.controller.openImportPicker(editBlock.uuid);
+    expect(openRes.ok).toBe(true);
+
+    const importRes = await harness.controller.confirmImport('doc_urgent_import', 'Urgent Paper');
+    expect(importRes.ok).toBe(true);
+
+    await firstSyncPromise;
+
+    for (let i = 0; i < 40; i += 1) {
+      if (
+        db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_sync_bg')).length === 1 &&
+        harness.controller.getSnapshot().lifecycle.status === 'enabled'
+      ) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    const urgentPage = db.findByAnchor(
+      makeAnchorKey('readwise-reader', 'doc', 'doc_urgent_import'),
+    )[0]!;
+    expect(urgentPage.uuid).not.toBe(sameNameDistractor.uuid);
+    expect(editBlock.title).toBe(`See [[${urgentPage.uuid}]]`);
+
+    const syncBgPages = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_sync_bg'));
+    expect(syncBgPages).toHaveLength(1);
+
+    const configPageUuid = harness.controller.getSnapshot().configPageUuid!;
+    expect(harness.getSettings().byGraphKey[configPageUuid]?.readwiseCursor?.lastUpdatedAfter).toBe(
+      '2026-12-05T10:06:00.000Z',
+    );
+
+    const pickerClosedIdx = timeline.indexOf('picker_closed');
+    const refInsertedIdx = timeline.indexOf(`ref_inserted:[[${urgentPage.uuid}]]`);
+    const syncResumedIdx = timeline.indexOf('sync_resumed');
+    expect(pickerClosedIdx).toBeGreaterThanOrEqual(0);
+    expect(refInsertedIdx).toBeGreaterThan(pickerClosedIdx);
+    expect(syncResumedIdx).toBeGreaterThan(refInsertedIdx);
+  });
+
+  it('5. /import from readwise slash command on uninitialized graph shows guidance and opens readwise settings tab', async () => {
+    const db = new InMemoryLogseqDb('graph-v2-slash-uninit');
+    const sdk = db.createSdk();
+
+    const init = await initializePlugin(sdk);
+    try {
+      expect(init.snapshot.lifecycle).toEqual({
+        status: 'disabled',
+        graphKey: 'graph-v2-slash-uninit',
+        reason: 'fresh_install',
+        lastError: null,
+      });
+
+      const handler = db.slashCommands.get('import from readwise');
+      expect(handler).toBeTypeOf('function');
+
+      await handler?.({ uuid: 'some-block-uuid' });
+
+      expect(db.uiMessages.length).toBe(1);
+      expect(db.uiMessages[0]?.status).toBe('warning');
+      expect(db.uiMessages[0]?.content).toContain('初始化');
+      expect(init.controller.getSnapshot().uiSurface).toEqual({
+        kind: 'panel',
+        initialTab: 'readwise',
+      });
+    } finally {
+      init.controller.dispose();
+    }
   });
 });
