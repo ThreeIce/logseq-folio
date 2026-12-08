@@ -1,6 +1,6 @@
 {
   "name": "logseq-folio",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "One-way pull sync from Readwise Reader API v3 into Logseq DB #Reference pages",
   "license": "MIT",
   "author": "ThreeIce",
