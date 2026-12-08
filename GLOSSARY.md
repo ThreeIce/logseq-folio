@@ -1,49 +1,65 @@
-# Logseq Folio 领域词汇表（GLOSSARY）
+# Logseq Folio Glossary
 
-外部阅读知识库与 Logseq DB 之间的阅读资料同步领域模型，定义文献页面、来源、笔记、高亮及其同步边界的统一词汇。
+Domain model for synchronizing reading materials between external reading sources and Logseq DB, defining unified terminology for reference pages, sources, notes, highlights, and sync boundaries.
 
 ## Language
 
-**Reference（文献页面）**:
-Logseq DB 中代表一篇阅读材料（文章、论文、书籍、PDF、EPUB、视频、邮件、推文等）的跨来源统一页面实体，默认带有 `#Reference` 标签；同一页面未来可关联多个外部阅读来源，其通用核心元数据可跨源共享。
+**Reference**:
+A source-agnostic Logseq DB page representing a piece of reading material (article, paper, book, PDF, EPUB, video, email, tweet, etc.), tagged `#Reference` by default; a single page may link to multiple external sources and share common core metadata across them.
 _Avoid_: Book, Article, Readwise Page
 
-**Source（外部阅读来源）**:
-提供阅读材料、高亮或笔记的外部阅读工具或知识库（如一期接入的 Readwise Reader，以及未来可能扩展的 Zotero）。
+**Source**:
+An external reading tool or knowledge base that supplies reading materials, highlights, or notes (such as Readwise Reader initially, and Zotero in the future).
 _Avoid_: Platform, Provider (in user-facing docs)
 
-**Document（外部文档）**:
-某个外部阅读来源中的顶层阅读材料条目，映射并绑定到 Logseq DB 中的一个 `Reference` 页面。
+**Document**:
+A top-level reading item in an external `Source`, mapped and anchored to one `Reference` page in Logseq DB.
 _Avoid_: Item, Source file
 
-**Document Note（文档笔记）**:
-附着在文档整体上的独立受管笔记同步单元（不同来源支持单条或多条，如 Readwise Reader 为每文档 0..1 条，Zotero 为 0..N 条）；只与其归属的单一来源同步，不做跨源自动合并。
+**Document Note**:
+A standalone managed note attached to a `Document` as a whole (0..1 per document in Readwise Reader, 0..N in sources such as Zotero); synced exclusively with its owning source and never merged across sources.
 _Avoid_: Page note, Book note, Summary
 
-**Highlight（高亮摘录）**:
-在阅读材料中划取的一段原文摘录；作为独立受管同步单元，只与其归属的单一来源同步，不做跨源自动合并。
+**Highlight**:
+An excerpt marked within a `Document`; a standalone managed sync unit that syncs exclusively with its owning source and is never merged across sources.
 _Avoid_: Clipping, Quote, Excerpt
 
-**Highlight Note（高亮批注）**:
-附着在某条具体 `Highlight` 上的单条（0..1）受管批注子块，依附于该 `Highlight` 的归属来源同步。
+**Highlight Note**:
+A single (0..1) managed annotation child block attached to a specific `Highlight`, synced along with that highlight's owning source.
 _Avoid_: Annotation, Comment
 
-**Pull Sync（单向更新同步）**:
-从外部阅读来源拉取新增与变更内容，并将其增量反映到 Logseq DB 的同步过程。
+**Sync**:
+A batch process that fetches new and updated documents matching the configured `Sync Scope` from an external `Source` and incrementally reflects them in Logseq DB, triggered either automatically on a schedule or manually via Sync Now.
 _Avoid_: Import, Fetch
 
-**Two-way Sync（双向同步）**:
-在 Pull Sync 之外，还将 Logseq DB 侧对受管内容的修改写回外部来源的同步能力（当前阶段不在交付范围内，但数据模型需为其预留边界）。
+**Sync Scope**:
+The set of filter criteria (such as having highlights, having a document note, matching sync tags, and excluding pure feed items) that determines which external documents are included in `Sync`; does not govern single-document `Import`.
+_Avoid_: Admission Rule, Import Filter
+
+**Import**:
+An on-demand user action that selects a single external `Document`, writes it to Logseq DB as a `Reference` page regardless of `Sync Scope` (or idempotently updates its latest metadata, notes, and highlights if already present), and inserts a reference to that page at the current cursor position.
+_Avoid_: Single-doc Sync, Manual Sync, Fetch
+
+**Catalog Cache**:
+A local-only lightweight index of external documents maintained on the current device to power on-demand search and `Import`, never written into the graph.
+_Avoid_: Sync Cache, Graph Cache
+
+**Pull Sync**:
+A one-way synchronization direction that pulls updates from an external `Source` into Logseq DB.
+_Avoid_: Import, Fetch
+
+**Two-way Sync**:
+A synchronization direction that, in addition to `Pull Sync`, writes edits made to managed content in Logseq DB back to the external `Source` (out of scope for now, though the data model reserves boundaries for it).
 _Avoid_: Full sync
 
-**Managed Block（受管块）**:
-由同步插件创建并持续维护的 Logseq 正文块（包括受管容器块，以及承载 `Document Note`、`Highlight`、`Highlight Note` 的内容块），通过隐藏的内部锚定属性识别身份并追踪变更。
+**Managed Block**:
+A Logseq block created and maintained by the plugin (including container blocks and content blocks holding a `Document Note`, `Highlight`, or `Highlight Note`), identified and tracked via hidden internal anchor properties.
 _Avoid_: Synced block, Plugin block
 
-**Container Block（受管容器块）**:
-每个 `#Reference` 页面内按分区角色唯一存在的正文父块（`Document Notes` 容器块与 `Highlights` 容器块），用于承接各来源的新增受管内容；通过隐藏角色属性锚定，允许用户在页内自由改名、折叠与挪动。
+**Container Block**:
+A per-role parent block unique within each `#Reference` page (`Document Notes` and `Highlights`) that receives newly added managed content from any source; anchored by a hidden role property so users can freely rename, collapse, or move it within the page.
 _Avoid_: Section header, Fixed parent
 
-**Local Block（本地块）**:
-用户在 Logseq 中自行书写的块或子块（例如挂在某条 `Highlight` 或 `Document Note` 下的个人思考），不属于同步托管范围，同步过程永不修改或覆写。
+**Local Block**:
+A block or child block written directly by the user in Logseq (such as personal thoughts nested under a `Highlight` or `Document Note`); outside sync management and never modified or overwritten.
 _Avoid_: User note, Custom block
