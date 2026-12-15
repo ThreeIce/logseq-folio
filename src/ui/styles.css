@@ -3,17 +3,17 @@
   --folio-backdrop: rgba(0, 0, 0, 0.35);
   --folio-bg-page: #ffffff;
   --folio-bg-sidebar: #f7f7f8;
-  --folio-surface: #f4f4f6;
+  --folio-surface: color-mix(in srgb, var(--folio-fg) 4%, var(--folio-bg-page));
   --folio-bg-hover: #f2f2f5;
   --folio-bg-active: #e7e7ec;
   --folio-bg-input: #ffffff;
   --folio-bg-footer: #fafafa;
   --folio-border: #e6e6e8;
-  --folio-border-subtle: #efeff1;
+  --folio-border-subtle: color-mix(in srgb, var(--folio-fg) 8%, transparent);
   --folio-border-strong: #d4d4d8;
   --folio-fg: #1f1f22;
-  --folio-fg-muted: #71717a;
-  --folio-fg-subtle: #a1a1aa;
+  --folio-fg-muted: color-mix(in srgb, var(--folio-fg) 62%, transparent);
+  --folio-fg-subtle: color-mix(in srgb, var(--folio-fg) 44%, transparent);
   --folio-accent: #2563eb;
   --folio-mark-bg: rgba(37, 99, 235, 0.16);
   --folio-btn-primary-bg: #18181b;
@@ -46,17 +46,17 @@
   --folio-backdrop: rgba(0, 0, 0, 0.55);
   --folio-bg-page: #19191b;
   --folio-bg-sidebar: #202023;
-  --folio-surface: #222226;
+  --folio-surface: color-mix(in srgb, var(--folio-fg) 5%, var(--folio-bg-page));
   --folio-bg-hover: #242429;
   --folio-bg-active: #2f2f35;
   --folio-bg-input: #1b1b1e;
   --folio-bg-footer: #1d1d20;
   --folio-border: #2c2c31;
-  --folio-border-subtle: #242429;
+  --folio-border-subtle: color-mix(in srgb, var(--folio-fg) 8%, transparent);
   --folio-border-strong: #3c3c43;
   --folio-fg: #ededef;
-  --folio-fg-muted: #8e8e96;
-  --folio-fg-subtle: #5c5c64;
+  --folio-fg-muted: color-mix(in srgb, var(--folio-fg) 58%, transparent);
+  --folio-fg-subtle: color-mix(in srgb, var(--folio-fg) 38%, transparent);
   --folio-accent: #60a5fa;
   --folio-mark-bg: rgba(96, 165, 250, 0.24);
   --folio-btn-primary-bg: #ededef;
@@ -270,8 +270,8 @@ input[type='checkbox'] {
 }
 
 .folio-group-title {
-  font-size: 11px;
-  font-weight: 600;
+  font-size: 11.5px;
+  font-weight: 500;
   color: var(--folio-fg-muted);
   letter-spacing: 0.03em;
 }
@@ -854,7 +854,7 @@ input[type='checkbox'] {
 
 .folio-ss-section-label {
   font-size: 10.5px;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--folio-fg-muted);
   padding: 3px 8px;
 }

@@ -1705,6 +1705,10 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
     expect(document.documentElement.style.getPropertyValue('--folio-border')).toBe('#2d2d31');
     expect(document.documentElement.style.getPropertyValue('--folio-border-strong')).toBe('#2d2d31');
     expect(document.documentElement.style.getPropertyValue('--folio-fg')).toBe('#f4f4f5');
+    expect(document.documentElement.style.getPropertyValue('--folio-fg-muted')).toBe('');
+    expect(mockSdk.UI.resolveThemeCssPropsVals).toHaveBeenCalledWith(
+      expect.not.arrayContaining(['--ls-secondary-text-color']),
+    );
     expect(document.documentElement.style.getPropertyValue('--folio-accent')).toBe('#60a5fa');
     expect(document.documentElement.style.getPropertyValue('--folio-mark-bg')).toBe(
       'rgba(96, 165, 250, 0.25)',
