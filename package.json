@@ -24,7 +24,8 @@
   "logseq": {
     "id": "logseq-folio",
     "title": "Logseq Folio",
-    "main": "dist/index.html"
+    "main": "dist/index.html",
+    "icon": "./icon.svg"
   },
   "scripts": {
     "dev": "vite",

@@ -152,7 +152,7 @@ function escapeHtmlAttr(value: string): string {
 
 export function buildToolbarTemplate(badge: ToolbarBadgeState): string {
   const safeTooltip = escapeHtmlAttr(badge.tooltip);
-  return `<a class="button logseq-folio-toolbar-btn" data-on-click="openFolioPanel" title="${safeTooltip}" aria-label="${safeTooltip}"><span class="logseq-folio-toolbar-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M9 7h7"/><path d="M9 11h5"/></svg></span><span class="logseq-folio-dot logseq-folio-dot--${badge.status}"></span></a>`;
+  return `<a class="button logseq-folio-toolbar-btn" data-on-click="openFolioPanel" title="${safeTooltip}" aria-label="${safeTooltip}"><span class="logseq-folio-toolbar-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="square" stroke-linejoin="miter"><path d="M5 3H19V18H5V3Z"/><path d="M5 18V21H19"/><line x1="8.5" y1="3" x2="8.5" y2="18"/><path d="M13 3V10.5L15 9L17 10.5V3" fill="currentColor" stroke="none"/></svg></span><span class="logseq-folio-dot logseq-folio-dot--${badge.status}"></span></a>`;
 }
 
 function applyThemeMode(mode: unknown): void {
