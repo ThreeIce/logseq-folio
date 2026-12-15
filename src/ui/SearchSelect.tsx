@@ -44,14 +44,93 @@ export interface TagPickerProps {
 
 const MAX_RENDERED_OPTIONS = 120;
 
+interface DropdownPlacement {
+  readonly style: Record<string, string>;
+  readonly optionsMaxHeight: number;
+}
+
+function computeDropdownPlacement(
+  rootEl: HTMLDivElement | null,
+  desiredWidth: number,
+  chromeHeight: number,
+): DropdownPlacement | null {
+  if (!rootEl) {
+    return null;
+  }
+  const triggerRect = rootEl.getBoundingClientRect();
+  if (triggerRect.width === 0 && triggerRect.height === 0) {
+    return null;
+  }
+  const shellEl = rootEl.closest('.folio-shell');
+  const shellRect = shellEl?.getBoundingClientRect();
+  const sidebarEl = shellEl?.querySelector('.folio-sidebar');
+  const sidebarRight = sidebarEl ? sidebarEl.getBoundingClientRect().right : 0;
+
+  const minLeft = Math.max(8, sidebarRight + 12);
+  const maxRight = shellRect ? shellRect.right - 8 : window.innerWidth - 8;
+  const rightEdge = Math.min(triggerRect.right, maxRight);
+  const availableWidth = Math.max(180, rightEdge - minLeft);
+  const width = Math.min(desiredWidth, availableWidth);
+  const left = Math.max(minLeft, rightEdge - width);
+
+  const boundTop = shellRect ? shellRect.top + 8 : 8;
+  const boundBottom = shellRect ? shellRect.bottom - 8 : window.innerHeight - 8;
+  const spaceBelow = boundBottom - triggerRect.bottom - 4;
+  const spaceAbove = triggerRect.top - boundTop - 4;
+  const openUpward = spaceBelow < 180 && spaceAbove > spaceBelow;
+
+  const availableVertical = openUpward ? spaceAbove : spaceBelow;
+  const optionsMaxHeight = Math.min(
+    210,
+    Math.max(88, Math.floor(availableVertical - chromeHeight)),
+  );
+
+  const style: Record<string, string> = {
+    position: 'fixed',
+    left: `${Math.round(left)}px`,
+    right: 'auto',
+    width: `${Math.round(width)}px`,
+    zIndex: '1100',
+  };
+
+  if (openUpward) {
+    style.top = 'auto';
+    style.bottom = `${Math.round(window.innerHeight - triggerRect.top + 4)}px`;
+  } else {
+    style.top = `${Math.round(triggerRect.bottom + 4)}px`;
+    style.bottom = 'auto';
+  }
+
+  return { style, optionsMaxHeight };
+}
+
+function isTriggerOutsideScrollView(rootEl: HTMLDivElement | null): boolean {
+  if (!rootEl) {
+    return false;
+  }
+  const scrollContainer = rootEl.closest('.folio-content');
+  if (!scrollContainer) {
+    return false;
+  }
+  const triggerRect = rootEl.getBoundingClientRect();
+  if (triggerRect.width === 0 && triggerRect.height === 0) {
+    return false;
+  }
+  const containerRect = scrollContainer.getBoundingClientRect();
+  return triggerRect.bottom < containerRect.top || triggerRect.top > containerRect.bottom;
+}
+
 function useDropdownDismiss(
   rootRef: RefObject<HTMLDivElement | null>,
   isOpen: boolean,
   disabled: boolean,
   onClose: () => void,
+  onReposition: () => void,
 ): void {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onRepositionRef = useRef(onReposition);
+  onRepositionRef.current = onReposition;
 
   useEffect(() => {
     if (disabled && isOpen) {
@@ -69,9 +148,21 @@ function useDropdownDismiss(
         onCloseRef.current();
       }
     };
+    const handleViewportChange = () => {
+      if (isTriggerOutsideScrollView(rootRef.current)) {
+        onCloseRef.current();
+        return;
+      }
+      onRepositionRef.current();
+    };
+    const scrollContainer = rootRef.current?.closest('.folio-content') ?? null;
     document.addEventListener('mousedown', handlePointerDown);
+    scrollContainer?.addEventListener('scroll', handleViewportChange, { passive: true });
+    window.addEventListener('resize', handleViewportChange);
     return () => {
       document.removeEventListener('mousedown', handlePointerDown);
+      scrollContainer?.removeEventListener('scroll', handleViewportChange);
+      window.removeEventListener('resize', handleViewportChange);
     };
   }, [isOpen, rootRef]);
 }
@@ -92,6 +183,7 @@ function handleDropdownKeyDown(
 export function SearchSelect(props: SearchSelectProps) {
   const { id, ariaLabel, defaultOption, options, value, disabled = false, onChange } = props;
   const [isOpen, setIsOpen] = useState(false);
+  const [placement, setPlacement] = useState<DropdownPlacement | null>(null);
   const [query, setQuery] = useState('');
   const rootRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -100,14 +192,22 @@ export function SearchSelect(props: SearchSelectProps) {
     setIsOpen(false);
   };
 
-  useDropdownDismiss(rootRef, isOpen, disabled, () => {
-    setIsOpen(false);
-    setQuery('');
-  });
+  useDropdownDismiss(
+    rootRef,
+    isOpen,
+    disabled,
+    () => {
+      setIsOpen(false);
+      setQuery('');
+    },
+    () => {
+      setPlacement(computeDropdownPlacement(rootRef.current, 360, 52));
+    },
+  );
 
   useEffect(() => {
     if (isOpen) {
-      searchInputRef.current?.focus();
+      searchInputRef.current?.focus({ preventScroll: true });
     }
   }, [isOpen]);
 
@@ -213,7 +313,12 @@ export function SearchSelect(props: SearchSelectProps) {
           if (disabled) {
             return;
           }
-          setIsOpen((prev) => !prev);
+          setIsOpen((prev) => {
+            if (!prev) {
+              setPlacement(computeDropdownPlacement(rootRef.current, 360, 52));
+            }
+            return !prev;
+          });
         }}
       >
         <span>{selectedSummary.label}</span>
@@ -223,7 +328,12 @@ export function SearchSelect(props: SearchSelectProps) {
       </button>
 
       {isOpen && (
-        <div class="folio-ss-dropdown" role="listbox" aria-label={`${ariaLabel} 选项`}>
+        <div
+          class="folio-ss-dropdown"
+          style={placement?.style}
+          role="listbox"
+          aria-label={`${ariaLabel} 选项`}
+        >
           <input
             ref={searchInputRef}
             type="text"
@@ -234,7 +344,12 @@ export function SearchSelect(props: SearchSelectProps) {
             onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
           />
 
-          <div class="folio-ss-options">
+          <div
+            class="folio-ss-options"
+            style={
+              placement ? { maxHeight: `${placement.optionsMaxHeight}px` } : undefined
+            }
+          >
             {showDefaultOption && (
               <button
                 type="button"
@@ -247,7 +362,9 @@ export function SearchSelect(props: SearchSelectProps) {
                   <span class="folio-ss-check" aria-hidden="true">
                     {value.mode === 'default' ? '✓' : ''}
                   </span>
-                  <span>默认 · {defaultOption.label}</span>
+                  <span class="folio-ss-opt-title" title={`默认 · ${defaultOption.label}`}>
+                    默认 · {defaultOption.label}
+                  </span>
                 </span>
                 <span class="folio-ss-opt-right">
                   <span class="folio-mono">{defaultOption.ident}</span>
@@ -277,7 +394,9 @@ export function SearchSelect(props: SearchSelectProps) {
                     <span class="folio-ss-check" aria-hidden="true">
                       {isSelected ? '✓' : ''}
                     </span>
-                    <span>{option.title}</span>
+                    <span class="folio-ss-opt-title" title={option.title}>
+                      {option.title}
+                    </span>
                   </span>
                   <span class="folio-ss-opt-right">
                     <span class="folio-mono">{option.ident}</span>
@@ -309,13 +428,16 @@ export function SearchSelect(props: SearchSelectProps) {
 export function TagPicker(props: TagPickerProps) {
   const { id, ariaLabel, options, value, disabled = false, onChange } = props;
   const [isOpen, setIsOpen] = useState(false);
+  const [placement, setPlacement] = useState<DropdownPlacement | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
 
   const closeDropdown = () => {
     setIsOpen(false);
   };
 
-  useDropdownDismiss(rootRef, isOpen, disabled, closeDropdown);
+  useDropdownDismiss(rootRef, isOpen, disabled, closeDropdown, () => {
+    setPlacement(computeDropdownPlacement(rootRef.current, 260, 36));
+  });
 
   const selectedOption = value ? (options.find((opt) => opt.ident === value) ?? null) : null;
   const hasSelection = selectedOption !== null;
@@ -358,7 +480,12 @@ export function TagPicker(props: TagPickerProps) {
           if (disabled) {
             return;
           }
-          setIsOpen((prev) => !prev);
+          setIsOpen((prev) => {
+            if (!prev) {
+              setPlacement(computeDropdownPlacement(rootRef.current, 260, 36));
+            }
+            return !prev;
+          });
         }}
       >
         <span>{triggerText}</span>
@@ -370,11 +497,17 @@ export function TagPicker(props: TagPickerProps) {
       {isOpen && (
         <div
           class="folio-ss-dropdown folio-ss-dropdown--narrow"
+          style={placement?.style}
           role="listbox"
           aria-label={`${ariaLabel} 选项`}
         >
           <div class="folio-ss-section-label">新建节点默认 Tag</div>
-          <div class="folio-ss-options">
+          <div
+            class="folio-ss-options"
+            style={
+              placement ? { maxHeight: `${placement.optionsMaxHeight}px` } : undefined
+            }
+          >
             {options.map((option) => {
               const isSelected = value === option.ident;
               return (
@@ -396,7 +529,9 @@ export function TagPicker(props: TagPickerProps) {
                     <span class="folio-ss-check" aria-hidden="true">
                       {isSelected ? '✓' : ''}
                     </span>
-                    <span>#{option.title}</span>
+                    <span class="folio-ss-opt-title" title={`#${option.title}`}>
+                      #{option.title}
+                    </span>
                   </span>
                   <span class="folio-mono">{option.ident}</span>
                 </button>
