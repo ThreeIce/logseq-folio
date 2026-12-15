@@ -420,7 +420,7 @@ input[type='checkbox'] {
 
 .folio-cache-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
 }
@@ -428,10 +428,22 @@ input[type='checkbox'] {
 .folio-cache-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 12px;
-  margin-top: 4px;
+  align-items: center;
+  gap: 2px 6px;
+  margin-top: 2px;
   font-size: 12px;
   color: var(--folio-fg-muted);
+}
+
+.folio-cache-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.folio-cache-status .folio-dot {
+  width: 6px;
+  height: 6px;
 }
 
 .folio-badge {

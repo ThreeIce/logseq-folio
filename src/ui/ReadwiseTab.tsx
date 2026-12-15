@@ -25,10 +25,11 @@ export interface ReadwiseTabProps {
 }
 
 interface CacheStatusSummary {
-  readonly dotClass: string;
+  readonly dotClass: string | null;
   readonly label: string;
   readonly detail: string | null;
   readonly docCount: number;
+  readonly isEmpty: boolean;
   readonly isActiveScan: boolean;
   readonly isRebuilding: boolean;
   readonly errorMessage: string | null;
@@ -58,10 +59,11 @@ function summarizeCatalogFreshness(
   switch (freshness.kind) {
     case 'empty':
       return {
-        dotClass: 'folio-dot--idle',
+        dotClass: null,
         label: '未建立',
-        detail: '首次使用 /import from readwise 或点击重建本地缓存后自动建立。',
+        detail: null,
         docCount: entryCount,
+        isEmpty: true,
         isActiveScan: false,
         isRebuilding: false,
         errorMessage: null,
@@ -75,6 +77,7 @@ function summarizeCatalogFreshness(
         label: '正在拉取...',
         detail: freshness.detail,
         docCount: Math.max(entryCount, freshness.loadedCount),
+        isEmpty: false,
         isActiveScan: true,
         isRebuilding: false,
         errorMessage: null,
@@ -85,6 +88,7 @@ function summarizeCatalogFreshness(
         label: '正在增量刷新...',
         detail: null,
         docCount: Math.max(entryCount, freshness.loadedCount),
+        isEmpty: false,
         isActiveScan: false,
         isRebuilding: false,
         errorMessage: null,
@@ -95,6 +99,7 @@ function summarizeCatalogFreshness(
         label: '正在重建...',
         detail: freshness.detail,
         docCount: freshness.loadedCount,
+        isEmpty: false,
         isActiveScan: true,
         isRebuilding: true,
         errorMessage: null,
@@ -108,6 +113,7 @@ function summarizeCatalogFreshness(
             ? '已完成主体目录拉取，下次打开选择框时将自动补全带批注条目。'
             : null,
         docCount: Math.max(entryCount, freshness.loadedCount),
+        isEmpty: false,
         isActiveScan: false,
         isRebuilding: false,
         errorMessage: freshness.lastError?.message ?? null,
@@ -456,17 +462,28 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
         <div class="folio-item folio-item--stack">
           <div class="folio-cache-row">
             <div class="folio-row-text">
-              <div class="folio-row-title">
-                <span class={`folio-dot ${cacheSummary.dotClass}`} />
-                <span>本机 Catalog Cache</span>
-                <span class="folio-badge">{cacheSummary.label}</span>
-              </div>
-              <div class="folio-cache-meta">
-                <span>已缓存 {cacheSummary.docCount} 篇</span>
-                <span>范围：{scopeLabel}</span>
-                <span>最近刷新：{formatCacheTime(effectiveLastSyncedAt)}</span>
-              </div>
-              {cacheSummary.detail && (
+              <div class="folio-row-title">本机 Catalog Cache</div>
+              {cacheSummary.isEmpty ? (
+                <div class="folio-row-desc">{cacheSummary.label}</div>
+              ) : (
+                <div class="folio-cache-meta">
+                  <span class="folio-cache-status">
+                    {cacheSummary.dotClass && <span class={`folio-dot ${cacheSummary.dotClass}`} />}
+                    <span>{cacheSummary.label}</span>
+                  </span>
+                  <span>·</span>
+                  <span>{cacheSummary.docCount} 篇</span>
+                  <span>·</span>
+                  <span>{scopeLabel}</span>
+                  {effectiveLastSyncedAt && (
+                    <>
+                      <span>·</span>
+                      <span>{formatCacheTime(effectiveLastSyncedAt)} 刷新</span>
+                    </>
+                  )}
+                </div>
+              )}
+              {!isRebuildingNow && cacheSummary.detail && (
                 <div class="folio-row-desc">{cacheSummary.detail}</div>
               )}
             </div>
@@ -476,7 +493,7 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
               disabled={rebuildButtonDisabled}
               onClick={() => void handleRebuildClick()}
             >
-              {isRebuildingNow ? '重建中...' : '重建本地缓存'}
+              {isRebuildingNow ? '重建中...' : cacheSummary.isEmpty ? '建立本地缓存' : '重建本地缓存'}
             </button>
           </div>
 

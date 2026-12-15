@@ -1100,7 +1100,7 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
     expect(saveBtn.textContent).toBe('导入中...');
 
     const rebuildBtn = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent === '重建本地缓存',
+      (b) => b.textContent === '建立本地缓存' || b.textContent === '重建本地缓存',
     ) as HTMLButtonElement;
     expect(rebuildBtn.disabled).toBe(true);
   });
@@ -1248,16 +1248,20 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
     await flushUi();
 
     expect(container.textContent).toContain('未建立');
-    expect(container.textContent).toContain('已缓存 0 篇');
-    expect(container.textContent).toContain('范围：不含纯 Feed');
+    expect(container.textContent).not.toContain('已缓存 0 篇');
+    expect(container.textContent).not.toContain('首次使用 /import from readwise');
 
     const findRebuildBtn = () =>
       Array.from(container.querySelectorAll('button')).find(
-        (b) => b.textContent === '重建本地缓存' || b.textContent === '重建中...',
+        (b) =>
+          b.textContent === '建立本地缓存' ||
+          b.textContent === '重建本地缓存' ||
+          b.textContent === '重建中...',
       ) as HTMLButtonElement;
 
     const rebuildBtn = findRebuildBtn();
     expect(rebuildBtn).toBeDefined();
+    expect(rebuildBtn.textContent).toBe('建立本地缓存');
     expect(rebuildBtn.disabled).toBe(false);
 
     clickElement(rebuildBtn);
@@ -1282,8 +1286,9 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
     await flushUi();
 
     expect(container.textContent).toContain('已就绪');
-    expect(container.textContent).toContain('已缓存 3 篇');
-    expect(container.textContent).toContain('范围：包含纯 Feed');
+    expect(container.textContent).toContain('3 篇');
+    expect(container.textContent).toContain('包含纯 Feed');
+    expect(findRebuildBtn().textContent).toBe('重建本地缓存');
     expect(findRebuildBtn().disabled).toBe(false);
 
     emit({
