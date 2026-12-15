@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CatalogEntry, CatalogFreshnessState } from '../../src/catalog/types';
 import {
   createDefaultGraphConfig,
-  type GraphSharedConfigV1,
+  type GraphSharedConfigV2,
 } from '../../src/config/graph-config';
 import { createDefaultGraphLocalState } from '../../src/config/local-config';
 import {
@@ -107,14 +107,14 @@ function createFakeController(initial: PartialControllerSnapshot) {
     }),
     testToken: vi.fn(async () => ({ ok: true as const })),
     initializeAndEnable: vi.fn<PluginController['initializeAndEnable']>(
-      async (draftConfig: GraphSharedConfigV1) => ({
+      async (draftConfig) => ({
         ok: true as const,
         config: draftConfig,
         configPageUuid: 'cfg-page-uuid',
       }),
     ),
     saveConfig: vi.fn<PluginController['saveConfig']>(
-      async (nextConfig: GraphSharedConfigV1) => ({
+      async (nextConfig) => ({
         ok: true as const,
         config: nextConfig,
         configPageUuid: 'cfg-page-uuid',
@@ -157,16 +157,6 @@ function clickElement(el: Element): void {
 function inputText(input: HTMLInputElement, value: string): void {
   input.value = value;
   input.dispatchEvent(new Event('input', { bubbles: true }));
-}
-
-function toggleCheckbox(input: HTMLInputElement, checked: boolean): void {
-  input.checked = checked;
-  input.dispatchEvent(new Event('change', { bubbles: true }));
-}
-
-function selectValue(select: HTMLSelectElement, value: string): void {
-  select.value = value;
-  select.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
 describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () => {
@@ -227,22 +217,39 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
     await flushUi();
 
     expect(container.querySelector('.folio-pane-title')?.textContent).toBe('Readwise');
-    const sectionTitles = Array.from(container.querySelectorAll('.folio-section-title')).map((el) =>
+    const rwGroupTitles = Array.from(container.querySelectorAll('.folio-group-title')).map((el) =>
       el.textContent?.trim(),
     );
-    expect(sectionTitles).toEqual(['连接', '同步设置', '导入设置']);
+    expect(rwGroupTitles).toEqual(['连接', '同步设置', '导入设置']);
     expect(container.querySelector('#folio-readwise-token')).not.toBeNull();
     expect(container.querySelector('#folio-poll-interval')).not.toBeNull();
-    expect(container.querySelector('input[aria-label="排除纯 Feed 信息流"]')).not.toBeNull();
-    expect(container.querySelector('input[aria-label="包含纯 Feed 信息流"]')).not.toBeNull();
+    expect(
+      container.querySelector('button[role="switch"][aria-label="排除纯 Feed 信息流"]'),
+    ).not.toBeNull();
+    expect(
+      container.querySelector('button[role="switch"][aria-label="包含纯 Feed 信息流"]'),
+    ).not.toBeNull();
 
     clickElement(navButtons[2]!);
     await flushUi();
 
     expect(container.querySelector('.folio-pane-title')?.textContent).toBe('Schema');
-    expect(container.querySelector('input[aria-label="写入 Reader 标签"]')).not.toBeNull();
+    const schemaGroupTitles = Array.from(container.querySelectorAll('.folio-group-title')).map(
+      (el) => el.textContent?.trim(),
+    );
+    expect(schemaGroupTitles).toEqual([
+      '标题字符转义',
+      '文献页面',
+      '文档笔记块',
+      '高亮摘录块',
+    ]);
+    expect(container.textContent).not.toContain('写入 Reader 标签');
+    expect(container.querySelector('[aria-label="写入 Reader 标签"]')).toBeNull();
     expect(container.querySelector('#folio-slash-replacement')).not.toBeNull();
     expect(container.querySelector('#folio-hash-replacement')).not.toBeNull();
+    expect(container.querySelector('.folio-pane-header-right')?.textContent).toContain(
+      '刷新 Schema',
+    );
     expect(container.querySelectorAll('[data-slot-kind="tag"]').length).toBe(
       PUBLIC_TAG_SLOTS.length,
     );
@@ -283,7 +290,7 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
     expect(container.querySelector('#folio-readwise-token')).not.toBeNull();
   });
 
-  it('renders all 5 Tag slots and 11 Property slots without lock/unlock gate under Schema tab', async () => {
+  it('renders all 3 Tag slots and 11 Property slots with default checked monochrome checkboxes under Schema tab', async () => {
     const container = createContainer();
     const savedConfig = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
     const { controller } = createFakeController({
@@ -312,9 +319,15 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
     const propRows = container.querySelectorAll('[data-slot-kind="prop"]');
 
     expect(tagRows.length).toBe(PUBLIC_TAG_SLOTS.length);
-    expect(tagRows.length).toBe(5);
+    expect(tagRows.length).toBe(3);
     expect(propRows.length).toBe(PUBLIC_PROP_SLOTS.length);
     expect(propRows.length).toBe(11);
+
+    const checkboxes = container.querySelectorAll('.folio-cb[role="checkbox"]');
+    expect(checkboxes.length).toBe(14);
+    for (const cb of checkboxes) {
+      expect(cb.getAttribute('aria-checked')).toBe('true');
+    }
 
     for (const slot of PUBLIC_TAG_SLOTS) {
       const trigger = container.querySelector(`#folio-tag-select-${slot}`) as HTMLButtonElement;
@@ -329,14 +342,18 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
 
     expect(container.textContent).not.toContain('解锁修改');
     expect(container.textContent).not.toContain('（已复用）');
+    expect(container.textContent).not.toContain('[Tag]');
     expect(container.querySelector('.folio-sidebar-graph')?.textContent).toContain('folio-test');
     expect(container.querySelector('.folio-pane-header .folio-pane-title')?.textContent).toBe(
       'Schema',
     );
-    expect(container.querySelector('.folio-pane-header .folio-close-btn')).not.toBeNull();
+    expect(
+      container.querySelector('.folio-pane-header-right .folio-btn--sm')?.textContent,
+    ).toBe('刷新 Schema');
+    expect(container.querySelector('.folio-pane-header-right .folio-close-btn')).not.toBeNull();
   });
 
-  it('SearchSelect filters by display name and ident, disables incompatible properties, and never shows （已复用）', async () => {
+  it('SearchSelect hides ident at rest, filters by display name and ident inside dropdown, disables incompatible properties, and never shows （已复用）', async () => {
     const container = createContainer();
     const catalog = makeCatalog({
       props: [
@@ -390,6 +407,9 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
 
     const authorTrigger = container.querySelector('#folio-prop-select-author') as HTMLButtonElement;
     expect(authorTrigger).not.toBeNull();
+    expect(authorTrigger.textContent).toContain('默认');
+    expect(container.textContent).not.toContain(':plugin.property.logseq-folio/author');
+
     clickElement(authorTrigger);
     await flushUi();
 
@@ -397,6 +417,9 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
       'input[aria-label="搜索 属性槽位 Author (author)"]',
     ) as HTMLInputElement;
     expect(searchInput).not.toBeNull();
+    expect(container.querySelector('.folio-ss-dropdown')?.textContent).toContain(
+      ':plugin.property.logseq-folio/author',
+    );
 
     const incompatibleSingle = Array.from(container.querySelectorAll('[role="option"]')).find(
       (el) => el.textContent?.includes(':user.property/single-author'),
@@ -409,7 +432,7 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
 
     clickElement(incompatibleSingle);
     await flushUi();
-    expect(authorTrigger.textContent).toContain('默认 · Author');
+    expect(authorTrigger.textContent).toContain('默认');
 
     inputText(searchInput, 'writer');
     await flushUi();
@@ -421,12 +444,15 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
 
     clickElement(visibleOptions[0]!);
     await flushUi();
-    expect(authorTrigger.textContent).toContain('论文作者');
-    expect(authorTrigger.textContent).toContain(':user.property/writer');
+    expect(authorTrigger.textContent).toContain('→ 论文作者');
+    expect(authorTrigger.textContent).not.toContain(':user.property/writer');
     expect(container.textContent).not.toContain('（已复用）');
 
     clickElement(authorTrigger);
     await flushUi();
+    expect(container.querySelector('.folio-ss-dropdown')?.textContent).toContain(
+      ':user.property/writer',
+    );
     const searchInputAgain = container.querySelector(
       'input[aria-label="搜索 属性槽位 Author (author)"]',
     ) as HTMLInputElement;
@@ -437,10 +463,10 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
     expect(urlOption.textContent).toContain('类型不兼容');
     clickElement(urlOption);
     await flushUi();
-    expect(authorTrigger.textContent).toContain(':user.property/writer');
+    expect(authorTrigger.textContent).toContain('→ 论文作者');
   });
 
-  it('shows save-time confirmation modal ONLY when Tag/Property bindings change on an enabled graph', async () => {
+  it('shows save-time confirmation modal when Tag/Property bindings or enablement change on an enabled graph', async () => {
     const container = createContainer();
     const savedConfig = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
     const catalog = makeCatalog({
@@ -507,10 +533,18 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
     render(h(App, { controller, initialTab: 'schema' }), container);
     await flushUi();
 
-    const multiSelect = container.querySelector(
-      '#folio-multiclass-select-author',
-    ) as HTMLSelectElement;
-    selectValue(multiSelect, ':user.class/Person');
+    expect(container.querySelector('.folio-footer-meta')?.textContent).toContain(
+      '1 项待选新建节点默认 Tag',
+    );
+
+    const multiTrigger = container.querySelector('#folio-multiclass-select-author') as HTMLButtonElement;
+    expect(multiTrigger).not.toBeNull();
+    clickElement(multiTrigger);
+    await flushUi();
+    const personOpt = Array.from(container.querySelectorAll('.folio-ss-dropdown--narrow [role="option"]')).find(
+      (el) => el.textContent?.includes(':user.class/Person'),
+    ) as HTMLButtonElement;
+    clickElement(personOpt);
     await flushUi();
 
     const saveBtn = container.querySelector('.folio-footer .folio-btn--primary') as HTMLButtonElement;
@@ -540,8 +574,8 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
 
     const dialog = container.querySelector('[role="alertdialog"]');
     expect(dialog).not.toBeNull();
-    expect(dialog?.textContent).toContain('确认修改 Tag 或属性映射？');
-    expect(dialog?.textContent).toContain('保存后不会迁移历史页面');
+    expect(dialog?.textContent).toContain('确认修改 Schema 映射或启停状态？');
+    expect(dialog?.textContent).toContain('本次变更仅影响后续同步与导入');
     expect(spies.saveConfig).toHaveBeenCalledTimes(1);
 
     const cancelBtn = Array.from(dialog!.querySelectorAll('button')).find(
@@ -562,13 +596,15 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
 
     expect(container.querySelector('[role="alertdialog"]')).toBeNull();
     expect(spies.saveConfig).toHaveBeenCalledTimes(2);
-    expect(spies.saveConfig.mock.calls[1]?.[0].bindings.props.title).toEqual({
-      mode: 'existing',
-      ident: ':user.property/custom-title',
+    expect(
+      (spies.saveConfig.mock.calls[1]?.[0] as GraphSharedConfigV2).bindings.props.title,
+    ).toEqual({
+      enabled: true,
+      target: { mode: 'existing', ident: ':user.property/custom-title' },
     });
   });
 
-  it('dynamically shows 新建节点默认 Tag select for 0 / 1 / >=2 business tags', async () => {
+  it('dynamically shows 5B 新建节点默认 Tag sub-row with custom TagPicker (no native select) for 0 / 1 / >=2 business tags', async () => {
     const container = createContainer();
     const catalog = makeCatalog({
       tags: [
@@ -638,6 +674,7 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
     render(h(App, { controller, initialTab: 'schema' }), container);
     await flushUi();
 
+    expect(container.querySelectorAll('select').length).toBe(0);
     expect(container.querySelector('#folio-multiclass-select-author')).toBeNull();
 
     const authorTrigger = container.querySelector('#folio-prop-select-author') as HTMLButtonElement;
@@ -653,21 +690,231 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
 
     await chooseProp(':user.property/author-zero');
     expect(container.querySelector('#folio-multiclass-select-author')).toBeNull();
+    expect(container.querySelector('[data-slot="author"] .folio-sub-row')).toBeNull();
 
     await chooseProp(':user.property/author-one');
     expect(container.querySelector('#folio-multiclass-select-author')).toBeNull();
-    expect(container.textContent).toContain('自动附加唯一限定 Tag');
-    expect(container.textContent).toContain('Person');
+    const singleSubRow = container.querySelector('[data-slot="author"] .folio-sub-row');
+    expect(singleSubRow).not.toBeNull();
+    expect(singleSubRow?.textContent).toContain('新建节点默认 Tag');
+    expect(singleSubRow?.querySelector('.folio-map-static-tag')?.textContent).toBe('#Person');
 
     await chooseProp(':user.property/author-multi');
-    const multiSelect = container.querySelector('#folio-multiclass-select-author') as HTMLSelectElement;
-    expect(multiSelect).not.toBeNull();
-    const optionValues = Array.from(multiSelect.options).map((o) => o.value);
-    expect(optionValues).toEqual(['', ':user.class/Person', ':user.class/Org']);
+    expect(container.querySelectorAll('select').length).toBe(0);
+    const multiTrigger = container.querySelector(
+      '#folio-multiclass-select-author',
+    ) as HTMLButtonElement;
+    expect(multiTrigger).not.toBeNull();
+    expect(multiTrigger.textContent).toContain('选择默认 Tag');
+    expect(container.querySelector('.folio-footer-meta')?.textContent).toContain(
+      '1 项待选新建节点默认 Tag',
+    );
 
-    selectValue(multiSelect, ':user.class/Person');
+    clickElement(multiTrigger);
     await flushUi();
-    expect(multiSelect.value).toBe(':user.class/Person');
+    const narrowDropdown = container.querySelector('.folio-ss-dropdown--narrow');
+    expect(narrowDropdown).not.toBeNull();
+    expect(narrowDropdown?.textContent).toContain('#Person');
+    expect(narrowDropdown?.textContent).toContain(':user.class/Person');
+    expect(narrowDropdown?.textContent).toContain('#Organization');
+    expect(narrowDropdown?.textContent).toContain(':user.class/Org');
+
+    const personOpt = Array.from(narrowDropdown!.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes(':user.class/Person'),
+    ) as HTMLButtonElement;
+    clickElement(personOpt);
+    await flushUi();
+    expect(multiTrigger.textContent).toContain('#Person');
+    expect(container.querySelector('.folio-footer-meta')?.textContent).toBe('');
+  });
+
+  it('toggles Tag/Property checkboxes, collapses right trigger and 5B sub-row while preserving target, and triggers confirm modal on enablement change', async () => {
+    const container = createContainer();
+    const savedConfig = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
+    const catalog = makeCatalog({
+      tags: [
+        {
+          entityId: 10,
+          uuid: 't-10',
+          ident: ':user.class/Person',
+          title: 'Person',
+          extendsIdents: [],
+          propertyIdents: [],
+        },
+        {
+          entityId: 11,
+          uuid: 't-11',
+          ident: ':user.class/Org',
+          title: 'Organization',
+          extendsIdents: [],
+          propertyIdents: [],
+        },
+      ],
+      props: [
+        {
+          entityId: 303,
+          uuid: 'p-303',
+          ident: ':user.property/author-multi',
+          title: 'Author Multi',
+          type: 'node',
+          cardinality: 'many',
+          classes: [BUILTIN_CLASS_IDENTS.page, ':user.class/Person', ':user.class/Org'],
+        },
+      ],
+    });
+
+    const { controller, spies } = createFakeController({
+      lifecycle: {
+        status: 'enabled',
+        graphKey: 'test-db',
+        nextPollAt: null,
+        lastReport: null,
+      },
+      graphKey: 'test-db',
+      graphConfig: savedConfig,
+      configPageUuid: 'cfg-1',
+      localState: {
+        ...createDefaultGraphLocalState('fresh_init'),
+        enabled: true,
+        readwiseAccessToken: 'rw_tok',
+      },
+      schemaCatalog: catalog,
+      lastReport: null,
+    });
+
+    render(h(App, { controller, initialTab: 'schema' }), container);
+    await flushUi();
+
+    const authorTrigger = container.querySelector('#folio-prop-select-author') as HTMLButtonElement;
+    clickElement(authorTrigger);
+    await flushUi();
+    const multiOpt = Array.from(container.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes(':user.property/author-multi'),
+    ) as HTMLButtonElement;
+    clickElement(multiOpt);
+    await flushUi();
+
+    const multiTrigger = container.querySelector('#folio-multiclass-select-author') as HTMLButtonElement;
+    clickElement(multiTrigger);
+    await flushUi();
+    const personOpt = Array.from(container.querySelectorAll('.folio-ss-dropdown--narrow [role="option"]')).find(
+      (el) => el.textContent?.includes(':user.class/Person'),
+    ) as HTMLButtonElement;
+    clickElement(personOpt);
+    await flushUi();
+
+    const authorRow = container.querySelector('[data-slot="author"]') as HTMLElement;
+    const authorCb = authorRow.querySelector('.folio-cb') as HTMLButtonElement;
+    clickElement(authorCb);
+    await flushUi();
+
+    expect(authorCb.getAttribute('aria-checked')).toBe('false');
+    expect(authorRow.classList.contains('folio-flat-row--off')).toBe(true);
+    expect(container.querySelector('#folio-prop-select-author')).toBeNull();
+    expect(authorRow.querySelector('.folio-sub-row')).toBeNull();
+    expect(authorRow.textContent).not.toContain('不同步');
+    expect(authorRow.textContent).not.toContain('不附加');
+
+    clickElement(authorCb);
+    await flushUi();
+    expect(authorCb.getAttribute('aria-checked')).toBe('true');
+    expect(authorRow.classList.contains('folio-flat-row--off')).toBe(false);
+    expect(container.querySelector('#folio-prop-select-author')?.textContent).toContain(
+      '→ Author Multi',
+    );
+    expect(container.querySelector('#folio-multiclass-select-author')?.textContent).toContain(
+      '#Person',
+    );
+
+    const highlightRow = container.querySelector('[data-slot="highlight"]') as HTMLElement;
+    const highlightCb = highlightRow.querySelector('.folio-cb') as HTMLButtonElement;
+    clickElement(highlightCb);
+    await flushUi();
+    expect(highlightCb.getAttribute('aria-checked')).toBe('false');
+    expect(container.querySelector('#folio-tag-select-highlight')).toBeNull();
+
+    const saveBtn = container.querySelector('.folio-footer .folio-btn--primary') as HTMLButtonElement;
+    clickElement(saveBtn);
+    await flushUi();
+
+    const dialog = container.querySelector('[role="alertdialog"]');
+    expect(dialog).not.toBeNull();
+    const confirmBtn = Array.from(dialog!.querySelectorAll('button')).find(
+      (b) => b.textContent === '确认保存',
+    ) as HTMLButtonElement;
+    clickElement(confirmBtn);
+    await flushUi();
+
+    expect(spies.saveConfig).toHaveBeenCalledTimes(1);
+    const savedNext = spies.saveConfig.mock.calls[0]?.[0] as GraphSharedConfigV2;
+    expect(savedNext.bindings.tags.highlight).toEqual({
+      enabled: false,
+      target: { mode: 'default' },
+    });
+    expect(savedNext.bindings.props.author).toEqual({
+      enabled: true,
+      target: { mode: 'existing', ident: ':user.property/author-multi' },
+    });
+  });
+
+  it('allows saving when all 3 Tags and all 11 Properties are disabled', async () => {
+    const container = createContainer();
+    const savedConfig = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
+    const { controller, spies } = createFakeController({
+      lifecycle: {
+        status: 'enabled',
+        graphKey: 'test-db',
+        nextPollAt: null,
+        lastReport: null,
+      },
+      graphKey: 'test-db',
+      graphConfig: savedConfig,
+      configPageUuid: 'cfg-1',
+      localState: {
+        ...createDefaultGraphLocalState('fresh_init'),
+        enabled: true,
+        readwiseAccessToken: 'rw_tok',
+      },
+      schemaCatalog: makeCatalog(),
+      lastReport: null,
+    });
+
+    render(h(App, { controller, initialTab: 'schema' }), container);
+    await flushUi();
+
+    const checkboxes = Array.from(
+      container.querySelectorAll('.folio-cb[role="checkbox"]'),
+    ) as HTMLButtonElement[];
+    expect(checkboxes.length).toBe(14);
+    for (const cb of checkboxes) {
+      clickElement(cb);
+    }
+    await flushUi();
+
+    for (const cb of checkboxes) {
+      expect(cb.getAttribute('aria-checked')).toBe('false');
+    }
+
+    const saveBtn = container.querySelector('.folio-footer .folio-btn--primary') as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(false);
+    clickElement(saveBtn);
+    await flushUi();
+
+    const confirmBtn = Array.from(
+      container.querySelectorAll('[role="alertdialog"] button'),
+    ).find((b) => b.textContent === '确认保存') as HTMLButtonElement;
+    expect(confirmBtn).toBeDefined();
+    clickElement(confirmBtn);
+    await flushUi();
+
+    expect(spies.saveConfig).toHaveBeenCalledTimes(1);
+    const savedNext = spies.saveConfig.mock.calls[0]?.[0] as GraphSharedConfigV2;
+    for (const slot of PUBLIC_TAG_SLOTS) {
+      expect(savedNext.bindings.tags[slot].enabled).toBe(false);
+    }
+    for (const slot of PUBLIC_PROP_SLOTS) {
+      expect(savedNext.bindings.props[slot].enabled).toBe(false);
+    }
   });
 
   it('supports decoupled lifecycle UI on 同步状态 with no footer and navigates to Readwise when token is missing', async () => {
@@ -884,14 +1131,14 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
     await flushUi();
 
     const feedToggle = container.querySelector(
-      'input[aria-label="排除纯 Feed 信息流"]',
-    ) as HTMLInputElement;
+      'button[role="switch"][aria-label="排除纯 Feed 信息流"]',
+    ) as HTMLButtonElement;
     expect(feedToggle).not.toBeNull();
-    expect(feedToggle.checked).toBe(true);
+    expect(feedToggle.getAttribute('aria-checked')).toBe('true');
 
-    toggleCheckbox(feedToggle, false);
+    clickElement(feedToggle);
     await flushUi();
-    expect(feedToggle.checked).toBe(false);
+    expect(feedToggle.getAttribute('aria-checked')).toBe('false');
 
     const saveBtn = container.querySelector('.folio-footer .folio-btn--primary') as HTMLButtonElement;
     clickElement(saveBtn);
@@ -934,23 +1181,23 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
     expect(container.textContent).not.toContain('有未保存更改');
 
     const importPureFeedToggle = container.querySelector(
-      'input[aria-label="包含纯 Feed 信息流"]',
-    ) as HTMLInputElement;
+      'button[role="switch"][aria-label="包含纯 Feed 信息流"]',
+    ) as HTMLButtonElement;
     expect(importPureFeedToggle).not.toBeNull();
-    expect(importPureFeedToggle.checked).toBe(false);
+    expect(importPureFeedToggle.getAttribute('aria-checked')).toBe('false');
 
-    toggleCheckbox(importPureFeedToggle, true);
+    clickElement(importPureFeedToggle);
     await flushUi();
-    expect(importPureFeedToggle.checked).toBe(true);
+    expect(importPureFeedToggle.getAttribute('aria-checked')).toBe('true');
     expect(footer.getAttribute('data-dirty')).toBe('true');
     expect(container.textContent).toContain('有未保存更改');
 
-    toggleCheckbox(importPureFeedToggle, false);
+    clickElement(importPureFeedToggle);
     await flushUi();
     expect(footer.getAttribute('data-dirty')).toBe('false');
     expect(container.textContent).not.toContain('有未保存更改');
 
-    toggleCheckbox(importPureFeedToggle, true);
+    clickElement(importPureFeedToggle);
     await flushUi();
     expect(footer.getAttribute('data-dirty')).toBe('true');
 

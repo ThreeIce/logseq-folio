@@ -5,7 +5,7 @@ import type {
   PageEntity,
 } from '@logseq/libs/dist/LSPlugin';
 import { describe, expect, it, vi } from 'vitest';
-import { createDefaultGraphConfig, type GraphSharedConfigV1 } from '../../src/config/graph-config';
+import { createDefaultGraphConfig, type GraphSharedConfigV2 } from '../../src/config/graph-config';
 import type { LocalPluginSettings } from '../../src/config/local-config';
 import { makeAnchorKey } from '../../src/domain/anchors';
 import {
@@ -1094,7 +1094,7 @@ function createE2eHarness(
 
 async function bootAndInitDefault(
   harness: E2eHarness,
-  configOverride?: (base: GraphSharedConfigV1) => GraphSharedConfigV1,
+  configOverride?: (base: GraphSharedConfigV2) => GraphSharedConfigV2,
 ): Promise<void> {
   await harness.controller.boot();
   const base = createDefaultGraphConfig('2026-12-05T10:00:00.000Z');
@@ -1167,7 +1167,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     const docNote = docNoteBlocks[0]!;
     expect(docNote.parentId).toBe(docNotesContainers[0]!.id);
     expect(docNote.title).toBe('Doc note line 1\nDoc note line 2');
-    expect(docNote.tagIdents.has(TAG_SPECS.readwiseNote.defaultIdent)).toBe(true);
+    expect(docNote.tagIdents.has(TAG_SPECS.documentNote.defaultIdent)).toBe(true);
 
     const hlContainers = db.findContainersOnPage(refPage.id, 'highlights');
     expect(hlContainers).toHaveLength(1);
@@ -1176,7 +1176,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     const hl = hlBlocks[0]!;
     expect(hl.parentId).toBe(hlContainers[0]!.id);
     expect(hl.title).toBe('Highlight line 1\nHighlight line 2');
-    expect(hl.tagIdents.has(TAG_SPECS.readwiseHighlight.defaultIdent)).toBe(true);
+    expect(hl.tagIdents.has(TAG_SPECS.highlight.defaultIdent)).toBe(true);
     expect(hl.props.get(PROP_SPECS.highlightReaderUrl.defaultIdent)).toBe(
       'https://read.readwise.io/read/hl_1',
     );
@@ -1660,13 +1660,16 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     const originalFingerprint = touchedPage.props.get(INTERNAL_PROPS.syncFingerprint.ident);
 
     const currentConfig = harness.controller.getSnapshot().graphConfig!;
-    const reboundConfig: GraphSharedConfigV1 = {
+    const reboundConfig: GraphSharedConfigV2 = {
       ...currentConfig,
       bindings: {
         ...currentConfig.bindings,
         props: {
           ...currentConfig.bindings.props,
-          publication: { mode: 'existing', ident: ':user.property/custom-publication' },
+          publication: {
+            enabled: true,
+            target: { mode: 'existing', ident: ':user.property/custom-publication' },
+          },
         },
       },
     };
@@ -1793,7 +1796,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'feed_tagged'))).toHaveLength(0);
 
     const cfg = harness.controller.getSnapshot().graphConfig!;
-    const allowFeedConfig: GraphSharedConfigV1 = {
+    const allowFeedConfig: GraphSharedConfigV2 = {
       ...cfg,
       sources: {
         readwiseReader: {
@@ -2246,5 +2249,154 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
     } finally {
       init.controller.dispose();
     }
+  });
+
+  it('6. Disabling tags and properties applies across both Sync and Import without full rescan, and re-enabling backfills on touch', async () => {
+    const db = new InMemoryLogseqDb('graph-v2-schema-toggle');
+    const reader = new MockReaderServer();
+    reader.upsert({
+      id: 'doc_sync_toggle',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Sync Toggle Article',
+      summary: 'Initial summary',
+      notes: 'Note body',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+    reader.upsert({
+      id: 'hl_sync_toggle',
+      parent_id: 'doc_sync_toggle',
+      category: 'highlight',
+      content: 'Highlight quote',
+      url: 'https://read.readwise.io/read/hl_sync_toggle',
+      location_offset: 10,
+      created_at: '2026-12-05T09:00:00.000Z',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+    reader.upsert({
+      id: 'doc_import_toggle',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Import Toggle Article',
+      summary: 'Import summary',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+
+    const harness = createE2eHarness(db, reader);
+    await bootAndInitDefault(harness, (base) => ({
+      ...base,
+      bindings: {
+        ...base.bindings,
+        tags: {
+          ...base.bindings.tags,
+          reference: { enabled: false, target: { mode: 'default' } },
+          highlight: { enabled: false, target: { mode: 'default' } },
+        },
+        props: {
+          ...base.bindings.props,
+          summary: { enabled: false, target: { mode: 'default' } },
+          highlightReaderUrl: { enabled: false, target: { mode: 'default' } },
+        },
+      },
+    }));
+
+    expect(db.tagsByIdent.has(TAG_SPECS.reference.defaultIdent)).toBe(false);
+    expect(db.tagsByIdent.has(TAG_SPECS.highlight.defaultIdent)).toBe(false);
+    expect(db.tagsByIdent.has(TAG_SPECS.documentNote.defaultIdent)).toBe(true);
+    expect(db.propsByIdent.has(PROP_SPECS.summary.defaultIdent)).toBe(false);
+
+    await harness.controller.triggerSync('manual');
+    const syncRefPage = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_sync_toggle'))[0]!;
+    const syncHl = db.findByAnchor(makeAnchorKey('readwise-reader', 'highlight', 'hl_sync_toggle'))[0]!;
+    expect(syncRefPage.tagIdents.has(TAG_SPECS.reference.defaultIdent)).toBe(false);
+    expect(syncRefPage.props.get(PROP_SPECS.title.defaultIdent)).toBe('Sync Toggle Article');
+    expect(syncRefPage.props.has(PROP_SPECS.summary.defaultIdent)).toBe(false);
+    expect(syncHl.tagIdents.has(TAG_SPECS.highlight.defaultIdent)).toBe(false);
+    expect(syncHl.props.has(PROP_SPECS.highlightReaderUrl.defaultIdent)).toBe(false);
+
+    const importRes = await harness.controller.confirmImport('doc_import_toggle');
+    expect(importRes.ok).toBe(true);
+    const importRefPage = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_import_toggle'))[0]!;
+    expect(importRefPage.tagIdents.has(TAG_SPECS.reference.defaultIdent)).toBe(false);
+    expect(importRefPage.props.get(PROP_SPECS.title.defaultIdent)).toBe('Import Toggle Article');
+    expect(importRefPage.props.has(PROP_SPECS.summary.defaultIdent)).toBe(false);
+
+    reader.upsert({
+      id: 'doc_sync_toggle',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Sync Toggle Article',
+      summary: 'Changed disabled summary on remote',
+      notes: 'Note body',
+      updated_at: '2026-12-05T10:05:00.000Z',
+    });
+    db.resetCounters();
+    const noopSync = await harness.controller.triggerSync('manual');
+    expect(noopSync?.kind).toBe('completed');
+    if (noopSync?.kind === 'completed') {
+      expect(noopSync.report.noOpDocs).toBe(1);
+      expect(noopSync.report.totalWriteCalls).toBe(0);
+    }
+    expect(db.counters.total).toBe(0);
+
+    const currentCfg = harness.controller.getSnapshot().graphConfig!;
+    const reenabledRes = await harness.controller.saveConfig({
+      ...currentCfg,
+      bindings: {
+        ...currentCfg.bindings,
+        tags: {
+          ...currentCfg.bindings.tags,
+          reference: { enabled: true, target: { mode: 'default' } },
+          highlight: { enabled: true, target: { mode: 'default' } },
+        },
+        props: {
+          ...currentCfg.bindings.props,
+          summary: { enabled: true, target: { mode: 'default' } },
+          highlightReaderUrl: { enabled: true, target: { mode: 'default' } },
+        },
+      },
+    });
+    expect(reenabledRes.ok).toBe(true);
+    expect(db.tagsByIdent.has(TAG_SPECS.reference.defaultIdent)).toBe(true);
+    expect(db.tagsByIdent.has(TAG_SPECS.highlight.defaultIdent)).toBe(true);
+    expect(db.propsByIdent.has(PROP_SPECS.summary.defaultIdent)).toBe(true);
+
+    reader.upsert({
+      id: 'doc_sync_toggle',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Sync Toggle Article',
+      summary: 'Changed disabled summary on remote',
+      notes: 'Note body',
+      updated_at: '2026-12-05T10:10:00.000Z',
+    });
+    reader.upsert({
+      id: 'hl_sync_toggle',
+      parent_id: 'doc_sync_toggle',
+      category: 'highlight',
+      content: 'Highlight quote',
+      url: 'https://read.readwise.io/read/hl_sync_toggle',
+      location_offset: 10,
+      created_at: '2026-12-05T09:00:00.000Z',
+      updated_at: '2026-12-05T10:10:00.000Z',
+    });
+
+    const backfillSync = await harness.controller.triggerSync('manual');
+    expect(backfillSync?.kind).toBe('completed');
+    if (backfillSync?.kind === 'completed') {
+      expect(backfillSync.report.fullRescan).toBe(false);
+    }
+    expect(syncRefPage.tagIdents.has(TAG_SPECS.reference.defaultIdent)).toBe(true);
+    expect(syncRefPage.props.get(PROP_SPECS.summary.defaultIdent)).toBe(
+      'Changed disabled summary on remote',
+    );
+    expect(syncHl.tagIdents.has(TAG_SPECS.highlight.defaultIdent)).toBe(true);
+    expect(syncHl.props.get(PROP_SPECS.highlightReaderUrl.defaultIdent)).toBe(
+      'https://read.readwise.io/read/hl_sync_toggle',
+    );
   });
 });

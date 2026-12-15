@@ -1,7 +1,16 @@
 import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
 import { describe, expect, it, vi } from 'vitest';
-import { createDefaultGraphConfig, type GraphSharedConfigV1 } from '../../src/config/graph-config';
-import { INTERNAL_PROPS, PROP_SPECS, TAG_SPECS } from '../../src/domain/schema-specs';
+import {
+  createDefaultGraphConfig,
+  type GraphSharedConfigV2,
+} from '../../src/config/graph-config';
+import {
+  INTERNAL_PROPS,
+  PROP_SPECS,
+  PUBLIC_PROP_SLOTS,
+  PUBLIC_TAG_SLOTS,
+  TAG_SPECS,
+} from '../../src/domain/schema-specs';
 import type { GraphSchemaCatalog } from '../../src/domain/types';
 import { attachPropertyToTag, provisionSchemaAndMounts } from '../../src/logseq/schema-manager';
 
@@ -13,7 +22,7 @@ function emptyCatalog(): GraphSchemaCatalog {
 }
 
 describe('schema-manager', () => {
-  it('creates missing internal props, deduplicated default public props (with A1 rename + hide-empty-value), default tags, extends, and mounts', async () => {
+  it('creates missing internal props, deduplicated default public props (with A1 rename + hide-empty-value), 3 flat default tags, 0 extends, and mounts', async () => {
     let nextId = 100;
     const upsertProperty = vi.fn(async (key: string) => {
       nextId += 1;
@@ -41,10 +50,7 @@ describe('schema-manager', () => {
       },
     } as unknown as ILSPluginUser;
 
-    const config: GraphSharedConfigV1 = {
-      ...createDefaultGraphConfig('2026-12-05T00:00:00.000Z'),
-      features: { importReaderTags: true },
-    };
+    const config: GraphSharedConfigV2 = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
 
     const result = await provisionSchemaAndMounts(sdk, config, emptyCatalog());
 
@@ -65,27 +71,32 @@ describe('schema-manager', () => {
       expect(call[2]).toBe(true);
     }
 
-    expect(createTag).toHaveBeenCalledTimes(5);
-    expect(addTagExtends).toHaveBeenCalledTimes(2);
-    expect(addTagExtends).toHaveBeenCalledWith('tag-uuid-ReadwiseNote', 'tag-uuid-DocumentNote');
-    expect(addTagExtends).toHaveBeenCalledWith(
-      'tag-uuid-ReadwiseHighlight',
-      'tag-uuid-Highlight',
-    );
+    expect(createTag).toHaveBeenCalledTimes(3);
+    expect(addTagExtends).not.toHaveBeenCalled();
 
     const mountedIdents = addTagProperty.mock.calls.map((c) => c[1]);
     for (const internalSpec of Object.values(INTERNAL_PROPS)) {
       expect(mountedIdents).not.toContain(internalSpec.ident);
     }
+    expect(addTagProperty).toHaveBeenCalledWith(
+      expect.any(Number),
+      PROP_SPECS.highlightReaderUrl.defaultIdent,
+    );
     expect(result.updatedConfig.bindings.props.docTags).toEqual({
-      mode: 'default',
-      resolvedIdent: PROP_SPECS.docTags.defaultIdent,
+      enabled: true,
+      target: {
+        mode: 'default',
+        resolvedIdent: PROP_SPECS.docTags.defaultIdent,
+      },
     });
     expect(result.updatedConfig.bindings.props.highlightTags).toEqual({
-      mode: 'default',
-      resolvedIdent: PROP_SPECS.highlightTags.defaultIdent,
+      enabled: true,
+      target: {
+        mode: 'default',
+        resolvedIdent: PROP_SPECS.highlightTags.defaultIdent,
+      },
     });
-    expect(result.createdCount).toBe(4 + 9 + 5);
+    expect(result.createdCount).toBe(4 + 9 + 3);
     expect(result.writeCalls).toBeGreaterThan(0);
   });
 
@@ -168,6 +179,7 @@ describe('schema-manager', () => {
             PROP_SPECS.summary.defaultIdent,
             PROP_SPECS.publishedDate.defaultIdent,
             PROP_SPECS.savedAt.defaultIdent,
+            PROP_SPECS.docTags.defaultIdent,
           ],
         },
       ],
@@ -183,17 +195,6 @@ describe('schema-manager', () => {
         },
       ],
       [
-        TAG_SPECS.readwiseNote.defaultIdent,
-        {
-          entityId: 603,
-          uuid: 'tag-rn',
-          ident: TAG_SPECS.readwiseNote.defaultIdent,
-          title: 'ReadwiseNote',
-          extendsIdents: [TAG_SPECS.documentNote.defaultIdent],
-          propertyIdents: [],
-        },
-      ],
-      [
         TAG_SPECS.highlight.defaultIdent,
         {
           entityId: 604,
@@ -201,30 +202,22 @@ describe('schema-manager', () => {
           ident: TAG_SPECS.highlight.defaultIdent,
           title: 'Highlight',
           extendsIdents: [],
-          propertyIdents: [],
-        },
-      ],
-      [
-        TAG_SPECS.readwiseHighlight.defaultIdent,
-        {
-          entityId: 605,
-          uuid: 'tag-rhl',
-          ident: TAG_SPECS.readwiseHighlight.defaultIdent,
-          title: 'ReadwiseHighlight',
-          extendsIdents: [TAG_SPECS.highlight.defaultIdent],
-          propertyIdents: [PROP_SPECS.highlightReaderUrl.defaultIdent],
+          propertyIdents: [
+            PROP_SPECS.highlightTags.defaultIdent,
+            PROP_SPECS.highlightReaderUrl.defaultIdent,
+          ],
         },
       ],
     ]);
 
     const baseConfig = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
-    const config: GraphSharedConfigV1 = {
+    const config: GraphSharedConfigV2 = {
       ...baseConfig,
       bindings: {
         ...baseConfig.bindings,
         props: {
           ...baseConfig.bindings.props,
-          author: { mode: 'existing', ident: ':user.property/custom-author' },
+          author: { enabled: true, target: { mode: 'existing', ident: ':user.property/custom-author' } },
         },
       },
     };
@@ -286,5 +279,138 @@ describe('schema-manager', () => {
       [11, 22, 33],
       { entityId: true, reset: true },
     );
+  });
+
+  it('skips creating and mounting disabled tags/properties, keeps shared defaultKey untouched for disabled sibling, and supports zero-enabled config', async () => {
+    let nextId = 200;
+    const createdProps = new Map<string, { id: number; uuid: string; ident: string }>();
+    const createdTags = new Map<string, { id: number; uuid: string; ident: string }>();
+
+    const upsertProperty = vi.fn(async (key: string) => {
+      nextId += 1;
+      const ident = `:plugin.property.logseq-folio/${key}`;
+      const record = { id: nextId, ident, uuid: `uuid-${key}` };
+      createdProps.set(ident, record);
+      return record;
+    });
+    const getProperty = vi.fn(async (key: string) => {
+      return createdProps.get(`:plugin.property.logseq-folio/${key}`) ?? null;
+    });
+    const updateBlock = vi.fn(async () => undefined);
+    const upsertBlockProperty = vi.fn(async () => undefined);
+    const createTag = vi.fn(async (name: string) => {
+      nextId += 1;
+      const ident = `:plugin.class.logseq-folio/${name}`;
+      const record = { id: nextId, uuid: `tag-uuid-${name}`, ident, title: name };
+      createdTags.set(ident, record);
+      return record;
+    });
+    const getTag = vi.fn(async (ident: string) => createdTags.get(ident) ?? null);
+    const addTagProperty = vi.fn(async () => undefined);
+
+    const sdk = {
+      Editor: {
+        getProperty,
+        upsertProperty,
+        updateBlock,
+        upsertBlockProperty,
+        getTag,
+        createTag,
+        addTagProperty,
+      },
+    } as unknown as ILSPluginUser;
+
+    const base = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
+    const zeroEnabledTags = { ...base.bindings.tags };
+    for (const slot of PUBLIC_TAG_SLOTS) {
+      zeroEnabledTags[slot] = { enabled: false, target: { mode: 'default' } };
+    }
+    const zeroEnabledProps = { ...base.bindings.props };
+    for (const slot of PUBLIC_PROP_SLOTS) {
+      zeroEnabledProps[slot] = { enabled: false, target: { mode: 'default' } };
+    }
+
+    const zeroConfig: GraphSharedConfigV2 = {
+      ...base,
+      bindings: { ...base.bindings, tags: zeroEnabledTags, props: zeroEnabledProps },
+    };
+
+    const zeroResult = await provisionSchemaAndMounts(sdk, zeroConfig, emptyCatalog());
+    expect(upsertProperty.mock.calls.map((c) => c[0])).toEqual([
+      'config',
+      'source-anchors',
+      'container-role',
+      'sync-fingerprint',
+    ]);
+    expect(createTag).not.toHaveBeenCalled();
+    expect(addTagProperty).not.toHaveBeenCalled();
+    expect(zeroResult.createdCount).toBe(4);
+
+    upsertProperty.mockClear();
+    createTag.mockClear();
+    addTagProperty.mockClear();
+
+    const partialConfig: GraphSharedConfigV2 = {
+      ...zeroConfig,
+      bindings: {
+        ...zeroConfig.bindings,
+        tags: {
+          ...zeroConfig.bindings.tags,
+          highlight: { enabled: true, target: { mode: 'default' } },
+        },
+        props: {
+          ...zeroConfig.bindings.props,
+          title: { enabled: true, target: { mode: 'default' } },
+          highlightTags: { enabled: true, target: { mode: 'default' } },
+        },
+      },
+    };
+
+    const partialResult = await provisionSchemaAndMounts(sdk, partialConfig, emptyCatalog());
+    const partialPropKeys = upsertProperty.mock.calls.map((c) => c[0]);
+    expect(partialPropKeys).toEqual(['title', 'tags']);
+    expect(createTag.mock.calls.map((c) => c[0])).toEqual(['Highlight']);
+    expect(addTagProperty).toHaveBeenCalledTimes(1);
+    expect(addTagProperty).toHaveBeenCalledWith(
+      expect.any(Number),
+      PROP_SPECS.highlightTags.defaultIdent,
+    );
+    expect(partialResult.updatedConfig.bindings.props.docTags).toEqual({
+      enabled: false,
+      target: { mode: 'default' },
+    });
+    expect(partialResult.updatedConfig.bindings.props.highlightTags).toEqual({
+      enabled: true,
+      target: { mode: 'default', resolvedIdent: PROP_SPECS.highlightTags.defaultIdent },
+    });
+
+    upsertProperty.mockClear();
+    createTag.mockClear();
+    addTagProperty.mockClear();
+
+    const reenabledConfig: GraphSharedConfigV2 = {
+      ...partialResult.updatedConfig,
+      bindings: {
+        ...partialResult.updatedConfig.bindings,
+        tags: {
+          ...partialResult.updatedConfig.bindings.tags,
+          reference: { enabled: true, target: { mode: 'default' } },
+        },
+        props: {
+          ...partialResult.updatedConfig.bindings.props,
+          docTags: { enabled: true, target: { mode: 'default' } },
+        },
+      },
+    };
+
+    const reenabledResult = await provisionSchemaAndMounts(sdk, reenabledConfig, emptyCatalog());
+    expect(upsertProperty).not.toHaveBeenCalled();
+    expect(createTag.mock.calls.map((c) => c[0])).toEqual(['Reference']);
+    expect(addTagProperty).toHaveBeenCalledWith(expect.any(Number), PROP_SPECS.title.defaultIdent);
+    expect(addTagProperty).toHaveBeenCalledWith(expect.any(Number), PROP_SPECS.docTags.defaultIdent);
+    expect(reenabledResult.updatedConfig.bindings.props.docTags).toEqual({
+      enabled: true,
+      target: { mode: 'default', resolvedIdent: PROP_SPECS.docTags.defaultIdent },
+    });
   });
 });

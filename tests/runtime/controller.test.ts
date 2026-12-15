@@ -6,7 +6,7 @@ import {
   computeAdmissionRuleHash,
   createDefaultGraphConfig,
   serializeGraphSharedConfig,
-  type GraphSharedConfigV1,
+  type GraphSharedConfigV2,
 } from '../../src/config/graph-config';
 import {
   createDefaultGraphLocalState,
@@ -123,7 +123,7 @@ function createEmptyGraphFixture(graphKey: string, isDbGraph = true): GraphFixtu
 
 function createProvisionedGraphFixture(graphKey: string): {
   fixture: GraphFixture;
-  config: GraphSharedConfigV1;
+  config: GraphSharedConfigV2;
 } {
   const fixture = createEmptyGraphFixture(graphKey, true);
   const base = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
@@ -158,7 +158,7 @@ function createProvisionedGraphFixture(graphKey: string): {
   }
 
   for (const slot of PUBLIC_PROP_SLOTS) {
-    props[slot] = { mode: 'default', resolvedIdent: PROP_SPECS[slot].defaultIdent };
+    props[slot] = { enabled: true, target: { mode: 'default', resolvedIdent: PROP_SPECS[slot].defaultIdent } };
   }
 
   for (const slot of PUBLIC_TAG_SLOTS) {
@@ -169,13 +169,13 @@ function createProvisionedGraphFixture(graphKey: string): {
       uuid: `tag-uuid-${slot}`,
       ident: spec.defaultIdent,
       title: spec.defaultName,
-      extendsIdents: spec.extendsSlot ? [TAG_SPECS[spec.extendsSlot].defaultIdent] : [],
+      extendsIdents: [],
       propertyIdents: [],
     });
-    tags[slot] = { mode: 'default', resolvedIdent: spec.defaultIdent };
+    tags[slot] = { enabled: true, target: { mode: 'default', resolvedIdent: spec.defaultIdent } };
   }
 
-  const config: GraphSharedConfigV1 = {
+  const config: GraphSharedConfigV2 = {
     ...base,
     bindings: { ...base.bindings, tags, props },
   };
@@ -1149,7 +1149,13 @@ describe('runtime/controller', () => {
     const saveRes = await controller.saveConfig(
       {
         ...config,
-        features: { importReaderTags: true },
+        bindings: {
+          ...config.bindings,
+          props: {
+            ...config.bindings.props,
+            docTags: { enabled: true, target: { mode: 'default' } },
+          },
+        },
       },
       { pollIntervalMinutes: 15 },
     );
@@ -1956,7 +1962,7 @@ describe('runtime/controller', () => {
         ],
       },
     ];
-    const configWithFeed: GraphSharedConfigV1 = {
+    const configWithFeed: GraphSharedConfigV2 = {
       ...config,
       sources: {
         readwiseReader: {

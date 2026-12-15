@@ -2,7 +2,7 @@ import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
 import {
   parseGraphSharedConfig,
   serializeGraphSharedConfig,
-  type GraphSharedConfigV1,
+  type GraphSharedConfigV2,
 } from '../config/graph-config';
 import { INTERNAL_PROPS } from '../domain/schema-specs';
 import { decodeJsonPropertyValue } from './codecs';
@@ -30,7 +30,7 @@ export type LoadSharedConfigResult =
       readonly pageUuid: string;
       readonly pageEntityId: number;
       readonly title: string;
-      readonly config: GraphSharedConfigV1;
+      readonly config: GraphSharedConfigV2;
       readonly error?: undefined;
     }
   | {
@@ -210,7 +210,7 @@ async function resolveAvailableConfigPageTitle(sdk: ILSPluginUser): Promise<stri
 
 export async function saveSharedConfig(
   sdk: ILSPluginUser,
-  config: GraphSharedConfigV1,
+  config: GraphSharedConfigV2,
   existingPageUuid?: string,
 ): Promise<SaveSharedConfigResult> {
   let writeCalls = 0;

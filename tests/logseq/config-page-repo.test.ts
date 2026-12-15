@@ -1,6 +1,10 @@
 import type { ILSPluginUser, PageEntity } from '@logseq/libs/dist/LSPlugin';
 import { describe, expect, it, vi } from 'vitest';
-import { createDefaultGraphConfig, serializeGraphSharedConfig } from '../../src/config/graph-config';
+import {
+  type GraphSharedConfigV2,
+  createDefaultGraphConfig,
+  serializeGraphSharedConfig,
+} from '../../src/config/graph-config';
 import { INTERNAL_PROPS } from '../../src/domain/schema-specs';
 import {
   DEFAULT_CONFIG_PAGE_TITLE,
@@ -11,7 +15,27 @@ import {
 
 describe('config-page-repo', () => {
   it('finds renamed config page via hidden property and deterministically picks earliest on duplicates', async () => {
-    const config = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
+    const base = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
+    const config: GraphSharedConfigV2 = {
+      ...base,
+      bindings: {
+        ...base.bindings,
+        tags: {
+          ...base.bindings.tags,
+          highlight: {
+            enabled: false,
+            target: { mode: 'existing', ident: ':user.class/CustomHighlight' },
+          },
+        },
+        props: {
+          ...base.bindings.props,
+          summary: {
+            enabled: false,
+            target: { mode: 'default' },
+          },
+        },
+      },
+    };
     const serialized = serializeGraphSharedConfig(config);
 
     const sdk = {
@@ -47,6 +71,15 @@ describe('config-page-repo', () => {
     expect(loaded).not.toBeNull();
     expect(loaded?.error).toBeUndefined();
     expect(loaded?.config).toEqual(config);
+    expect(loaded?.config?.schemaVersion).toBe(2);
+    expect(loaded?.config?.bindings.tags.highlight).toEqual({
+      enabled: false,
+      target: { mode: 'existing', ident: ':user.class/CustomHighlight' },
+    });
+    expect(loaded?.config?.bindings.props.summary).toEqual({
+      enabled: false,
+      target: { mode: 'default' },
+    });
   });
 
   it('returns null when missing and { error } when malformed', async () => {

@@ -12,8 +12,9 @@ import type {
 } from '../../src/catalog/types';
 import {
   createDefaultGraphConfig,
+  extractPropEnablement,
   serializeGraphSharedConfig,
-  type GraphSharedConfigV1,
+  type GraphSharedConfigV2,
 } from '../../src/config/graph-config';
 import { makeAnchorKey } from '../../src/domain/anchors';
 import {
@@ -53,15 +54,15 @@ interface MockImportGraphState {
   pageTagPairs: Array<[number, string]>;
 }
 
-function buildProvisionedConfig(): GraphSharedConfigV1 {
+function buildProvisionedConfig(): GraphSharedConfigV2 {
   const base = createDefaultGraphConfig('2026-12-07T00:00:00.000Z');
   const tags = { ...base.bindings.tags };
   for (const slot of PUBLIC_TAG_SLOTS) {
-    tags[slot] = { mode: 'default', resolvedIdent: TAG_SPECS[slot].defaultIdent };
+    tags[slot] = { enabled: true, target: { mode: 'default', resolvedIdent: TAG_SPECS[slot].defaultIdent } };
   }
   const props = { ...base.bindings.props };
   for (const slot of PUBLIC_PROP_SLOTS) {
-    props[slot] = { mode: 'default', resolvedIdent: PROP_SPECS[slot].defaultIdent };
+    props[slot] = { enabled: true, target: { mode: 'default', resolvedIdent: PROP_SPECS[slot].defaultIdent } };
   }
   return {
     ...base,
@@ -124,23 +125,17 @@ function createMockSdk(state: MockImportGraphState) {
         ':logseq.property/classes': [],
       },
     ]),
-    ...tagEntities.map((t, idx) => {
-      const slot = PUBLIC_TAG_SLOTS[idx];
-      const extendsSlot = slot ? TAG_SPECS[slot].extendsSlot : null;
-      return [
-        {
-          ':db/id': t.id,
-          ':db/ident': t.ident,
-          ':block/uuid': t.uuid,
-          ':block/title': t.title,
-          ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.tag }],
-          ':logseq.property.class/extends': extendsSlot
-            ? [{ ':db/ident': TAG_SPECS[extendsSlot].defaultIdent }]
-            : [],
-          ':logseq.property.class/properties': [],
-        },
-      ];
-    }),
+    ...tagEntities.map((t) => [
+      {
+        ':db/id': t.id,
+        ':db/ident': t.ident,
+        ':block/uuid': t.uuid,
+        ':block/title': t.title,
+        ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.tag }],
+        ':logseq.property.class/extends': [],
+        ':logseq.property.class/properties': [],
+      },
+    ]),
   ];
 
   const writeCalls: Array<{ method: string; args: unknown[] }> = [];
@@ -723,7 +718,7 @@ describe('runtime/import-runner', () => {
     };
 
     const docFp = formatPageFingerprints(
-      new Map([['readwise-reader', computeDocFingerprint(docMeta, config.features)]]),
+      new Map([['readwise-reader', computeDocFingerprint(docMeta, extractPropEnablement(config))]]),
     );
     const docAnchor = makeAnchorKey('readwise-reader', 'doc', 'doc-existing');
 
@@ -841,7 +836,7 @@ describe('runtime/import-runner', () => {
       updatedAt: '2026-12-07T10:00:00.000Z',
     };
     const docFp = formatPageFingerprints(
-      new Map([['readwise-reader', computeDocFingerprint(docMeta, config.features)]]),
+      new Map([['readwise-reader', computeDocFingerprint(docMeta, extractPropEnablement(config))]]),
     );
     const hlFp = computeHighlightFingerprint(
       {
@@ -858,7 +853,7 @@ describe('runtime/import-runner', () => {
         },
         updatedAt: '2026-12-07T09:10:00.000Z',
       },
-      config.features,
+      extractPropEnablement(config),
     );
 
     const { sdk, writeCalls } = createMockSdk({
@@ -894,7 +889,7 @@ describe('runtime/import-runner', () => {
           ':block/title': 'Quoted text',
           ':block/page': { ':db/id': 701 },
           ':block/parent': { ':db/id': 701 },
-          ':block/tags': [{ ':db/ident': TAG_SPECS.readwiseHighlight.defaultIdent }],
+          ':block/tags': [{ ':db/ident': TAG_SPECS.highlight.defaultIdent }],
           [INTERNAL_PROPS.sourceAnchors.ident]: [hlAnchor],
           [INTERNAL_PROPS.syncFingerprint.ident]: hlFp,
           [PROP_SPECS.highlightReaderUrl.defaultIdent]: 'https://read.readwise.io/read/hl-clear-1',
@@ -1258,5 +1253,76 @@ describe('runtime/import-runner', () => {
     expect(failOutcome.kind).toBe('config_missing');
     expect(capturedSignal?.aborted).toBe(true);
     expect(mergeSpy).not.toHaveBeenCalled();
+  });
+
+  it('skips disabled tags and properties during manual Import while still writing enabled properties', async () => {
+    const base = buildProvisionedConfig();
+    const config: GraphSharedConfigV2 = {
+      ...base,
+      bindings: {
+        ...base.bindings,
+        tags: {
+          ...base.bindings.tags,
+          reference: { enabled: false, target: { mode: 'default' } },
+          documentNote: { enabled: false, target: { mode: 'default' } },
+        },
+        props: {
+          ...base.bindings.props,
+          publication: { enabled: false, target: { mode: 'default' } },
+          summary: { enabled: false, target: { mode: 'default' } },
+        },
+      },
+    };
+
+    const { sdk, writeCalls } = createMockSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: CONFIG_PAGE_UUID,
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [],
+      allPages: [],
+      pageTagPairs: [],
+    });
+
+    const { port } = createMemoryStoragePort();
+    const listPage = vi.fn(
+      async (_token: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
+        if (params.id === 'doc-import-disabled') {
+          return {
+            count: 1,
+            nextPageCursor: null,
+            results: [
+              makeRawDoc({
+                id: 'doc-import-disabled',
+                title: 'Import Disabled Props',
+                notes: 'Doc note body',
+              }),
+            ],
+          };
+        }
+        return { count: 0, nextPageCursor: null, results: [] };
+      },
+    );
+
+    const catalogManager = new CatalogManager({ readerClient: { listPage }, storage: port });
+    const outcome = await executeImportRun({
+      sdk,
+      readerClient: { listPage },
+      catalogManager,
+      token: TEST_TOKEN,
+      remoteDocId: 'doc-import-disabled',
+    });
+
+    expect(outcome.kind).toBe('imported');
+    expect(writeCalls.filter((c) => c.method === 'addBlockTag')).toHaveLength(0);
+    const upsertedPropKeys = writeCalls
+      .filter((c) => c.method === 'upsertBlockProperty')
+      .map((c) => c.args[1]);
+    expect(upsertedPropKeys).toContain(PROP_SPECS.title.defaultIdent);
+    expect(upsertedPropKeys).not.toContain(PROP_SPECS.publication.defaultIdent);
+    expect(upsertedPropKeys).not.toContain(PROP_SPECS.summary.defaultIdent);
   });
 });

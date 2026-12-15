@@ -1,8 +1,7 @@
 import type {
   Cardinality,
-  FeatureFlags,
-  FeatureGate,
   NodePropSlot,
+  PropEnablementMap,
   PropValueType,
   PublicPropSlot,
   PublicTagSlot,
@@ -66,7 +65,6 @@ export interface TagSpec {
   readonly slot: PublicTagSlot;
   readonly defaultName: string;
   readonly defaultIdent: string;
-  readonly extendsSlot: PublicTagSlot | null;
 }
 
 export const TAG_SPECS: Readonly<Record<PublicTagSlot, TagSpec>> = {
@@ -74,40 +72,23 @@ export const TAG_SPECS: Readonly<Record<PublicTagSlot, TagSpec>> = {
     slot: 'reference',
     defaultName: 'Reference',
     defaultIdent: `:plugin.class.${PLUGIN_ID}/Reference`,
-    extendsSlot: null,
   },
   documentNote: {
     slot: 'documentNote',
     defaultName: 'DocumentNote',
     defaultIdent: `:plugin.class.${PLUGIN_ID}/DocumentNote`,
-    extendsSlot: null,
-  },
-  readwiseNote: {
-    slot: 'readwiseNote',
-    defaultName: 'ReadwiseNote',
-    defaultIdent: `:plugin.class.${PLUGIN_ID}/ReadwiseNote`,
-    extendsSlot: 'documentNote',
   },
   highlight: {
     slot: 'highlight',
     defaultName: 'Highlight',
     defaultIdent: `:plugin.class.${PLUGIN_ID}/Highlight`,
-    extendsSlot: null,
-  },
-  readwiseHighlight: {
-    slot: 'readwiseHighlight',
-    defaultName: 'ReadwiseHighlight',
-    defaultIdent: `:plugin.class.${PLUGIN_ID}/ReadwiseHighlight`,
-    extendsSlot: 'highlight',
   },
 };
 
 export const PUBLIC_TAG_SLOTS: readonly PublicTagSlot[] = [
   'reference',
   'documentNote',
-  'readwiseNote',
   'highlight',
-  'readwiseHighlight',
 ];
 
 export type PropLevel = 'common' | 'source-specific';
@@ -123,7 +104,6 @@ export interface BasePropSpec {
   readonly cardinality: Cardinality;
   readonly level: PropLevel;
   readonly mountOn: PublicTagSlot;
-  readonly featureGate?: FeatureGate;
   readonly bitIndex: number;
 }
 
@@ -241,7 +221,6 @@ export const PROP_SPECS: Readonly<Record<PublicPropSlot, PropSpec>> = {
     level: 'common',
     entityKind: 'doc',
     mountOn: 'reference',
-    featureGate: 'importReaderTags',
     bitIndex: 7,
     extract: (doc) => doc.tags,
   },
@@ -268,7 +247,6 @@ export const PROP_SPECS: Readonly<Record<PublicPropSlot, PropSpec>> = {
     level: 'common',
     entityKind: 'highlight',
     mountOn: 'highlight',
-    featureGate: 'importReaderTags',
     bitIndex: 0,
     extract: (highlight) => highlight.tags,
   },
@@ -281,7 +259,7 @@ export const PROP_SPECS: Readonly<Record<PublicPropSlot, PropSpec>> = {
     cardinality: 'one',
     level: 'source-specific',
     entityKind: 'highlight',
-    mountOn: 'readwiseHighlight',
+    mountOn: 'highlight',
     bitIndex: 1,
     extract: (highlight) => highlight.sourceItemUrl,
   },
@@ -315,35 +293,44 @@ export const SCHEMA_SPECS = {
   props: PROP_SPECS,
 } as const;
 
-export function isPropSpecActive(spec: PropSpec, features: FeatureFlags): boolean {
-  if (!spec.featureGate) {
-    return true;
-  }
-  return features[spec.featureGate];
+export function createAllEnabledPropsMap(): PropEnablementMap {
+  return {
+    title: true,
+    author: true,
+    sourceUrl: true,
+    publication: true,
+    summary: true,
+    publishedDate: true,
+    savedAt: true,
+    docTags: true,
+    docReaderUrl: true,
+    highlightTags: true,
+    highlightReaderUrl: true,
+  };
 }
 
-export function getActivePropSpecs(
-  features: FeatureFlags,
+export function getEnabledPropSpecs(
+  enabledProps: PropEnablementMap,
   entityKind: 'doc',
 ): readonly DocPropSpec[];
-export function getActivePropSpecs(
-  features: FeatureFlags,
+export function getEnabledPropSpecs(
+  enabledProps: PropEnablementMap,
   entityKind: 'highlight',
 ): readonly HighlightPropSpec[];
-export function getActivePropSpecs(
-  features: FeatureFlags,
+export function getEnabledPropSpecs(
+  enabledProps: PropEnablementMap,
   entityKind?: PropEntityKind,
 ): readonly PropSpec[];
-export function getActivePropSpecs(
-  features: FeatureFlags,
+export function getEnabledPropSpecs(
+  enabledProps: PropEnablementMap,
   entityKind?: PropEntityKind,
 ): readonly PropSpec[] {
   const result: PropSpec[] = [];
   for (const slot of PUBLIC_PROP_SLOTS) {
-    const spec = PROP_SPECS[slot];
-    if (!isPropSpecActive(spec, features)) {
+    if (!enabledProps[slot]) {
       continue;
     }
+    const spec = PROP_SPECS[slot];
     if (entityKind !== undefined && spec.entityKind !== entityKind) {
       continue;
     }
@@ -367,12 +354,15 @@ export function getUniqueDefaultPropSpecs(specs: readonly PropSpec[]): readonly 
 
 export function getMountedPropSlotsForTag(
   tagSlot: PublicTagSlot,
-  features: FeatureFlags,
+  enabledProps: PropEnablementMap,
 ): readonly PublicPropSlot[] {
   const mounted: PublicPropSlot[] = [];
   for (const slot of PUBLIC_PROP_SLOTS) {
+    if (!enabledProps[slot]) {
+      continue;
+    }
     const spec = PROP_SPECS[slot];
-    if (spec.mountOn === tagSlot && isPropSpecActive(spec, features)) {
+    if (spec.mountOn === tagSlot) {
       mounted.push(slot);
     }
   }

@@ -426,7 +426,6 @@ export async function executeImportRun(
     const plan = await reconcileDocument(bundle, {
       snapshot,
       bindings,
-      features: sharedConfig.features,
       titleSanitization: sharedConfig.titleSanitization,
     });
 

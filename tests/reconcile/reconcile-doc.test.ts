@@ -11,13 +11,13 @@ import {
   PUBLIC_PROP_SLOTS,
   PUBLIC_TAG_SLOTS,
   TAG_SPECS,
-  isPropSpecActive,
+  createAllEnabledPropsMap,
 } from '../../src/domain/schema-specs';
 import type {
   AnchorKey,
-  FeatureFlags,
   GraphSnapshot,
   NodePropSlot,
+  PropEnablementMap,
   PublicPropSlot,
   PublicTagSlot,
   RemoteDocBundle,
@@ -30,6 +30,7 @@ import type {
   SnapshotContainerBlock,
   SnapshotManagedBlock,
   SnapshotPageCandidate,
+  TagEnablementMap,
 } from '../../src/domain/types';
 import {
   computeDocFingerprint,
@@ -41,39 +42,65 @@ import { reconcileBatch } from '../../src/reconcile/reconcile-batch';
 import { reconcileDocument } from '../../src/reconcile/reconcile-doc';
 import type { ReconcileContext } from '../../src/reconcile/reconcile-doc';
 
+function makeAllEnabledTags(): TagEnablementMap {
+  return {
+    reference: true,
+    documentNote: true,
+    highlight: true,
+  };
+}
+
 function makeDefaultBindings(
-  features: FeatureFlags = { importReaderTags: false },
   overrides: {
+    enabledTags?: Partial<Record<PublicTagSlot, boolean>>;
+    enabledProps?: Partial<Record<PublicPropSlot, boolean>>;
     tags?: Partial<Record<PublicTagSlot, string>>;
     props?: Partial<Record<PublicPropSlot, string>>;
     authorClasses?: readonly string[];
   } = {},
 ): ResolvedBindings {
+  const tagEnablement: TagEnablementMap = {
+    ...makeAllEnabledTags(),
+    ...overrides.enabledTags,
+  };
+  const propEnablement: PropEnablementMap = {
+    ...createAllEnabledPropsMap(),
+    ...overrides.enabledProps,
+  };
+
   const tags = {} as Record<PublicTagSlot, ResolvedTagBinding>;
   for (const slot of PUBLIC_TAG_SLOTS) {
+    if (!tagEnablement[slot]) {
+      tags[slot] = { slot, enabled: false };
+      continue;
+    }
     const spec = TAG_SPECS[slot];
     const ident = overrides.tags?.[slot] ?? spec.defaultIdent;
     tags[slot] = {
       slot,
+      enabled: true,
       ident,
       mode: overrides.tags?.[slot] ? 'existing' : 'default',
       existsInGraph: true,
       entityId: 1000,
       uuid: `tag-${slot}`,
       displayName: spec.defaultName,
-      extendsSlot: spec.extendsSlot,
     };
   }
 
   const props = {} as Record<PublicPropSlot, ResolvedPropBinding>;
   for (const slot of PUBLIC_PROP_SLOTS) {
+    if (!propEnablement[slot]) {
+      props[slot] = { slot, enabled: false };
+      continue;
+    }
     const spec = PROP_SPECS[slot];
     const ident = overrides.props?.[slot] ?? spec.defaultIdent;
     props[slot] = {
       slot,
+      enabled: true,
       ident,
       mode: overrides.props?.[slot] ? 'existing' : 'default',
-      active: isPropSpecActive(spec, features),
       existsInGraph: true,
       entityId: 2000,
       uuid: `prop-${slot}`,
@@ -84,16 +111,17 @@ function makeDefaultBindings(
   }
 
   const authorClasses = overrides.authorClasses ?? [];
-  const nodeBindings: Partial<Record<NodePropSlot, ResolvedBindings['nodeBindings'][NodePropSlot]>> = {
-    author: {
+  const nodeBindings: Partial<Record<NodePropSlot, ResolvedBindings['nodeBindings'][NodePropSlot]>> = {};
+  if (props.author.enabled) {
+    nodeBindings.author = {
       slot: 'author',
       propIdent: props.author.ident,
       allowedBusinessTagIdents: authorClasses,
       effectiveAllowedTagIdents: new Set<string>(authorClasses),
       defaultNewTagIdent: authorClasses[0] ?? null,
-    },
-  };
-  if (features.importReaderTags) {
+    };
+  }
+  if (props.docTags.enabled) {
     nodeBindings.docTags = {
       slot: 'docTags',
       propIdent: props.docTags.ident,
@@ -101,6 +129,8 @@ function makeDefaultBindings(
       effectiveAllowedTagIdents: new Set<string>(),
       defaultNewTagIdent: null,
     };
+  }
+  if (props.highlightTags.enabled) {
     nodeBindings.highlightTags = {
       slot: 'highlightTags',
       propIdent: props.highlightTags.ident,
@@ -111,6 +141,22 @@ function makeDefaultBindings(
   }
 
   return { tags, props, nodeBindings };
+}
+
+function propEnablementFromBindings(bindings: ResolvedBindings): PropEnablementMap {
+  const enabled = {} as Record<PublicPropSlot, boolean>;
+  for (const slot of PUBLIC_PROP_SLOTS) {
+    enabled[slot] = bindings.props[slot].enabled;
+  }
+  return enabled;
+}
+
+function identOfProp(binding: ResolvedPropBinding): string {
+  return binding.enabled ? binding.ident : PROP_SPECS[binding.slot].defaultIdent;
+}
+
+function identOfTag(binding: ResolvedTagBinding): string {
+  return binding.enabled ? binding.ident : TAG_SPECS[binding.slot].defaultIdent;
 }
 
 function makeEmptySnapshot(partial: Partial<GraphSnapshot> = {}): GraphSnapshot {
@@ -171,7 +217,6 @@ function makeHighlight(overrides: Partial<RemoteHighlight> = {}): RemoteHighligh
 function makeSyncedPage(
   doc: RemoteDocumentMeta,
   bindings: ResolvedBindings,
-  features: FeatureFlags,
   opts: {
     entityId?: number;
     pageTitle?: string;
@@ -184,20 +229,21 @@ function makeSyncedPage(
   } = {},
 ): SnapshotAnchoredPage {
   const docAnchor = makeAnchorKey(doc.sourceId, 'doc', doc.remoteDocId);
+  const enabledProps = propEnablementFromBindings(bindings);
   const publicProps =
     opts.overridePublicProps ??
     new Map<string, unknown>([
-      [bindings.props.title.ident, doc.title],
-      [bindings.props.author.ident, opts.authorIds ?? [501]],
-      [bindings.props.sourceUrl.ident, doc.sourceUrl],
-      [bindings.props.publication.ident, doc.publication],
-      [bindings.props.summary.ident, doc.summary],
-      [bindings.props.publishedDate.ident, doc.publishedDate],
-      [bindings.props.savedAt.ident, doc.savedAt ? Date.parse(doc.savedAt) : null],
-      [bindings.props.docReaderUrl.ident, doc.sourceItemUrl],
+      [identOfProp(bindings.props.title), doc.title],
+      [identOfProp(bindings.props.author), opts.authorIds ?? [501]],
+      [identOfProp(bindings.props.sourceUrl), doc.sourceUrl],
+      [identOfProp(bindings.props.publication), doc.publication],
+      [identOfProp(bindings.props.summary), doc.summary],
+      [identOfProp(bindings.props.publishedDate), doc.publishedDate],
+      [identOfProp(bindings.props.savedAt), doc.savedAt ? Date.parse(doc.savedAt) : null],
+      [identOfProp(bindings.props.docReaderUrl), doc.sourceItemUrl],
     ]);
 
-  if (features.importReaderTags && doc.tags.length > 0 && !opts.overridePublicProps) {
+  if (bindings.props.docTags.enabled && doc.tags.length > 0 && !opts.overridePublicProps) {
     publicProps.set(bindings.props.docTags.ident, opts.tagIds ?? [601]);
   }
   for (const [k, v] of Array.from(publicProps.entries())) {
@@ -207,14 +253,16 @@ function makeSyncedPage(
   }
 
   const fpMap = new Map<string, string>(opts.extraFpSegments);
-  fpMap.set(doc.sourceId, computeDocFingerprint(doc, features));
+  fpMap.set(doc.sourceId, computeDocFingerprint(doc, enabledProps));
 
   return {
     entityId: opts.entityId ?? 100,
     uuid: `page-uuid-${opts.entityId ?? 100}`,
     title: opts.pageTitle ?? doc.title,
     sourceAnchors: [docAnchor, ...(opts.extraSourceAnchors ?? [])],
-    tagIdents: opts.overrideTagIdents ?? [bindings.tags.reference.ident],
+    tagIdents:
+      opts.overrideTagIdents ??
+      (bindings.tags.reference.enabled ? [bindings.tags.reference.ident] : []),
     syncFingerprint: formatPageFingerprints(fpMap),
     publicProps,
   };
@@ -222,11 +270,11 @@ function makeSyncedPage(
 
 describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () => {
   it('Row 1: Remote unchanged -> strict No-op (0 ops)', async () => {
-    const features: FeatureFlags = { importReaderTags: false };
-    const bindings = makeDefaultBindings(features);
+    const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const bindings = makeDefaultBindings({ enabledProps });
     const doc = makeDocMeta();
     const hl = makeHighlight({ note: 'Note line 1\nline 2' });
-    const page = makeSyncedPage(doc, bindings, features);
+    const page = makeSyncedPage(doc, bindings);
 
     const docNoteAnchor = makeAnchorKey('readwise-reader', 'doc-note', doc.remoteDocId);
     const hlAnchor = makeAnchorKey('readwise-reader', 'highlight', hl.remoteHighlightId);
@@ -244,7 +292,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
             parentEntityId: 150,
             title: 'Doc note text',
             sourceAnchors: [docNoteAnchor],
-            tagIdents: [bindings.tags.readwiseNote.ident],
+            tagIdents: [identOfTag(bindings.tags.documentNote)],
             syncFingerprint: computeTextBlockFingerprint('Doc note text'),
             publicProps: new Map(),
           },
@@ -258,9 +306,9 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
             parentEntityId: 151,
             title: hl.text,
             sourceAnchors: [hlAnchor],
-            tagIdents: [bindings.tags.readwiseHighlight.ident],
-            syncFingerprint: computeHighlightFingerprint(hl, features),
-            publicProps: new Map([[bindings.props.highlightReaderUrl.ident, hl.sourceItemUrl]]),
+            tagIdents: [identOfTag(bindings.tags.highlight)],
+            syncFingerprint: computeHighlightFingerprint(hl, enabledProps),
+            publicProps: new Map([[identOfProp(bindings.props.highlightReaderUrl), hl.sourceItemUrl]]),
           },
         ],
         [
@@ -294,14 +342,15 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
       isCompleteChildrenSnapshot: true,
     };
 
-    const plan = await reconcileDocument(bundle, { snapshot, bindings, features });
+    const plan = await reconcileDocument(bundle, { snapshot, bindings });
     expect(plan.isNoOp).toBe(true);
     expect(plan.ops).toEqual([]);
   });
 
   it('Row 2: New Document Note and new Highlight (with Highlight Note) inserted into containers', async () => {
-    const features: FeatureFlags = { importReaderTags: false };
-    const bindings = makeDefaultBindings(features);
+    const bindings = makeDefaultBindings({
+      enabledProps: { docTags: false, highlightTags: false },
+    });
     const doc = makeDocMeta();
     const hl = makeHighlight({ note: 'First thought\nSecond line' });
 
@@ -322,7 +371,6 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
     const plan = await reconcileDocument(bundle, {
       snapshot: makeEmptySnapshot(),
       bindings,
-      features,
     });
 
     expect(plan.isNoOp).toBe(false);
@@ -337,9 +385,9 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
       expect(plan.ops[1].customUuid).toBe(
         await generateDeterministicUuidV5(makeAnchorKey('readwise-reader', 'doc', doc.remoteDocId)),
       );
-      expect(plan.ops[1].tagIdents).toEqual([bindings.tags.reference.ident]);
+      expect(plan.ops[1].tagIdents).toEqual([identOfTag(bindings.tags.reference)]);
       const savedAtWrite = plan.ops[1].propertyWrites.find(
-        (w) => w.propIdent === bindings.props.savedAt.ident,
+        (w) => w.propIdent === identOfProp(bindings.props.savedAt),
       );
       expect(savedAtWrite?.value).toBe(Date.parse(doc.savedAt!));
     }
@@ -352,23 +400,23 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
     expect(docNoteInsert.nodes[0]?.containerRole).toBe(CONTAINER_ROLES.documentNotes);
     expect(docNoteInsert.nodes[0]?.title).toBe('Document Notes');
     expect(docNoteInsert.nodes[0]?.children[0]?.title).toBe('Overall summary note\nwith newline');
-    expect(docNoteInsert.nodes[0]?.children[0]?.tagIdents).toEqual([bindings.tags.readwiseNote.ident]);
+    expect(docNoteInsert.nodes[0]?.children[0]?.tagIdents).toEqual([identOfTag(bindings.tags.documentNote)]);
 
     const hlInsert = insertOps[1]!;
     expect(hlInsert.position).toBe('last');
     expect(hlInsert.nodes[0]?.containerRole).toBe(CONTAINER_ROLES.highlights);
-    expect(hlInsert.nodes[0]?.children[0]?.tagIdents).toEqual([bindings.tags.readwiseHighlight.ident]);
+    expect(hlInsert.nodes[0]?.children[0]?.tagIdents).toEqual([identOfTag(bindings.tags.highlight)]);
     expect(hlInsert.nodes[0]?.children[0]?.children).toHaveLength(1);
     expect(hlInsert.nodes[0]?.children[0]?.children[0]?.title).toBe('First thought\nSecond line');
     expect(hlInsert.nodes[0]?.children[0]?.children[0]?.tagIdents).toEqual([]);
   });
 
   it('Row 3: Remote adds Highlight Note to existing Highlight -> insert-block-tree position="first" above Local Blocks', async () => {
-    const features: FeatureFlags = { importReaderTags: false };
-    const bindings = makeDefaultBindings(features);
+    const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const bindings = makeDefaultBindings({ enabledProps });
     const doc = makeDocMeta();
     const hl = makeHighlight({ note: 'New annotation\nline 2' });
-    const page = makeSyncedPage(doc, bindings, features);
+    const page = makeSyncedPage(doc, bindings);
     const hlAnchor = makeAnchorKey('readwise-reader', 'highlight', hl.remoteHighlightId);
     const hlNoteAnchor = makeAnchorKey('readwise-reader', 'highlight-note', hl.remoteHighlightId);
 
@@ -384,9 +432,9 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
             parentEntityId: 151,
             title: hl.text,
             sourceAnchors: [hlAnchor],
-            tagIdents: [bindings.tags.readwiseHighlight.ident],
-            syncFingerprint: computeHighlightFingerprint(hl, features),
-            publicProps: new Map([[bindings.props.highlightReaderUrl.ident, hl.sourceItemUrl]]),
+            tagIdents: [identOfTag(bindings.tags.highlight)],
+            syncFingerprint: computeHighlightFingerprint(hl, enabledProps),
+            publicProps: new Map([[identOfProp(bindings.props.highlightReaderUrl), hl.sourceItemUrl]]),
           },
         ],
       ]),
@@ -394,7 +442,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
 
     const plan = await reconcileDocument(
       { doc, documentNotes: [], highlights: [hl], isCompleteChildrenSnapshot: true },
-      { snapshot, bindings, features },
+      { snapshot, bindings },
     );
 
     expect(plan.ops).toHaveLength(1);
@@ -412,12 +460,12 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
   });
 
   it('Row 4: Remote edits Document Note, Highlight, and Highlight Note -> in-place update preserving newlines', async () => {
-    const features: FeatureFlags = { importReaderTags: false };
-    const bindings = makeDefaultBindings(features);
+    const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const bindings = makeDefaultBindings({ enabledProps });
     const doc = makeDocMeta();
     const oldHl = makeHighlight({ text: 'Old highlight', note: 'Old note' });
     const newHl = makeHighlight({ text: 'Updated highlight\nline 2', note: 'Updated note\nline 2' });
-    const page = makeSyncedPage(doc, bindings, features);
+    const page = makeSyncedPage(doc, bindings);
 
     const docNoteAnchor = makeAnchorKey('readwise-reader', 'doc-note', doc.remoteDocId);
     const hlAnchor = makeAnchorKey('readwise-reader', 'highlight', oldHl.remoteHighlightId);
@@ -435,7 +483,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
             parentEntityId: 150,
             title: 'Old doc note',
             sourceAnchors: [docNoteAnchor],
-            tagIdents: [bindings.tags.readwiseNote.ident],
+            tagIdents: [identOfTag(bindings.tags.documentNote)],
             syncFingerprint: computeTextBlockFingerprint('Old doc note'),
             publicProps: new Map(),
           },
@@ -449,9 +497,9 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
             parentEntityId: 151,
             title: oldHl.text,
             sourceAnchors: [hlAnchor],
-            tagIdents: [bindings.tags.readwiseHighlight.ident],
-            syncFingerprint: computeHighlightFingerprint(oldHl, features),
-            publicProps: new Map([[bindings.props.highlightReaderUrl.ident, oldHl.sourceItemUrl]]),
+            tagIdents: [identOfTag(bindings.tags.highlight)],
+            syncFingerprint: computeHighlightFingerprint(oldHl, enabledProps),
+            publicProps: new Map([[identOfProp(bindings.props.highlightReaderUrl), oldHl.sourceItemUrl]]),
           },
         ],
         [
@@ -485,7 +533,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
         highlights: [newHl],
         isCompleteChildrenSnapshot: true,
       },
-      { snapshot, bindings, features },
+      { snapshot, bindings },
     );
 
     expect(plan.ops).toEqual([
@@ -507,7 +555,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
       {
         kind: 'commit-fingerprint',
         target: { kind: 'existing', entityId: 202, uuid: 'hl-202' },
-        fingerprint: computeHighlightFingerprint(newHl, features),
+        fingerprint: computeHighlightFingerprint(newHl, enabledProps),
       },
       {
         kind: 'update-block-title',
@@ -523,11 +571,11 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
   });
 
   it('Row 5: Remote clears Document Note and Highlight Note -> updates title to "" without deleting blocks', async () => {
-    const features: FeatureFlags = { importReaderTags: false };
-    const bindings = makeDefaultBindings(features);
+    const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const bindings = makeDefaultBindings({ enabledProps });
     const doc = makeDocMeta();
     const hl = makeHighlight({ note: '' });
-    const page = makeSyncedPage(doc, bindings, features);
+    const page = makeSyncedPage(doc, bindings);
 
     const docNoteAnchor = makeAnchorKey('readwise-reader', 'doc-note', doc.remoteDocId);
     const hlAnchor = makeAnchorKey('readwise-reader', 'highlight', hl.remoteHighlightId);
@@ -545,7 +593,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
             parentEntityId: 150,
             title: 'Had doc note',
             sourceAnchors: [docNoteAnchor],
-            tagIdents: [bindings.tags.readwiseNote.ident],
+            tagIdents: [identOfTag(bindings.tags.documentNote)],
             syncFingerprint: computeTextBlockFingerprint('Had doc note'),
             publicProps: new Map(),
           },
@@ -559,9 +607,9 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
             parentEntityId: 151,
             title: hl.text,
             sourceAnchors: [hlAnchor],
-            tagIdents: [bindings.tags.readwiseHighlight.ident],
-            syncFingerprint: computeHighlightFingerprint(hl, features),
-            publicProps: new Map([[bindings.props.highlightReaderUrl.ident, hl.sourceItemUrl]]),
+            tagIdents: [identOfTag(bindings.tags.highlight)],
+            syncFingerprint: computeHighlightFingerprint(hl, enabledProps),
+            publicProps: new Map([[identOfProp(bindings.props.highlightReaderUrl), hl.sourceItemUrl]]),
           },
         ],
         [
@@ -583,7 +631,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
 
     const plan = await reconcileDocument(
       { doc, documentNotes: [], highlights: [hl], isCompleteChildrenSnapshot: true },
-      { snapshot, bindings, features },
+      { snapshot, bindings },
     );
 
     expect(plan.ops).toEqual([
@@ -611,8 +659,8 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
   });
 
   it('Row 6: User renames #Reference page locally -> never renames page title, only updates Title property', async () => {
-    const features: FeatureFlags = { importReaderTags: false };
-    const bindings = makeDefaultBindings(features);
+    const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const bindings = makeDefaultBindings({ enabledProps });
     const oldDoc = makeDocMeta({ title: 'Original Title' });
     const newDoc = makeDocMeta({ title: 'Remote Updated Title' });
     const authorPage: SnapshotPageCandidate = {
@@ -624,7 +672,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
       effectiveTagIdents: new Set(),
     };
 
-    const page = makeSyncedPage(oldDoc, bindings, features, {
+    const page = makeSyncedPage(oldDoc, bindings, {
       pageTitle: 'My Custom Local Page Name',
       authorIds: [501],
     });
@@ -637,7 +685,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
 
     const plan = await reconcileDocument(
       { doc: newDoc, documentNotes: [], highlights: [], isCompleteChildrenSnapshot: true },
-      { snapshot, bindings, features },
+      { snapshot, bindings },
     );
 
     expect(plan.ops.some((op) => op.kind === 'update-block-title')).toBe(false);
@@ -647,7 +695,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
         target: { kind: 'existing', entityId: 100, uuid: 'page-uuid-100' },
         writes: [
           {
-            propIdent: bindings.props.title.ident,
+            propIdent: identOfProp(bindings.props.title),
             value: 'Remote Updated Title',
             mode: 'scalar',
           },
@@ -657,18 +705,19 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
         kind: 'commit-fingerprint',
         target: { kind: 'existing', entityId: 100, uuid: 'page-uuid-100' },
         fingerprint: formatPageFingerprints(
-          new Map([['readwise-reader', computeDocFingerprint(newDoc, features)]]),
+          new Map([['readwise-reader', computeDocFingerprint(newDoc, enabledProps)]]),
         ),
       },
     ]);
   });
 
   it('Row 7: User renames, collapses, or moves Container Block within page -> reuses container by role', async () => {
-    const features: FeatureFlags = { importReaderTags: false };
-    const bindings = makeDefaultBindings(features);
+    const bindings = makeDefaultBindings({
+      enabledProps: { docTags: false, highlightTags: false },
+    });
     const doc = makeDocMeta();
     const newHl = makeHighlight({ remoteHighlightId: 'hl-new', text: 'Brand new highlight' });
-    const page = makeSyncedPage(doc, bindings, features);
+    const page = makeSyncedPage(doc, bindings);
 
     const renamedContainer: SnapshotContainerBlock = {
       entityId: 777,
@@ -688,7 +737,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
 
     const plan = await reconcileDocument(
       { doc, documentNotes: [], highlights: [newHl], isCompleteChildrenSnapshot: true },
-      { snapshot, bindings, features },
+      { snapshot, bindings },
     );
 
     expect(plan.ops).toHaveLength(1);
@@ -704,8 +753,8 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
   });
 
   it('Row 8: User moves Highlight across pages -> updates moved Highlight & adds Highlight Note in place, new items go to #Reference container', async () => {
-    const features: FeatureFlags = { importReaderTags: false };
-    const bindings = makeDefaultBindings(features);
+    const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const bindings = makeDefaultBindings({ enabledProps });
     const doc = makeDocMeta();
     const movedHlOld = makeHighlight({ remoteHighlightId: 'hl-moved', text: 'Old moved text', note: '' });
     const movedHlNew = makeHighlight({
@@ -714,7 +763,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
       note: 'Added note on moved hl',
     });
     const freshHl = makeHighlight({ remoteHighlightId: 'hl-fresh', text: 'Fresh highlight' });
-    const page = makeSyncedPage(doc, bindings, features);
+    const page = makeSyncedPage(doc, bindings);
 
     const movedAnchor = makeAnchorKey('readwise-reader', 'highlight', 'hl-moved');
     const container: SnapshotContainerBlock = {
@@ -741,9 +790,9 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
             parentEntityId: 9999,
             title: movedHlOld.text,
             sourceAnchors: [movedAnchor],
-            tagIdents: [bindings.tags.readwiseHighlight.ident],
-            syncFingerprint: computeHighlightFingerprint(movedHlOld, features),
-            publicProps: new Map([[bindings.props.highlightReaderUrl.ident, movedHlOld.sourceItemUrl]]),
+            tagIdents: [identOfTag(bindings.tags.highlight)],
+            syncFingerprint: computeHighlightFingerprint(movedHlOld, enabledProps),
+            publicProps: new Map([[identOfProp(bindings.props.highlightReaderUrl), movedHlOld.sourceItemUrl]]),
           },
         ],
       ]),
@@ -751,7 +800,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
 
     const plan = await reconcileDocument(
       { doc, documentNotes: [], highlights: [movedHlNew, freshHl], isCompleteChildrenSnapshot: true },
-      { snapshot, bindings, features },
+      { snapshot, bindings },
     );
 
     expect(plan.ops[0]).toEqual({
@@ -776,13 +825,13 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
   });
 
   it('Row 9: Container deleted or moved out of page -> self-heals container for deleted items while updating surviving moved items in place', async () => {
-    const features: FeatureFlags = { importReaderTags: false };
-    const bindings = makeDefaultBindings(features);
+    const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const bindings = makeDefaultBindings({ enabledProps });
     const doc = makeDocMeta();
     const survivingHlOld = makeHighlight({ remoteHighlightId: 'hl-kept', text: 'Kept old' });
     const survivingHlNew = makeHighlight({ remoteHighlightId: 'hl-kept', text: 'Kept updated' });
     const deletedHl = makeHighlight({ remoteHighlightId: 'hl-deleted', text: 'Deleted with container' });
-    const page = makeSyncedPage(doc, bindings, features);
+    const page = makeSyncedPage(doc, bindings);
     const docAnchor = page.sourceAnchors[0]!;
     const keptAnchor = makeAnchorKey('readwise-reader', 'highlight', 'hl-kept');
 
@@ -811,9 +860,9 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
             parentEntityId: 778,
             title: survivingHlOld.text,
             sourceAnchors: [keptAnchor],
-            tagIdents: [bindings.tags.readwiseHighlight.ident],
-            syncFingerprint: computeHighlightFingerprint(survivingHlOld, features),
-            publicProps: new Map([[bindings.props.highlightReaderUrl.ident, survivingHlOld.sourceItemUrl]]),
+            tagIdents: [identOfTag(bindings.tags.highlight)],
+            syncFingerprint: computeHighlightFingerprint(survivingHlOld, enabledProps),
+            publicProps: new Map([[identOfProp(bindings.props.highlightReaderUrl), survivingHlOld.sourceItemUrl]]),
           },
         ],
       ]),
@@ -826,7 +875,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
         highlights: [survivingHlNew, deletedHl],
         isCompleteChildrenSnapshot: true,
       },
-      { snapshot, bindings, features },
+      { snapshot, bindings },
     );
 
     expect(plan.ops[0]).toEqual({
@@ -854,22 +903,22 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
 
 describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask guards', () => {
   it('Rebind-on-touch: backfills only missing new tag and missing new prop without rewriting fingerprint or touching old props', async () => {
-    const features: FeatureFlags = { importReaderTags: false };
-    const oldBindings = makeDefaultBindings(features);
-    const newBindings = makeDefaultBindings(features, {
+    const oldBindings = makeDefaultBindings({ enabledProps: { docTags: false, highlightTags: false } });
+    const newBindings = makeDefaultBindings({
+      enabledProps: { docTags: false, highlightTags: false },
       tags: { reference: ':user.class/Literature' },
       props: { summary: ':user.property/abstract' },
     });
 
     const doc = makeDocMeta();
-    const page = makeSyncedPage(doc, oldBindings, features);
+    const page = makeSyncedPage(doc, oldBindings);
     const snapshot = makeEmptySnapshot({
       pagesBySourceAnchor: new Map([[page.sourceAnchors[0]!, page]]),
     });
 
     const plan = await reconcileDocument(
       { doc, documentNotes: [], highlights: [], isCompleteChildrenSnapshot: true },
-      { snapshot, bindings: newBindings, features },
+      { snapshot, bindings: newBindings },
     );
 
     expect(plan.ops).toEqual([
@@ -892,15 +941,14 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
     ]);
   });
 
-  it('Toggling importReaderTags produces 0 ops for tagless documents and tagless highlights', async () => {
-    const featuresOff: FeatureFlags = { importReaderTags: false };
-    const featuresOn: FeatureFlags = { importReaderTags: true };
-    const bindingsOff = makeDefaultBindings(featuresOff);
-    const bindingsOn = makeDefaultBindings(featuresOn);
+  it('Toggling docTags / highlightTags produces 0 ops for tagless documents and tagless highlights', async () => {
+    const propsOff = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const bindingsOff = makeDefaultBindings({ enabledProps: propsOff });
+    const bindingsOn = makeDefaultBindings();
 
     const doc = makeDocMeta({ tags: [] });
     const hl = makeHighlight({ tags: [] });
-    const page = makeSyncedPage(doc, bindingsOff, featuresOff);
+    const page = makeSyncedPage(doc, bindingsOff);
     const hlAnchor = makeAnchorKey('readwise-reader', 'highlight', hl.remoteHighlightId);
 
     const snapshot = makeEmptySnapshot({
@@ -915,9 +963,9 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
             parentEntityId: 151,
             title: hl.text,
             sourceAnchors: [hlAnchor],
-            tagIdents: [bindingsOff.tags.readwiseHighlight.ident],
-            syncFingerprint: computeHighlightFingerprint(hl, featuresOff),
-            publicProps: new Map([[bindingsOff.props.highlightReaderUrl.ident, hl.sourceItemUrl]]),
+            tagIdents: [identOfTag(bindingsOff.tags.highlight)],
+            syncFingerprint: computeHighlightFingerprint(hl, propsOff),
+            publicProps: new Map([[identOfProp(bindingsOff.props.highlightReaderUrl), hl.sourceItemUrl]]),
           },
         ],
       ]),
@@ -925,7 +973,7 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
 
     const plan = await reconcileDocument(
       { doc, documentNotes: [], highlights: [hl], isCompleteChildrenSnapshot: true },
-      { snapshot, bindings: bindingsOn, features: featuresOn },
+      { snapshot, bindings: bindingsOn },
     );
 
     expect(plan.isNoOp).toBe(true);
@@ -933,8 +981,9 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
   });
 
   it('1->0 guard: removes cleared prop on single-source page, preserves user-entered value on 0->0, and preserves shared prop on multi-source page', async () => {
-    const features: FeatureFlags = { importReaderTags: false };
-    const bindings = makeDefaultBindings(features);
+    const bindings = makeDefaultBindings({
+      enabledProps: { docTags: false, highlightTags: false },
+    });
     const authorPage: SnapshotPageCandidate = {
       entityId: 501,
       uuid: 'author-501',
@@ -948,17 +997,17 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
     const nextDoc = makeDocMeta({ summary: null, publication: null });
 
     const singleSourceProps = new Map<string, unknown>([
-      [bindings.props.title.ident, prevDoc.title],
-      [bindings.props.author.ident, [501]],
-      [bindings.props.sourceUrl.ident, prevDoc.sourceUrl],
-      [bindings.props.publication.ident, 'User Manual Publication'],
-      [bindings.props.summary.ident, prevDoc.summary],
-      [bindings.props.publishedDate.ident, prevDoc.publishedDate],
-      [bindings.props.savedAt.ident, Date.parse(prevDoc.savedAt!)],
-      [bindings.props.docReaderUrl.ident, prevDoc.sourceItemUrl],
+      [identOfProp(bindings.props.title), prevDoc.title],
+      [identOfProp(bindings.props.author), [501]],
+      [identOfProp(bindings.props.sourceUrl), prevDoc.sourceUrl],
+      [identOfProp(bindings.props.publication), 'User Manual Publication'],
+      [identOfProp(bindings.props.summary), prevDoc.summary],
+      [identOfProp(bindings.props.publishedDate), prevDoc.publishedDate],
+      [identOfProp(bindings.props.savedAt), Date.parse(prevDoc.savedAt!)],
+      [identOfProp(bindings.props.docReaderUrl), prevDoc.sourceItemUrl],
     ]);
 
-    const singleSourcePage = makeSyncedPage(prevDoc, bindings, features, {
+    const singleSourcePage = makeSyncedPage(prevDoc, bindings, {
       overridePublicProps: singleSourceProps,
     });
     const singlePlan = await reconcileDocument(
@@ -970,7 +1019,6 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
           pagesByLowerTitle: new Map([['martin kleppmann', [authorPage]]]),
         }),
         bindings,
-        features,
       },
     );
 
@@ -978,10 +1026,10 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
     expect(removeOp).toEqual({
       kind: 'remove-properties',
       target: { kind: 'existing', entityId: 100, uuid: 'page-uuid-100' },
-      propIdents: [bindings.props.summary.ident],
+      propIdents: [identOfProp(bindings.props.summary)],
     });
 
-    const multiSourcePage = makeSyncedPage(prevDoc, bindings, features, {
+    const multiSourcePage = makeSyncedPage(prevDoc, bindings, {
       extraSourceAnchors: ['zotero:doc:z-1' as AnchorKey],
       extraFpSegments: new Map([['zotero', 'v1:1234567890abcdef:1f']]),
       overridePublicProps: new Map(singleSourceProps),
@@ -995,7 +1043,6 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
           pagesByLowerTitle: new Map([['martin kleppmann', [authorPage]]]),
         }),
         bindings,
-        features,
       },
     );
 
@@ -1008,12 +1055,12 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
   });
 
   it('Rebind-on-touch on Highlight and Document Note backfills missing tag/prop without rewriting fingerprint', async () => {
-    const features: FeatureFlags = { importReaderTags: true };
-    const oldBindings = makeDefaultBindings(features);
-    const newBindings = makeDefaultBindings(features, {
+    const enabledProps = createAllEnabledPropsMap();
+    const oldBindings = makeDefaultBindings();
+    const newBindings = makeDefaultBindings({
       tags: {
-        readwiseNote: ':user.class/MyDocNote',
-        readwiseHighlight: ':user.class/MyHighlight',
+        documentNote: ':user.class/MyDocNote',
+        highlight: ':user.class/MyHighlight',
       },
       props: {
         highlightReaderUrl: ':user.property/my-hl-url',
@@ -1022,7 +1069,7 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
 
     const doc = makeDocMeta();
     const hl = makeHighlight({ tags: ['systems'] });
-    const page = makeSyncedPage(doc, newBindings, features);
+    const page = makeSyncedPage(doc, newBindings);
     const docNoteAnchor = makeAnchorKey('readwise-reader', 'doc-note', doc.remoteDocId);
     const hlAnchor = makeAnchorKey('readwise-reader', 'highlight', hl.remoteHighlightId);
 
@@ -1038,7 +1085,7 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
             parentEntityId: 150,
             title: 'Note body',
             sourceAnchors: [docNoteAnchor],
-            tagIdents: [oldBindings.tags.readwiseNote.ident],
+            tagIdents: [identOfTag(oldBindings.tags.documentNote)],
             syncFingerprint: computeTextBlockFingerprint('Note body'),
             publicProps: new Map(),
           },
@@ -1052,11 +1099,11 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
             parentEntityId: 151,
             title: hl.text,
             sourceAnchors: [hlAnchor],
-            tagIdents: [oldBindings.tags.readwiseHighlight.ident],
-            syncFingerprint: computeHighlightFingerprint(hl, features),
+            tagIdents: [identOfTag(oldBindings.tags.highlight)],
+            syncFingerprint: computeHighlightFingerprint(hl, enabledProps),
             publicProps: new Map<string, unknown>([
-              [oldBindings.props.highlightTags.ident, [{ id: 601 }]],
-              [oldBindings.props.highlightReaderUrl.ident, hl.sourceItemUrl],
+              [identOfProp(oldBindings.props.highlightTags), [{ id: 601 }]],
+              [identOfProp(oldBindings.props.highlightReaderUrl), hl.sourceItemUrl],
             ]),
           },
         ],
@@ -1077,7 +1124,7 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
         highlights: [hl],
         isCompleteChildrenSnapshot: true,
       },
-      { snapshot, bindings: newBindings, features },
+      { snapshot, bindings: newBindings },
     );
 
     expect(plan.ops).toEqual([
@@ -1106,8 +1153,9 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
   });
 
   it('compares Datascript node ref objects and numeric journal-day dates without redundant writes on Path 3', async () => {
-    const features: FeatureFlags = { importReaderTags: false };
-    const bindings = makeDefaultBindings(features);
+    const bindings = makeDefaultBindings({
+      enabledProps: { docTags: false, highlightTags: false },
+    });
     const authorPage: SnapshotPageCandidate = {
       entityId: 501,
       uuid: 'author-501',
@@ -1119,16 +1167,16 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
     const prevDoc = makeDocMeta({ summary: 'Old summary', publishedDate: '2026-12-01' });
     const nextDoc = makeDocMeta({ summary: 'New summary', publishedDate: '2026-12-01' });
 
-    const page = makeSyncedPage(prevDoc, bindings, features, {
+    const page = makeSyncedPage(prevDoc, bindings, {
       overridePublicProps: new Map<string, unknown>([
-        [bindings.props.title.ident, prevDoc.title],
-        [bindings.props.author.ident, [{ id: 501 }]],
-        [bindings.props.sourceUrl.ident, prevDoc.sourceUrl],
-        [bindings.props.publication.ident, prevDoc.publication],
-        [bindings.props.summary.ident, prevDoc.summary],
-        [bindings.props.publishedDate.ident, 20261201],
-        [bindings.props.savedAt.ident, Date.parse(prevDoc.savedAt!)],
-        [bindings.props.docReaderUrl.ident, prevDoc.sourceItemUrl],
+        [identOfProp(bindings.props.title), prevDoc.title],
+        [identOfProp(bindings.props.author), [{ id: 501 }]],
+        [identOfProp(bindings.props.sourceUrl), prevDoc.sourceUrl],
+        [identOfProp(bindings.props.publication), prevDoc.publication],
+        [identOfProp(bindings.props.summary), prevDoc.summary],
+        [identOfProp(bindings.props.publishedDate), 20261201],
+        [identOfProp(bindings.props.savedAt), Date.parse(prevDoc.savedAt!)],
+        [identOfProp(bindings.props.docReaderUrl), prevDoc.sourceItemUrl],
       ]),
     });
 
@@ -1141,7 +1189,6 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
           pagesByLowerTitle: new Map([['martin kleppmann', [authorPage]]]),
         }),
         bindings,
-        features,
       },
     );
 
@@ -1151,7 +1198,7 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
       target: { kind: 'existing', entityId: 100, uuid: 'page-uuid-100' },
       writes: [
         {
-          propIdent: bindings.props.summary.ident,
+          propIdent: identOfProp(bindings.props.summary),
           value: 'New summary',
           mode: 'scalar',
         },
@@ -1160,10 +1207,10 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
   });
 
   it('handles highlight 1->0 tag removal and emits create-node-page before insert-block-tree for new highlight tags', async () => {
-    const features: FeatureFlags = { importReaderTags: true };
-    const bindings = makeDefaultBindings(features);
+    const enabledProps = createAllEnabledPropsMap();
+    const bindings = makeDefaultBindings();
     const doc = makeDocMeta();
-    const page = makeSyncedPage(doc, bindings, features);
+    const page = makeSyncedPage(doc, bindings);
 
     const existingHlPrev = makeHighlight({ remoteHighlightId: 'hl-clear', tags: ['oldtag'] });
     const existingHlNext = makeHighlight({ remoteHighlightId: 'hl-clear', tags: [] });
@@ -1182,11 +1229,11 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
             parentEntityId: 151,
             title: existingHlPrev.text,
             sourceAnchors: [clearAnchor],
-            tagIdents: [bindings.tags.readwiseHighlight.ident],
-            syncFingerprint: computeHighlightFingerprint(existingHlPrev, features),
+            tagIdents: [identOfTag(bindings.tags.highlight)],
+            syncFingerprint: computeHighlightFingerprint(existingHlPrev, enabledProps),
             publicProps: new Map<string, unknown>([
-              [bindings.props.highlightTags.ident, [701]],
-              [bindings.props.highlightReaderUrl.ident, existingHlPrev.sourceItemUrl],
+              [identOfProp(bindings.props.highlightTags), [701]],
+              [identOfProp(bindings.props.highlightReaderUrl), existingHlPrev.sourceItemUrl],
             ]),
           },
         ],
@@ -1200,7 +1247,7 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
         highlights: [existingHlNext, newHlWithTag],
         isCompleteChildrenSnapshot: true,
       },
-      { snapshot, bindings, features },
+      { snapshot, bindings },
     );
 
     expect(plan.ops[0]).toEqual({
@@ -1212,12 +1259,12 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
     expect(plan.ops[1]).toEqual({
       kind: 'remove-properties',
       target: { kind: 'existing', entityId: 310, uuid: 'hl-310' },
-      propIdents: [bindings.props.highlightTags.ident],
+      propIdents: [identOfProp(bindings.props.highlightTags)],
     });
     expect(plan.ops[2]).toEqual({
       kind: 'commit-fingerprint',
       target: { kind: 'existing', entityId: 310, uuid: 'hl-310' },
-      fingerprint: computeHighlightFingerprint(existingHlNext, features),
+      fingerprint: computeHighlightFingerprint(existingHlNext, enabledProps),
     });
     expect(plan.ops[3]?.kind).toBe('insert-block-tree');
   });
@@ -1225,8 +1272,7 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
 
 describe('reconcileBatch — cross-document deduplication and performance', () => {
   it('deduplicates shared new node pages and colliding page titles across documents while keeping plans isolated', async () => {
-    const features: FeatureFlags = { importReaderTags: true };
-    const bindings = makeDefaultBindings(features, {
+    const bindings = makeDefaultBindings({
       authorClasses: [':user.class/Person'],
     });
 
@@ -1256,7 +1302,6 @@ describe('reconcileBatch — cross-document deduplication and performance', () =
     const result = await reconcileBatch([bundleA, bundleB], {
       snapshot: makeEmptySnapshot(),
       bindings,
-      features,
     });
 
     expect(result.plans).toHaveLength(2);
@@ -1281,8 +1326,8 @@ describe('reconcileBatch — cross-document deduplication and performance', () =
   });
 
   it('perf: reconciles 500 synced docs + 2,500 highlights in strict No-op under 150ms with 0 ops', async () => {
-    const features: FeatureFlags = { importReaderTags: false };
-    const bindings = makeDefaultBindings(features);
+    const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const bindings = makeDefaultBindings({ enabledProps });
 
     const pagesBySourceAnchor = new Map<AnchorKey, SnapshotAnchoredPage>();
     const managedBlocksBySourceAnchor = new Map<AnchorKey, SnapshotManagedBlock>();
@@ -1296,7 +1341,7 @@ describe('reconcileBatch — cross-document deduplication and performance', () =
         sourceItemUrl: `https://read.readwise.io/read/perf-doc-${d}`,
       });
       const pageEntityId = nextEntityId++;
-      const page = makeSyncedPage(doc, bindings, features, { entityId: pageEntityId });
+      const page = makeSyncedPage(doc, bindings, { entityId: pageEntityId });
       pagesBySourceAnchor.set(page.sourceAnchors[0]!, page);
 
       const highlights: RemoteHighlight[] = [];
@@ -1318,9 +1363,9 @@ describe('reconcileBatch — cross-document deduplication and performance', () =
           parentEntityId: pageEntityId,
           title: hl.text,
           sourceAnchors: [hlAnchor],
-          tagIdents: [bindings.tags.readwiseHighlight.ident],
-          syncFingerprint: computeHighlightFingerprint(hl, features),
-          publicProps: new Map([[bindings.props.highlightReaderUrl.ident, hl.sourceItemUrl]]),
+          tagIdents: [identOfTag(bindings.tags.highlight)],
+          syncFingerprint: computeHighlightFingerprint(hl, enabledProps),
+          publicProps: new Map([[identOfProp(bindings.props.highlightReaderUrl), hl.sourceItemUrl]]),
         });
 
         if (hl.note.length > 0) {
@@ -1358,7 +1403,6 @@ describe('reconcileBatch — cross-document deduplication and performance', () =
         managedBlocksBySourceAnchor,
       }),
       bindings,
-      features,
     };
 
     const start = performance.now();
@@ -1375,8 +1419,8 @@ describe('reconcileBatch — cross-document deduplication and performance', () =
 
 describe('reconcileDocument — block content escaping and raw-text fingerprints', () => {
   it('escapes new Document Notes, Highlights, and Highlight Notes while keeping raw-text fingerprints and 0-write No-op on matching fingerprint', async () => {
-    const features: FeatureFlags = { importReaderTags: false };
-    const bindings = makeDefaultBindings(features);
+    const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const bindings = makeDefaultBindings({ enabledProps });
     const doc = makeDocMeta();
     const rawDocNote = 'Author:: Tiago Forte\nSee [[prefix/page/test]]';
     const rawHighlight = 'Principle #1: Collapse [[prefix/page/test]] -> [[../test]]';
@@ -1400,7 +1444,6 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
     const createPlan = await reconcileDocument(bundle, {
       snapshot: makeEmptySnapshot(),
       bindings,
-      features,
     });
 
     const insertOps = createPlan.ops.filter((op) => op.kind === 'insert-block-tree');
@@ -1412,13 +1455,13 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
 
     const hlNode = insertOps[1]!.nodes[0]!.children[0]!;
     expect(hlNode.title).toBe('Principle \\#1: Collapse \\[[prefix/page/test]] -> \\[[../test]]');
-    expect(hlNode.syncFingerprint).toBe(computeHighlightFingerprint(hl, features));
+    expect(hlNode.syncFingerprint).toBe(computeHighlightFingerprint(hl, enabledProps));
 
     const hlNoteNode = hlNode.children[0]!;
     expect(hlNoteNode.title).toBe('foo:\\: bar\nstarting at \\#1');
     expect(hlNoteNode.syncFingerprint).toBe(computeTextBlockFingerprint(rawHighlightNote));
 
-    const page = makeSyncedPage(doc, bindings, features);
+    const page = makeSyncedPage(doc, bindings);
     const docNoteAnchor = makeAnchorKey('readwise-reader', 'doc-note', doc.remoteDocId);
     const hlAnchor = makeAnchorKey('readwise-reader', 'highlight', hl.remoteHighlightId);
     const hlNoteAnchor = makeAnchorKey('readwise-reader', 'highlight-note', hl.remoteHighlightId);
@@ -1435,7 +1478,7 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
             parentEntityId: 150,
             title: docNoteNode.title,
             sourceAnchors: [docNoteAnchor],
-            tagIdents: [bindings.tags.readwiseNote.ident],
+            tagIdents: [identOfTag(bindings.tags.documentNote)],
             syncFingerprint: computeTextBlockFingerprint(rawDocNote),
             publicProps: new Map(),
           },
@@ -1449,9 +1492,9 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
             parentEntityId: 151,
             title: hlNode.title,
             sourceAnchors: [hlAnchor],
-            tagIdents: [bindings.tags.readwiseHighlight.ident],
-            syncFingerprint: computeHighlightFingerprint(hl, features),
-            publicProps: new Map([[bindings.props.highlightReaderUrl.ident, hl.sourceItemUrl]]),
+            tagIdents: [identOfTag(bindings.tags.highlight)],
+            syncFingerprint: computeHighlightFingerprint(hl, enabledProps),
+            publicProps: new Map([[identOfProp(bindings.props.highlightReaderUrl), hl.sourceItemUrl]]),
           },
         ],
         [
@@ -1474,17 +1517,16 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
     const noopPlan = await reconcileDocument(bundle, {
       snapshot: syncedSnapshot,
       bindings,
-      features,
     });
     expect(noopPlan.isNoOp).toBe(true);
     expect(noopPlan.ops).toEqual([]);
   });
 
   it('compares existing block titles against escaped content on updates and skips redundant update-block-title when already escaped', async () => {
-    const features: FeatureFlags = { importReaderTags: false };
-    const bindings = makeDefaultBindings(features);
+    const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const bindings = makeDefaultBindings({ enabledProps });
     const doc = makeDocMeta();
-    const page = makeSyncedPage(doc, bindings, features);
+    const page = makeSyncedPage(doc, bindings);
 
     const hlEdited = makeHighlight({
       remoteHighlightId: 'hl-edit',
@@ -1516,7 +1558,7 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
             parentEntityId: 150,
             title: 'Old note',
             sourceAnchors: [docNoteAnchor],
-            tagIdents: [bindings.tags.readwiseNote.ident],
+            tagIdents: [identOfTag(bindings.tags.documentNote)],
             syncFingerprint: computeTextBlockFingerprint('Old note'),
             publicProps: new Map(),
           },
@@ -1530,12 +1572,12 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
             parentEntityId: 151,
             title: 'Old highlight',
             sourceAnchors: [hlEditAnchor],
-            tagIdents: [bindings.tags.readwiseHighlight.ident],
+            tagIdents: [identOfTag(bindings.tags.highlight)],
             syncFingerprint: computeHighlightFingerprint(
               makeHighlight({ remoteHighlightId: 'hl-edit', text: 'Old highlight' }),
-              features,
+              enabledProps,
             ),
-            publicProps: new Map([[bindings.props.highlightReaderUrl.ident, hlEdited.sourceItemUrl]]),
+            publicProps: new Map([[identOfProp(bindings.props.highlightReaderUrl), hlEdited.sourceItemUrl]]),
           },
         ],
         [
@@ -1561,17 +1603,17 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
             parentEntityId: 151,
             title: 'Principle \\#1: same',
             sourceAnchors: [hlSameAnchor],
-            tagIdents: [bindings.tags.readwiseHighlight.ident],
+            tagIdents: [identOfTag(bindings.tags.highlight)],
             syncFingerprint: computeHighlightFingerprint(
               makeHighlight({
                 remoteHighlightId: 'hl-same-escaped',
                 text: 'Principle #1: same',
                 sourceItemUrl: 'https://read.readwise.io/read/hl-same-escaped-old-url',
               }),
-              features,
+              enabledProps,
             ),
             publicProps: new Map([
-              [bindings.props.highlightReaderUrl.ident, 'https://read.readwise.io/read/hl-same-escaped-old-url'],
+              [identOfProp(bindings.props.highlightReaderUrl), 'https://read.readwise.io/read/hl-same-escaped-old-url'],
             ]),
           },
         ],
@@ -1606,7 +1648,7 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
         highlights: [hlEdited, hlAlreadyEscaped],
         isCompleteChildrenSnapshot: true,
       },
-      { snapshot, bindings, features },
+      { snapshot, bindings },
     );
 
     const titleUpdates = plan.ops.filter((op) => op.kind === 'update-block-title');
@@ -1630,8 +1672,7 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
   });
 
   it('disambiguates new Reference page title when it collides with a new Author or Tag node page in the same batch', async () => {
-    const features: FeatureFlags = { importReaderTags: true };
-    const bindings = makeDefaultBindings(features);
+    const bindings = makeDefaultBindings();
     const bundleA: RemoteDocBundle = {
       doc: makeDocMeta({
         remoteDocId: 'doc-pg0001',
@@ -1658,7 +1699,6 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
     const result = await reconcileBatch([bundleA, bundleB], {
       snapshot: makeEmptySnapshot(),
       bindings,
-      features,
     });
 
     const refA = result.plans[0]!.ops.find((op) => op.kind === 'create-reference-page');
@@ -1668,8 +1708,8 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
   });
 
   it('populates targetPage for both newly created and existing anchored Reference pages', async () => {
-    const features: FeatureFlags = { importReaderTags: false };
-    const bindings = makeDefaultBindings(features);
+    const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const bindings = makeDefaultBindings({ enabledProps });
     const createdBundle: RemoteDocBundle = {
       doc: makeDocMeta({
         remoteDocId: 'doc-new-target',
@@ -1683,7 +1723,6 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
     const createdPlan = await reconcileDocument(createdBundle, {
       snapshot: makeEmptySnapshot(),
       bindings,
-      features,
     });
     expect(createdPlan.targetPage).toEqual({
       kind: 'created',
@@ -1704,7 +1743,7 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
             'readwise-reader',
             computeDocFingerprint(
               makeDocMeta({ remoteDocId: 'doc-existing-target', title: 'Remote Title' }),
-              features,
+              enabledProps,
             ),
           ],
         ]),
@@ -1726,7 +1765,6 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
           pagesBySourceAnchor: new Map<AnchorKey, SnapshotAnchoredPage>([[docAnchor, existingPage]]),
         }),
         bindings,
-        features,
       },
     );
     expect(existingPlan.targetPage).toEqual({
@@ -1735,5 +1773,316 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
       uuid: 'existing-ref-uuid-777',
       title: 'User Renamed Local Title',
     });
+  });
+});
+
+describe('reconcileDocument — independent Tag and Property enablement', () => {
+  it('omits tags (tagIdents: []) when tags are disabled while still writing enabled properties onto reference page and highlight blocks', async () => {
+    const bindings = makeDefaultBindings({
+      enabledTags: { reference: false, documentNote: false, highlight: false },
+    });
+    const doc = makeDocMeta({ tags: ['systems'] });
+    const hl = makeHighlight({ tags: ['quote-tag'], note: 'Note' });
+
+    const plan = await reconcileDocument(
+      {
+        doc,
+        documentNotes: [
+          {
+            sourceId: 'readwise-reader',
+            remoteNoteId: doc.remoteDocId,
+            text: 'Doc note',
+            updatedAt: '2026-12-05T10:05:00Z',
+          },
+        ],
+        highlights: [hl],
+        isCompleteChildrenSnapshot: true,
+      },
+      { snapshot: makeEmptySnapshot(), bindings },
+    );
+
+    const createRefOp = plan.ops.find((op) => op.kind === 'create-reference-page');
+    expect(createRefOp?.kind).toBe('create-reference-page');
+    if (createRefOp?.kind === 'create-reference-page') {
+      expect(createRefOp.tagIdents).toEqual([]);
+      expect(createRefOp.propertyWrites.length).toBeGreaterThan(0);
+      expect(createRefOp.propertyWrites.some((w) => w.propIdent === PROP_SPECS.title.defaultIdent)).toBe(true);
+    }
+
+    const insertOps = plan.ops.filter((op) => op.kind === 'insert-block-tree');
+    expect(insertOps).toHaveLength(2);
+    const docNoteNode = insertOps[0]!.nodes[0]!.children[0]!;
+    expect(docNoteNode.tagIdents).toEqual([]);
+
+    const hlNode = insertOps[1]!.nodes[0]!.children[0]!;
+    expect(hlNode.tagIdents).toEqual([]);
+    expect(hlNode.propertyWrites.some((w) => w.propIdent === PROP_SPECS.highlightReaderUrl.defaultIdent)).toBe(true);
+    expect(hlNode.propertyWrites.some((w) => w.propIdent === PROP_SPECS.highlightTags.defaultIdent)).toBe(true);
+  });
+
+  it('skips disabled properties (never writes or removes historical values) and keeps remote-only edits to disabled props as No-op', async () => {
+    const disabledSummaryProps: Partial<Record<PublicPropSlot, boolean>> = {
+      summary: false,
+      highlightReaderUrl: false,
+    };
+    const bindings = makeDefaultBindings({ enabledProps: disabledSummaryProps });
+    const enabledProps = propEnablementFromBindings(bindings);
+    const doc = makeDocMeta({ summary: 'Initial remote summary' });
+    const hl = makeHighlight({ sourceItemUrl: 'https://read.readwise.io/read/hl-initial' });
+
+    const page = makeSyncedPage(doc, bindings, {
+      overridePublicProps: new Map<string, unknown>([
+        [PROP_SPECS.title.defaultIdent, doc.title],
+        [PROP_SPECS.author.defaultIdent, [501]],
+        [PROP_SPECS.sourceUrl.defaultIdent, doc.sourceUrl],
+        [PROP_SPECS.publication.defaultIdent, doc.publication],
+        [PROP_SPECS.summary.defaultIdent, 'Historical local summary'],
+        [PROP_SPECS.publishedDate.defaultIdent, doc.publishedDate],
+        [PROP_SPECS.savedAt.defaultIdent, Date.parse(doc.savedAt!)],
+        [PROP_SPECS.docReaderUrl.defaultIdent, doc.sourceItemUrl],
+      ]),
+    });
+
+    const hlAnchor = makeAnchorKey('readwise-reader', 'highlight', hl.remoteHighlightId);
+    const authorPage: SnapshotPageCandidate = {
+      entityId: 501,
+      uuid: 'author-501',
+      title: 'Martin Kleppmann',
+      aliases: [],
+      tagIdents: [],
+      effectiveTagIdents: new Set(),
+    };
+    const snapshot = makeEmptySnapshot({
+      pagesBySourceAnchor: new Map([[page.sourceAnchors[0]!, page]]),
+      allPages: [authorPage],
+      pagesByLowerTitle: new Map([['martin kleppmann', [authorPage]]]),
+      managedBlocksBySourceAnchor: new Map([
+        [
+          hlAnchor,
+          {
+            entityId: 202,
+            uuid: 'hl-202',
+            pageEntityId: 100,
+            parentEntityId: 151,
+            title: hl.text,
+            sourceAnchors: [hlAnchor],
+            tagIdents: [TAG_SPECS.highlight.defaultIdent],
+            syncFingerprint: computeHighlightFingerprint(hl, enabledProps),
+            publicProps: new Map([
+              [PROP_SPECS.highlightReaderUrl.defaultIdent, 'https://read.readwise.io/read/historical-url'],
+            ]),
+          },
+        ],
+      ]),
+    });
+
+    const remoteModifiedOnlyDisabled = makeDocMeta({ summary: 'Changed remote summary' });
+    const hlModifiedOnlyDisabled = makeHighlight({
+      sourceItemUrl: 'https://read.readwise.io/read/hl-changed',
+    });
+
+    const noopPlan = await reconcileDocument(
+      { doc: remoteModifiedOnlyDisabled, documentNotes: [], highlights: [hlModifiedOnlyDisabled], isCompleteChildrenSnapshot: true },
+      { snapshot, bindings },
+    );
+    expect(noopPlan.isNoOp).toBe(true);
+    expect(noopPlan.ops).toEqual([]);
+
+    const remoteClearedDisabled = makeDocMeta({ summary: null, publication: 'Updated Pub' });
+    const updatePlan = await reconcileDocument(
+      { doc: remoteClearedDisabled, documentNotes: [], highlights: [hlModifiedOnlyDisabled], isCompleteChildrenSnapshot: true },
+      { snapshot, bindings },
+    );
+    expect(updatePlan.ops.some((op) => op.kind === 'remove-properties')).toBe(false);
+    const upsertOp = updatePlan.ops.find((op) => op.kind === 'upsert-properties');
+    expect(upsertOp?.kind === 'upsert-properties' && upsertOp.writes).toEqual([
+      {
+        propIdent: PROP_SPECS.publication.defaultIdent,
+        value: 'Updated Pub',
+        mode: 'scalar',
+      },
+    ]);
+  });
+
+  it('lazily backfills re-enabled tags and properties on next document hit', async () => {
+    const disabledBindings = makeDefaultBindings({
+      enabledTags: { reference: false, documentNote: false, highlight: false },
+      enabledProps: { summary: false, highlightReaderUrl: false },
+    });
+    const reenabledBindings = makeDefaultBindings();
+    const disabledPropMap = propEnablementFromBindings(disabledBindings);
+
+    const doc = makeDocMeta({ summary: 'Now wanted summary' });
+    const hl = makeHighlight({ sourceItemUrl: 'https://read.readwise.io/read/hl-wanted' });
+    const page = makeSyncedPage(doc, disabledBindings, {
+      overrideTagIdents: [],
+      overridePublicProps: new Map<string, unknown>([
+        [PROP_SPECS.title.defaultIdent, doc.title],
+        [PROP_SPECS.author.defaultIdent, [501]],
+        [PROP_SPECS.sourceUrl.defaultIdent, doc.sourceUrl],
+        [PROP_SPECS.publication.defaultIdent, doc.publication],
+        [PROP_SPECS.publishedDate.defaultIdent, doc.publishedDate],
+        [PROP_SPECS.savedAt.defaultIdent, Date.parse(doc.savedAt!)],
+        [PROP_SPECS.docReaderUrl.defaultIdent, doc.sourceItemUrl],
+      ]),
+    });
+
+    const docNoteAnchor = makeAnchorKey('readwise-reader', 'doc-note', doc.remoteDocId);
+    const hlAnchor = makeAnchorKey('readwise-reader', 'highlight', hl.remoteHighlightId);
+    const authorPage: SnapshotPageCandidate = {
+      entityId: 501,
+      uuid: 'author-501',
+      title: 'Martin Kleppmann',
+      aliases: [],
+      tagIdents: [],
+      effectiveTagIdents: new Set(),
+    };
+    const snapshot = makeEmptySnapshot({
+      pagesBySourceAnchor: new Map([[page.sourceAnchors[0]!, page]]),
+      allPages: [authorPage],
+      pagesByLowerTitle: new Map([['martin kleppmann', [authorPage]]]),
+      managedBlocksBySourceAnchor: new Map([
+        [
+          docNoteAnchor,
+          {
+            entityId: 201,
+            uuid: 'dn-201',
+            pageEntityId: 100,
+            parentEntityId: 150,
+            title: 'Note body',
+            sourceAnchors: [docNoteAnchor],
+            tagIdents: [],
+            syncFingerprint: computeTextBlockFingerprint('Note body'),
+            publicProps: new Map(),
+          },
+        ],
+        [
+          hlAnchor,
+          {
+            entityId: 202,
+            uuid: 'hl-202',
+            pageEntityId: 100,
+            parentEntityId: 151,
+            title: hl.text,
+            sourceAnchors: [hlAnchor],
+            tagIdents: [],
+            syncFingerprint: computeHighlightFingerprint(hl, disabledPropMap),
+            publicProps: new Map(),
+          },
+        ],
+      ]),
+    });
+
+    const plan = await reconcileDocument(
+      {
+        doc,
+        documentNotes: [
+          {
+            sourceId: 'readwise-reader',
+            remoteNoteId: doc.remoteDocId,
+            text: 'Note body',
+            updatedAt: '2026-12-05T10:05:00Z',
+          },
+        ],
+        highlights: [hl],
+        isCompleteChildrenSnapshot: true,
+      },
+      { snapshot, bindings: reenabledBindings },
+    );
+
+    expect(plan.ops).toContainEqual({
+      kind: 'add-tags',
+      target: { kind: 'existing', entityId: 100, uuid: 'page-uuid-100' },
+      tagIdents: [TAG_SPECS.reference.defaultIdent],
+    });
+    expect(plan.ops).toContainEqual({
+      kind: 'add-tags',
+      target: { kind: 'existing', entityId: 201, uuid: 'dn-201' },
+      tagIdents: [TAG_SPECS.documentNote.defaultIdent],
+    });
+    expect(plan.ops).toContainEqual({
+      kind: 'add-tags',
+      target: { kind: 'existing', entityId: 202, uuid: 'hl-202' },
+      tagIdents: [TAG_SPECS.highlight.defaultIdent],
+    });
+    expect(plan.ops).toContainEqual({
+      kind: 'upsert-properties',
+      target: { kind: 'existing', entityId: 100, uuid: 'page-uuid-100' },
+      writes: [
+        {
+          propIdent: PROP_SPECS.summary.defaultIdent,
+          value: 'Now wanted summary',
+          mode: 'scalar',
+        },
+      ],
+    });
+    expect(plan.ops).toContainEqual({
+      kind: 'upsert-properties',
+      target: { kind: 'existing', entityId: 202, uuid: 'hl-202' },
+      writes: [
+        {
+          propIdent: PROP_SPECS.highlightReaderUrl.defaultIdent,
+          value: 'https://read.readwise.io/read/hl-wanted',
+          mode: 'scalar',
+        },
+      ],
+    });
+  });
+
+  it('supports zero-enabled config (all 3 tags + all 11 props disabled) while maintaining page title, containers, and text blocks', async () => {
+    const allPropsDisabled: Record<PublicPropSlot, boolean> = {
+      title: false,
+      author: false,
+      sourceUrl: false,
+      publication: false,
+      summary: false,
+      publishedDate: false,
+      savedAt: false,
+      docTags: false,
+      docReaderUrl: false,
+      highlightTags: false,
+      highlightReaderUrl: false,
+    };
+    const bindings = makeDefaultBindings({
+      enabledTags: { reference: false, documentNote: false, highlight: false },
+      enabledProps: allPropsDisabled,
+    });
+
+    const doc = makeDocMeta({ tags: ['ignored-tag'] });
+    const hl = makeHighlight({ tags: ['ignored-hl-tag'], note: 'Annotation' });
+
+    const plan = await reconcileDocument(
+      {
+        doc,
+        documentNotes: [
+          {
+            sourceId: 'readwise-reader',
+            remoteNoteId: doc.remoteDocId,
+            text: 'Doc note body',
+            updatedAt: '2026-12-05T10:05:00Z',
+          },
+        ],
+        highlights: [hl],
+        isCompleteChildrenSnapshot: true,
+      },
+      { snapshot: makeEmptySnapshot(), bindings },
+    );
+
+    expect(plan.ops.some((op) => op.kind === 'create-node-page')).toBe(false);
+    const createRefOp = plan.ops.find((op) => op.kind === 'create-reference-page');
+    expect(createRefOp?.kind).toBe('create-reference-page');
+    if (createRefOp?.kind === 'create-reference-page') {
+      expect(createRefOp.title).toBe(doc.title);
+      expect(createRefOp.tagIdents).toEqual([]);
+      expect(createRefOp.propertyWrites).toEqual([]);
+    }
+
+    const insertOps = plan.ops.filter((op) => op.kind === 'insert-block-tree');
+    expect(insertOps).toHaveLength(2);
+    expect(insertOps[0]!.nodes[0]!.children[0]!.title).toBe('Doc note body');
+    expect(insertOps[0]!.nodes[0]!.children[0]!.tagIdents).toEqual([]);
+    expect(insertOps[1]!.nodes[0]!.children[0]!.title).toBe(hl.text);
+    expect(insertOps[1]!.nodes[0]!.children[0]!.tagIdents).toEqual([]);
+    expect(insertOps[1]!.nodes[0]!.children[0]!.propertyWrites).toEqual([]);
   });
 });

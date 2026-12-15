@@ -371,7 +371,6 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
     const batchResult = await reconcileBatch(hydrated.bundles, {
       snapshot,
       bindings,
-      features: sharedConfig.features,
       titleSanitization: sharedConfig.titleSanitization,
     });
 

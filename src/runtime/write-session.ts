@@ -1,9 +1,9 @@
 import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
-import type { GraphSharedConfigV1 } from '../config/graph-config';
+import { extractPropEnablement, type GraphSharedConfigV2 } from '../config/graph-config';
 import { validateAndResolveConfig } from '../config/validator';
 import { redactText } from '../dev/redact';
 import { parseAnchorKey } from '../domain/anchors';
-import { getActivePropSpecs } from '../domain/schema-specs';
+import { getEnabledPropSpecs } from '../domain/schema-specs';
 import type {
   GraphSnapshot,
   PropValueType,
@@ -37,7 +37,7 @@ export type GraphJobTerminalFailure =
     };
 
 export interface PreparedGraphWriteSession {
-  readonly sharedConfig: GraphSharedConfigV1;
+  readonly sharedConfig: GraphSharedConfigV2;
   readonly snapshot: GraphSnapshot;
   readonly bindings: ResolvedBindings;
   readonly warnings: readonly string[];
@@ -50,7 +50,7 @@ export interface PrepareGraphWriteSessionParams {
   readonly token: string;
   readonly signal?: AbortSignal;
   readonly now?: () => number;
-  readonly onConfigLoaded?: (config: GraphSharedConfigV1) => void;
+  readonly onConfigLoaded?: (config: GraphSharedConfigV2) => void;
 }
 
 export type PrepareGraphWriteSessionResult =
@@ -91,14 +91,14 @@ export function createRedactedUserError(
   };
 }
 
-export function collectActiveBoundPropIdents(config: GraphSharedConfigV1): readonly string[] {
-  const activeSpecs = getActivePropSpecs(config.features);
+export function collectActiveBoundPropIdents(config: GraphSharedConfigV2): readonly string[] {
+  const activeSpecs = getEnabledPropSpecs(extractPropEnablement(config));
   const idents: string[] = [];
   const seen = new Set<string>();
   for (const spec of activeSpecs) {
-    const binding = config.bindings.props[spec.slot];
+    const target = config.bindings.props[spec.slot].target;
     const ident =
-      binding.mode === 'existing' ? binding.ident : (binding.resolvedIdent ?? spec.defaultIdent);
+      target.mode === 'existing' ? target.ident : (target.resolvedIdent ?? spec.defaultIdent);
     if (ident.length > 0 && !seen.has(ident)) {
       seen.add(ident);
       idents.push(ident);
@@ -160,7 +160,7 @@ export function buildMutationExecutionContext(
     propTypesByIdent.set(ident, prop.type);
   }
   for (const boundProp of Object.values(bindings.props)) {
-    if (!propTypesByIdent.has(boundProp.ident)) {
+    if (boundProp.enabled && !propTypesByIdent.has(boundProp.ident)) {
       propTypesByIdent.set(boundProp.ident, boundProp.type);
     }
   }
@@ -172,7 +172,7 @@ export function buildMutationExecutionContext(
     }
   }
   for (const boundTag of Object.values(bindings.tags)) {
-    if (boundTag.uuid && !tagUuidByIdent.has(boundTag.ident)) {
+    if (boundTag.enabled && boundTag.uuid && !tagUuidByIdent.has(boundTag.ident)) {
       tagUuidByIdent.set(boundTag.ident, boundTag.uuid);
     }
   }

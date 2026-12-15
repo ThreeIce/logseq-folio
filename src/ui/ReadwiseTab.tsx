@@ -115,6 +115,30 @@ function summarizeCatalogFreshness(
   }
 }
 
+interface FlatSwitchProps {
+  readonly label: string;
+  readonly checked: boolean;
+  readonly disabled: boolean;
+  readonly onChange: (checked: boolean) => void;
+}
+
+function FlatSwitch(props: FlatSwitchProps) {
+  const { label, checked, disabled, onChange } = props;
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      class="folio-switch"
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+    >
+      <span class="folio-switch-knob" />
+    </button>
+  );
+}
+
 export function ReadwiseTab(props: ReadwiseTabProps) {
   const {
     graphKey,
@@ -214,11 +238,13 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
   const scopeLabel = catalog.includesPureFeed ? '包含纯 Feed' : '不含纯 Feed';
 
   return (
-    <div class="folio-sections">
-      <section class="folio-section" aria-label="连接">
-        <div class="folio-section-title">连接</div>
+    <div class="folio-groups">
+      <section class="folio-group" aria-label="连接">
+        <div class="folio-group-head">
+          <span class="folio-group-title">连接</span>
+        </div>
 
-        <div class="folio-row folio-row--stack">
+        <div class="folio-item folio-item--stack">
           <div class="folio-row-text">
             <label class="folio-row-title" for="folio-readwise-token">
               Readwise Access Token
@@ -265,10 +291,12 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
         </div>
       </section>
 
-      <section class="folio-section" aria-label="同步设置">
-        <div class="folio-section-title">同步设置</div>
+      <section class="folio-group" aria-label="同步设置">
+        <div class="folio-group-head">
+          <span class="folio-group-title">同步设置</span>
+        </div>
 
-        <div class="folio-row">
+        <div class="folio-item">
           <div class="folio-row-text">
             <label class="folio-row-title" for="folio-poll-interval">
               自动同步间隔（分钟）
@@ -290,66 +318,63 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
           />
         </div>
 
-        <div class="folio-row">
+        <div class="folio-item">
           <div class="folio-row-text">
             <div class="folio-row-title">排除纯 Feed 信息流</div>
             <div class="folio-row-desc">
               跳过无高亮且无文档笔记的 Feed 条目（避免被 RSS 自动标签带入，并加速首次全量扫描）；含高亮或文档笔记的 Feed 仍按下方规则同步。
             </div>
           </div>
-          <input
-            type="checkbox"
-            aria-label="排除纯 Feed 信息流"
-            disabled={disabled}
+          <FlatSwitch
+            label="排除纯 Feed 信息流"
             checked={admission.excludePureFeed}
-            onChange={(e) =>
+            disabled={disabled}
+            onChange={(checked) =>
               onAdmissionChange({
                 ...admission,
-                excludePureFeed: (e.target as HTMLInputElement).checked,
+                excludePureFeed: checked,
               })
             }
           />
         </div>
 
-        <div class="folio-row">
+        <div class="folio-item">
           <div class="folio-row-text">
             <div class="folio-row-title">含 Highlight 的文章</div>
             <div class="folio-row-desc">文档包含至少一条高亮时自动同步。</div>
           </div>
-          <input
-            type="checkbox"
-            aria-label="含 Highlight 的文章"
-            disabled={disabled}
+          <FlatSwitch
+            label="含 Highlight 的文章"
             checked={admission.includeWithHighlights}
-            onChange={(e) =>
+            disabled={disabled}
+            onChange={(checked) =>
               onAdmissionChange({
                 ...admission,
-                includeWithHighlights: (e.target as HTMLInputElement).checked,
+                includeWithHighlights: checked,
               })
             }
           />
         </div>
 
-        <div class="folio-row">
+        <div class="folio-item">
           <div class="folio-row-text">
             <div class="folio-row-title">含 Document Note 的文章</div>
             <div class="folio-row-desc">文档包含非空文档笔记时自动同步。</div>
           </div>
-          <input
-            type="checkbox"
-            aria-label="含 Document Note 的文章"
-            disabled={disabled}
+          <FlatSwitch
+            label="含 Document Note 的文章"
             checked={admission.includeWithDocumentNote}
-            onChange={(e) =>
+            disabled={disabled}
+            onChange={(checked) =>
               onAdmissionChange({
                 ...admission,
-                includeWithDocumentNote: (e.target as HTMLInputElement).checked,
+                includeWithDocumentNote: checked,
               })
             }
           />
         </div>
 
-        <div class="folio-row folio-row--stack">
+        <div class="folio-item folio-item--stack">
           <div class="folio-row-text">
             <label class="folio-row-title" for="folio-sync-tag-input">
               指定同步标签
@@ -404,30 +429,31 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
         </div>
       </section>
 
-      <section class="folio-section" aria-label="导入设置">
-        <div class="folio-section-title">导入设置</div>
+      <section class="folio-group" aria-label="导入设置">
+        <div class="folio-group-head">
+          <span class="folio-group-title">导入设置</span>
+        </div>
 
-        <div class="folio-row">
+        <div class="folio-item">
           <div class="folio-row-text">
             <div class="folio-row-title">包含纯 Feed 信息流</div>
             <div class="folio-row-desc">
               关闭时，纯 Feed 条目不会纳入本机 Catalog Cache 与 /import from readwise 搜索范围（含高亮或非空 Document Note 的 Feed 文档仍可搜索与导入），且不影响上方 Sync Scope。
             </div>
           </div>
-          <input
-            type="checkbox"
-            aria-label="包含纯 Feed 信息流"
-            disabled={disabled}
+          <FlatSwitch
+            label="包含纯 Feed 信息流"
             checked={importRules.includePureFeed}
-            onChange={(e) =>
+            disabled={disabled}
+            onChange={(checked) =>
               onImportRulesChange({
-                includePureFeed: (e.target as HTMLInputElement).checked,
+                includePureFeed: checked,
               })
             }
           />
         </div>
 
-        <div class="folio-row folio-row--stack">
+        <div class="folio-item folio-item--stack">
           <div class="folio-cache-row">
             <div class="folio-row-text">
               <div class="folio-row-title">

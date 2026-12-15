@@ -1,3 +1,4 @@
+import type { RefObject } from 'preact';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { BindingTarget } from '../config/graph-config';
 
@@ -27,19 +28,34 @@ export interface SearchSelectProps {
   readonly onChange: (next: BindingTarget) => void;
 }
 
+export interface TagPickerOption {
+  readonly ident: string;
+  readonly title: string;
+}
+
+export interface TagPickerProps {
+  readonly id?: string;
+  readonly ariaLabel: string;
+  readonly options: readonly TagPickerOption[];
+  readonly value: string | null;
+  readonly disabled?: boolean;
+  readonly onChange: (tagIdent: string) => void;
+}
+
 const MAX_RENDERED_OPTIONS = 120;
 
-export function SearchSelect(props: SearchSelectProps) {
-  const { id, ariaLabel, defaultOption, options, value, disabled = false, onChange } = props;
-  const [isOpen, setIsOpen] = useState(false);
-  const [query, setQuery] = useState('');
-  const rootRef = useRef<HTMLDivElement | null>(null);
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
+function useDropdownDismiss(
+  rootRef: RefObject<HTMLDivElement | null>,
+  isOpen: boolean,
+  disabled: boolean,
+  onClose: () => void,
+): void {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (disabled && isOpen) {
-      setIsOpen(false);
-      setQuery('');
+      onCloseRef.current();
     }
   }, [disabled, isOpen]);
 
@@ -50,14 +66,44 @@ export function SearchSelect(props: SearchSelectProps) {
     const handlePointerDown = (event: MouseEvent) => {
       const target = event.target as Node | null;
       if (rootRef.current && target && !rootRef.current.contains(target)) {
-        setIsOpen(false);
+        onCloseRef.current();
       }
     };
     document.addEventListener('mousedown', handlePointerDown);
     return () => {
       document.removeEventListener('mousedown', handlePointerDown);
     };
-  }, [isOpen]);
+  }, [isOpen, rootRef]);
+}
+
+function handleDropdownKeyDown(
+  isOpen: boolean,
+  onClose: () => void,
+): (event: KeyboardEvent) => void {
+  return (event: KeyboardEvent) => {
+    if (isOpen && event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+    }
+  };
+}
+
+export function SearchSelect(props: SearchSelectProps) {
+  const { id, ariaLabel, defaultOption, options, value, disabled = false, onChange } = props;
+  const [isOpen, setIsOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const closeOnly = () => {
+    setIsOpen(false);
+  };
+
+  useDropdownDismiss(rootRef, isOpen, disabled, () => {
+    setIsOpen(false);
+    setQuery('');
+  });
 
   useEffect(() => {
     if (isOpen) {
@@ -68,8 +114,8 @@ export function SearchSelect(props: SearchSelectProps) {
   const selectedSummary = useMemo(() => {
     if (value.mode === 'default') {
       return {
-        title: `默认 · ${defaultOption.label}`,
-        ident: defaultOption.ident,
+        label: '默认',
+        isCustom: false,
         warningText: null as string | null,
       };
     }
@@ -77,18 +123,18 @@ export function SearchSelect(props: SearchSelectProps) {
     const matched = options.find((opt) => opt.ident === value.ident);
     if (!matched) {
       return {
-        title: value.ident,
-        ident: value.ident,
+        label: `→ ${value.ident}`,
+        isCustom: true,
         warningText: '图谱中未找到',
       };
     }
 
     return {
-      title: matched.title,
-      ident: matched.ident,
+      label: `→ ${matched.title}`,
+      isCustom: true,
       warningText: matched.compatible ? null : (matched.incompatibilityReason ?? '不兼容'),
     };
-  }, [value, defaultOption, options]);
+  }, [value, options]);
 
   const trimmedQuery = query.trim().toLowerCase();
 
@@ -137,24 +183,31 @@ export function SearchSelect(props: SearchSelectProps) {
     setQuery('');
   };
 
+  const triggerClasses = [
+    'folio-map-btn',
+    selectedSummary.warningText
+      ? 'folio-map-btn--warn'
+      : selectedSummary.isCustom
+        ? 'folio-map-btn--custom'
+        : '',
+    isOpen ? 'folio-map-btn--open' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
   return (
     <div
-      class="folio-search-select"
+      class="folio-ss-wrap"
       ref={rootRef}
-      onKeyDown={(e) => {
-        if (isOpen && e.key === 'Escape') {
-          e.preventDefault();
-          e.stopPropagation();
-          setIsOpen(false);
-        }
-      }}
+      onKeyDown={handleDropdownKeyDown(isOpen, closeOnly)}
     >
       <button
         id={id}
         type="button"
-        class="folio-search-trigger"
+        class={triggerClasses}
         aria-label={ariaLabel}
         aria-expanded={isOpen}
+        title={selectedSummary.warningText ?? undefined}
         disabled={disabled}
         onClick={() => {
           if (disabled) {
@@ -163,19 +216,14 @@ export function SearchSelect(props: SearchSelectProps) {
           setIsOpen((prev) => !prev);
         }}
       >
-        <span class="folio-search-title">{selectedSummary.title}</span>
-        <span class="folio-search-right">
-          {selectedSummary.warningText && (
-            <span class="folio-search-warn" title={selectedSummary.warningText}>
-              ⚠
-            </span>
-          )}
-          <span class="folio-mono">{selectedSummary.ident} ▾</span>
+        <span>{selectedSummary.label}</span>
+        <span class="folio-map-caret" aria-hidden="true">
+          ▾
         </span>
       </button>
 
       {isOpen && (
-        <div class="folio-search-dropdown" role="listbox" aria-label={`${ariaLabel} 选项`}>
+        <div class="folio-ss-dropdown" role="listbox" aria-label={`${ariaLabel} 选项`}>
           <input
             ref={searchInputRef}
             type="text"
@@ -186,26 +234,27 @@ export function SearchSelect(props: SearchSelectProps) {
             onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
           />
 
-          <div class="folio-search-options">
+          <div class="folio-ss-options">
             {showDefaultOption && (
               <button
                 type="button"
                 role="option"
                 aria-selected={value.mode === 'default'}
-                class={`folio-search-option ${
-                  value.mode === 'default' ? 'folio-search-option--selected' : ''
-                }`}
+                class={`folio-ss-opt ${value.mode === 'default' ? 'folio-ss-opt--selected' : ''}`}
                 onClick={handleSelectDefault}
               >
-                <span class="folio-search-option-left">
-                  <span>默认 · {defaultOption.label}</span>
-                  <span class="folio-mono">{defaultOption.ident}</span>
-                </span>
-                {defaultOption.metaText && (
-                  <span class="folio-search-option-right">
-                    <span>{defaultOption.metaText}</span>
+                <span class="folio-ss-opt-left">
+                  <span class="folio-ss-check" aria-hidden="true">
+                    {value.mode === 'default' ? '✓' : ''}
                   </span>
-                )}
+                  <span>默认 · {defaultOption.label}</span>
+                </span>
+                <span class="folio-ss-opt-right">
+                  <span class="folio-mono">{defaultOption.ident}</span>
+                  {defaultOption.metaText && (
+                    <span class="folio-ss-reason">{defaultOption.metaText}</span>
+                  )}
+                </span>
               </button>
             )}
 
@@ -219,19 +268,22 @@ export function SearchSelect(props: SearchSelectProps) {
                   aria-selected={isSelected}
                   aria-disabled={!option.compatible}
                   disabled={!option.compatible}
-                  class={`folio-search-option ${
-                    isSelected ? 'folio-search-option--selected' : ''
-                  } ${!option.compatible ? 'folio-search-option--disabled' : ''}`}
+                  class={`folio-ss-opt ${isSelected ? 'folio-ss-opt--selected' : ''} ${
+                    !option.compatible ? 'folio-ss-opt--disabled' : ''
+                  }`}
                   onClick={() => handleSelectOption(option)}
                 >
-                  <span class="folio-search-option-left">
+                  <span class="folio-ss-opt-left">
+                    <span class="folio-ss-check" aria-hidden="true">
+                      {isSelected ? '✓' : ''}
+                    </span>
                     <span>{option.title}</span>
-                    <span class="folio-mono">{option.ident}</span>
                   </span>
-                  <span class="folio-search-option-right">
-                    {option.metaText && <span>{option.metaText}</span>}
+                  <span class="folio-ss-opt-right">
+                    <span class="folio-mono">{option.ident}</span>
+                    {option.metaText && <span class="folio-ss-reason">{option.metaText}</span>}
                     {!option.compatible && option.incompatibilityReason && (
-                      <span>{option.incompatibilityReason}</span>
+                      <span class="folio-ss-reason">{option.incompatibilityReason}</span>
                     )}
                   </span>
                 </button>
@@ -239,15 +291,118 @@ export function SearchSelect(props: SearchSelectProps) {
             })}
 
             {!showDefaultOption && visibleOptions.length === 0 && (
-              <div class="folio-search-empty">未找到匹配项</div>
+              <div class="folio-ss-empty">未找到匹配项</div>
             )}
           </div>
 
           {filteredOptions.length > MAX_RENDERED_OPTIONS && (
-            <div class="folio-search-empty">
+            <div class="folio-ss-empty">
               已匹配 {filteredOptions.length} 项，仅显示前 {MAX_RENDERED_OPTIONS} 项，请继续输入关键词缩小范围。
             </div>
           )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function TagPicker(props: TagPickerProps) {
+  const { id, ariaLabel, options, value, disabled = false, onChange } = props;
+  const [isOpen, setIsOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  const closeDropdown = () => {
+    setIsOpen(false);
+  };
+
+  useDropdownDismiss(rootRef, isOpen, disabled, closeDropdown);
+
+  const selectedOption = value ? (options.find((opt) => opt.ident === value) ?? null) : null;
+  const hasSelection = selectedOption !== null;
+  const warningText =
+    value && !selectedOption
+      ? '默认 Tag 不在当前属性限定列表中'
+      : !value
+        ? '请选择新建节点默认 Tag'
+        : null;
+
+  const triggerClasses = [
+    'folio-map-btn',
+    hasSelection ? 'folio-map-btn--custom' : 'folio-map-btn--warn',
+    isOpen ? 'folio-map-btn--open' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const triggerText = selectedOption
+    ? `#${selectedOption.title}`
+    : value
+      ? value
+      : '选择默认 Tag';
+
+  return (
+    <div
+      class="folio-ss-wrap"
+      ref={rootRef}
+      onKeyDown={handleDropdownKeyDown(isOpen, closeDropdown)}
+    >
+      <button
+        id={id}
+        type="button"
+        class={triggerClasses}
+        aria-label={ariaLabel}
+        aria-expanded={isOpen}
+        title={warningText ?? undefined}
+        disabled={disabled}
+        onClick={() => {
+          if (disabled) {
+            return;
+          }
+          setIsOpen((prev) => !prev);
+        }}
+      >
+        <span>{triggerText}</span>
+        <span class="folio-map-caret" aria-hidden="true">
+          ▾
+        </span>
+      </button>
+
+      {isOpen && (
+        <div
+          class="folio-ss-dropdown folio-ss-dropdown--narrow"
+          role="listbox"
+          aria-label={`${ariaLabel} 选项`}
+        >
+          <div class="folio-ss-section-label">新建节点默认 Tag</div>
+          <div class="folio-ss-options">
+            {options.map((option) => {
+              const isSelected = value === option.ident;
+              return (
+                <button
+                  key={option.ident}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  class={`folio-ss-opt ${isSelected ? 'folio-ss-opt--selected' : ''}`}
+                  onClick={() => {
+                    if (disabled) {
+                      return;
+                    }
+                    onChange(option.ident);
+                    setIsOpen(false);
+                  }}
+                >
+                  <span class="folio-ss-opt-left">
+                    <span class="folio-ss-check" aria-hidden="true">
+                      {isSelected ? '✓' : ''}
+                    </span>
+                    <span>#{option.title}</span>
+                  </span>
+                  <span class="folio-mono">{option.ident}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}
     </div>

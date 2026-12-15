@@ -6,7 +6,7 @@ import type {
   PageEntity,
 } from '@logseq/libs/dist/LSPlugin';
 import { describe, expect, it } from 'vitest';
-import { createDefaultGraphConfig, type GraphSharedConfigV1 } from '../../src/config/graph-config';
+import { createDefaultGraphConfig, type GraphSharedConfigV2 } from '../../src/config/graph-config';
 import type { LocalPluginSettings } from '../../src/config/local-config';
 import { makeAnchorKey, makeContainerMapKey } from '../../src/domain/anchors';
 import {
@@ -16,6 +16,7 @@ import {
   PUBLIC_PROP_SLOTS,
   PUBLIC_TAG_SLOTS,
   TAG_SPECS,
+  createAllEnabledPropsMap,
 } from '../../src/domain/schema-specs';
 import type {
   AnchorKey,
@@ -770,7 +771,7 @@ function buildScaleFixture(docCount: number, highlightsPerDoc: number): {
   readonly snapshot: GraphSnapshot;
   readonly bindings: ResolvedBindings;
 } {
-  const features = { importReaderTags: false };
+  const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
   const propertiesByIdent = new Map<string, GraphSchemaCatalog['propertiesByIdent'] extends ReadonlyMap<string, infer V> ? V : never>();
   const tagsByIdent = new Map<string, GraphSchemaCatalog['tagsByIdent'] extends ReadonlyMap<string, infer V> ? V : never>();
 
@@ -778,6 +779,10 @@ function buildScaleFixture(docCount: number, highlightsPerDoc: number): {
   const boundProps = {} as Record<(typeof PUBLIC_PROP_SLOTS)[number], ResolvedBindings['props'][keyof ResolvedBindings['props']]>;
   for (const slot of PUBLIC_PROP_SLOTS) {
     const spec = PROP_SPECS[slot];
+    if (!enabledProps[slot]) {
+      boundProps[slot] = { slot, enabled: false };
+      continue;
+    }
     if (!propertiesByIdent.has(spec.defaultIdent)) {
       const entityId = nextId++;
       propertiesByIdent.set(spec.defaultIdent, {
@@ -793,9 +798,9 @@ function buildScaleFixture(docCount: number, highlightsPerDoc: number): {
     const prop = propertiesByIdent.get(spec.defaultIdent)!;
     boundProps[slot] = {
       slot,
+      enabled: true,
       ident: prop.ident,
       mode: 'default',
-      active: spec.featureGate === undefined,
       existsInGraph: true,
       entityId: prop.entityId,
       uuid: prop.uuid,
@@ -814,18 +819,18 @@ function buildScaleFixture(docCount: number, highlightsPerDoc: number): {
       uuid: `tag-${slot}`,
       ident: spec.defaultIdent,
       title: spec.defaultName,
-      extendsIdents: spec.extendsSlot ? [TAG_SPECS[spec.extendsSlot].defaultIdent] : [],
+      extendsIdents: [],
       propertyIdents: [],
     });
     boundTags[slot] = {
       slot,
+      enabled: true,
       ident: spec.defaultIdent,
       mode: 'default',
       existsInGraph: true,
       entityId,
       uuid: `tag-${slot}`,
       displayName: spec.defaultName,
-      extendsSlot: spec.extendsSlot,
     };
   }
 
@@ -836,20 +841,6 @@ function buildScaleFixture(docCount: number, highlightsPerDoc: number): {
       author: {
         slot: 'author',
         propIdent: PROP_SPECS.author.defaultIdent,
-        allowedBusinessTagIdents: [],
-        effectiveAllowedTagIdents: new Set(),
-        defaultNewTagIdent: null,
-      },
-      docTags: {
-        slot: 'docTags',
-        propIdent: PROP_SPECS.docTags.defaultIdent,
-        allowedBusinessTagIdents: [],
-        effectiveAllowedTagIdents: new Set(),
-        defaultNewTagIdent: null,
-      },
-      highlightTags: {
-        slot: 'highlightTags',
-        propIdent: PROP_SPECS.highlightTags.defaultIdent,
         allowedBusinessTagIdents: [],
         effectiveAllowedTagIdents: new Set(),
         defaultNewTagIdent: null,
@@ -900,7 +891,7 @@ function buildScaleFixture(docCount: number, highlightsPerDoc: number): {
     };
 
     const docFp = formatPageFingerprints(
-      new Map([['readwise-reader', computeDocFingerprint(docMeta, features)]]),
+      new Map([['readwise-reader', computeDocFingerprint(docMeta, enabledProps)]]),
     );
     const publicProps = new Map<string, unknown>([
       [PROP_SPECS.title.defaultIdent, docMeta.title],
@@ -971,8 +962,8 @@ function buildScaleFixture(docCount: number, highlightsPerDoc: number): {
         parentEntityId: containerId,
         title: hl.text,
         sourceAnchors: [hlAnchor],
-        tagIdents: [TAG_SPECS.readwiseHighlight.defaultIdent],
-        syncFingerprint: computeHighlightFingerprint(hl, features),
+        tagIdents: [TAG_SPECS.highlight.defaultIdent],
+        syncFingerprint: computeHighlightFingerprint(hl, enabledProps),
         publicProps: new Map<string, unknown>([
           [PROP_SPECS.highlightReaderUrl.defaultIdent, hl.sourceItemUrl],
         ]),
@@ -1068,13 +1059,16 @@ describe('write-amplification and scale regression suite', () => {
     db.createUserProperty(':user.property/custom-publication', 'Custom Publication', 'default');
 
     const cfg = controller.getSnapshot().graphConfig!;
-    const reboundConfig: GraphSharedConfigV1 = {
+    const reboundConfig: GraphSharedConfigV2 = {
       ...cfg,
       bindings: {
         ...cfg.bindings,
         props: {
           ...cfg.bindings.props,
-          publication: { mode: 'existing', ident: ':user.property/custom-publication' },
+          publication: {
+            enabled: true,
+            target: { mode: 'existing', ident: ':user.property/custom-publication' },
+          },
         },
       },
     };
@@ -1154,7 +1148,6 @@ describe('write-amplification and scale regression suite', () => {
     const result = await reconcileBatch(bundles, {
       snapshot,
       bindings,
-      features: { importReaderTags: false },
     });
     const elapsedMs = performance.now() - start;
 

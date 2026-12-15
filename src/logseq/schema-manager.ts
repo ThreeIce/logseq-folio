@@ -1,11 +1,15 @@
 import type { BlockIdentity, ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
-import type { BindingTarget, GraphSharedConfigV1 } from '../config/graph-config';
+import {
+  extractPropEnablement,
+  type GraphSharedConfigV2,
+  type SlotBindingConfig,
+} from '../config/graph-config';
 import {
   INTERNAL_PROPS,
   PROP_SPECS,
   PUBLIC_TAG_SLOTS,
   TAG_SPECS,
-  getActivePropSpecs,
+  getEnabledPropSpecs,
   getMountedPropSlotsForTag,
   getUniqueDefaultPropSpecs,
   type InternalPropSpec,
@@ -29,7 +33,7 @@ export interface PropAttachTarget {
 }
 
 export interface ProvisionSchemaResult {
-  readonly updatedConfig: GraphSharedConfigV1;
+  readonly updatedConfig: GraphSharedConfigV2;
   readonly createdCount: number;
   readonly writeCalls: number;
 }
@@ -39,7 +43,6 @@ interface MutableTagEntry {
   readonly uuid: string;
   readonly ident: string;
   readonly title: string;
-  readonly extendsIdents: string[];
   readonly propertyIdents: string[];
 }
 
@@ -133,7 +136,7 @@ export async function attachPropertyToTag(
 
 export async function provisionSchemaAndMounts(
   sdk: ILSPluginUser,
-  config: GraphSharedConfigV1,
+  config: GraphSharedConfigV2,
   catalog: GraphSchemaCatalog,
 ): Promise<ProvisionSchemaResult> {
   let createdCount = 0;
@@ -147,7 +150,6 @@ export async function provisionSchemaAndMounts(
       uuid: tag.uuid,
       ident: tag.ident,
       title: tag.title,
-      extendsIdents: [...tag.extendsIdents],
       propertyIdents: [...tag.propertyIdents],
     });
   }
@@ -160,26 +162,27 @@ export async function provisionSchemaAndMounts(
     }
   }
 
-  const nextPropBindings: Record<PublicPropSlot, BindingTarget> = {
+  const enabledProps = extractPropEnablement(config);
+  const nextPropBindings: Record<PublicPropSlot, SlotBindingConfig> = {
     ...config.bindings.props,
   };
 
-  const activePropSpecs = getActivePropSpecs(config.features);
-  const defaultActivePropSpecs = activePropSpecs.filter(
-    (spec) => config.bindings.props[spec.slot].mode === 'default',
+  const enabledPropSpecs = getEnabledPropSpecs(enabledProps);
+  const defaultEnabledPropSpecs = enabledPropSpecs.filter(
+    (spec) => config.bindings.props[spec.slot].target.mode === 'default',
   );
-  const uniqueDefaultSpecs = getUniqueDefaultPropSpecs(defaultActivePropSpecs);
+  const uniqueDefaultSpecs = getUniqueDefaultPropSpecs(defaultEnabledPropSpecs);
 
   for (const spec of uniqueDefaultSpecs) {
-    const sharingSlots = defaultActivePropSpecs
+    const sharingSlots = defaultEnabledPropSpecs
       .filter((s) => s.defaultKey === spec.defaultKey)
       .map((s) => s.slot);
 
     let existingProp: SnapshotPropertySchema | undefined;
     for (const slot of sharingSlots) {
-      const binding = config.bindings.props[slot];
-      if (binding.mode === 'default' && binding.resolvedIdent) {
-        existingProp = propsByIdent.get(binding.resolvedIdent);
+      const slotCfg = config.bindings.props[slot];
+      if (slotCfg.target.mode === 'default' && slotCfg.target.resolvedIdent) {
+        existingProp = propsByIdent.get(slotCfg.target.resolvedIdent);
         if (existingProp) {
           break;
         }
@@ -191,7 +194,10 @@ export async function provisionSchemaAndMounts(
 
     if (existingProp) {
       for (const slot of sharingSlots) {
-        nextPropBindings[slot] = { mode: 'default', resolvedIdent: existingProp.ident };
+        nextPropBindings[slot] = {
+          ...config.bindings.props[slot],
+          target: { mode: 'default', resolvedIdent: existingProp.ident },
+        };
       }
       continue;
     }
@@ -211,7 +217,10 @@ export async function provisionSchemaAndMounts(
       };
       propsByIdent.set(resolvedIdent, entry);
       for (const slot of sharingSlots) {
-        nextPropBindings[slot] = { mode: 'default', resolvedIdent };
+        nextPropBindings[slot] = {
+          ...config.bindings.props[slot],
+          target: { mode: 'default', resolvedIdent },
+        };
       }
       continue;
     }
@@ -261,25 +270,31 @@ export async function provisionSchemaAndMounts(
     });
 
     for (const slot of sharingSlots) {
-      nextPropBindings[slot] = { mode: 'default', resolvedIdent };
+      nextPropBindings[slot] = {
+        ...config.bindings.props[slot],
+        target: { mode: 'default', resolvedIdent },
+      };
     }
   }
 
-  const nextTagBindings: Record<PublicTagSlot, BindingTarget> = {
+  const nextTagBindings: Record<PublicTagSlot, SlotBindingConfig> = {
     ...config.bindings.tags,
   };
 
   for (const slot of PUBLIC_TAG_SLOTS) {
     const spec = TAG_SPECS[slot];
-    const binding = config.bindings.tags[slot];
-    if (binding.mode !== 'default') {
+    const slotCfg = config.bindings.tags[slot];
+    if (!slotCfg.enabled || slotCfg.target.mode !== 'default') {
       continue;
     }
 
-    const candidateIdent = binding.resolvedIdent ?? spec.defaultIdent;
+    const candidateIdent = slotCfg.target.resolvedIdent ?? spec.defaultIdent;
     const existingTag = tagsByIdent.get(candidateIdent) ?? tagsByIdent.get(spec.defaultIdent);
     if (existingTag) {
-      nextTagBindings[slot] = { mode: 'default', resolvedIdent: existingTag.ident };
+      nextTagBindings[slot] = {
+        ...slotCfg,
+        target: { mode: 'default', resolvedIdent: existingTag.ident },
+      };
       continue;
     }
 
@@ -291,10 +306,12 @@ export async function provisionSchemaAndMounts(
         uuid: fetchedTag.uuid,
         ident: resolvedIdent,
         title: fetchedTag.title ?? fetchedTag.name ?? spec.defaultName,
-        extendsIdents: [],
         propertyIdents: [],
       });
-      nextTagBindings[slot] = { mode: 'default', resolvedIdent };
+      nextTagBindings[slot] = {
+        ...slotCfg,
+        target: { mode: 'default', resolvedIdent },
+      };
       continue;
     }
 
@@ -311,49 +328,37 @@ export async function provisionSchemaAndMounts(
       uuid: createdTag.uuid,
       ident: resolvedIdent,
       title: createdTag.title ?? createdTag.name ?? spec.defaultName,
-      extendsIdents: [],
       propertyIdents: [],
     });
-    nextTagBindings[slot] = { mode: 'default', resolvedIdent };
+    nextTagBindings[slot] = {
+      ...slotCfg,
+      target: { mode: 'default', resolvedIdent },
+    };
   }
 
   const resolveTagIdentForSlot = (slot: PublicTagSlot): string => {
-    const binding = nextTagBindings[slot];
-    return binding.mode === 'existing'
-      ? binding.ident
-      : (binding.resolvedIdent ?? TAG_SPECS[slot].defaultIdent);
+    const target = nextTagBindings[slot].target;
+    return target.mode === 'existing'
+      ? target.ident
+      : (target.resolvedIdent ?? TAG_SPECS[slot].defaultIdent);
   };
 
   const resolvePropIdentForSlot = (slot: PublicPropSlot): string => {
-    const binding = nextPropBindings[slot];
-    return binding.mode === 'existing'
-      ? binding.ident
-      : (binding.resolvedIdent ?? PROP_SPECS[slot].defaultIdent);
+    const target = nextPropBindings[slot].target;
+    return target.mode === 'existing'
+      ? target.ident
+      : (target.resolvedIdent ?? PROP_SPECS[slot].defaultIdent);
   };
 
-  for (const slot of PUBLIC_TAG_SLOTS) {
-    const spec = TAG_SPECS[slot];
-    if (spec.extendsSlot === null) {
-      continue;
-    }
-    const childTag = tagsByIdent.get(resolveTagIdentForSlot(slot));
-    const parentTag = tagsByIdent.get(resolveTagIdentForSlot(spec.extendsSlot));
-    if (!childTag || !parentTag || childTag.ident === parentTag.ident) {
-      continue;
-    }
-    if (!childTag.extendsIdents.includes(parentTag.ident)) {
-      await sdk.Editor.addTagExtends(childTag.uuid, parentTag.uuid);
-      writeCalls += 1;
-      childTag.extendsIdents.push(parentTag.ident);
-    }
-  }
-
   for (const tagSlot of PUBLIC_TAG_SLOTS) {
+    if (!nextTagBindings[tagSlot].enabled) {
+      continue;
+    }
     const tag = tagsByIdent.get(resolveTagIdentForSlot(tagSlot));
     if (!tag) {
       continue;
     }
-    const mountedPropSlots = getMountedPropSlotsForTag(tagSlot, config.features);
+    const mountedPropSlots = getMountedPropSlotsForTag(tagSlot, enabledProps);
     for (const propSlot of mountedPropSlots) {
       const propIdent = resolvePropIdentForSlot(propSlot);
       const prop = propsByIdent.get(propIdent);
@@ -389,7 +394,7 @@ export async function provisionSchemaAndMounts(
     }
   }
 
-  const updatedConfig: GraphSharedConfigV1 = {
+  const updatedConfig: GraphSharedConfigV2 = {
     ...config,
     bindings: {
       ...config.bindings,

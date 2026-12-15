@@ -1,7 +1,7 @@
 import { useMemo } from 'preact/hooks';
 import type {
   BindingTarget,
-  GraphSharedConfigV1,
+  GraphSharedConfigV2,
   TitleSanitizationConfig,
 } from '../config/graph-config';
 import {
@@ -9,9 +9,7 @@ import {
   INTERNAL_PROPS,
   PROP_SPECS,
   PUBLIC_PROP_SLOTS,
-  PUBLIC_TAG_SLOTS,
   TAG_SPECS,
-  isPropSpecActive,
   type PropSpec,
 } from '../domain/schema-specs';
 import type {
@@ -24,16 +22,20 @@ import type {
   SnapshotPropertySchema,
   SnapshotTagSchema,
 } from '../domain/types';
-import { SearchSelect, type SearchSelectOption } from './SearchSelect';
+import {
+  SearchSelect,
+  TagPicker,
+  type SearchSelectOption,
+  type TagPickerOption,
+} from './SearchSelect';
 
 export interface SchemaTabProps {
-  readonly draftConfig: GraphSharedConfigV1;
+  readonly draftConfig: GraphSharedConfigV2;
   readonly schemaCatalog: GraphSchemaCatalog | null;
   readonly disabled?: boolean;
-  readonly isRefreshingSchema?: boolean;
-  readonly onImportReaderTagsChange: (next: boolean) => void;
   readonly onTitleSanitizationChange: (next: TitleSanitizationConfig) => void;
-  readonly onRefreshSchema: () => Promise<void>;
+  readonly onTagEnabledChange: (slot: PublicTagSlot, enabled: boolean) => void;
+  readonly onPropEnabledChange: (slot: PublicPropSlot, enabled: boolean) => void;
   readonly onTagBindingChange: (slot: PublicTagSlot, target: BindingTarget) => void;
   readonly onPropBindingChange: (slot: PublicPropSlot, target: BindingTarget) => void;
   readonly onMultiClassDefaultChange: (slot: NodePropSlot, tagIdent: string | null) => void;
@@ -44,14 +46,6 @@ const INTERNAL_PROP_IDENT_SET = new Set<string>(
 );
 
 const BUILTIN_CLASS_IDENT_SET = new Set<string>(Object.values(BUILTIN_CLASS_IDENTS));
-
-const TAG_SLOT_SUBLABELS: Readonly<Record<PublicTagSlot, string>> = {
-  reference: '文献页面',
-  documentNote: '文档笔记块',
-  readwiseNote: '继承 #DocumentNote',
-  highlight: '高亮摘录块',
-  readwiseHighlight: '继承 #Highlight',
-};
 
 function buildTagOptions(tagsByIdent: ReadonlyMap<string, SnapshotTagSchema>): SearchSelectOption[] {
   const options: SearchSelectOption[] = [];
@@ -119,12 +113,38 @@ function isNodePropSpec(spec: PropSpec): spec is PropSpec & { readonly slot: Nod
   return spec.type === 'node';
 }
 
-function formatPropSublabel(spec: PropSpec, active: boolean): string {
-  const cardLabel = spec.cardinality === 'many' ? '多值' : '单值';
-  const mountLabel = `#${TAG_SPECS[spec.mountOn].defaultName}`;
-  return active
-    ? `${mountLabel} · ${spec.type} · ${cardLabel}`
-    : `${mountLabel} · ${spec.type} · ${cardLabel} · 未启用`;
+function FlatCheckbox(props: {
+  readonly checked: boolean;
+  readonly ariaLabel: string;
+  readonly disabled: boolean;
+  readonly onToggle: () => void;
+}) {
+  const { checked, ariaLabel, disabled, onToggle } = props;
+  return (
+    <button
+      type="button"
+      role="checkbox"
+      aria-checked={checked}
+      aria-label={ariaLabel}
+      class="folio-cb"
+      disabled={disabled}
+      onClick={onToggle}
+    >
+      {checked && (
+        <svg
+          viewBox="0 0 12 12"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <polyline points="2.2 6.2 4.8 8.8 9.8 3.2" />
+        </svg>
+      )}
+    </button>
+  );
 }
 
 export function SchemaTab(props: SchemaTabProps) {
@@ -132,10 +152,9 @@ export function SchemaTab(props: SchemaTabProps) {
     draftConfig,
     schemaCatalog,
     disabled = false,
-    isRefreshingSchema = false,
-    onImportReaderTagsChange,
     onTitleSanitizationChange,
-    onRefreshSchema,
+    onTagEnabledChange,
+    onPropEnabledChange,
     onTagBindingChange,
     onPropBindingChange,
     onMultiClassDefaultChange,
@@ -175,230 +194,257 @@ export function SchemaTab(props: SchemaTabProps) {
     return map;
   }, [schemaCatalog]);
 
-  return (
-    <div class="folio-sections">
-      <section class="folio-section" aria-label="通用结构规则">
-        <div class="folio-section-title">通用结构规则</div>
+  const refPropSlots = useMemo(
+    () => PUBLIC_PROP_SLOTS.filter((slot) => PROP_SPECS[slot].mountOn === 'reference'),
+    [],
+  );
 
-        <div class="folio-row">
-          <div class="folio-row-text">
-            <div class="folio-row-title">写入 Reader 标签</div>
-            <div class="folio-row-desc">
-              将文档与高亮的 Reader 标签写入对应页面与块属性（同时作用于批量同步与手动导入）。
+  const highlightPropSlots = useMemo(
+    () => PUBLIC_PROP_SLOTS.filter((slot) => PROP_SPECS[slot].mountOn === 'highlight'),
+    [],
+  );
+
+  const renderTagRow = (slot: PublicTagSlot) => {
+    const spec = TAG_SPECS[slot];
+    const slotCfg = draftConfig.bindings.tags[slot];
+    const binding = slotCfg.target;
+    const defaultIdent =
+      binding.mode === 'default'
+        ? (binding.resolvedIdent ?? spec.defaultIdent)
+        : spec.defaultIdent;
+    const liveDefaultTag = schemaCatalog?.tagsByIdent.get(defaultIdent);
+
+    return (
+      <div
+        key={slot}
+        class={`folio-flat-row ${slotCfg.enabled ? '' : 'folio-flat-row--off'}`}
+        data-slot-kind="tag"
+        data-slot={slot}
+      >
+        <div class="folio-flat-line">
+          <div class="folio-flat-left">
+            <FlatCheckbox
+              checked={slotCfg.enabled}
+              ariaLabel={`启用 #${spec.defaultName}`}
+              disabled={disabled}
+              onToggle={() => onTagEnabledChange(slot, !slotCfg.enabled)}
+            />
+            <span class="folio-flat-name">#{spec.defaultName}</span>
+          </div>
+
+          <div class="folio-flat-right">
+            {slotCfg.enabled && (
+              <SearchSelect
+                id={`folio-tag-select-${slot}`}
+                ariaLabel={`Tag 槽位 ${spec.defaultName}`}
+                defaultOption={{
+                  label: liveDefaultTag?.title || spec.defaultName,
+                  ident: defaultIdent,
+                  existsInGraph: Boolean(liveDefaultTag),
+                }}
+                options={tagOptions}
+                value={binding}
+                disabled={disabled}
+                onChange={(next) => onTagBindingChange(slot, next)}
+              />
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const renderPropRow = (slot: PublicPropSlot) => {
+    const spec = PROP_SPECS[slot];
+    const slotCfg = draftConfig.bindings.props[slot];
+    const binding = slotCfg.target;
+    const defaultIdent =
+      binding.mode === 'default'
+        ? (binding.resolvedIdent ?? spec.defaultIdent)
+        : spec.defaultIdent;
+    const liveDefaultProp = schemaCatalog?.propertiesByIdent.get(defaultIdent);
+    const options = propOptionsByShape.get(`${spec.type}:${spec.cardinality}`) ?? [];
+
+    const resolvedIdent = resolveCurrentTargetIdent(binding, spec.defaultIdent);
+    const resolvedSchemaProp = schemaCatalog?.propertiesByIdent.get(resolvedIdent);
+    const allowedBusinessTagIdents =
+      isNodePropSpec(spec) && resolvedSchemaProp
+        ? Array.from(
+            new Set(
+              resolvedSchemaProp.classes.filter(
+                (classIdent) => classIdent !== BUILTIN_CLASS_IDENTS.page,
+              ),
+            ),
+          )
+        : [];
+
+    const tagPickerOptions: TagPickerOption[] = allowedBusinessTagIdents.map((tagIdent) => ({
+      ident: tagIdent,
+      title: schemaCatalog?.tagsByIdent.get(tagIdent)?.title || tagIdent,
+    }));
+
+    const cardLabel = spec.cardinality === 'many' ? '多值' : '单值';
+
+    return (
+      <div
+        key={slot}
+        class={`folio-flat-row ${slotCfg.enabled ? '' : 'folio-flat-row--off'}`}
+        data-slot-kind="prop"
+        data-slot={slot}
+      >
+        <div class="folio-flat-line">
+          <div class="folio-flat-left">
+            <FlatCheckbox
+              checked={slotCfg.enabled}
+              ariaLabel={`启用 ${spec.defaultDisplayName} (${slot})`}
+              disabled={disabled}
+              onToggle={() => onPropEnabledChange(slot, !slotCfg.enabled)}
+            />
+            <span class="folio-flat-name">{spec.defaultDisplayName}</span>
+            <span class="folio-flat-meta">
+              {spec.type} · {cardLabel}
+            </span>
+          </div>
+
+          <div class="folio-flat-right">
+            {slotCfg.enabled && (
+              <SearchSelect
+                id={`folio-prop-select-${slot}`}
+                ariaLabel={`属性槽位 ${spec.defaultDisplayName} (${slot})`}
+                defaultOption={{
+                  label: liveDefaultProp?.title || spec.defaultDisplayName,
+                  ident: defaultIdent,
+                  existsInGraph: Boolean(liveDefaultProp),
+                  metaText: `${spec.type} · ${spec.cardinality}`,
+                }}
+                options={options}
+                value={binding}
+                disabled={disabled}
+                onChange={(next) => onPropBindingChange(slot, next)}
+              />
+            )}
+          </div>
+        </div>
+
+        {slotCfg.enabled && isNodePropSpec(spec) && allowedBusinessTagIdents.length >= 2 && (
+          <div class="folio-sub-row">
+            <span class="folio-sub-label">
+              <span class="folio-sub-branch" aria-hidden="true">
+                └
+              </span>
+              新建节点默认 Tag
+            </span>
+            <TagPicker
+              id={`folio-multiclass-select-${spec.slot}`}
+              ariaLabel={`${spec.defaultDisplayName} (${spec.slot}) 新建节点默认 Tag`}
+              options={tagPickerOptions}
+              value={draftConfig.bindings.multiClassDefaultTagIdents[spec.slot] ?? null}
+              disabled={disabled}
+              onChange={(tagIdent) => onMultiClassDefaultChange(spec.slot, tagIdent)}
+            />
+          </div>
+        )}
+
+        {slotCfg.enabled &&
+          isNodePropSpec(spec) &&
+          allowedBusinessTagIdents.length === 1 &&
+          allowedBusinessTagIdents[0] !== undefined && (
+            <div class="folio-sub-row">
+              <span class="folio-sub-label">
+                <span class="folio-sub-branch" aria-hidden="true">
+                  └
+                </span>
+                新建节点默认 Tag
+              </span>
+              <span class="folio-map-static-tag">
+                #{schemaCatalog?.tagsByIdent.get(allowedBusinessTagIdents[0])?.title ||
+                  allowedBusinessTagIdents[0]}
+              </span>
             </div>
-          </div>
-          <input
-            type="checkbox"
-            aria-label="写入 Reader 标签"
-            disabled={disabled}
-            checked={draftConfig.features.importReaderTags}
-            onChange={(e) => onImportReaderTagsChange((e.target as HTMLInputElement).checked)}
-          />
+          )}
+      </div>
+    );
+  };
+
+  return (
+    <div class="folio-groups">
+      <section class="folio-group" aria-label="标题字符转义">
+        <div class="folio-group-head">
+          <span class="folio-group-title">标题字符转义</span>
         </div>
 
-        <div class="folio-row">
-          <div class="folio-row-text">
-            <label class="folio-row-title" for="folio-slash-replacement">
-              / 替代符
-            </label>
-            <div class="folio-row-desc">新建页面标题中的 / 会替换为该字符，留空则直接移除。</div>
+        <div class="folio-inline-pair">
+          <div class="folio-inline-field">
+            <div>
+              <label class="folio-inline-title" for="folio-slash-replacement">
+                / 替代符
+              </label>
+              <div class="folio-inline-desc">留空则直接移除</div>
+            </div>
+            <input
+              id="folio-slash-replacement"
+              type="text"
+              class="folio-rep-input"
+              aria-label="/ 替代符"
+              placeholder="留空移除"
+              disabled={disabled}
+              value={draftConfig.titleSanitization.slashReplacement}
+              onInput={(e) =>
+                onTitleSanitizationChange({
+                  ...draftConfig.titleSanitization,
+                  slashReplacement: (e.target as HTMLInputElement).value,
+                })
+              }
+            />
           </div>
-          <input
-            id="folio-slash-replacement"
-            type="text"
-            class="folio-input folio-input--num"
-            aria-label="/ 替代符"
-            placeholder="留空移除"
-            disabled={disabled}
-            value={draftConfig.titleSanitization.slashReplacement}
-            onInput={(e) =>
-              onTitleSanitizationChange({
-                ...draftConfig.titleSanitization,
-                slashReplacement: (e.target as HTMLInputElement).value,
-              })
-            }
-          />
-        </div>
 
-        <div class="folio-row">
-          <div class="folio-row-text">
-            <label class="folio-row-title" for="folio-hash-replacement">
-              # 替代符
-            </label>
-            <div class="folio-row-desc">新建页面标题中的 # 会替换为该字符，留空则直接移除。</div>
+          <div class="folio-inline-field">
+            <div>
+              <label class="folio-inline-title" for="folio-hash-replacement">
+                # 替代符
+              </label>
+              <div class="folio-inline-desc">留空则直接移除</div>
+            </div>
+            <input
+              id="folio-hash-replacement"
+              type="text"
+              class="folio-rep-input"
+              aria-label="# 替代符"
+              placeholder="留空移除"
+              disabled={disabled}
+              value={draftConfig.titleSanitization.hashReplacement}
+              onInput={(e) =>
+                onTitleSanitizationChange({
+                  ...draftConfig.titleSanitization,
+                  hashReplacement: (e.target as HTMLInputElement).value,
+                })
+              }
+            />
           </div>
-          <input
-            id="folio-hash-replacement"
-            type="text"
-            class="folio-input folio-input--num"
-            aria-label="# 替代符"
-            placeholder="留空移除"
-            disabled={disabled}
-            value={draftConfig.titleSanitization.hashReplacement}
-            onInput={(e) =>
-              onTitleSanitizationChange({
-                ...draftConfig.titleSanitization,
-                hashReplacement: (e.target as HTMLInputElement).value,
-              })
-            }
-          />
         </div>
       </section>
 
-      <section class="folio-section" aria-label="公开 Tag 与属性映射">
-        <div class="folio-bind-header">
-          <div class="folio-section-heading folio-section-heading--flush">
-            公开 Tag 映射（{PUBLIC_TAG_SLOTS.length} 项）
-          </div>
-          <button
-            type="button"
-            class="folio-btn"
-            disabled={disabled || isRefreshingSchema}
-            onClick={() => void onRefreshSchema()}
-          >
-            {isRefreshingSchema ? '刷新中...' : '刷新 Schema'}
-          </button>
+      <section class="folio-group" aria-label="文献页面">
+        <div class="folio-group-head">
+          <span class="folio-group-title">文献页面</span>
         </div>
+        {renderTagRow('reference')}
+        {refPropSlots.map(renderPropRow)}
+      </section>
 
-        <div class="folio-schema-note">
-          默认 Tag 与属性仅在初始化或保存且功能启用时按需创建；已存在的原生重命名会被保留，改绑映射仅影响后续同步与导入，不迁移历史页面。
+      <section class="folio-group" aria-label="文档笔记块">
+        <div class="folio-group-head">
+          <span class="folio-group-title">文档笔记块</span>
         </div>
+        {renderTagRow('documentNote')}
+      </section>
 
-        {PUBLIC_TAG_SLOTS.map((slot) => {
-          const spec = TAG_SPECS[slot];
-          const binding = draftConfig.bindings.tags[slot];
-          const defaultIdent =
-            binding.mode === 'default'
-              ? (binding.resolvedIdent ?? spec.defaultIdent)
-              : spec.defaultIdent;
-          const liveDefaultTag = schemaCatalog?.tagsByIdent.get(defaultIdent);
-
-          return (
-            <div key={slot} class="folio-bind-row" data-slot-kind="tag" data-slot={slot}>
-              <div>
-                <div class="folio-row-title">#{spec.defaultName}</div>
-                <div class="folio-row-desc">{TAG_SLOT_SUBLABELS[slot]}</div>
-              </div>
-
-              <div class="folio-bind-control">
-                <SearchSelect
-                  id={`folio-tag-select-${slot}`}
-                  ariaLabel={`Tag 槽位 ${spec.defaultName}`}
-                  defaultOption={{
-                    label: liveDefaultTag?.title || spec.defaultName,
-                    ident: defaultIdent,
-                    existsInGraph: Boolean(liveDefaultTag),
-                  }}
-                  options={tagOptions}
-                  value={binding}
-                  disabled={disabled}
-                  onChange={(next) => onTagBindingChange(slot, next)}
-                />
-              </div>
-            </div>
-          );
-        })}
-
-        <div class="folio-section-heading">公开属性映射（{PUBLIC_PROP_SLOTS.length} 项）</div>
-
-        {PUBLIC_PROP_SLOTS.map((slot) => {
-          const spec = PROP_SPECS[slot];
-          const active = isPropSpecActive(spec, draftConfig.features);
-          const binding = draftConfig.bindings.props[slot];
-          const defaultIdent =
-            binding.mode === 'default'
-              ? (binding.resolvedIdent ?? spec.defaultIdent)
-              : spec.defaultIdent;
-          const liveDefaultProp = schemaCatalog?.propertiesByIdent.get(defaultIdent);
-          const options = propOptionsByShape.get(`${spec.type}:${spec.cardinality}`) ?? [];
-
-          const resolvedIdent = resolveCurrentTargetIdent(binding, spec.defaultIdent);
-          const resolvedSchemaProp = schemaCatalog?.propertiesByIdent.get(resolvedIdent);
-          const allowedBusinessTagIdents =
-            isNodePropSpec(spec) && resolvedSchemaProp
-              ? Array.from(
-                  new Set(
-                    resolvedSchemaProp.classes.filter(
-                      (classIdent) => classIdent !== BUILTIN_CLASS_IDENTS.page,
-                    ),
-                  ),
-                )
-              : [];
-
-          return (
-            <div
-              key={slot}
-              class={`folio-bind-row ${!active ? 'folio-bind-row--inactive' : ''}`}
-              data-slot-kind="prop"
-              data-slot={slot}
-            >
-              <div>
-                <div class="folio-row-title">{spec.defaultDisplayName}</div>
-                <div class="folio-row-desc">{formatPropSublabel(spec, active)}</div>
-              </div>
-
-              <div class="folio-bind-control">
-                <SearchSelect
-                  id={`folio-prop-select-${slot}`}
-                  ariaLabel={`属性槽位 ${spec.defaultDisplayName} (${slot})`}
-                  defaultOption={{
-                    label: liveDefaultProp?.title || spec.defaultDisplayName,
-                    ident: defaultIdent,
-                    existsInGraph: Boolean(liveDefaultProp),
-                    metaText: `${spec.type} · ${spec.cardinality}`,
-                  }}
-                  options={options}
-                  value={binding}
-                  disabled={disabled}
-                  onChange={(next) => onPropBindingChange(slot, next)}
-                />
-
-                {isNodePropSpec(spec) && active && allowedBusinessTagIdents.length >= 2 && (
-                  <div class="folio-multiclass-row">
-                    <label
-                      class="folio-multiclass-label"
-                      for={`folio-multiclass-select-${spec.slot}`}
-                    >
-                      新建节点默认 Tag
-                    </label>
-                    <select
-                      id={`folio-multiclass-select-${spec.slot}`}
-                      class="folio-select"
-                      disabled={disabled}
-                      value={draftConfig.bindings.multiClassDefaultTagIdents[spec.slot] ?? ''}
-                      onChange={(e) => {
-                        const val = (e.target as HTMLSelectElement).value;
-                        onMultiClassDefaultChange(spec.slot, val.length > 0 ? val : null);
-                      }}
-                    >
-                      <option value="">-- 请选择新建节点默认 Tag --</option>
-                      {allowedBusinessTagIdents.map((tagIdent) => {
-                        const tagTitle =
-                          schemaCatalog?.tagsByIdent.get(tagIdent)?.title ?? tagIdent;
-                        return (
-                          <option key={tagIdent} value={tagIdent}>
-                            {tagTitle} ({tagIdent})
-                          </option>
-                        );
-                      })}
-                    </select>
-                  </div>
-                )}
-
-                {isNodePropSpec(spec) &&
-                  active &&
-                  allowedBusinessTagIdents.length === 1 &&
-                  allowedBusinessTagIdents[0] !== undefined && (
-                    <div class="folio-multiclass-note">
-                      自动附加唯一限定 Tag：
-                      {schemaCatalog?.tagsByIdent.get(allowedBusinessTagIdents[0])?.title ??
-                        allowedBusinessTagIdents[0]}
-                    </div>
-                  )}
-              </div>
-            </div>
-          );
-        })}
+      <section class="folio-group" aria-label="高亮摘录块">
+        <div class="folio-group-head">
+          <span class="folio-group-title">高亮摘录块</span>
+        </div>
+        {renderTagRow('highlight')}
+        {highlightPropSlots.map(renderPropRow)}
       </section>
     </div>
   );

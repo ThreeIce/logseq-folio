@@ -6,12 +6,7 @@ export type AnchorKey = `${SourceId}:${AnchorEntityKind}:${string}`;
 
 export type ContainerRole = 'document-notes' | 'highlights';
 
-export type PublicTagSlot =
-  | 'reference'
-  | 'documentNote'
-  | 'readwiseNote'
-  | 'highlight'
-  | 'readwiseHighlight';
+export type PublicTagSlot = 'reference' | 'documentNote' | 'highlight';
 
 export type PublicPropSlot =
   | 'title'
@@ -32,11 +27,9 @@ export type PropValueType = 'default' | 'node' | 'url' | 'date' | 'datetime' | '
 
 export type Cardinality = 'one' | 'many';
 
-export type FeatureGate = 'importReaderTags';
+export type PropEnablementMap = Readonly<Record<PublicPropSlot, boolean>>;
 
-export interface FeatureFlags {
-  readonly importReaderTags: boolean;
-}
+export type TagEnablementMap = Readonly<Record<PublicTagSlot, boolean>>;
 
 export interface RemoteDocumentMeta {
   readonly sourceId: SourceId;
@@ -182,29 +175,39 @@ export interface ResolvedNodeBinding {
   readonly defaultNewTagIdent: string | null;
 }
 
-export interface ResolvedTagBinding {
-  readonly slot: PublicTagSlot;
-  readonly ident: string;
-  readonly mode: 'default' | 'existing';
-  readonly existsInGraph: boolean;
-  readonly entityId: number | null;
-  readonly uuid: string | null;
-  readonly displayName: string;
-  readonly extendsSlot: PublicTagSlot | null;
-}
+export type ResolvedTagBinding =
+  | {
+      readonly slot: PublicTagSlot;
+      readonly enabled: false;
+    }
+  | {
+      readonly slot: PublicTagSlot;
+      readonly enabled: true;
+      readonly ident: string;
+      readonly mode: 'default' | 'existing';
+      readonly existsInGraph: boolean;
+      readonly entityId: number | null;
+      readonly uuid: string | null;
+      readonly displayName: string;
+    };
 
-export interface ResolvedPropBinding {
-  readonly slot: PublicPropSlot;
-  readonly ident: string;
-  readonly mode: 'default' | 'existing';
-  readonly active: boolean;
-  readonly existsInGraph: boolean;
-  readonly entityId: number | null;
-  readonly uuid: string | null;
-  readonly displayName: string;
-  readonly type: PropValueType;
-  readonly cardinality: Cardinality;
-}
+export type ResolvedPropBinding =
+  | {
+      readonly slot: PublicPropSlot;
+      readonly enabled: false;
+    }
+  | {
+      readonly slot: PublicPropSlot;
+      readonly enabled: true;
+      readonly ident: string;
+      readonly mode: 'default' | 'existing';
+      readonly existsInGraph: boolean;
+      readonly entityId: number | null;
+      readonly uuid: string | null;
+      readonly displayName: string;
+      readonly type: PropValueType;
+      readonly cardinality: Cardinality;
+    };
 
 export interface ResolvedBindings {
   readonly tags: Readonly<Record<PublicTagSlot, ResolvedTagBinding>>;

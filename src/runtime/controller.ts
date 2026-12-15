@@ -6,7 +6,7 @@ import type {
   CatalogSnapshotView,
   CatalogStoragePort,
 } from '../catalog/types';
-import type { GraphSharedConfigV1 } from '../config/graph-config';
+import type { GraphSharedConfigV2 } from '../config/graph-config';
 import {
   DEFAULT_STARTUP_DELAY_SECONDS,
   MIN_POLL_INTERVAL_MINUTES,
@@ -127,7 +127,7 @@ function createInMemoryCatalogStoragePort(): CatalogStoragePort {
 export interface ControllerSnapshot {
   readonly lifecycle: PluginLifecycleState;
   readonly graphKey: string | null;
-  readonly graphConfig: GraphSharedConfigV1 | null;
+  readonly graphConfig: GraphSharedConfigV2 | null;
   readonly configPageUuid: string | null;
   readonly localState: PerGraphLocalState | null;
   readonly schemaCatalog: GraphSchemaCatalog | null;
@@ -152,7 +152,7 @@ export type TokenTestResult =
 export type InitializeAndEnableResult =
   | {
       readonly ok: true;
-      readonly config: GraphSharedConfigV1;
+      readonly config: GraphSharedConfigV2;
       readonly configPageUuid: string;
     }
   | {
@@ -164,7 +164,7 @@ export type InitializeAndEnableResult =
 export type SaveConfigResult =
   | {
       readonly ok: true;
-      readonly config: GraphSharedConfigV1;
+      readonly config: GraphSharedConfigV2;
       readonly configPageUuid: string;
     }
   | {
@@ -213,7 +213,7 @@ export class PluginController {
   private coordinator: GraphTaskCoordinator = new GraphTaskCoordinator();
   private lifecycle: PluginLifecycleState = createInitialLifecycleState();
   private graphKey: string | null = null;
-  private graphConfig: GraphSharedConfigV1 | null = null;
+  private graphConfig: GraphSharedConfigV2 | null = null;
   private configPageUuid: string | null = null;
   private localState: PerGraphLocalState | null = null;
   private schemaCatalog: GraphSchemaCatalog | null = null;
@@ -683,7 +683,7 @@ export class PluginController {
   }
 
   async initializeAndEnable(
-    draftConfig: GraphSharedConfigV1,
+    draftConfig: GraphSharedConfigV2,
     localPrefs: LocalPrefsInput,
   ): Promise<InitializeAndEnableResult> {
     if (this.lifecycle.status !== 'disabled' || this.graphKey === null) {
@@ -772,7 +772,7 @@ export class PluginController {
 
     try {
       const provisioned = await provisionSchemaAndMounts(this.sdk, draftConfig, catalog);
-      const configToSave: GraphSharedConfigV1 = {
+      const configToSave: GraphSharedConfigV2 = {
         ...provisioned.updatedConfig,
         updatedAt: new Date(this.now()).toISOString(),
       };
@@ -868,7 +868,7 @@ export class PluginController {
   }
 
   async saveConfig(
-    nextConfig: GraphSharedConfigV1,
+    nextConfig: GraphSharedConfigV2,
     localPrefs?: Partial<LocalPrefsInput>,
   ): Promise<SaveConfigResult> {
     if (
@@ -947,7 +947,7 @@ export class PluginController {
 
     try {
       const provisioned = await provisionSchemaAndMounts(this.sdk, nextConfig, catalog);
-      const configToSave: GraphSharedConfigV1 = {
+      const configToSave: GraphSharedConfigV2 = {
         ...provisioned.updatedConfig,
         updatedAt: new Date(this.now()).toISOString(),
       };

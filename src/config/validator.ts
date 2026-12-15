@@ -5,7 +5,6 @@ import {
   PUBLIC_PROP_SLOTS,
   PUBLIC_TAG_SLOTS,
   TAG_SPECS,
-  isPropSpecActive,
 } from '../domain/schema-specs';
 import type {
   GraphSchemaCatalog,
@@ -17,14 +16,13 @@ import type {
   ResolvedPropBinding,
   ResolvedTagBinding,
 } from '../domain/types';
-import { isValidTitleReplacement, type GraphSharedConfigV1 } from './graph-config';
+import { isValidTitleReplacement, type GraphSharedConfigV2 } from './graph-config';
 
 export type ValidationIssueCode =
   | 'MISSING_TAG'
   | 'MISSING_PROPERTY'
   | 'INCOMPATIBLE_PROPERTY_TYPE'
   | 'INCOMPATIBLE_PROPERTY_CARDINALITY'
-  | 'TAG_EXTENDS_CYCLE'
   | 'MISSING_MULTI_CLASS_DEFAULT'
   | 'INVALID_MULTI_CLASS_DEFAULT'
   | 'INVALID_TITLE_SANITIZATION';
@@ -107,97 +105,8 @@ export function expandTagSubclasses(
   return expandFromIndex(targetTagIdents, subclassesIndex);
 }
 
-function detectTagExtendsCycles(
-  resolvedTagIdents: Readonly<Record<PublicTagSlot, string>>,
-  catalog: GraphSchemaCatalog,
-  issues: ValidationIssue[],
-): void {
-  const extraParents = new Map<string, Set<string>>();
-  const cycleReportedSlots = new Set<PublicTagSlot>();
-
-  for (const slot of PUBLIC_TAG_SLOTS) {
-    const spec = TAG_SPECS[slot];
-    if (spec.extendsSlot === null) {
-      continue;
-    }
-    const childIdent = resolvedTagIdents[slot];
-    const parentIdent = resolvedTagIdents[spec.extendsSlot];
-
-    if (childIdent === parentIdent) {
-      issues.push({
-        code: 'TAG_EXTENDS_CYCLE',
-        slot,
-        ident: childIdent,
-        message: `Tag slot "${slot}" cannot bind to the same tag "${childIdent}" as its parent slot "${spec.extendsSlot}"`,
-      });
-      cycleReportedSlots.add(slot);
-      continue;
-    }
-
-    let parents = extraParents.get(childIdent);
-    if (!parents) {
-      parents = new Set<string>();
-      extraParents.set(childIdent, parents);
-    }
-    parents.add(parentIdent);
-  }
-
-  const getParents = (ident: string): readonly string[] => {
-    const catalogParents = catalog.tagsByIdent.get(ident)?.extendsIdents ?? [];
-    const added = extraParents.get(ident);
-    if (!added || added.size === 0) {
-      return catalogParents;
-    }
-    if (catalogParents.length === 0) {
-      return Array.from(added);
-    }
-    const merged = new Set<string>(catalogParents);
-    for (const p of added) {
-      merged.add(p);
-    }
-    return Array.from(merged);
-  };
-
-  const hasCycleFrom = (startIdent: string): boolean => {
-    const state = new Map<string, 1 | 2>();
-    const dfs = (node: string): boolean => {
-      const current = state.get(node);
-      if (current === 1) {
-        return true;
-      }
-      if (current === 2) {
-        return false;
-      }
-      state.set(node, 1);
-      for (const parent of getParents(node)) {
-        if (dfs(parent)) {
-          return true;
-        }
-      }
-      state.set(node, 2);
-      return false;
-    };
-    return dfs(startIdent);
-  };
-
-  for (const slot of PUBLIC_TAG_SLOTS) {
-    if (cycleReportedSlots.has(slot)) {
-      continue;
-    }
-    const ident = resolvedTagIdents[slot];
-    if (hasCycleFrom(ident)) {
-      issues.push({
-        code: 'TAG_EXTENDS_CYCLE',
-        slot,
-        ident,
-        message: `Tag inheritance cycle detected involving slot "${slot}" (${ident})`,
-      });
-    }
-  }
-}
-
 export function validateAndResolveConfig(
-  config: GraphSharedConfigV1,
+  config: GraphSharedConfigV2,
   catalog: GraphSchemaCatalog,
   opts: ValidateConfigOptions,
 ): ConfigValidationResult {
@@ -217,37 +126,44 @@ export function validateAndResolveConfig(
   }
 
   const resolvedTags = {} as Record<PublicTagSlot, ResolvedTagBinding>;
-  const resolvedTagIdents = {} as Record<PublicTagSlot, string>;
 
   for (const slot of PUBLIC_TAG_SLOTS) {
+    const slotCfg = config.bindings.tags[slot];
+    if (!slotCfg.enabled) {
+      resolvedTags[slot] = {
+        slot,
+        enabled: false,
+      };
+      continue;
+    }
+
     const spec = TAG_SPECS[slot];
-    const binding = config.bindings.tags[slot];
+    const target = slotCfg.target;
     const targetIdent =
-      binding.mode === 'existing' ? binding.ident : (binding.resolvedIdent ?? spec.defaultIdent);
-    resolvedTagIdents[slot] = targetIdent;
+      target.mode === 'existing' ? target.ident : (target.resolvedIdent ?? spec.defaultIdent);
 
     const existingTag = catalog.tagsByIdent.get(targetIdent);
     if (existingTag) {
       resolvedTags[slot] = {
         slot,
+        enabled: true,
         ident: existingTag.ident,
-        mode: binding.mode,
+        mode: target.mode,
         existsInGraph: true,
         entityId: existingTag.entityId,
         uuid: existingTag.uuid,
         displayName: existingTag.title,
-        extendsSlot: spec.extendsSlot,
       };
-    } else if (binding.mode === 'default' && opts.allowPendingDefaults) {
+    } else if (target.mode === 'default' && opts.allowPendingDefaults) {
       resolvedTags[slot] = {
         slot,
+        enabled: true,
         ident: targetIdent,
         mode: 'default',
         existsInGraph: false,
         entityId: null,
         uuid: null,
         displayName: spec.defaultName,
-        extendsSlot: spec.extendsSlot,
       };
     } else {
       issues.push({
@@ -259,33 +175,23 @@ export function validateAndResolveConfig(
     }
   }
 
-  detectTagExtendsCycles(resolvedTagIdents, catalog, issues);
-
   const resolvedProps = {} as Record<PublicPropSlot, ResolvedPropBinding>;
 
   for (const slot of PUBLIC_PROP_SLOTS) {
-    const spec = PROP_SPECS[slot];
-    const active = isPropSpecActive(spec, config.features);
-    const binding = config.bindings.props[slot];
-    const targetIdent =
-      binding.mode === 'existing' ? binding.ident : (binding.resolvedIdent ?? spec.defaultIdent);
-    const existingProp = catalog.propertiesByIdent.get(targetIdent);
-
-    if (!active) {
+    const slotCfg = config.bindings.props[slot];
+    if (!slotCfg.enabled) {
       resolvedProps[slot] = {
         slot,
-        ident: targetIdent,
-        mode: binding.mode,
-        active: false,
-        existsInGraph: Boolean(existingProp),
-        entityId: existingProp?.entityId ?? null,
-        uuid: existingProp?.uuid ?? null,
-        displayName: existingProp?.title ?? spec.defaultDisplayName,
-        type: spec.type,
-        cardinality: spec.cardinality,
+        enabled: false,
       };
       continue;
     }
+
+    const spec = PROP_SPECS[slot];
+    const target = slotCfg.target;
+    const targetIdent =
+      target.mode === 'existing' ? target.ident : (target.resolvedIdent ?? spec.defaultIdent);
+    const existingProp = catalog.propertiesByIdent.get(targetIdent);
 
     if (existingProp) {
       if (existingProp.type !== spec.type) {
@@ -306,9 +212,9 @@ export function validateAndResolveConfig(
       }
       resolvedProps[slot] = {
         slot,
+        enabled: true,
         ident: existingProp.ident,
-        mode: binding.mode,
-        active: true,
+        mode: target.mode,
         existsInGraph: true,
         entityId: existingProp.entityId,
         uuid: existingProp.uuid,
@@ -316,12 +222,12 @@ export function validateAndResolveConfig(
         type: spec.type,
         cardinality: spec.cardinality,
       };
-    } else if (binding.mode === 'default' && opts.allowPendingDefaults) {
+    } else if (target.mode === 'default' && opts.allowPendingDefaults) {
       resolvedProps[slot] = {
         slot,
+        enabled: true,
         ident: targetIdent,
         mode: 'default',
-        active: true,
         existsInGraph: false,
         entityId: null,
         uuid: null,
@@ -344,7 +250,7 @@ export function validateAndResolveConfig(
 
   for (const slot of NODE_PROP_SLOTS) {
     const resolvedProp = resolvedProps[slot];
-    if (!resolvedProp || !resolvedProp.active) {
+    if (!resolvedProp || !resolvedProp.enabled) {
       continue;
     }
 

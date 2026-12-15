@@ -2,9 +2,10 @@ import { performance } from 'node:perf_hooks';
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_TITLE_SANITIZATION,
-  type GraphSharedConfigV1,
+  type GraphSharedConfigV2,
   computeAdmissionRuleHash,
   createDefaultGraphConfig,
+  extractPropEnablement,
   isValidTitleReplacement,
   parseGraphSharedConfig,
   serializeGraphSharedConfig,
@@ -44,13 +45,12 @@ function createDefaultCatalog(overrides?: {
 
   for (const slot of PUBLIC_TAG_SLOTS) {
     const spec = TAG_SPECS[slot];
-    const extendsIdents = spec.extendsSlot ? [TAG_SPECS[spec.extendsSlot].defaultIdent] : [];
     tagsByIdent.set(spec.defaultIdent, {
       entityId: nextId,
       uuid: `tag-uuid-${nextId}`,
       ident: spec.defaultIdent,
       title: spec.defaultName,
-      extendsIdents,
+      extendsIdents: [],
       propertyIdents: [],
     });
     nextId += 1;
@@ -83,6 +83,32 @@ function createDefaultCatalog(overrides?: {
 }
 
 describe('graph-config serialization, parsing, and admissionRuleHash', () => {
+  it('defaults all 3 tags and 11 props to enabled with default target and has no features field', () => {
+    const cfg = createDefaultGraphConfig('2026-12-05T12:00:00.000Z');
+    expect(cfg.schemaVersion).toBe(2);
+    expect('features' in cfg).toBe(false);
+
+    for (const slot of PUBLIC_TAG_SLOTS) {
+      expect(cfg.bindings.tags[slot]).toEqual({ enabled: true, target: { mode: 'default' } });
+    }
+    for (const slot of PUBLIC_PROP_SLOTS) {
+      expect(cfg.bindings.props[slot]).toEqual({ enabled: true, target: { mode: 'default' } });
+    }
+    expect(extractPropEnablement(cfg)).toEqual({
+      title: true,
+      author: true,
+      sourceUrl: true,
+      publication: true,
+      summary: true,
+      publishedDate: true,
+      savedAt: true,
+      docTags: true,
+      docReaderUrl: true,
+      highlightTags: true,
+      highlightReaderUrl: true,
+    });
+  });
+
   it('parses both JSON string and object payloads and strips unknown fields', () => {
     const base = createDefaultGraphConfig('2026-12-05T12:00:00.000Z');
     const tainted = {
@@ -90,11 +116,14 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
       readwiseAccessToken: 'rw_secret_leak',
       unknownTop: true,
       features: {
-        ...base.features,
-        extraFlag: 'nope',
+        importReaderTags: true,
       },
       bindings: {
         ...base.bindings,
+        tags: {
+          ...base.bindings.tags,
+          readwiseNote: { enabled: true, target: { mode: 'default' } },
+        },
         multiClassDefaultTagIdents: {
           author: ':user.class/Person',
           unknownSlot: ':user.class/Unknown',
@@ -107,6 +136,8 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
     if (fromObj.ok) {
       expect('readwiseAccessToken' in fromObj.value).toBe(false);
       expect('unknownTop' in fromObj.value).toBe(false);
+      expect('features' in fromObj.value).toBe(false);
+      expect('readwiseNote' in fromObj.value.bindings.tags).toBe(false);
       expect(fromObj.value.bindings.multiClassDefaultTagIdents).toEqual({
         author: ':user.class/Person',
       });
@@ -119,13 +150,18 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
     }
   });
 
-  it('rejects malformed payloads and unsupported schemaVersion', () => {
+  it('rejects malformed payloads and unsupported schemaVersion including v1', () => {
     expect(parseGraphSharedConfig('{bad json').ok).toBe(false);
     expect(parseGraphSharedConfig(null).ok).toBe(false);
     expect(parseGraphSharedConfig([]).ok).toBe(false);
 
     const base = createDefaultGraphConfig('2026-12-05T12:00:00.000Z');
-    expect(parseGraphSharedConfig({ ...base, schemaVersion: 2 }).ok).toBe(false);
+    const v1Res = parseGraphSharedConfig({ ...base, schemaVersion: 1 });
+    expect(v1Res.ok).toBe(false);
+    if (!v1Res.ok) {
+      expect(v1Res.error).toBe('Unsupported schemaVersion: 1');
+    }
+    expect(parseGraphSharedConfig({ ...base, schemaVersion: 3 }).ok).toBe(false);
     expect(
       parseGraphSharedConfig({
         ...base,
@@ -146,14 +182,26 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
           ...base.bindings,
           tags: {
             ...base.bindings.tags,
-            reference: { mode: 'existing', ident: '' },
+            reference: { enabled: true, target: { mode: 'existing', ident: '' } },
+          },
+        },
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseGraphSharedConfig({
+        ...base,
+        bindings: {
+          ...base.bindings,
+          props: {
+            ...base.bindings.props,
+            title: { enabled: 'yes', target: { mode: 'default' } },
           },
         },
       }).ok,
     ).toBe(false);
   });
 
-  it('never leaks secrets when serializing GraphSharedConfigV1', () => {
+  it('never leaks secrets when serializing GraphSharedConfigV2', () => {
     const base = createDefaultGraphConfig('2026-12-05T12:00:00.000Z');
     const tainted = {
       ...base,
@@ -163,10 +211,13 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
         ...base.bindings,
         tags: {
           ...base.bindings.tags,
-          reference: { mode: 'default', secretKey: 'rw_super_secret_token_999' },
+          reference: {
+            enabled: false,
+            target: { mode: 'default', secretKey: 'rw_super_secret_token_999' },
+          },
         },
       },
-    } as unknown as GraphSharedConfigV1;
+    } as unknown as GraphSharedConfigV2;
 
     const serialized = serializeGraphSharedConfig(tainted);
     expect(serialized).not.toContain('rw_super_secret_token_999');
@@ -175,24 +226,27 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
 
     const reparsed = parseGraphSharedConfig(serialized);
     expect(reparsed.ok).toBe(true);
+    if (reparsed.ok) {
+      expect(reparsed.value.bindings.tags.reference.enabled).toBe(false);
+    }
   });
 
-  it('produces stable admissionRuleHash across tag casing, whitespace, order, and duplicates', () => {
+  it('produces stable admissionRuleHash across tag casing, whitespace, order, duplicates, and tag/prop enablement toggles', () => {
     const makeCfg = (
       syncTags: string[],
-      importReaderTags = false,
       includeWithHighlights = true,
-    ) => {
+      includeWithDocumentNote = true,
+    ): GraphSharedConfigV2 => {
       const cfg = createDefaultGraphConfig('2026-12-05T12:00:00.000Z');
       return {
         ...cfg,
-        features: { importReaderTags },
         sources: {
           readwiseReader: {
             ...cfg.sources.readwiseReader,
             admission: {
               ...cfg.sources.readwiseReader.admission,
               includeWithHighlights,
+              includeWithDocumentNote,
               syncTags,
             },
           },
@@ -205,16 +259,35 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
     expect(h1).toBe(h2);
     expect(h1).toMatch(/^v1:[0-9a-f]{16}$/);
 
-    const hWithTags = computeAdmissionRuleHash(makeCfg(['AI', 'Reading', 'to-read'], true));
-    expect(hWithTags).not.toBe(h1);
+    const baseCfg = makeCfg(['AI', 'Reading', 'to-read']);
+    const toggledBindings: GraphSharedConfigV2 = {
+      ...baseCfg,
+      bindings: {
+        ...baseCfg.bindings,
+        tags: {
+          ...baseCfg.bindings.tags,
+          reference: { enabled: false, target: { mode: 'existing', ident: ':user.class/Ref' } },
+          highlight: { enabled: false, target: { mode: 'default' } },
+        },
+        props: {
+          ...baseCfg.bindings.props,
+          docTags: { enabled: false, target: { mode: 'default' } },
+          highlightTags: { enabled: false, target: { mode: 'default' } },
+          author: { enabled: false, target: { mode: 'existing', ident: ':user.property/a' } },
+        },
+      },
+    };
+    expect(computeAdmissionRuleHash(toggledBindings)).toBe(h1);
 
-    const hNoHighlights = computeAdmissionRuleHash(
-      makeCfg(['AI', 'Reading', 'to-read'], false, false),
-    );
+    const hNoHighlights = computeAdmissionRuleHash(makeCfg(['AI', 'Reading', 'to-read'], false));
     expect(hNoHighlights).not.toBe(h1);
 
-    const baseCfg = makeCfg(['AI', 'Reading', 'to-read']);
-    const cfgIncludePureFeed: GraphSharedConfigV1 = {
+    const hNoDocNote = computeAdmissionRuleHash(
+      makeCfg(['AI', 'Reading', 'to-read'], true, false),
+    );
+    expect(hNoDocNote).not.toBe(h1);
+
+    const cfgIncludePureFeed: GraphSharedConfigV2 = {
       ...baseCfg,
       sources: {
         readwiseReader: {
@@ -229,11 +302,11 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
     expect(computeAdmissionRuleHash(cfgIncludePureFeed)).not.toBe(h1);
   });
 
-  it('defaults importRules.includePureFeed to false, parses legacy v1 JSON omitting importRules, validates boolean type, and keeps admissionRuleHash unchanged', () => {
+  it('defaults importRules.includePureFeed to false, parses v2 JSON omitting importRules, validates boolean type, and keeps admissionRuleHash unchanged', () => {
     const base = createDefaultGraphConfig('2026-12-05T12:00:00.000Z');
     expect(base.sources.readwiseReader.importRules).toEqual({ includePureFeed: false });
 
-    const legacyV1Payload = {
+    const v2WithoutImportRules = {
       ...base,
       sources: {
         readwiseReader: {
@@ -241,13 +314,13 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
         },
       },
     };
-    const parsedLegacy = parseGraphSharedConfig(JSON.stringify(legacyV1Payload));
-    expect(parsedLegacy.ok).toBe(true);
-    if (parsedLegacy.ok) {
-      expect(parsedLegacy.value.sources.readwiseReader.importRules).toEqual({
+    const parsedOmitted = parseGraphSharedConfig(JSON.stringify(v2WithoutImportRules));
+    expect(parsedOmitted.ok).toBe(true);
+    if (parsedOmitted.ok) {
+      expect(parsedOmitted.value.sources.readwiseReader.importRules).toEqual({
         includePureFeed: false,
       });
-      expect(computeAdmissionRuleHash(parsedLegacy.value)).toBe(computeAdmissionRuleHash(base));
+      expect(computeAdmissionRuleHash(parsedOmitted.value)).toBe(computeAdmissionRuleHash(base));
     }
 
     const withTrue = parseGraphSharedConfig({
@@ -534,7 +607,7 @@ describe('local-config defaults, parsing, and graphKey derivation', () => {
 });
 
 describe('validateAndResolveConfig', () => {
-  it('allows pending default slots before init, but requires all active slots post-init', () => {
+  it('allows pending default slots before init, requires enabled slots post-init, and skips disabled slots', () => {
     const emptyCatalog: GraphSchemaCatalog = {
       propertiesByIdent: new Map(),
       tagsByIdent: new Map(),
@@ -544,10 +617,13 @@ describe('validateAndResolveConfig', () => {
     const preInit = validateAndResolveConfig(config, emptyCatalog, { allowPendingDefaults: true });
     expect(preInit.ok).toBe(true);
     if (preInit.ok) {
-      expect(preInit.resolved.tags.reference.existsInGraph).toBe(false);
-      expect(preInit.resolved.props.docTags.active).toBe(false);
+      expect(preInit.resolved.tags.reference.enabled).toBe(true);
+      if (preInit.resolved.tags.reference.enabled) {
+        expect(preInit.resolved.tags.reference.existsInGraph).toBe(false);
+      }
+      expect(preInit.resolved.props.docTags.enabled).toBe(true);
       expect(preInit.resolved.nodeBindings.author?.defaultNewTagIdent).toBeNull();
-      expect(preInit.resolved.nodeBindings.docTags).toBeUndefined();
+      expect(preInit.resolved.nodeBindings.docTags?.defaultNewTagIdent).toBeNull();
     }
 
     const postInit = validateAndResolveConfig(config, emptyCatalog, {
@@ -557,17 +633,20 @@ describe('validateAndResolveConfig', () => {
     if (!postInit.ok) {
       expect(postInit.issues.some((i) => i.code === 'MISSING_TAG')).toBe(true);
       expect(postInit.issues.some((i) => i.code === 'MISSING_PROPERTY')).toBe(true);
-      expect(postInit.issues.some((i) => i.slot === 'docTags')).toBe(false);
-      expect(postInit.issues.some((i) => i.slot === 'highlightTags')).toBe(false);
+      expect(postInit.issues.some((i) => i.slot === 'docTags')).toBe(true);
+      expect(postInit.issues.some((i) => i.slot === 'highlightTags')).toBe(true);
     }
 
-    const withMissingExisting: GraphSharedConfigV1 = {
+    const withMissingExisting: GraphSharedConfigV2 = {
       ...config,
       bindings: {
         ...config.bindings,
         props: {
           ...config.bindings.props,
-          author: { mode: 'existing', ident: ':user.property/missing-author' },
+          author: {
+            enabled: true,
+            target: { mode: 'existing', ident: ':user.property/missing-author' },
+          },
         },
       },
     };
@@ -579,6 +658,115 @@ describe('validateAndResolveConfig', () => {
       expect(preInitMissingExisting.issues).toHaveLength(1);
       expect(preInitMissingExisting.issues[0]?.code).toBe('MISSING_PROPERTY');
       expect(preInitMissingExisting.issues[0]?.slot).toBe('author');
+    }
+  });
+
+  it('skips validation for disabled tags, disabled properties, and disabled multi-class node props', () => {
+    const catalog = createDefaultCatalog({
+      properties: [
+        {
+          entityId: 590,
+          uuid: 'prop-bad',
+          ident: ':user.property/incompatible',
+          title: 'Bad',
+          type: 'default',
+          cardinality: 'one',
+          classes: [],
+        },
+        {
+          entityId: 591,
+          uuid: 'prop-multi',
+          ident: ':user.property/author-multi',
+          title: 'Author Multi',
+          type: 'node',
+          cardinality: 'many',
+          classes: [':user.class/A', ':user.class/B'],
+        },
+      ],
+    });
+    const base = createDefaultGraphConfig('2026-12-05T12:00:00.000Z');
+    const cfg: GraphSharedConfigV2 = {
+      ...base,
+      bindings: {
+        ...base.bindings,
+        tags: {
+          ...base.bindings.tags,
+          reference: {
+            enabled: false,
+            target: { mode: 'existing', ident: ':user.class/DeletedTag' },
+          },
+        },
+        props: {
+          ...base.bindings.props,
+          docTags: {
+            enabled: false,
+            target: { mode: 'existing', ident: ':user.property/missing-prop' },
+          },
+          highlightTags: {
+            enabled: false,
+            target: { mode: 'existing', ident: ':user.property/incompatible' },
+          },
+          author: {
+            enabled: false,
+            target: { mode: 'existing', ident: ':user.property/author-multi' },
+          },
+        },
+        multiClassDefaultTagIdents: {
+          author: ':user.class/A',
+        },
+      },
+    };
+
+    const res = validateAndResolveConfig(cfg, catalog, { allowPendingDefaults: false });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.resolved.tags.reference).toEqual({ slot: 'reference', enabled: false });
+      expect(res.resolved.props.docTags).toEqual({ slot: 'docTags', enabled: false });
+      expect(res.resolved.props.highlightTags).toEqual({ slot: 'highlightTags', enabled: false });
+      expect(res.resolved.props.author).toEqual({ slot: 'author', enabled: false });
+      expect(res.resolved.nodeBindings.author).toBeUndefined();
+      expect(cfg.bindings.multiClassDefaultTagIdents.author).toBe(':user.class/A');
+    }
+  });
+
+  it('allows zero tags and zero properties enabled on an empty catalog', () => {
+    const emptyCatalog: GraphSchemaCatalog = {
+      propertiesByIdent: new Map(),
+      tagsByIdent: new Map(),
+    };
+    const base = createDefaultGraphConfig('2026-12-05T12:00:00.000Z');
+    const tags = { ...base.bindings.tags };
+    for (const slot of PUBLIC_TAG_SLOTS) {
+      tags[slot] = { enabled: false, target: { mode: 'default' } };
+    }
+    const props = { ...base.bindings.props };
+    for (const slot of PUBLIC_PROP_SLOTS) {
+      props[slot] = { enabled: false, target: { mode: 'default' } };
+    }
+
+    const res = validateAndResolveConfig(
+      {
+        ...base,
+        bindings: {
+          ...base.bindings,
+          tags,
+          props,
+        },
+      },
+      emptyCatalog,
+      { allowPendingDefaults: false },
+    );
+
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.warnings).toEqual([]);
+      expect(res.resolved.nodeBindings).toEqual({});
+      for (const slot of PUBLIC_TAG_SLOTS) {
+        expect(res.resolved.tags[slot]).toEqual({ slot, enabled: false });
+      }
+      for (const slot of PUBLIC_PROP_SLOTS) {
+        expect(res.resolved.props[slot]).toEqual({ slot, enabled: false });
+      }
     }
   });
 
@@ -607,30 +795,39 @@ describe('validateAndResolveConfig', () => {
     });
 
     const base = createDefaultGraphConfig('2026-12-05T12:00:00.000Z');
-    const goodCfg: GraphSharedConfigV1 = {
+    const goodCfg: GraphSharedConfigV2 = {
       ...base,
       bindings: {
         ...base.bindings,
         props: {
           ...base.bindings.props,
-          author: { mode: 'existing', ident: ':user.property/author-node' },
+          author: {
+            enabled: true,
+            target: { mode: 'existing', ident: ':user.property/author-node' },
+          },
         },
       },
     };
     const goodRes = validateAndResolveConfig(goodCfg, catalog, { allowPendingDefaults: false });
     expect(goodRes.ok).toBe(true);
     if (goodRes.ok) {
-      expect(goodRes.resolved.props.author.entityId).toBe(501);
-      expect(goodRes.resolved.props.author.ident).toBe(':user.property/author-node');
+      expect(goodRes.resolved.props.author.enabled).toBe(true);
+      if (goodRes.resolved.props.author.enabled) {
+        expect(goodRes.resolved.props.author.entityId).toBe(501);
+        expect(goodRes.resolved.props.author.ident).toBe(':user.property/author-node');
+      }
     }
 
-    const badCfg: GraphSharedConfigV1 = {
+    const badCfg: GraphSharedConfigV2 = {
       ...base,
       bindings: {
         ...base.bindings,
         props: {
           ...base.bindings.props,
-          author: { mode: 'existing', ident: ':user.property/author-text' },
+          author: {
+            enabled: true,
+            target: { mode: 'existing', ident: ':user.property/author-text' },
+          },
         },
       },
     };
@@ -640,77 +837,6 @@ describe('validateAndResolveConfig', () => {
       const codes = badRes.issues.map((i) => i.code);
       expect(codes).toContain('INCOMPATIBLE_PROPERTY_TYPE');
       expect(codes).toContain('INCOMPATIBLE_PROPERTY_CARDINALITY');
-    }
-  });
-
-  it('detects direct same-tag and transitive extends cycles', () => {
-    const catalog = createDefaultCatalog({
-      tags: [
-        {
-          entityId: 601,
-          uuid: 't-parent',
-          ident: ':user.class/Parent',
-          title: 'Parent',
-          extendsIdents: [':user.class/Middle'],
-          propertyIdents: [],
-        },
-        {
-          entityId: 602,
-          uuid: 't-middle',
-          ident: ':user.class/Middle',
-          title: 'Middle',
-          extendsIdents: [':user.class/Child'],
-          propertyIdents: [],
-        },
-        {
-          entityId: 603,
-          uuid: 't-child',
-          ident: ':user.class/Child',
-          title: 'Child',
-          extendsIdents: [],
-          propertyIdents: [],
-        },
-      ],
-    });
-
-    const base = createDefaultGraphConfig('2026-12-05T12:00:00.000Z');
-
-    const sameTagCfg: GraphSharedConfigV1 = {
-      ...base,
-      bindings: {
-        ...base.bindings,
-        tags: {
-          ...base.bindings.tags,
-          documentNote: { mode: 'existing', ident: ':user.class/Child' },
-          readwiseNote: { mode: 'existing', ident: ':user.class/Child' },
-        },
-      },
-    };
-    const sameTagRes = validateAndResolveConfig(sameTagCfg, catalog, {
-      allowPendingDefaults: false,
-    });
-    expect(sameTagRes.ok).toBe(false);
-    if (!sameTagRes.ok) {
-      expect(sameTagRes.issues.some((i) => i.code === 'TAG_EXTENDS_CYCLE')).toBe(true);
-    }
-
-    const transitiveCycleCfg: GraphSharedConfigV1 = {
-      ...base,
-      bindings: {
-        ...base.bindings,
-        tags: {
-          ...base.bindings.tags,
-          documentNote: { mode: 'existing', ident: ':user.class/Parent' },
-          readwiseNote: { mode: 'existing', ident: ':user.class/Child' },
-        },
-      },
-    };
-    const transitiveRes = validateAndResolveConfig(transitiveCycleCfg, catalog, {
-      allowPendingDefaults: false,
-    });
-    expect(transitiveRes.ok).toBe(false);
-    if (!transitiveRes.ok) {
-      expect(transitiveRes.issues.some((i) => i.code === 'TAG_EXTENDS_CYCLE')).toBe(true);
     }
   });
 
@@ -785,7 +911,10 @@ describe('validateAndResolveConfig', () => {
           ...base.bindings,
           props: {
             ...base.bindings.props,
-            author: { mode: 'existing', ident: ':user.property/author-page-only' },
+            author: {
+              enabled: true,
+              target: { mode: 'existing', ident: ':user.property/author-page-only' },
+            },
           },
         },
       },
@@ -805,7 +934,10 @@ describe('validateAndResolveConfig', () => {
           ...base.bindings,
           props: {
             ...base.bindings.props,
-            author: { mode: 'existing', ident: ':user.property/author-person' },
+            author: {
+              enabled: true,
+              target: { mode: 'existing', ident: ':user.property/author-person' },
+            },
           },
         },
       },
@@ -830,7 +962,10 @@ describe('validateAndResolveConfig', () => {
           ...base.bindings,
           props: {
             ...base.bindings.props,
-            author: { mode: 'existing', ident: ':user.property/author-multi' },
+            author: {
+              enabled: true,
+              target: { mode: 'existing', ident: ':user.property/author-multi' },
+            },
           },
         },
       },
@@ -849,7 +984,10 @@ describe('validateAndResolveConfig', () => {
           ...base.bindings,
           props: {
             ...base.bindings.props,
-            author: { mode: 'existing', ident: ':user.property/author-multi' },
+            author: {
+              enabled: true,
+              target: { mode: 'existing', ident: ':user.property/author-multi' },
+            },
           },
           multiClassDefaultTagIdents: {
             author: ':user.class/Academic',
@@ -871,7 +1009,10 @@ describe('validateAndResolveConfig', () => {
           ...base.bindings,
           props: {
             ...base.bindings.props,
-            author: { mode: 'existing', ident: ':user.property/author-multi' },
+            author: {
+              enabled: true,
+              target: { mode: 'existing', ident: ':user.property/author-multi' },
+            },
           },
           multiClassDefaultTagIdents: {
             author: ':user.class/Organization',
@@ -917,14 +1058,16 @@ describe('validateAndResolveConfig', () => {
 
     const catalog = createDefaultCatalog({ tags: extraTags, properties: extraProps });
     const base = createDefaultGraphConfig('2026-12-05T12:00:00.000Z');
-    const cfg: GraphSharedConfigV1 = {
+    const cfg: GraphSharedConfigV2 = {
       ...base,
-      features: { importReaderTags: true },
       bindings: {
         ...base.bindings,
         props: {
           ...base.bindings.props,
-          author: { mode: 'existing', ident: ':user.property/bench-prop-0' },
+          author: {
+            enabled: true,
+            target: { mode: 'existing', ident: ':user.property/bench-prop-0' },
+          },
         },
         multiClassDefaultTagIdents: {
           author: ':user.class/BenchTag0',

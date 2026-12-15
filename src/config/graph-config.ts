@@ -3,11 +3,21 @@ import {
   PUBLIC_PROP_SLOTS,
   PUBLIC_TAG_SLOTS,
 } from '../domain/schema-specs';
-import type { NodePropSlot, PublicPropSlot, PublicTagSlot } from '../domain/types';
+import type {
+  NodePropSlot,
+  PropEnablementMap,
+  PublicPropSlot,
+  PublicTagSlot,
+} from '../domain/types';
 
 export type BindingTarget =
   | { readonly mode: 'default'; readonly resolvedIdent?: string }
   | { readonly mode: 'existing'; readonly ident: string };
+
+export interface SlotBindingConfig {
+  readonly enabled: boolean;
+  readonly target: BindingTarget;
+}
 
 export interface ReadwiseAdmissionRules {
   readonly excludePureFeed: boolean;
@@ -43,25 +53,22 @@ export function isValidTitleReplacement(value: string): boolean {
   return !/[/#[\]\r\n]/.test(value);
 }
 
-export interface GraphSharedConfigV1 {
-  readonly schemaVersion: 1;
+export interface GraphSharedConfigV2 {
+  readonly schemaVersion: 2;
   readonly updatedAt: string;
-  readonly features: {
-    readonly importReaderTags: boolean;
-  };
   readonly titleSanitization: TitleSanitizationConfig;
   readonly sources: {
     readonly readwiseReader: ReadwiseSourceConfig;
   };
   readonly bindings: {
-    readonly tags: Readonly<Record<PublicTagSlot, BindingTarget>>;
-    readonly props: Readonly<Record<PublicPropSlot, BindingTarget>>;
+    readonly tags: Readonly<Record<PublicTagSlot, SlotBindingConfig>>;
+    readonly props: Readonly<Record<PublicPropSlot, SlotBindingConfig>>;
     readonly multiClassDefaultTagIdents: Readonly<Partial<Record<NodePropSlot, string>>>;
   };
 }
 
 export type ParseGraphConfigResult =
-  | { readonly ok: true; readonly value: GraphSharedConfigV1 }
+  | { readonly ok: true; readonly value: GraphSharedConfigV2 }
   | { readonly ok: false; readonly error: string };
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -103,23 +110,44 @@ function sanitizeBindingTarget(target: BindingTarget): BindingTarget {
   return { mode: 'existing', ident: target.ident };
 }
 
-export function createDefaultGraphConfig(now: string = new Date().toISOString()): GraphSharedConfigV1 {
-  const tags = {} as Record<PublicTagSlot, BindingTarget>;
+function parseSlotBindingConfig(raw: unknown, label: string): SlotBindingConfig | string {
+  if (!isPlainObject(raw)) {
+    return `Invalid slot binding for ${label}`;
+  }
+  if (typeof raw.enabled !== 'boolean') {
+    return `Invalid enabled flag for ${label}`;
+  }
+  const target = parseBindingTarget(raw.target, label);
+  if (typeof target === 'string') {
+    return target;
+  }
+  return {
+    enabled: raw.enabled,
+    target,
+  };
+}
+
+function sanitizeSlotBindingConfig(slotCfg: SlotBindingConfig): SlotBindingConfig {
+  return {
+    enabled: Boolean(slotCfg.enabled),
+    target: sanitizeBindingTarget(slotCfg.target),
+  };
+}
+
+export function createDefaultGraphConfig(now: string = new Date().toISOString()): GraphSharedConfigV2 {
+  const tags = {} as Record<PublicTagSlot, SlotBindingConfig>;
   for (const slot of PUBLIC_TAG_SLOTS) {
-    tags[slot] = { mode: 'default' };
+    tags[slot] = { enabled: true, target: { mode: 'default' } };
   }
 
-  const props = {} as Record<PublicPropSlot, BindingTarget>;
+  const props = {} as Record<PublicPropSlot, SlotBindingConfig>;
   for (const slot of PUBLIC_PROP_SLOTS) {
-    props[slot] = { mode: 'default' };
+    props[slot] = { enabled: true, target: { mode: 'default' } };
   }
 
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     updatedAt: now,
-    features: {
-      importReaderTags: false,
-    },
     titleSanitization: { ...DEFAULT_TITLE_SANITIZATION },
     sources: {
       readwiseReader: {
@@ -140,6 +168,14 @@ export function createDefaultGraphConfig(now: string = new Date().toISOString())
   };
 }
 
+export function extractPropEnablement(config: GraphSharedConfigV2): PropEnablementMap {
+  const enabled = {} as Record<PublicPropSlot, boolean>;
+  for (const slot of PUBLIC_PROP_SLOTS) {
+    enabled[slot] = config.bindings.props[slot].enabled;
+  }
+  return enabled;
+}
+
 export function parseGraphSharedConfig(raw: unknown): ParseGraphConfigResult {
   let decoded: unknown = raw;
   if (typeof raw === 'string') {
@@ -154,16 +190,12 @@ export function parseGraphSharedConfig(raw: unknown): ParseGraphConfigResult {
     return { ok: false, error: 'Graph config must be an object' };
   }
 
-  if (decoded.schemaVersion !== 1) {
+  if (decoded.schemaVersion !== 2) {
     return { ok: false, error: `Unsupported schemaVersion: ${String(decoded.schemaVersion)}` };
   }
 
   if (!isNonEmptyString(decoded.updatedAt)) {
     return { ok: false, error: 'updatedAt must be a non-empty string' };
-  }
-
-  if (!isPlainObject(decoded.features) || typeof decoded.features.importReaderTags !== 'boolean') {
-    return { ok: false, error: 'features.importReaderTags must be a boolean' };
   }
 
   if (!isPlainObject(decoded.titleSanitization)) {
@@ -241,22 +273,22 @@ export function parseGraphSharedConfig(raw: unknown): ParseGraphConfigResult {
     return { ok: false, error: 'bindings.tags and bindings.props must be objects' };
   }
 
-  const tags = {} as Record<PublicTagSlot, BindingTarget>;
+  const tags = {} as Record<PublicTagSlot, SlotBindingConfig>;
   for (const slot of PUBLIC_TAG_SLOTS) {
-    const parsedTarget = parseBindingTarget(decoded.bindings.tags[slot], `bindings.tags.${slot}`);
-    if (typeof parsedTarget === 'string') {
-      return { ok: false, error: parsedTarget };
+    const parsedSlot = parseSlotBindingConfig(decoded.bindings.tags[slot], `bindings.tags.${slot}`);
+    if (typeof parsedSlot === 'string') {
+      return { ok: false, error: parsedSlot };
     }
-    tags[slot] = parsedTarget;
+    tags[slot] = parsedSlot;
   }
 
-  const props = {} as Record<PublicPropSlot, BindingTarget>;
+  const props = {} as Record<PublicPropSlot, SlotBindingConfig>;
   for (const slot of PUBLIC_PROP_SLOTS) {
-    const parsedTarget = parseBindingTarget(decoded.bindings.props[slot], `bindings.props.${slot}`);
-    if (typeof parsedTarget === 'string') {
-      return { ok: false, error: parsedTarget };
+    const parsedSlot = parseSlotBindingConfig(decoded.bindings.props[slot], `bindings.props.${slot}`);
+    if (typeof parsedSlot === 'string') {
+      return { ok: false, error: parsedSlot };
     }
-    props[slot] = parsedTarget;
+    props[slot] = parsedSlot;
   }
 
   const multiClassDefaultTagIdents: Partial<Record<NodePropSlot, string>> = {};
@@ -283,11 +315,8 @@ export function parseGraphSharedConfig(raw: unknown): ParseGraphConfigResult {
   return {
     ok: true,
     value: {
-      schemaVersion: 1,
+      schemaVersion: 2,
       updatedAt: decoded.updatedAt,
-      features: {
-        importReaderTags: decoded.features.importReaderTags,
-      },
       titleSanitization,
       sources: {
         readwiseReader: {
@@ -309,15 +338,15 @@ export function parseGraphSharedConfig(raw: unknown): ParseGraphConfigResult {
   };
 }
 
-export function serializeGraphSharedConfig(config: GraphSharedConfigV1): string {
-  const tags = {} as Record<PublicTagSlot, BindingTarget>;
+export function serializeGraphSharedConfig(config: GraphSharedConfigV2): string {
+  const tags = {} as Record<PublicTagSlot, SlotBindingConfig>;
   for (const slot of PUBLIC_TAG_SLOTS) {
-    tags[slot] = sanitizeBindingTarget(config.bindings.tags[slot]);
+    tags[slot] = sanitizeSlotBindingConfig(config.bindings.tags[slot]);
   }
 
-  const props = {} as Record<PublicPropSlot, BindingTarget>;
+  const props = {} as Record<PublicPropSlot, SlotBindingConfig>;
   for (const slot of PUBLIC_PROP_SLOTS) {
-    props[slot] = sanitizeBindingTarget(config.bindings.props[slot]);
+    props[slot] = sanitizeSlotBindingConfig(config.bindings.props[slot]);
   }
 
   const multiClassDefaultTagIdents: Partial<Record<NodePropSlot, string>> = {};
@@ -328,12 +357,9 @@ export function serializeGraphSharedConfig(config: GraphSharedConfigV1): string 
     }
   }
 
-  const canonical: GraphSharedConfigV1 = {
-    schemaVersion: 1,
+  const canonical: GraphSharedConfigV2 = {
+    schemaVersion: 2,
     updatedAt: config.updatedAt,
-    features: {
-      importReaderTags: Boolean(config.features.importReaderTags),
-    },
     titleSanitization: {
       slashReplacement: config.titleSanitization.slashReplacement,
       hashReplacement: config.titleSanitization.hashReplacement,
@@ -381,7 +407,7 @@ function fnv1a64Hex(input: string): string {
   return hash.toString(16).padStart(16, '0');
 }
 
-export function computeAdmissionRuleHash(config: GraphSharedConfigV1): string {
+export function computeAdmissionRuleHash(config: GraphSharedConfigV2): string {
   const admission = config.sources.readwiseReader.admission;
   const normalizedTags = Array.from(
     new Set(
@@ -396,7 +422,6 @@ export function computeAdmissionRuleHash(config: GraphSharedConfigV1): string {
     includeWithHighlights: admission.includeWithHighlights,
     includeWithDocumentNote: admission.includeWithDocumentNote,
     syncTags: normalizedTags,
-    importReaderTags: config.features.importReaderTags,
   });
 
   return `v1:${fnv1a64Hex(payload)}`;

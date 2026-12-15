@@ -1,6 +1,6 @@
-import { getActivePropSpecs } from '../domain/schema-specs';
+import { getEnabledPropSpecs } from '../domain/schema-specs';
 import type { ExtractedPropValue } from '../domain/schema-specs';
-import type { FeatureFlags, RemoteDocumentMeta, RemoteHighlight } from '../domain/types';
+import type { PropEnablementMap, RemoteDocumentMeta, RemoteHighlight } from '../domain/types';
 
 export const FINGERPRINT_VERSION = 'v1';
 
@@ -229,12 +229,14 @@ export function upsertPageFingerprintSegment(
   return formatPageFingerprints(map);
 }
 
-export function computeDocFingerprint(doc: RemoteDocumentMeta, features: FeatureFlags): string {
-  const effectiveTags =
-    features.importReaderTags && doc.tags.length > 0 ? normalizeSortedUniqueTags(doc.tags) : [];
+export function computeDocFingerprint(
+  doc: RemoteDocumentMeta,
+  enabledProps: PropEnablementMap,
+): string {
+  const effectiveTags = enabledProps.docTags ? normalizeSortedUniqueTags(doc.tags) : [];
 
   let mask = 0;
-  for (const spec of getActivePropSpecs(features, 'doc')) {
+  for (const spec of getEnabledPropSpecs(enabledProps, 'doc')) {
     const extracted = spec.slot === 'docTags' ? effectiveTags : spec.extract(doc);
     if (isExtractedValueNonEmpty(extracted)) {
       mask |= 1 << spec.bitIndex;
@@ -243,26 +245,28 @@ export function computeDocFingerprint(doc: RemoteDocumentMeta, features: Feature
 
   const payload = JSON.stringify([
     'doc',
-    normalizeOptionalString(doc.title),
-    doc.authors,
-    normalizeOptionalString(doc.sourceUrl),
-    normalizeOptionalString(doc.publication),
-    normalizeOptionalString(doc.summary),
-    normalizeOptionalString(doc.publishedDate),
-    normalizeDateTimeForHash(doc.savedAt),
+    enabledProps.title ? normalizeOptionalString(doc.title) : null,
+    enabledProps.author ? doc.authors : [],
+    enabledProps.sourceUrl ? normalizeOptionalString(doc.sourceUrl) : null,
+    enabledProps.publication ? normalizeOptionalString(doc.publication) : null,
+    enabledProps.summary ? normalizeOptionalString(doc.summary) : null,
+    enabledProps.publishedDate ? normalizeOptionalString(doc.publishedDate) : null,
+    enabledProps.savedAt ? normalizeDateTimeForHash(doc.savedAt) : null,
     effectiveTags,
-    normalizeOptionalString(doc.sourceItemUrl),
+    enabledProps.docReaderUrl ? normalizeOptionalString(doc.sourceItemUrl) : null,
   ]);
 
   return formatSingleFingerprint(sha256Hex16(payload), mask);
 }
 
-export function computeHighlightFingerprint(hl: RemoteHighlight, features: FeatureFlags): string {
-  const effectiveTags =
-    features.importReaderTags && hl.tags.length > 0 ? normalizeSortedUniqueTags(hl.tags) : [];
+export function computeHighlightFingerprint(
+  hl: RemoteHighlight,
+  enabledProps: PropEnablementMap,
+): string {
+  const effectiveTags = enabledProps.highlightTags ? normalizeSortedUniqueTags(hl.tags) : [];
 
   let mask = 0;
-  for (const spec of getActivePropSpecs(features, 'highlight')) {
+  for (const spec of getEnabledPropSpecs(enabledProps, 'highlight')) {
     const extracted = spec.slot === 'highlightTags' ? effectiveTags : spec.extract(hl);
     if (isExtractedValueNonEmpty(extracted)) {
       mask |= 1 << spec.bitIndex;
@@ -273,7 +277,7 @@ export function computeHighlightFingerprint(hl: RemoteHighlight, features: Featu
     'highlight',
     hl.text,
     effectiveTags,
-    normalizeOptionalString(hl.sourceItemUrl),
+    enabledProps.highlightReaderUrl ? normalizeOptionalString(hl.sourceItemUrl) : null,
   ]);
 
   return formatSingleFingerprint(sha256Hex16(payload), mask);

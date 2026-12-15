@@ -9,21 +9,22 @@ import {
   makeContainerMapKey,
   makeContainerUuidSeed,
 } from '../domain/anchors';
-import { getActivePropSpecs } from '../domain/schema-specs';
+import { PUBLIC_PROP_SLOTS, getEnabledPropSpecs } from '../domain/schema-specs';
 import type { ExtractedPropValue, PropSpec } from '../domain/schema-specs';
 import type {
   AnchorKey,
   ContainerRole,
   DocumentMutationPlan,
   EntityRef,
-  FeatureFlags,
   GraphSnapshot,
   MutationOp,
   NodePropSlot,
   PlannedBlockNode,
   PlannedPropertyWrite,
   PlannedTargetPage,
+  PropEnablementMap,
   PropValueType,
+  PublicPropSlot,
   RemoteDocBundle,
   ResolvedBindings,
   ResolvedNodeBinding,
@@ -50,8 +51,15 @@ import { resolveNewReferencePageTitle } from './title-resolver';
 export interface ReconcileContext {
   readonly snapshot: GraphSnapshot;
   readonly bindings: ResolvedBindings;
-  readonly features: FeatureFlags;
   readonly titleSanitization?: TitleSanitizationConfig;
+}
+
+function getPropEnablementFromBindings(bindings: ResolvedBindings): PropEnablementMap {
+  const enabled = {} as Record<PublicPropSlot, boolean>;
+  for (const slot of PUBLIC_PROP_SLOTS) {
+    enabled[slot] = bindings.props[slot].enabled;
+  }
+  return enabled;
 }
 
 export interface ReconcileSharedState {
@@ -215,6 +223,9 @@ function buildPropertyWrite(
     return null;
   }
   const boundProp = ctx.bindings.props[spec.slot];
+  if (!boundProp.enabled) {
+    return null;
+  }
 
   if (spec.type === 'node') {
     const names = Array.isArray(extracted) ? extracted : [extracted as string];
@@ -303,6 +314,9 @@ function reconcileExistingProps(params: {
 
   for (const spec of params.specs) {
     const boundProp = params.ctx.bindings.props[spec.slot];
+    if (!boundProp.enabled) {
+      continue;
+    }
     const extracted = params.extractValue(spec);
     const currentVal = params.existingPublicProps.get(boundProp.ident);
 
@@ -425,9 +439,10 @@ export async function reconcileDocument(
   const warnings: string[] = [];
 
   const existingPage = ctx.snapshot.pagesBySourceAnchor.get(docAnchor);
-  const activeDocSpecs = getActivePropSpecs(ctx.features, 'doc');
-  const desiredDocFp = computeDocFingerprint(doc, ctx.features);
-  const refTagIdent = ctx.bindings.tags.reference.ident;
+  const enabledProps = getPropEnablementFromBindings(ctx.bindings);
+  const activeDocSpecs = getEnabledPropSpecs(enabledProps, 'doc');
+  const desiredDocFp = computeDocFingerprint(doc, enabledProps);
+  const refTagIdent = ctx.bindings.tags.reference.enabled ? ctx.bindings.tags.reference.ident : null;
 
   let refPageRef: EntityRef;
   let targetPage: PlannedTargetPage;
@@ -466,7 +481,7 @@ export async function reconcileDocument(
       customUuid,
       title: resolvedTitle,
       sourceAnchor: docAnchor,
-      tagIdents: [refTagIdent],
+      tagIdents: refTagIdent !== null ? [refTagIdent] : [],
       propertyWrites,
       syncFingerprint: pageFingerprint,
     });
@@ -491,7 +506,8 @@ export async function reconcileDocument(
     const existingFpMap = parsePageFingerprints(existingPage.syncFingerprint);
     const storedSourceFp = existingFpMap.get(sourceId);
     const fpMatches = storedSourceFp === desiredDocFp;
-    const needsRefTag = !existingPage.tagIdents.includes(refTagIdent);
+    const needsRefTag =
+      refTagIdent !== null && !existingPage.tagIdents.includes(refTagIdent);
 
     if (fpMatches) {
       let hasMissingProp = false;
@@ -499,15 +515,18 @@ export async function reconcileDocument(
         if (!isExtractedValueNonEmpty(spec.extract(doc))) {
           continue;
         }
-        const boundIdent = ctx.bindings.props[spec.slot].ident;
-        if (!hasExistingPropValue(existingPage.publicProps.get(boundIdent), spec.type)) {
+        const boundProp = ctx.bindings.props[spec.slot];
+        if (!boundProp.enabled) {
+          continue;
+        }
+        if (!hasExistingPropValue(existingPage.publicProps.get(boundProp.ident), spec.type)) {
           hasMissingProp = true;
           break;
         }
       }
 
       if (needsRefTag || hasMissingProp) {
-        if (needsRefTag) {
+        if (needsRefTag && refTagIdent !== null) {
           docOps.push({
             kind: 'add-tags',
             target: refPageRef,
@@ -538,7 +557,7 @@ export async function reconcileDocument(
       }
     } else {
       const prevMask = parseSingleFingerprint(storedSourceFp)?.nonEmptyMask ?? 0;
-      if (needsRefTag) {
+      if (needsRefTag && refTagIdent !== null) {
         docOps.push({
           kind: 'add-tags',
           target: refPageRef,
@@ -584,7 +603,9 @@ export async function reconcileDocument(
   }
 
   const pendingNewDocNotes: PlannedBlockNode[] = [];
-  const docNoteTagIdent = ctx.bindings.tags.readwiseNote.ident;
+  const docNoteTagIdent = ctx.bindings.tags.documentNote.enabled
+    ? ctx.bindings.tags.documentNote.ident
+    : null;
   const processedDocNoteIds = new Set<string>();
 
   for (const note of bundle.documentNotes) {
@@ -600,7 +621,7 @@ export async function reconcileDocument(
         title: escapeBlockContent(note.text),
         sourceAnchor: noteAnchor,
         containerRole: null,
-        tagIdents: [docNoteTagIdent],
+        tagIdents: docNoteTagIdent !== null ? [docNoteTagIdent] : [],
         propertyWrites: [],
         syncFingerprint: computeTextBlockFingerprint(note.text),
         children: [],
@@ -617,15 +638,15 @@ export async function reconcileDocument(
   }
 
   const pendingNewHighlights: PlannedBlockNode[] = [];
-  const activeHlSpecs = getActivePropSpecs(ctx.features, 'highlight');
-  const hlTagIdent = ctx.bindings.tags.readwiseHighlight.ident;
+  const activeHlSpecs = getEnabledPropSpecs(enabledProps, 'highlight');
+  const hlTagIdent = ctx.bindings.tags.highlight.enabled ? ctx.bindings.tags.highlight.ident : null;
 
   for (const hl of bundle.highlights) {
     const hlAnchor = makeAnchorKey(hl.sourceId, 'highlight', hl.remoteHighlightId);
     const hlNoteAnchor = makeAnchorKey(hl.sourceId, 'highlight-note', hl.remoteHighlightId);
     const existingHl = ctx.snapshot.managedBlocksBySourceAnchor.get(hlAnchor);
     const existingHlNote = ctx.snapshot.managedBlocksBySourceAnchor.get(hlNoteAnchor);
-    const desiredHlFp = computeHighlightFingerprint(hl, ctx.features);
+    const desiredHlFp = computeHighlightFingerprint(hl, enabledProps);
 
     if (existingHl) {
       const hlRef: EntityRef = {
@@ -633,7 +654,7 @@ export async function reconcileDocument(
         entityId: existingHl.entityId,
         uuid: existingHl.uuid,
       };
-      const needsHlTag = !existingHl.tagIdents.includes(hlTagIdent);
+      const needsHlTag = hlTagIdent !== null && !existingHl.tagIdents.includes(hlTagIdent);
       const fpMatches = existingHl.syncFingerprint === desiredHlFp;
 
       if (fpMatches) {
@@ -642,15 +663,18 @@ export async function reconcileDocument(
           if (!isExtractedValueNonEmpty(spec.extract(hl))) {
             continue;
           }
-          const boundIdent = ctx.bindings.props[spec.slot].ident;
-          if (!hasExistingPropValue(existingHl.publicProps.get(boundIdent), spec.type)) {
+          const boundProp = ctx.bindings.props[spec.slot];
+          if (!boundProp.enabled) {
+            continue;
+          }
+          if (!hasExistingPropValue(existingHl.publicProps.get(boundProp.ident), spec.type)) {
             hasMissingProp = true;
             break;
           }
         }
 
         if (needsHlTag || hasMissingProp) {
-          if (needsHlTag) {
+          if (needsHlTag && hlTagIdent !== null) {
             docOps.push({
               kind: 'add-tags',
               target: hlRef,
@@ -681,7 +705,7 @@ export async function reconcileDocument(
         }
       } else {
         const prevMask = parseSingleFingerprint(existingHl.syncFingerprint)?.nonEmptyMask ?? 0;
-        if (needsHlTag) {
+        if (needsHlTag && hlTagIdent !== null) {
           docOps.push({
             kind: 'add-tags',
             target: hlRef,
@@ -789,7 +813,7 @@ export async function reconcileDocument(
         title: escapeBlockContent(hl.text),
         sourceAnchor: hlAnchor,
         containerRole: null,
-        tagIdents: [hlTagIdent],
+        tagIdents: hlTagIdent !== null ? [hlTagIdent] : [],
         propertyWrites: hlPropWrites,
         syncFingerprint: desiredHlFp,
         children,

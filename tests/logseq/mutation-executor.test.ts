@@ -22,7 +22,6 @@ function createContext(sdk: ILSPluginUser, batchThreshold?: number): MutationExe
     tagUuidByIdent: new Map([
       [TAG_SPECS.reference.defaultIdent, 'tag-ref-uuid'],
       [TAG_SPECS.highlight.defaultIdent, 'tag-hl-uuid'],
-      [TAG_SPECS.readwiseHighlight.defaultIdent, 'tag-rhl-uuid'],
       [':user.class/Author', 'tag-author-uuid'],
     ]),
     journalDates: new JournalDateResolver(sdk),
@@ -369,7 +368,7 @@ describe('mutation-executor', () => {
       title: `Highlight ${idx}`,
       sourceAnchor: `readwise-reader:highlight:h${idx}`,
       containerRole: null,
-      tagIdents: [TAG_SPECS.readwiseHighlight.defaultIdent],
+      tagIdents: [TAG_SPECS.highlight.defaultIdent],
       propertyWrites: [
         {
           propIdent: PROP_SPECS.highlightReaderUrl.defaultIdent,
@@ -763,6 +762,93 @@ describe('mutation-executor', () => {
     );
     expect(err.detail.anchor).toBe('readwise-reader:highlight:abc');
     expect(err.detail.titlePreview).toBe('Quote mentioning [[foo/bar]]');
+  });
+
+  it('performs 0 addBlockTag calls on create-reference-page and insert-block-tree when tagIdents is empty', async () => {
+    let nextId = 600;
+    const addBlockTag = vi.fn(async () => undefined);
+    const upsertBlockProperty = vi.fn(async () => undefined);
+    const createPage = vi.fn(async (title: string, _props?: unknown, opts?: { customUUID?: string }) => {
+      nextId += 1;
+      return { id: nextId, uuid: opts?.customUUID ?? `page-uuid-${nextId}`, title } as unknown as PageEntity;
+    });
+    const insertBlock = vi.fn(async (_parent: string, content: string, opts?: { customUUID?: string }) => {
+      nextId += 1;
+      return { id: nextId, uuid: opts?.customUUID ?? `blk-uuid-${nextId}`, title: content } as unknown as BlockEntity;
+    });
+
+    const sdk = {
+      Editor: {
+        createPage,
+        insertBlock,
+        addBlockTag,
+        upsertBlockProperty,
+        createJournalPage: vi.fn(),
+      },
+    } as unknown as ILSPluginUser;
+
+    const plan: DocumentMutationPlan = {
+      sourceId: 'readwise-reader',
+      remoteDocId: 'doc-tagless',
+      docAnchor: 'readwise-reader:doc:doc-tagless',
+      targetPage: { kind: 'created', tempId: 'ref-tagless', title: 'Tagless Ref' },
+      isNoOp: false,
+      warnings: [],
+      ops: [
+        {
+          kind: 'create-reference-page',
+          tempId: 'ref-tagless',
+          customUuid: 'bbbbbbbb-bbbb-5bbb-8bbb-000000000001',
+          title: 'Tagless Ref',
+          sourceAnchor: 'readwise-reader:doc:doc-tagless',
+          tagIdents: [],
+          propertyWrites: [
+            { propIdent: PROP_SPECS.title.defaultIdent, value: 'Tagless Ref', mode: 'scalar' },
+          ],
+          syncFingerprint: 'readwise-reader=v1:1234567890abcdef:1',
+        },
+        {
+          kind: 'insert-block-tree',
+          parent: { kind: 'temp', tempId: 'ref-tagless' },
+          position: 'last',
+          nodes: [
+            {
+              tempId: 'hl-tagless',
+              customUuid: 'bbbbbbbb-bbbb-5bbb-8bbb-000000000002',
+              title: 'Highlight body',
+              sourceAnchor: 'readwise-reader:highlight:hl-tagless',
+              containerRole: null,
+              tagIdents: [],
+              propertyWrites: [
+                {
+                  propIdent: PROP_SPECS.highlightReaderUrl.defaultIdent,
+                  value: 'https://read.readwise.io/read/hl-tagless',
+                  mode: 'scalar',
+                },
+              ],
+              syncFingerprint: 'v1:1234567890abcdef:2',
+              children: [],
+            },
+          ],
+        },
+      ],
+    };
+
+    const result = await executeDocumentMutationPlan(sdk, plan, createContext(sdk));
+    expect(result.isNoOp).toBe(false);
+    expect(result.createdPages).toBe(1);
+    expect(result.createdBlocks).toBe(1);
+    expect(addBlockTag).not.toHaveBeenCalled();
+    expect(upsertBlockProperty).toHaveBeenCalledWith(
+      'bbbbbbbb-bbbb-5bbb-8bbb-000000000001',
+      PROP_SPECS.title.defaultIdent,
+      'Tagless Ref',
+    );
+    expect(upsertBlockProperty).toHaveBeenCalledWith(
+      'bbbbbbbb-bbbb-5bbb-8bbb-000000000002',
+      PROP_SPECS.highlightReaderUrl.defaultIdent,
+      'https://read.readwise.io/read/hl-tagless',
+    );
   });
 
   it('aborts cleanly before executing further ops when signal is aborted mid-plan', async () => {

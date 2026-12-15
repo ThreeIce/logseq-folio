@@ -4,7 +4,7 @@ import {
   createDefaultGraphConfig,
   serializeGraphSharedConfig,
   type BindingTarget,
-  type GraphSharedConfigV1,
+  type GraphSharedConfigV2,
   type ReadwiseAdmissionRules,
   type ReadwiseImportRules,
   type TitleSanitizationConfig,
@@ -75,7 +75,7 @@ function isCatalogActiveScan(kind: CatalogFreshnessState['kind']): boolean {
   );
 }
 
-function areConfigsEqual(a: GraphSharedConfigV1, b: GraphSharedConfigV1): boolean {
+function areConfigsEqual(a: GraphSharedConfigV2, b: GraphSharedConfigV2): boolean {
   return (
     serializeGraphSharedConfig({ ...a, updatedAt: '' }) ===
     serializeGraphSharedConfig({ ...b, updatedAt: '' })
@@ -178,26 +178,32 @@ function canonicalBindingKey(target: BindingTarget, defaultIdent: string): strin
 }
 
 function hasSchemaBindingChanges(
-  baseline: GraphSharedConfigV1 | null,
-  draft: GraphSharedConfigV1,
+  baseline: GraphSharedConfigV2 | null,
+  draft: GraphSharedConfigV2,
 ): boolean {
   if (!baseline) {
     return false;
   }
   for (const slot of PUBLIC_TAG_SLOTS) {
+    const baseSlot = baseline.bindings.tags[slot];
+    const draftSlot = draft.bindings.tags[slot];
     const defaultIdent = TAG_SPECS[slot].defaultIdent;
     if (
-      canonicalBindingKey(baseline.bindings.tags[slot], defaultIdent) !==
-      canonicalBindingKey(draft.bindings.tags[slot], defaultIdent)
+      baseSlot.enabled !== draftSlot.enabled ||
+      canonicalBindingKey(baseSlot.target, defaultIdent) !==
+        canonicalBindingKey(draftSlot.target, defaultIdent)
     ) {
       return true;
     }
   }
   for (const slot of PUBLIC_PROP_SLOTS) {
+    const baseSlot = baseline.bindings.props[slot];
+    const draftSlot = draft.bindings.props[slot];
     const defaultIdent = PROP_SPECS[slot].defaultIdent;
     if (
-      canonicalBindingKey(baseline.bindings.props[slot], defaultIdent) !==
-      canonicalBindingKey(draft.bindings.props[slot], defaultIdent)
+      baseSlot.enabled !== draftSlot.enabled ||
+      canonicalBindingKey(baseSlot.target, defaultIdent) !==
+        canonicalBindingKey(draftSlot.target, defaultIdent)
     ) {
       return true;
     }
@@ -215,8 +221,8 @@ export function App(props: AppProps) {
   }, [controller]);
 
   const [activeTab, setActiveTab] = useState<AppTab>(initialTab);
-  const [draftConfig, setDraftConfig] = useState<GraphSharedConfigV1>(
-    () => snapshot.graphConfig ?? createDefaultGraphConfig(),
+  const [draftConfig, setDraftConfig] = useState<GraphSharedConfigV2>(
+    () => (snapshot.graphConfig as GraphSharedConfigV2 | null) ?? createDefaultGraphConfig(),
   );
   const [draftLocal, setDraftLocal] = useState<LocalPrefsDraft>(() =>
     extractLocalDraft(snapshot.localState),
@@ -230,7 +236,9 @@ export function App(props: AppProps) {
 
   const prevInitialTabRef = useRef<AppTab>(initialTab);
   const prevGraphKeyRef = useRef<string | null>(snapshot.graphKey);
-  const prevGraphConfigRef = useRef<GraphSharedConfigV1 | null>(snapshot.graphConfig);
+  const prevGraphConfigRef = useRef<GraphSharedConfigV2 | null>(
+    snapshot.graphConfig as GraphSharedConfigV2 | null,
+  );
   const prevLocalStateRef = useRef(snapshot.localState);
 
   useLayoutEffect(() => {
@@ -242,12 +250,14 @@ export function App(props: AppProps) {
     }
   }, [initialTab]);
 
+  const graphConfigBaseline = snapshot.graphConfig as GraphSharedConfigV2 | null;
+
   const hasConfigChanges = useMemo(() => {
-    if (snapshot.graphConfig === null) {
+    if (graphConfigBaseline === null) {
       return isConfigEdited;
     }
-    return !areConfigsEqual(snapshot.graphConfig, draftConfig);
-  }, [snapshot.graphConfig, draftConfig, isConfigEdited]);
+    return !areConfigsEqual(graphConfigBaseline, draftConfig);
+  }, [graphConfigBaseline, draftConfig, isConfigEdited]);
 
   const hasLocalChanges = useMemo(() => {
     if (snapshot.localState === null) {
@@ -264,9 +274,9 @@ export function App(props: AppProps) {
   useEffect(() => {
     if (prevGraphKeyRef.current !== snapshot.graphKey) {
       prevGraphKeyRef.current = snapshot.graphKey;
-      prevGraphConfigRef.current = snapshot.graphConfig;
+      prevGraphConfigRef.current = graphConfigBaseline;
       prevLocalStateRef.current = snapshot.localState;
-      setDraftConfig(snapshot.graphConfig ?? createDefaultGraphConfig());
+      setDraftConfig(graphConfigBaseline ?? createDefaultGraphConfig());
       setDraftLocal(extractLocalDraft(snapshot.localState));
       setIsConfigEdited(false);
       setIsLocalEdited(false);
@@ -275,10 +285,10 @@ export function App(props: AppProps) {
       return;
     }
 
-    if (prevGraphConfigRef.current !== snapshot.graphConfig) {
-      prevGraphConfigRef.current = snapshot.graphConfig;
-      if (!hasConfigChanges && snapshot.graphConfig !== null) {
-        setDraftConfig(snapshot.graphConfig);
+    if (prevGraphConfigRef.current !== graphConfigBaseline) {
+      prevGraphConfigRef.current = graphConfigBaseline;
+      if (!hasConfigChanges && graphConfigBaseline !== null) {
+        setDraftConfig(graphConfigBaseline);
       }
     }
 
@@ -290,7 +300,7 @@ export function App(props: AppProps) {
     }
   }, [
     snapshot.graphKey,
-    snapshot.graphConfig,
+    graphConfigBaseline,
     snapshot.localState,
     hasConfigChanges,
     hasLocalChanges,
@@ -337,6 +347,41 @@ export function App(props: AppProps) {
       allowPendingDefaults: true,
       allowMultiClassFallback: false,
     });
+  }, [draftConfig, snapshot.schemaCatalog]);
+
+  const pendingMultiClassCount = useMemo(() => {
+    if (!snapshot.schemaCatalog) {
+      return 0;
+    }
+    let count = 0;
+    for (const slot of NODE_PROP_SLOTS) {
+      const slotCfg = draftConfig.bindings.props[slot];
+      if (!slotCfg.enabled) {
+        continue;
+      }
+      const target = slotCfg.target;
+      const targetIdent =
+        target.mode === 'existing'
+          ? target.ident
+          : (target.resolvedIdent ?? PROP_SPECS[slot].defaultIdent);
+      const schemaProp = snapshot.schemaCatalog.propertiesByIdent.get(targetIdent);
+      if (!schemaProp) {
+        continue;
+      }
+      const allowedBusinessTagIdents = Array.from(
+        new Set(
+          schemaProp.classes.filter((classIdent) => classIdent !== BUILTIN_CLASS_IDENTS.page),
+        ),
+      );
+      if (allowedBusinessTagIdents.length < 2) {
+        continue;
+      }
+      const selected = draftConfig.bindings.multiClassDefaultTagIdents[slot];
+      if (!selected || !allowedBusinessTagIdents.includes(selected)) {
+        count += 1;
+      }
+    }
+    return count;
   }, [draftConfig, snapshot.schemaCatalog]);
 
   const { lifecycle } = snapshot;
@@ -407,22 +452,45 @@ export function App(props: AppProps) {
     }));
   };
 
-  const handleImportReaderTagsChange = (importReaderTags: boolean) => {
-    setIsConfigEdited(true);
-    setDraftConfig((prev) => ({
-      ...prev,
-      features: {
-        ...prev.features,
-        importReaderTags,
-      },
-    }));
-  };
-
   const handleTitleSanitizationChange = (titleSanitization: TitleSanitizationConfig) => {
     setIsConfigEdited(true);
     setDraftConfig((prev) => ({
       ...prev,
       titleSanitization,
+    }));
+  };
+
+  const handleTagEnabledChange = (slot: PublicTagSlot, enabled: boolean) => {
+    setIsConfigEdited(true);
+    setDraftConfig((prev) => ({
+      ...prev,
+      bindings: {
+        ...prev.bindings,
+        tags: {
+          ...prev.bindings.tags,
+          [slot]: {
+            ...prev.bindings.tags[slot],
+            enabled,
+          },
+        },
+      },
+    }));
+  };
+
+  const handlePropEnabledChange = (slot: PublicPropSlot, enabled: boolean) => {
+    setIsConfigEdited(true);
+    setDraftConfig((prev) => ({
+      ...prev,
+      bindings: {
+        ...prev.bindings,
+        props: {
+          ...prev.bindings.props,
+          [slot]: {
+            ...prev.bindings.props[slot],
+            enabled,
+          },
+        },
+      },
     }));
   };
 
@@ -434,7 +502,10 @@ export function App(props: AppProps) {
         ...prev.bindings,
         tags: {
           ...prev.bindings.tags,
-          [slot]: target,
+          [slot]: {
+            ...prev.bindings.tags[slot],
+            target,
+          },
         },
       },
     }));
@@ -469,7 +540,10 @@ export function App(props: AppProps) {
           ...prev.bindings,
           props: {
             ...prev.bindings.props,
-            [slot]: target,
+            [slot]: {
+              ...prev.bindings.props[slot],
+              target,
+            },
           },
           multiClassDefaultTagIdents: nextMultiClass,
         },
@@ -577,7 +651,7 @@ export function App(props: AppProps) {
       return;
     }
     if (lifecycle.status === 'enabled') {
-      if (hasSchemaBindingChanges(snapshot.graphConfig, draftConfig)) {
+      if (hasSchemaBindingChanges(graphConfigBaseline, draftConfig)) {
         setSaveConfirmOpen(true);
         return;
       }
@@ -624,6 +698,14 @@ export function App(props: AppProps) {
   const hasValidationErrors = !isUnsupported && validation !== null && !validation.ok;
   const shortGraphName = formatShortGraphName(snapshot.graphKey);
   const sidebarDotClass = getSidebarDotClass(snapshot);
+  const footerMetaParts: string[] = [];
+  if (activeTab === 'schema' && pendingMultiClassCount > 0) {
+    footerMetaParts.push(`${pendingMultiClassCount} 项待选新建节点默认 Tag`);
+  }
+  if (lifecycle.status === 'enabled' && hasUnsavedChanges) {
+    footerMetaParts.push('有未保存更改');
+  }
+  const footerMetaText = footerMetaParts.join(' · ');
 
   return (
     <div
@@ -674,14 +756,26 @@ export function App(props: AppProps) {
         <div class="folio-main-col">
           <header class="folio-pane-header">
             <div class="folio-pane-title">{TAB_TITLES[activeTab]}</div>
-            <button
-              type="button"
-              class="folio-close-btn"
-              aria-label="关闭面板"
-              onClick={() => onClose?.()}
-            >
-              ×
-            </button>
+            <div class="folio-pane-header-right">
+              {activeTab === 'schema' && (
+                <button
+                  type="button"
+                  class="folio-btn folio-btn--sm"
+                  disabled={isUnsupported || isBusy || isRefreshingSchema}
+                  onClick={() => void handleRefreshSchema()}
+                >
+                  {isRefreshingSchema ? '刷新中...' : '刷新 Schema'}
+                </button>
+              )}
+              <button
+                type="button"
+                class="folio-close-btn"
+                aria-label="关闭面板"
+                onClick={() => onClose?.()}
+              >
+                ×
+              </button>
+            </div>
           </header>
 
           <main class="folio-content">
@@ -743,10 +837,9 @@ export function App(props: AppProps) {
                 draftConfig={draftConfig}
                 schemaCatalog={snapshot.schemaCatalog}
                 disabled={isUnsupported || isBusy}
-                isRefreshingSchema={isRefreshingSchema}
-                onImportReaderTagsChange={handleImportReaderTagsChange}
                 onTitleSanitizationChange={handleTitleSanitizationChange}
-                onRefreshSchema={handleRefreshSchema}
+                onTagEnabledChange={handleTagEnabledChange}
+                onPropEnabledChange={handlePropEnabledChange}
                 onTagBindingChange={handleTagBindingChange}
                 onPropBindingChange={handlePropBindingChange}
                 onMultiClassDefaultChange={handleMultiClassDefaultChange}
@@ -782,11 +875,9 @@ export function App(props: AppProps) {
 
           {showFooter && (
             <footer class="folio-footer" data-dirty={hasUnsavedChanges ? 'true' : 'false'}>
-              {lifecycle.status === 'enabled' && hasUnsavedChanges && (
-                <span class="folio-footer-dirty" role="status">
-                  有未保存更改
-                </span>
-              )}
+              <span class="folio-footer-meta" role="status">
+                {footerMetaText}
+              </span>
               <button
                 type="button"
                 class="folio-btn folio-btn--primary"
@@ -803,7 +894,7 @@ export function App(props: AppProps) {
               class="folio-confirm-overlay"
               role="alertdialog"
               aria-modal="true"
-              aria-label="确认保存映射修改"
+              aria-label="确认修改 Schema 映射或启停状态"
               onKeyDown={(e) => {
                 if (e.key === 'Escape') {
                   e.preventDefault();
@@ -813,9 +904,9 @@ export function App(props: AppProps) {
               }}
             >
               <div class="folio-confirm-dialog">
-                <div class="folio-confirm-title">确认修改 Tag 或属性映射？</div>
+                <div class="folio-confirm-title">确认修改 Schema 映射或启停状态？</div>
                 <div class="folio-confirm-body">
-                  保存后不会迁移历史页面，也不会删除旧页面上的原 Tag 或属性。新映射仅在后续同步与导入触达对应文章时按需补齐。
+                  本次变更仅影响后续同步与导入，不会迁移或清理历史页面上的旧 Tag 与旧属性。
                 </div>
                 <div class="folio-confirm-actions">
                   <button

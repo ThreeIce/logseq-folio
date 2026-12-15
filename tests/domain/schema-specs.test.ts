@@ -9,11 +9,16 @@ import {
   PUBLIC_TAG_SLOTS,
   SCHEMA_SPECS,
   TAG_SPECS,
-  getActivePropSpecs,
+  createAllEnabledPropsMap,
+  getEnabledPropSpecs,
   getMountedPropSlotsForTag,
   getUniqueDefaultPropSpecs,
 } from '../../src/domain/schema-specs';
-import type { RemoteDocumentMeta, RemoteHighlight } from '../../src/domain/types';
+import type {
+  PropEnablementMap,
+  RemoteDocumentMeta,
+  RemoteHighlight,
+} from '../../src/domain/types';
 
 describe('SCHEMA_SPECS registry', () => {
   it('defines plugin constants and all 4 hidden internal properties', () => {
@@ -42,18 +47,13 @@ describe('SCHEMA_SPECS registry', () => {
     expect(INTERNAL_PROPS.syncFingerprint.cardinality).toBe('one');
   });
 
-  it('defines all 5 public tag slots with expected inheritance hierarchy', () => {
-    expect(PUBLIC_TAG_SLOTS).toHaveLength(5);
+  it('defines all 3 flat public tag slots without inheritance', () => {
+    expect(PUBLIC_TAG_SLOTS).toEqual(['reference', 'documentNote', 'highlight']);
     expect(Object.keys(TAG_SPECS)).toEqual(PUBLIC_TAG_SLOTS);
     expect(SCHEMA_SPECS.tags).toBe(TAG_SPECS);
 
-    expect(TAG_SPECS.reference.extendsSlot).toBeNull();
-    expect(TAG_SPECS.documentNote.extendsSlot).toBeNull();
-    expect(TAG_SPECS.readwiseNote.extendsSlot).toBe('documentNote');
-    expect(TAG_SPECS.highlight.extendsSlot).toBeNull();
-    expect(TAG_SPECS.readwiseHighlight.extendsSlot).toBe('highlight');
-
     for (const slot of PUBLIC_TAG_SLOTS) {
+      expect('extendsSlot' in TAG_SPECS[slot]).toBe(false);
       expect(TAG_SPECS[slot].defaultIdent).toBe(
         `:plugin.class.${PLUGIN_ID}/${TAG_SPECS[slot].defaultName}`,
       );
@@ -87,24 +87,33 @@ describe('SCHEMA_SPECS registry', () => {
     expect(PROP_SPECS.highlightTags.defaultKey).toBe('tags');
     expect(PROP_SPECS.docReaderUrl.defaultKey).toBe('reader-url');
     expect(PROP_SPECS.highlightReaderUrl.defaultKey).toBe('reader-url');
+    expect(PROP_SPECS.highlightReaderUrl.mountOn).toBe('highlight');
   });
 
-  it('filters active prop specs by featureGate and entityKind, and deduplicates shared default keys', () => {
-    const offAll = getActivePropSpecs({ importReaderTags: false });
-    expect(offAll.map((s) => s.slot)).not.toContain('docTags');
-    expect(offAll.map((s) => s.slot)).not.toContain('highlightTags');
-    expect(offAll).toHaveLength(9);
-
-    const onAll = getActivePropSpecs({ importReaderTags: true });
+  it('filters enabled prop specs by PropEnablementMap and entityKind, and deduplicates shared default keys', () => {
+    const allEnabled = createAllEnabledPropsMap();
+    const onAll = getEnabledPropSpecs(allEnabled);
     expect(onAll).toHaveLength(11);
     expect(onAll.map((s) => s.slot)).toContain('docTags');
     expect(onAll.map((s) => s.slot)).toContain('highlightTags');
 
-    const docOnly = getActivePropSpecs({ importReaderTags: true }, 'doc');
+    const partialDisabled: PropEnablementMap = {
+      ...allEnabled,
+      docTags: false,
+      highlightTags: false,
+      summary: false,
+    };
+    const filtered = getEnabledPropSpecs(partialDisabled);
+    expect(filtered.map((s) => s.slot)).not.toContain('docTags');
+    expect(filtered.map((s) => s.slot)).not.toContain('highlightTags');
+    expect(filtered.map((s) => s.slot)).not.toContain('summary');
+    expect(filtered).toHaveLength(8);
+
+    const docOnly = getEnabledPropSpecs(allEnabled, 'doc');
     expect(docOnly).toHaveLength(9);
     expect(docOnly.every((s) => s.entityKind === 'doc')).toBe(true);
 
-    const hlOnly = getActivePropSpecs({ importReaderTags: true }, 'highlight');
+    const hlOnly = getEnabledPropSpecs(allEnabled, 'highlight');
     expect(hlOnly).toHaveLength(2);
     expect(hlOnly.every((s) => s.entityKind === 'highlight')).toBe(true);
 
@@ -113,24 +122,31 @@ describe('SCHEMA_SPECS registry', () => {
     expect(dedupedOn.filter((s) => s.defaultKey === 'tags')).toHaveLength(1);
     expect(dedupedOn.filter((s) => s.defaultKey === 'reader-url')).toHaveLength(1);
 
-    const dedupedOff = getUniqueDefaultPropSpecs(offAll);
-    expect(dedupedOff).toHaveLength(8);
-    expect(dedupedOff.filter((s) => s.defaultKey === 'tags')).toHaveLength(0);
-    expect(dedupedOff.filter((s) => s.defaultKey === 'reader-url')).toHaveLength(1);
+    const dedupedPartial = getUniqueDefaultPropSpecs(filtered);
+    expect(dedupedPartial).toHaveLength(7);
+    expect(dedupedPartial.filter((s) => s.defaultKey === 'tags')).toHaveLength(0);
+    expect(dedupedPartial.filter((s) => s.defaultKey === 'reader-url')).toHaveLength(1);
   });
 
-  it('computes mounted prop slots per tag respecting feature gates', () => {
-    expect(getMountedPropSlotsForTag('reference', { importReaderTags: false })).toEqual([
+  it('computes mounted prop slots per tag respecting PropEnablementMap', () => {
+    const allEnabled = createAllEnabledPropsMap();
+    const tagsAndSummaryOff: PropEnablementMap = {
+      ...allEnabled,
+      summary: false,
+      docTags: false,
+      highlightTags: false,
+    };
+
+    expect(getMountedPropSlotsForTag('reference', tagsAndSummaryOff)).toEqual([
       'title',
       'author',
       'sourceUrl',
       'publication',
-      'summary',
       'publishedDate',
       'savedAt',
       'docReaderUrl',
     ]);
-    expect(getMountedPropSlotsForTag('reference', { importReaderTags: true })).toEqual([
+    expect(getMountedPropSlotsForTag('reference', allEnabled)).toEqual([
       'title',
       'author',
       'sourceUrl',
@@ -141,13 +157,12 @@ describe('SCHEMA_SPECS registry', () => {
       'docTags',
       'docReaderUrl',
     ]);
-    expect(getMountedPropSlotsForTag('documentNote', { importReaderTags: true })).toEqual([]);
-    expect(getMountedPropSlotsForTag('readwiseNote', { importReaderTags: true })).toEqual([]);
-    expect(getMountedPropSlotsForTag('highlight', { importReaderTags: false })).toEqual([]);
-    expect(getMountedPropSlotsForTag('highlight', { importReaderTags: true })).toEqual([
-      'highlightTags',
+    expect(getMountedPropSlotsForTag('documentNote', allEnabled)).toEqual([]);
+    expect(getMountedPropSlotsForTag('highlight', tagsAndSummaryOff)).toEqual([
+      'highlightReaderUrl',
     ]);
-    expect(getMountedPropSlotsForTag('readwiseHighlight', { importReaderTags: false })).toEqual([
+    expect(getMountedPropSlotsForTag('highlight', allEnabled)).toEqual([
+      'highlightTags',
       'highlightReaderUrl',
     ]);
   });

@@ -3,8 +3,9 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   computeAdmissionRuleHash,
   createDefaultGraphConfig,
+  extractPropEnablement,
   serializeGraphSharedConfig,
-  type GraphSharedConfigV1,
+  type GraphSharedConfigV2,
 } from '../../src/config/graph-config';
 import {
   createDefaultGraphLocalState,
@@ -47,15 +48,15 @@ interface MockGraphState {
   failOnInsertBatchBlock?: boolean;
 }
 
-function buildDefaultProvisionedConfig(): GraphSharedConfigV1 {
+function buildDefaultProvisionedConfig(): GraphSharedConfigV2 {
   const base = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
   const tags = { ...base.bindings.tags };
   for (const slot of PUBLIC_TAG_SLOTS) {
-    tags[slot] = { mode: 'default', resolvedIdent: TAG_SPECS[slot].defaultIdent };
+    tags[slot] = { enabled: true, target: { mode: 'default', resolvedIdent: TAG_SPECS[slot].defaultIdent } };
   }
   const props = { ...base.bindings.props };
   for (const slot of PUBLIC_PROP_SLOTS) {
-    props[slot] = { mode: 'default', resolvedIdent: PROP_SPECS[slot].defaultIdent };
+    props[slot] = { enabled: true, target: { mode: 'default', resolvedIdent: PROP_SPECS[slot].defaultIdent } };
   }
   return {
     ...base,
@@ -103,23 +104,17 @@ function createMockRuntimeSdk(state: MockGraphState) {
         ':logseq.property/classes': [],
       },
     ]),
-    ...tagEntities.map((t, idx) => {
-      const slot = PUBLIC_TAG_SLOTS[idx];
-      const extendsSlot = slot ? TAG_SPECS[slot].extendsSlot : null;
-      return [
-        {
-          ':db/id': t.id,
-          ':db/ident': t.ident,
-          ':block/uuid': t.uuid,
-          ':block/title': t.title,
-          ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.tag }],
-          ':logseq.property.class/extends': extendsSlot
-            ? [{ ':db/ident': TAG_SPECS[extendsSlot].defaultIdent }]
-            : [],
-          ':logseq.property.class/properties': [],
-        },
-      ];
-    }),
+    ...tagEntities.map((t) => [
+      {
+        ':db/id': t.id,
+        ':db/ident': t.ident,
+        ':block/uuid': t.uuid,
+        ':block/title': t.title,
+        ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.tag }],
+        ':logseq.property.class/extends': [],
+        ':logseq.property.class/properties': [],
+      },
+    ]),
   ];
 
   const writeCalls: Array<{ method: string; args: unknown[] }> = [];
@@ -810,7 +805,7 @@ describe('runtime/sync-runner', () => {
     };
 
     const docFp = formatPageFingerprints(
-      new Map([['readwise-reader', computeDocFingerprint(docMeta, config.features)]]),
+      new Map([['readwise-reader', computeDocFingerprint(docMeta, extractPropEnablement(config))]]),
     );
     const docAnchor = makeAnchorKey('readwise-reader', 'doc', 'doc-noop');
 
@@ -1244,5 +1239,88 @@ describe('runtime/sync-runner', () => {
       'doc-with-hl',
     ]);
     expect(Array.from(evidence.anchoredHighlightDocIds)).toEqual(['doc-with-hl']);
+  });
+
+  it('skips disabled tags and properties during batch Sync while still writing enabled properties', async () => {
+    const base = buildDefaultProvisionedConfig();
+    const config: GraphSharedConfigV2 = {
+      ...base,
+      bindings: {
+        ...base.bindings,
+        tags: {
+          ...base.bindings.tags,
+          reference: { enabled: false, target: { mode: 'default' } },
+          highlight: { enabled: false, target: { mode: 'default' } },
+        },
+        props: {
+          ...base.bindings.props,
+          summary: { enabled: false, target: { mode: 'default' } },
+          highlightReaderUrl: { enabled: false, target: { mode: 'default' } },
+        },
+      },
+    };
+
+    const { sdk, writeCalls } = createMockRuntimeSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: 'cfg-page-uuid',
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [],
+      allPages: [],
+      pageTagPairs: [],
+    });
+
+    const listPage = vi.fn(async (_token: string, params?: ReaderListParams): Promise<ReaderListPageResponse> => {
+      if (params?.location === 'later') {
+        return {
+          count: 2,
+          nextPageCursor: null,
+          results: [
+            makeRawDoc({ id: 'doc-disabled-test', title: 'Disabled Tag & Prop Sync', summary: 'Should skip' }),
+            {
+              id: 'hl-disabled-test',
+              category: 'highlight',
+              parent_id: 'doc-disabled-test',
+              content: 'Highlight quote',
+              notes: '',
+              tags: {},
+              url: 'https://read.readwise.io/read/hl-disabled-test',
+              location_offset: 10,
+              created_at: '2026-12-05T10:00:00.000Z',
+              updated_at: '2026-12-05T10:05:00.000Z',
+            },
+          ],
+        };
+      }
+      return { count: 0, nextPageCursor: null, results: [] };
+    });
+
+    const outcome = await executeSyncRun({
+      sdk,
+      readerClient: { listPage },
+      localState: makeLocalState(),
+      trigger: 'manual',
+    });
+
+    expect(outcome.kind).toBe('completed');
+    if (outcome.kind === 'completed') {
+      expect(outcome.report.status).toBe('success');
+      expect(outcome.report.createdPages).toBe(2);
+    }
+
+    const addTagCalls = writeCalls.filter((c) => c.method === 'addBlockTag');
+    expect(addTagCalls.map((c) => c.args[1])).toEqual(['tag-uuid-documentNote']);
+
+    const upsertedPropWrites = writeCalls.filter((c) => c.method === 'upsertBlockProperty');
+    const upsertedPropKeys = upsertedPropWrites.map((c) => c.args[1]);
+    expect(upsertedPropKeys).toContain(PROP_SPECS.title.defaultIdent);
+    expect(upsertedPropKeys).not.toContain(PROP_SPECS.summary.defaultIdent);
+    const readerUrlWrites = upsertedPropWrites.filter(
+      (c) => c.args[1] === PROP_SPECS.docReaderUrl.defaultIdent,
+    );
+    expect(readerUrlWrites).toHaveLength(1);
   });
 });

@@ -1,7 +1,11 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { PROP_SPECS } from '../../src/domain/schema-specs';
-import type { FeatureFlags, RemoteDocumentMeta, RemoteHighlight } from '../../src/domain/types';
+import { PROP_SPECS, createAllEnabledPropsMap } from '../../src/domain/schema-specs';
+import type {
+  PropEnablementMap,
+  RemoteDocumentMeta,
+  RemoteHighlight,
+} from '../../src/domain/types';
 import {
   computeDocFingerprint,
   computeHighlightFingerprint,
@@ -88,7 +92,7 @@ describe('fingerprint formatting and parsing', () => {
   });
 
   it('preserves other source segments and sorts lexicographically in multi-source page fingerprints', () => {
-    const rwFp = computeDocFingerprint(makeDoc(), { importReaderTags: false });
+    const rwFp = computeDocFingerprint(makeDoc(), createAllEnabledPropsMap());
     const existing = `zotero=v1:aaaaaaaaaaaaaaaa:1f;readwise-reader=v1:bbbbbbbbbbbbbbbb:7`;
 
     const parsed = parsePageFingerprints(existing);
@@ -108,11 +112,14 @@ describe('fingerprint formatting and parsing', () => {
   });
 });
 
-describe('zero-churn importReaderTags rule and bitmask', () => {
-  it('produces identical fingerprints for tagless documents when toggling importReaderTags', () => {
+describe('per-property enablement rules and bitmask', () => {
+  it('produces identical fingerprints for tagless documents when toggling docTags', () => {
     const taglessDoc = makeDoc({ tags: [] });
-    const fpOff = computeDocFingerprint(taglessDoc, { importReaderTags: false });
-    const fpOn = computeDocFingerprint(taglessDoc, { importReaderTags: true });
+    const fpOff = computeDocFingerprint(taglessDoc, {
+      ...createAllEnabledPropsMap(),
+      docTags: false,
+    });
+    const fpOn = computeDocFingerprint(taglessDoc, createAllEnabledPropsMap());
     expect(fpOn).toBe(fpOff);
 
     const parsed = parseSingleFingerprint(fpOn);
@@ -120,10 +127,13 @@ describe('zero-churn importReaderTags rule and bitmask', () => {
     expect((parsed!.nonEmptyMask & (1 << PROP_SPECS.docTags.bitIndex)) === 0).toBe(true);
   });
 
-  it('changes document fingerprint and sets docTags bit when tagged doc enables importReaderTags', () => {
+  it('changes document fingerprint and sets docTags bit when tagged doc enables docTags', () => {
     const taggedDoc = makeDoc({ tags: ['zeta', 'alpha', 'alpha'] });
-    const fpOff = computeDocFingerprint(taggedDoc, { importReaderTags: false });
-    const fpOn = computeDocFingerprint(taggedDoc, { importReaderTags: true });
+    const fpOff = computeDocFingerprint(taggedDoc, {
+      ...createAllEnabledPropsMap(),
+      docTags: false,
+    });
+    const fpOn = computeDocFingerprint(taggedDoc, createAllEnabledPropsMap());
     expect(fpOn).not.toBe(fpOff);
 
     const parsedOff = parseSingleFingerprint(fpOff)!;
@@ -132,33 +142,38 @@ describe('zero-churn importReaderTags rule and bitmask', () => {
     expect((parsedOn.nonEmptyMask & (1 << PROP_SPECS.docTags.bitIndex)) !== 0).toBe(true);
 
     const reorderedDoc = makeDoc({ tags: ['alpha', 'zeta'] });
-    expect(computeDocFingerprint(reorderedDoc, { importReaderTags: true })).toBe(fpOn);
+    expect(computeDocFingerprint(reorderedDoc, createAllEnabledPropsMap())).toBe(fpOn);
   });
 
-  it('produces identical fingerprints for tagless highlights when toggling importReaderTags', () => {
+  it('produces identical fingerprints for tagless highlights when toggling highlightTags', () => {
     const taglessHl = makeHighlight({ tags: [] });
-    const fpOff = computeHighlightFingerprint(taglessHl, { importReaderTags: false });
-    const fpOn = computeHighlightFingerprint(taglessHl, { importReaderTags: true });
+    const fpOff = computeHighlightFingerprint(taglessHl, {
+      ...createAllEnabledPropsMap(),
+      highlightTags: false,
+    });
+    const fpOn = computeHighlightFingerprint(taglessHl, createAllEnabledPropsMap());
     expect(fpOn).toBe(fpOff);
   });
 
   it('does not include highlight note in highlight fingerprint', () => {
-    const flags: FeatureFlags = { importReaderTags: false };
+    const enabledProps = createAllEnabledPropsMap();
     const hlWithoutNote = makeHighlight({ note: '' });
     const hlWithNote = makeHighlight({ note: 'My annotation' });
-    expect(computeHighlightFingerprint(hlWithNote, flags)).toBe(
-      computeHighlightFingerprint(hlWithoutNote, flags),
+    expect(computeHighlightFingerprint(hlWithNote, enabledProps)).toBe(
+      computeHighlightFingerprint(hlWithoutNote, enabledProps),
     );
   });
 
   it('tracks non-empty bitmask transitions accurately for 0->0 vs 1->0 detection', () => {
-    const flags: FeatureFlags = { importReaderTags: false };
+    const enabledProps = createAllEnabledPropsMap();
     const withSummary = makeDoc({ summary: 'Has summary', publication: null });
     const withoutSummary = makeDoc({ summary: null, publication: null });
 
-    const maskWith = parseSingleFingerprint(computeDocFingerprint(withSummary, flags))!.nonEmptyMask;
+    const maskWith = parseSingleFingerprint(
+      computeDocFingerprint(withSummary, enabledProps),
+    )!.nonEmptyMask;
     const maskWithout = parseSingleFingerprint(
-      computeDocFingerprint(withoutSummary, flags),
+      computeDocFingerprint(withoutSummary, enabledProps),
     )!.nonEmptyMask;
 
     const summaryBit = 1 << PROP_SPECS.summary.bitIndex;
@@ -171,9 +186,62 @@ describe('zero-churn importReaderTags rule and bitmask', () => {
   });
 
   it('normalizes equivalent ISO datetime strings to identical fingerprints', () => {
-    const flags: FeatureFlags = { importReaderTags: false };
+    const enabledProps = createAllEnabledPropsMap();
     const docA = makeDoc({ savedAt: '2026-12-05T10:00:00Z' });
     const docB = makeDoc({ savedAt: '2026-12-05T10:00:00.000Z' });
-    expect(computeDocFingerprint(docA, flags)).toBe(computeDocFingerprint(docB, flags));
+    expect(computeDocFingerprint(docA, enabledProps)).toBe(
+      computeDocFingerprint(docB, enabledProps),
+    );
+  });
+
+  it('excludes disabled doc and highlight properties from payload and mask so remote edits to disabled fields are No-op', () => {
+    const baseEnabled = createAllEnabledPropsMap();
+    const disabledDocProps: PropEnablementMap = {
+      ...baseEnabled,
+      title: false,
+      author: false,
+      sourceUrl: false,
+      publication: false,
+      summary: false,
+      publishedDate: false,
+      savedAt: false,
+      docTags: false,
+      docReaderUrl: false,
+    };
+
+    const docA = makeDoc();
+    const docB = makeDoc({
+      title: 'Completely Different Title',
+      authors: ['Bob Jones', 'Carol'],
+      sourceUrl: 'https://other.example.com',
+      publication: 'Other Pub',
+      summary: 'Other Summary',
+      publishedDate: '2025-01-01',
+      savedAt: '2025-01-02T00:00:00Z',
+      tags: ['tag1', 'tag2'],
+      sourceItemUrl: 'https://read.readwise.io/read/other',
+    });
+
+    const fpA = computeDocFingerprint(docA, disabledDocProps);
+    const fpB = computeDocFingerprint(docB, disabledDocProps);
+    expect(fpA).toBe(fpB);
+    expect(parseSingleFingerprint(fpA)?.nonEmptyMask).toBe(0);
+
+    const disabledHlProps: PropEnablementMap = {
+      ...baseEnabled,
+      highlightTags: false,
+      highlightReaderUrl: false,
+    };
+    const hlA = makeHighlight({ tags: ['t1'], sourceItemUrl: 'https://read.readwise.io/read/1' });
+    const hlB = makeHighlight({ tags: ['t2', 't3'], sourceItemUrl: 'https://read.readwise.io/read/2' });
+    expect(computeHighlightFingerprint(hlA, disabledHlProps)).toBe(
+      computeHighlightFingerprint(hlB, disabledHlProps),
+    );
+    expect(parseSingleFingerprint(computeHighlightFingerprint(hlA, disabledHlProps))?.nonEmptyMask).toBe(0);
+
+    const hlTextChanged = makeHighlight({ text: 'Edited highlight body' });
+    expect(computeHighlightFingerprint(hlTextChanged, disabledHlProps)).not.toBe(
+      computeHighlightFingerprint(hlA, disabledHlProps),
+    );
   });
 });
