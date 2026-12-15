@@ -28,7 +28,6 @@ const HOST_THEME_CSS_PROP_MAP: readonly (readonly [string, string])[] = [
   ['--ls-quaternary-background-color', '--folio-bg-active'],
   ['--ls-border-color', '--folio-border'],
   ['--ls-border-color', '--folio-border-strong'],
-  ['--ls-primary-text-color', '--folio-fg'],
   ['--ls-link-text-color', '--folio-accent'],
   ['--ls-selection-background-color', '--folio-mark-bg'],
   ['--ls-error-text-color', '--folio-danger-fg'],

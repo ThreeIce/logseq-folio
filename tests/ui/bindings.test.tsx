@@ -1704,10 +1704,10 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
     expect(document.documentElement.style.getPropertyValue('--folio-bg-footer')).toBe('#1c1c1f');
     expect(document.documentElement.style.getPropertyValue('--folio-border')).toBe('#2d2d31');
     expect(document.documentElement.style.getPropertyValue('--folio-border-strong')).toBe('#2d2d31');
-    expect(document.documentElement.style.getPropertyValue('--folio-fg')).toBe('#f4f4f5');
+    expect(document.documentElement.style.getPropertyValue('--folio-fg')).toBe('');
     expect(document.documentElement.style.getPropertyValue('--folio-fg-muted')).toBe('');
     expect(mockSdk.UI.resolveThemeCssPropsVals).toHaveBeenCalledWith(
-      expect.not.arrayContaining(['--ls-secondary-text-color']),
+      expect.not.arrayContaining(['--ls-primary-text-color', '--ls-secondary-text-color']),
     );
     expect(document.documentElement.style.getPropertyValue('--folio-accent')).toBe('#60a5fa');
     expect(document.documentElement.style.getPropertyValue('--folio-mark-bg')).toBe(
@@ -1740,7 +1740,7 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
     await flushUi();
     expect(mockSdk.UI.resolveThemeCssPropsVals).toHaveBeenCalledTimes(3);
     expect(document.documentElement.style.getPropertyValue('--folio-bg-page')).toBe('#f5f2eb');
-    expect(document.documentElement.style.getPropertyValue('--folio-fg')).toBe('#2b2620');
+    expect(document.documentElement.style.getPropertyValue('--folio-fg')).toBe('');
 
     emit({
       ...spies.getSnapshot(),

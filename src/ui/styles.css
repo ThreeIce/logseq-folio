@@ -12,8 +12,8 @@
   --folio-border-subtle: color-mix(in srgb, var(--folio-fg) 8%, transparent);
   --folio-border-strong: #d4d4d8;
   --folio-fg: #1f1f22;
-  --folio-fg-muted: color-mix(in srgb, var(--folio-fg) 62%, transparent);
-  --folio-fg-subtle: color-mix(in srgb, var(--folio-fg) 44%, transparent);
+  --folio-fg-muted: #5e5e66;
+  --folio-fg-subtle: #73737c;
   --folio-accent: #2563eb;
   --folio-mark-bg: rgba(37, 99, 235, 0.16);
   --folio-btn-primary-bg: #18181b;
@@ -55,8 +55,8 @@
   --folio-border-subtle: color-mix(in srgb, var(--folio-fg) 8%, transparent);
   --folio-border-strong: #3c3c43;
   --folio-fg: #ededef;
-  --folio-fg-muted: color-mix(in srgb, var(--folio-fg) 58%, transparent);
-  --folio-fg-subtle: color-mix(in srgb, var(--folio-fg) 38%, transparent);
+  --folio-fg-muted: #a1a1aa;
+  --folio-fg-subtle: #82828c;
   --folio-accent: #60a5fa;
   --folio-mark-bg: rgba(96, 165, 250, 0.24);
   --folio-btn-primary-bg: #ededef;
