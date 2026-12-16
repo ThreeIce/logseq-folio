@@ -1,4 +1,8 @@
-import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
+import * as Deferred from 'effect/Deferred';
+import * as Effect from 'effect/Effect';
+import * as Exit from 'effect/Exit';
+import * as Ref from 'effect/Ref';
+import { LogseqSdk, type LogseqSdkError, trySdkPromise } from './logseq-sdk';
 
 const ISO_DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 
@@ -139,66 +143,130 @@ export interface ResolvedJournalDate {
   readonly entityId: number;
 }
 
-export class JournalDateResolver {
-  private readonly sdk: ILSPluginUser;
-  private readonly resolvedCache = new Map<string, ResolvedJournalDate | null>();
-  private readonly inflight = new Map<string, Promise<ResolvedJournalDate | null>>();
-  private _sdkCalls = 0;
+type InflightJournalDeferred = Deferred.Deferred<ResolvedJournalDate | null, LogseqSdkError>;
 
-  constructor(sdk: ILSPluginUser, initialByIsoDate?: ReadonlyMap<string, number>) {
-    this.sdk = sdk;
+interface JournalDateResolverState {
+  readonly resolved: ReadonlyMap<string, ResolvedJournalDate | null>;
+  readonly inflight: ReadonlyMap<string, InflightJournalDeferred>;
+  readonly sdkCalls: number;
+}
+
+type ResolveSlotAction =
+  | { readonly kind: 'cached'; readonly value: ResolvedJournalDate | null }
+  | { readonly kind: 'inflight'; readonly deferred: InflightJournalDeferred }
+  | { readonly kind: 'fetch'; readonly deferred: InflightJournalDeferred };
+
+export class JournalDateResolver {
+  private readonly stateRef: Ref.Ref<JournalDateResolverState>;
+
+  constructor(initialByIsoDate?: ReadonlyMap<string, number>) {
+    const resolved = new Map<string, ResolvedJournalDate | null>();
     if (initialByIsoDate) {
       for (const [isoDate, entityId] of initialByIsoDate) {
         if (Number.isInteger(entityId)) {
-          this.resolvedCache.set(isoDate, { entityId });
+          resolved.set(isoDate, { entityId });
         }
       }
     }
+    this.stateRef = Ref.makeUnsafe<JournalDateResolverState>({
+      resolved,
+      inflight: new Map(),
+      sdkCalls: 0,
+    });
   }
 
   get sdkCalls(): number {
-    return this._sdkCalls;
+    return Ref.getUnsafe(this.stateRef).sdkCalls;
   }
 
-  async resolve(yyyyMmDd: string): Promise<ResolvedJournalDate | null> {
-    const trimmed = yyyyMmDd.trim();
-    const match = ISO_DATE_PATTERN.exec(trimmed);
-    if (!match) {
-      return null;
-    }
-    const year = Number.parseInt(match[1] ?? '', 10);
-    const month = Number.parseInt(match[2] ?? '', 10);
-    const day = Number.parseInt(match[3] ?? '', 10);
-    if (!isValidCalendarDate(year, month, day)) {
-      return null;
-    }
-
-    if (this.resolvedCache.has(trimmed)) {
-      return this.resolvedCache.get(trimmed) ?? null;
-    }
-
-    const existingPromise = this.inflight.get(trimmed);
-    if (existingPromise) {
-      return existingPromise;
-    }
-
-    const promise = (async (): Promise<ResolvedJournalDate | null> => {
-      this._sdkCalls += 1;
-      const page = await this.sdk.Editor.createJournalPage(trimmed);
-      if (page && typeof page.id === 'number' && Number.isInteger(page.id)) {
-        const resolved: ResolvedJournalDate = { entityId: page.id };
-        this.resolvedCache.set(trimmed, resolved);
-        return resolved;
+  resolve(
+    yyyyMmDd: string,
+  ): Effect.Effect<ResolvedJournalDate | null, LogseqSdkError, LogseqSdk> {
+    const stateRef = this.stateRef;
+    return Effect.gen(function* () {
+      const trimmed = yyyyMmDd.trim();
+      const match = ISO_DATE_PATTERN.exec(trimmed);
+      if (!match) {
+        return null;
       }
-      this.resolvedCache.set(trimmed, null);
-      return null;
-    })();
+      const year = Number.parseInt(match[1] ?? '', 10);
+      const month = Number.parseInt(match[2] ?? '', 10);
+      const day = Number.parseInt(match[3] ?? '', 10);
+      if (!isValidCalendarDate(year, month, day)) {
+        return null;
+      }
 
-    this.inflight.set(trimmed, promise);
-    try {
-      return await promise;
-    } finally {
-      this.inflight.delete(trimmed);
-    }
+      const sdk = yield* LogseqSdk;
+      return yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const action = yield* Ref.modify(
+            stateRef,
+            (state): readonly [ResolveSlotAction, JournalDateResolverState] => {
+              if (state.resolved.has(trimmed)) {
+                return [{ kind: 'cached', value: state.resolved.get(trimmed) ?? null }, state];
+              }
+              const existing = state.inflight.get(trimmed);
+              if (existing) {
+                return [{ kind: 'inflight', deferred: existing }, state];
+              }
+              const deferred = Deferred.makeUnsafe<ResolvedJournalDate | null, LogseqSdkError>();
+              const nextInflight = new Map(state.inflight);
+              nextInflight.set(trimmed, deferred);
+              return [
+                { kind: 'fetch', deferred },
+                {
+                  resolved: state.resolved,
+                  inflight: nextInflight,
+                  sdkCalls: state.sdkCalls + 1,
+                },
+              ];
+            },
+          );
+
+          if (action.kind === 'cached') {
+            return action.value;
+          }
+          if (action.kind === 'inflight') {
+            return yield* restore(Deferred.await(action.deferred));
+          }
+
+          return yield* restore(
+            trySdkPromise('Editor.createJournalPage', () =>
+              sdk.Editor.createJournalPage(trimmed),
+            ).pipe(
+              Effect.map((page): ResolvedJournalDate | null =>
+                page && typeof page.id === 'number' && Number.isInteger(page.id)
+                  ? { entityId: page.id }
+                  : null,
+              ),
+            ),
+          ).pipe(
+            Effect.onExit((exit) =>
+              Effect.gen(function* () {
+                yield* Ref.update(stateRef, (state) => {
+                  const nextInflight = new Map(state.inflight);
+                  nextInflight.delete(trimmed);
+                  if (Exit.isSuccess(exit)) {
+                    const nextResolved = new Map(state.resolved);
+                    nextResolved.set(trimmed, exit.value);
+                    return {
+                      resolved: nextResolved,
+                      inflight: nextInflight,
+                      sdkCalls: state.sdkCalls,
+                    };
+                  }
+                  return {
+                    resolved: state.resolved,
+                    inflight: nextInflight,
+                    sdkCalls: state.sdkCalls,
+                  };
+                });
+                yield* Deferred.done(action.deferred, exit);
+              }),
+            ),
+          );
+        }),
+      );
+    });
   }
 }

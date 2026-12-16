@@ -1,11 +1,16 @@
 import type { BlockEntity, ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
+import * as Effect from 'effect/Effect';
+import * as Fiber from 'effect/Fiber';
+import { TestClock } from 'effect/testing';
 import { describe, expect, it, vi } from 'vitest';
 import type { ReferencePageIdentity } from '../../src/domain/types';
+import { LogseqSdk } from '../../src/logseq/logseq-sdk';
 import {
   captureEditorContext,
   formatPageReference,
   insertReferenceAtCapturedEditor,
 } from '../../src/logseq/reference-inserter';
+import { runEffect, runWithTestClock } from '../helpers/effect-test';
 
 function createMockBlock(overrides: Partial<BlockEntity> = {}): BlockEntity {
   return {
@@ -37,7 +42,22 @@ function createMockSdk(overrides: {
   } as unknown as ILSPluginUser;
 }
 
-const immediateSettle = async (): Promise<void> => undefined;
+const runInsertWithTestClock = (
+  sdk: ILSPluginUser,
+  target: ReferencePageIdentity,
+  context: Parameters<typeof insertReferenceAtCapturedEditor>[1],
+  options?: Parameters<typeof insertReferenceAtCapturedEditor>[2],
+) =>
+  runWithTestClock(
+    Effect.gen(function* () {
+      const fiber = yield* Effect.forkChild(
+        insertReferenceAtCapturedEditor(target, context, options),
+      );
+      yield* TestClock.adjust(0);
+      return yield* Fiber.join(fiber);
+    }),
+    LogseqSdk.layer(sdk),
+  );
 
 describe('logseq/reference-inserter', () => {
   describe('formatPageReference', () => {
@@ -83,7 +103,10 @@ describe('logseq/reference-inserter', () => {
         },
       });
 
-      const ctx = await captureEditorContext(sdk, '  slash-block-uuid  ');
+      const ctx = await runEffect(
+        captureEditorContext('  slash-block-uuid  '),
+        LogseqSdk.layer(sdk),
+      );
 
       expect(ctx).toEqual({
         blockUuid: 'slash-block-uuid',
@@ -109,7 +132,7 @@ describe('logseq/reference-inserter', () => {
         },
       });
 
-      const ctx = await captureEditorContext(sdk);
+      const ctx = await runEffect(captureEditorContext(), LogseqSdk.layer(sdk));
 
       expect(ctx).toEqual({
         blockUuid: 'current-uuid',
@@ -121,14 +144,16 @@ describe('logseq/reference-inserter', () => {
 
     it('returns null without throwing when no block uuid is available or host methods are missing', async () => {
       const sdk = createMockSdk({ Editor: {} });
-      await expect(captureEditorContext(sdk)).resolves.toBeNull();
+      await expect(runEffect(captureEditorContext(), LogseqSdk.layer(sdk))).resolves.toBeNull();
 
       const failingSdk = createMockSdk({
         Editor: {
           getCurrentBlock: vi.fn().mockRejectedValue(new Error('host unavailable')),
         },
       });
-      await expect(captureEditorContext(failingSdk)).resolves.toBeNull();
+      await expect(
+        runEffect(captureEditorContext(), LogseqSdk.layer(failingSdk)),
+      ).resolves.toBeNull();
     });
   });
 
@@ -158,15 +183,17 @@ describe('logseq/reference-inserter', () => {
         },
       });
 
-      const outcome = await insertReferenceAtCapturedEditor(
-        sdk,
-        target,
-        { blockUuid: 'blk-1', cursorPos: 5, blockContentBefore: 'Note ' },
-        {
-          settle: async () => {
-            callOrder.push('settle');
+      const outcome = await runEffect(
+        insertReferenceAtCapturedEditor(
+          target,
+          { blockUuid: 'blk-1', cursorPos: 5, blockContentBefore: 'Note ' },
+          {
+            settle: async () => {
+              callOrder.push('settle');
+            },
           },
-        },
+        ),
+        LogseqSdk.layer(sdk),
       );
 
       expect(outcome).toEqual({
@@ -201,12 +228,11 @@ describe('logseq/reference-inserter', () => {
         },
       });
 
-      const outcome = await insertReferenceAtCapturedEditor(
-        sdk,
-        target,
-        { blockUuid: 'original-block', cursorPos: 9, blockContentBefore: 'See note ' },
-        { settle: immediateSettle },
-      );
+      const outcome = await runInsertWithTestClock(sdk, target, {
+        blockUuid: 'original-block',
+        cursorPos: 9,
+        blockContentBefore: 'See note ',
+      });
 
       expect(outcome).toEqual({
         ok: true,
@@ -237,12 +263,11 @@ describe('logseq/reference-inserter', () => {
         },
       });
 
-      const outcome = await insertReferenceAtCapturedEditor(
-        sdk,
-        target,
-        { blockUuid: 'blk-mid', cursorPos: 7, blockContentBefore: 'Prefix  suffix' },
-        { settle: immediateSettle },
-      );
+      const outcome = await runInsertWithTestClock(sdk, target, {
+        blockUuid: 'blk-mid',
+        cursorPos: 7,
+        blockContentBefore: 'Prefix  suffix',
+      });
 
       expect(outcome).toEqual({
         ok: true,
@@ -263,12 +288,11 @@ describe('logseq/reference-inserter', () => {
         },
       });
 
-      const firstOutcome = await insertReferenceAtCapturedEditor(
-        sdkNoTrailingSpace,
-        target,
-        { blockUuid: 'blk-a', cursorPos: null, blockContentBefore: 'See paper' },
-        { settle: immediateSettle },
-      );
+      const firstOutcome = await runInsertWithTestClock(sdkNoTrailingSpace, target, {
+        blockUuid: 'blk-a',
+        cursorPos: null,
+        blockContentBefore: 'See paper',
+      });
       expect(firstOutcome).toEqual({
         ok: true,
         insertedText: '[[page-uuid-77]]',
@@ -285,12 +309,11 @@ describe('logseq/reference-inserter', () => {
         },
       });
 
-      const secondOutcome = await insertReferenceAtCapturedEditor(
-        sdkWithTrailingSpace,
-        target,
-        { blockUuid: 'blk-b', cursorPos: null, blockContentBefore: 'See paper ' },
-        { settle: immediateSettle },
-      );
+      const secondOutcome = await runInsertWithTestClock(sdkWithTrailingSpace, target, {
+        blockUuid: 'blk-b',
+        cursorPos: null,
+        blockContentBefore: 'See paper ',
+      });
       expect(secondOutcome).toEqual({
         ok: true,
         insertedText: '[[page-uuid-77]]',
@@ -314,12 +337,11 @@ describe('logseq/reference-inserter', () => {
         },
       });
 
-      const outcome = await insertReferenceAtCapturedEditor(
-        sdk,
-        target,
-        { blockUuid: 'deleted-blk', cursorPos: 3, blockContentBefore: 'old' },
-        { settle: immediateSettle },
-      );
+      const outcome = await runInsertWithTestClock(sdk, target, {
+        blockUuid: 'deleted-blk',
+        cursorPos: 3,
+        blockContentBefore: 'old',
+      });
 
       expect(outcome.ok).toBe(false);
       if (!outcome.ok) {
@@ -332,9 +354,7 @@ describe('logseq/reference-inserter', () => {
     it('returns block_missing when context is null and cursor insertion is unavailable', async () => {
       const sdk = createMockSdk({ Editor: {} });
 
-      const outcome = await insertReferenceAtCapturedEditor(sdk, target, null, {
-        settle: immediateSettle,
-      });
+      const outcome = await runInsertWithTestClock(sdk, target, null);
 
       expect(outcome.ok).toBe(false);
       if (!outcome.ok) {
@@ -350,12 +370,11 @@ describe('logseq/reference-inserter', () => {
         },
       });
 
-      const outcome = await insertReferenceAtCapturedEditor(
-        sdk,
-        target,
-        { blockUuid: 'blk-err', cursorPos: 1, blockContentBefore: 'abc' },
-        { settle: immediateSettle },
-      );
+      const outcome = await runInsertWithTestClock(sdk, target, {
+        blockUuid: 'blk-err',
+        cursorPos: 1,
+        blockContentBefore: 'abc',
+      });
 
       expect(outcome).toEqual({
         ok: false,

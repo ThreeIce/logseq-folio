@@ -1,4 +1,5 @@
 import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
+import * as Effect from 'effect/Effect';
 import { extractPropEnablement, type GraphSharedConfigV2 } from '../config/graph-config';
 import { validateAndResolveConfig } from '../config/validator';
 import { redactText } from '../dev/redact';
@@ -20,7 +21,7 @@ import {
 } from '../i18n/descriptors';
 import { JournalDateResolver } from '../logseq/codecs';
 import { loadSharedConfig } from '../logseq/config-page-repo';
-import { checkDbGraph } from '../logseq/db-guard';
+import { checkDbGraph, LogseqSdk } from '../logseq/logseq-sdk';
 import type { MutationExecutionContext, ResolvedTempRef } from '../logseq/mutation-executor';
 import { loadGraphSnapshot } from '../logseq/snapshot-loader';
 import { ReaderAbortError } from '../reader/http-client';
@@ -157,10 +158,8 @@ export function extractLocalSyncEvidence(
 }
 
 export function buildMutationExecutionContext(
-  sdk: ILSPluginUser,
   snapshot: GraphSnapshot,
   bindings: ResolvedBindings,
-  signal?: AbortSignal,
 ): MutationExecutionContext {
   const propTypesByIdent = new Map<string, PropValueType | (string & {})>();
   for (const [ident, prop] of snapshot.schema.propertiesByIdent) {
@@ -199,10 +198,9 @@ export function buildMutationExecutionContext(
   return {
     propTypesByIdent,
     tagUuidByIdent,
-    journalDates: new JournalDateResolver(sdk),
+    journalDates: new JournalDateResolver(),
     existingPageUuids,
     sharedTempRefs: new Map<string, ResolvedTempRef>(),
-    signal,
   };
 }
 
@@ -211,8 +209,9 @@ export async function prepareGraphWriteSession(
 ): Promise<PrepareGraphWriteSessionResult> {
   const nowFn = params.now ?? (() => Date.now());
   const secrets = buildTokenSecrets(params.token);
+  const sdkLayer = LogseqSdk.layer(params.sdk);
 
-  const isDb = await checkDbGraph(params.sdk);
+  const isDb = await Effect.runPromise(checkDbGraph().pipe(Effect.provide(sdkLayer)));
   if (!isDb) {
     return {
       ok: false,
@@ -223,7 +222,7 @@ export async function prepareGraphWriteSession(
     };
   }
 
-  const loadedConfig = await loadSharedConfig(params.sdk);
+  const loadedConfig = await Effect.runPromise(loadSharedConfig().pipe(Effect.provide(sdkLayer)));
   if (loadedConfig === null) {
     return {
       ok: false,
@@ -268,7 +267,9 @@ export async function prepareGraphWriteSession(
   }
 
   const activeBoundPropIdents = collectActiveBoundPropIdents(sharedConfig);
-  const snapshot = await loadGraphSnapshot(params.sdk, activeBoundPropIdents);
+  const snapshot = await Effect.runPromise(
+    loadGraphSnapshot(activeBoundPropIdents).pipe(Effect.provide(sdkLayer)),
+  );
 
   const validation = validateAndResolveConfig(sharedConfig, snapshot.schema, {
     allowPendingDefaults: false,

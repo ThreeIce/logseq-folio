@@ -1,4 +1,7 @@
 import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
+import * as Cause from 'effect/Cause';
+import * as Effect from 'effect/Effect';
+import * as Exit from 'effect/Exit';
 import type { CatalogManager } from '../catalog/catalog-manager';
 import { redactError, redactText } from '../dev/redact';
 import type {
@@ -14,10 +17,8 @@ import {
   type ProgressDescriptor,
   type SyncWarning,
 } from '../i18n/descriptors';
-import {
-  executeDocumentMutationPlan,
-  MutationAbortError,
-} from '../logseq/mutation-executor';
+import { LogseqSdk } from '../logseq/logseq-sdk';
+import { executeDocumentMutationPlan } from '../logseq/mutation-executor';
 import {
   ReaderAbortError,
   ReaderAuthError,
@@ -97,7 +98,7 @@ function isAbortLikeError(error: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) {
     return true;
   }
-  if (error instanceof ReaderAbortError || error instanceof MutationAbortError) {
+  if (error instanceof ReaderAbortError) {
     return true;
   }
   return error instanceof Error && error.name === 'AbortError';
@@ -460,20 +461,17 @@ export async function executeImportRun(
       return { kind: 'cancelled' };
     }
 
-    const execCtx = buildMutationExecutionContext(
-      params.sdk,
-      snapshot,
-      bindings,
-      params.signal,
-    );
+    const execCtx = buildMutationExecutionContext(snapshot, bindings);
 
-    let execResult;
-    try {
-      execResult = await executeDocumentMutationPlan(params.sdk, plan, execCtx);
-    } catch (error) {
-      if (isAbortLikeError(error, params.signal)) {
+    const execExit = await Effect.runPromiseExit(
+      executeDocumentMutationPlan(plan, execCtx).pipe(Effect.provide(LogseqSdk.layer(params.sdk))),
+      params.signal ? { signal: params.signal } : undefined,
+    );
+    if (Exit.isFailure(execExit)) {
+      if (Exit.hasInterrupts(execExit) || params.signal?.aborted) {
         return { kind: 'cancelled' };
       }
+      const error = Cause.squash(execExit.cause);
       const detail = redactError(error, secrets);
       return {
         kind: 'transient_error',
@@ -487,6 +485,7 @@ export async function executeImportRun(
         ),
       };
     }
+    const execResult = execExit.value;
 
     let page: ReferencePageIdentity;
     if (plan.targetPage.kind === 'existing') {

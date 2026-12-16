@@ -2,11 +2,13 @@ import type { ILSPluginUser, PageEntity } from '@logseq/libs/dist/LSPlugin';
 import { describe, expect, it, vi } from 'vitest';
 import { makeContainerMapKey } from '../../src/domain/anchors';
 import { BUILTIN_CLASS_IDENTS, INTERNAL_PROPS, PROP_SPECS, TAG_SPECS } from '../../src/domain/schema-specs';
+import { LogseqSdk } from '../../src/logseq/logseq-sdk';
 import {
   loadAnchoredReferenceIndex,
   loadGraphSnapshot,
   loadSchemaCatalog,
 } from '../../src/logseq/snapshot-loader';
+import { runEffect } from '../helpers/effect-test';
 
 describe('snapshot-loader', () => {
   it('loads schema catalog and graph snapshot in <= 4 Datalog queries without :block/type or wildcard pull', async () => {
@@ -233,11 +235,14 @@ describe('snapshot-loader', () => {
       },
     } as unknown as ILSPluginUser;
 
-    const snapshot = await loadGraphSnapshot(sdk, [
-      PROP_SPECS.author.defaultIdent,
-      PROP_SPECS.publishedDate.defaultIdent,
-      PROP_SPECS.savedAt.defaultIdent,
-    ]);
+    const snapshot = await runEffect(
+      loadGraphSnapshot([
+        PROP_SPECS.author.defaultIdent,
+        PROP_SPECS.publishedDate.defaultIdent,
+        PROP_SPECS.savedAt.defaultIdent,
+      ]),
+      LogseqSdk.layer(sdk),
+    );
 
     expect(queries.length).toBeLessThanOrEqual(4);
     expect(queries.length).toBe(4);
@@ -324,10 +329,10 @@ describe('snapshot-loader', () => {
       },
     } as unknown as ILSPluginUser;
 
-    const catalog = await loadSchemaCatalog(sdk);
+    const catalog = await runEffect(loadSchemaCatalog(), LogseqSdk.layer(sdk));
     expect(catalog.tagsByIdent.get(':user.class/A')?.extendsIdents).toEqual([':user.class/B']);
 
-    const snapshot = await loadGraphSnapshot(sdk, []);
+    const snapshot = await runEffect(loadGraphSnapshot([]), LogseqSdk.layer(sdk));
     const page = snapshot.pagesByLowerTitle.get('cyclic page')?.[0];
     expect(page?.effectiveTagIdents.has(':user.class/A')).toBe(true);
     expect(page?.effectiveTagIdents.has(':user.class/B')).toBe(true);
@@ -348,7 +353,7 @@ describe('snapshot-loader', () => {
       },
     } as unknown as ILSPluginUser;
 
-    await loadSchemaCatalog(sdk);
+    await runEffect(loadSchemaCatalog(), LogseqSdk.layer(sdk));
 
     expect(capturedQueries).toHaveLength(1);
     const q1 = capturedQueries[0] ?? '';
@@ -475,10 +480,13 @@ describe('snapshot-loader', () => {
       },
     } as unknown as ILSPluginUser;
 
-    const snapshot = await loadGraphSnapshot(sdk, [
-      PROP_SPECS.title.defaultIdent,
-      PROP_SPECS.docReaderUrl.defaultIdent,
-    ]);
+    const snapshot = await runEffect(
+      loadGraphSnapshot([
+        PROP_SPECS.title.defaultIdent,
+        PROP_SPECS.docReaderUrl.defaultIdent,
+      ]),
+      LogseqSdk.layer(sdk),
+    );
 
     const page = snapshot.pagesBySourceAnchor.get('readwise-reader:doc:01h5v2jjz2v106yfyy3t3wg2hv');
     expect(page?.entityId).toBe(335);
@@ -538,7 +546,7 @@ describe('snapshot-loader', () => {
       },
     } as unknown as ILSPluginUser;
 
-    const index = await loadAnchoredReferenceIndex(sdk);
+    const index = await runEffect(loadAnchoredReferenceIndex(), LogseqSdk.layer(sdk));
 
     expect(capturedQueries).toHaveLength(1);
     expect(capturedQueries[0]).toContain(BUILTIN_CLASS_IDENTS.page);

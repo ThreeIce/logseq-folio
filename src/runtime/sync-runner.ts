@@ -1,4 +1,7 @@
 import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
+import * as Cause from 'effect/Cause';
+import * as Effect from 'effect/Effect';
+import * as Exit from 'effect/Exit';
 import type { CatalogIngestSyncParams } from '../catalog/types';
 import { computeAdmissionRuleHash } from '../config/graph-config';
 import type { PerGraphLocalState, ReadwiseCursorState } from '../config/local-config';
@@ -16,9 +19,9 @@ import {
   type ProgressDescriptor,
   type SyncWarning,
 } from '../i18n/descriptors';
+import { LogseqSdk } from '../logseq/logseq-sdk';
 import {
   executeDocumentMutationPlan,
-  MutationAbortError,
   MutationStepError,
 } from '../logseq/mutation-executor';
 import {
@@ -428,12 +431,8 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
       cancellable: true,
     });
 
-    const execCtx = buildMutationExecutionContext(
-      params.sdk,
-      snapshot,
-      bindings,
-      control.hardAbortSignal,
-    );
+    const execCtx = buildMutationExecutionContext(snapshot, bindings);
+    const sdkLayer = LogseqSdk.layer(params.sdk);
     const succeededDocIds = new Set<string>();
     const failedDocIds: string[] = [];
     const docErrors: DocumentSyncError[] = [];
@@ -457,8 +456,12 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
         warnings.push(redactWarning(warning, secrets));
       }
 
-      try {
-        const execResult = await executeDocumentMutationPlan(params.sdk, plan, execCtx);
+      const execExit = await Effect.runPromiseExit(
+        executeDocumentMutationPlan(plan, execCtx).pipe(Effect.provide(sdkLayer)),
+        { signal: control.hardAbortSignal },
+      );
+      if (Exit.isSuccess(execExit)) {
+        const execResult = execExit.value;
         succeededDocIds.add(plan.remoteDocId);
         createdPages += execResult.createdPages;
         updatedPages += execResult.updatedPages;
@@ -468,11 +471,12 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
         if (execResult.isNoOp) {
           noOpDocs += 1;
         }
-      } catch (error) {
-        if (error instanceof MutationAbortError || control.hardAbortSignal.aborted) {
+      } else {
+        if (Exit.hasInterrupts(execExit) || control.hardAbortSignal.aborted) {
           wasCancelled = true;
           break;
         }
+        const error = Cause.squash(execExit.cause);
         failedDocIds.push(plan.remoteDocId);
         const rawTitle = bundleTitleByDocId.get(plan.remoteDocId) ?? null;
         const redactedMessage = redactError(error, secrets);
@@ -604,7 +608,6 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
   } catch (error) {
     if (
       error instanceof ReaderAbortError ||
-      error instanceof MutationAbortError ||
       control.networkSignal.aborted ||
       control.hardAbortSignal.aborted ||
       control.shouldStopBeforeNextDoc()

@@ -1,4 +1,5 @@
-import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
+import * as Effect from 'effect/Effect';
+import * as Schema from 'effect/Schema';
 import {
   parseGraphSharedConfig,
   serializeGraphSharedConfig,
@@ -8,6 +9,7 @@ import { INTERNAL_PROPS } from '../domain/schema-specs';
 import { getMessages } from '../i18n/dictionary';
 import { DEFAULT_LOCALE, type SupportedLocale } from '../i18n/locale';
 import { decodeJsonPropertyValue } from './codecs';
+import { LogseqSdk, type LogseqSdkError, trySdkPromise } from './logseq-sdk';
 import { ensureInternalProperty } from './schema-manager';
 
 export const DEFAULT_CONFIG_PAGE_TITLE = 'Logseq Folio Config';
@@ -15,6 +17,15 @@ export const DEFAULT_CONFIG_PAGE_TITLE = 'Logseq Folio Config';
 const FIND_CONFIG_PAGE_QUERY = `[:find (pull ?p [:db/id :block/uuid :block/title :block/created-at :logseq.property/created-at ${INTERNAL_PROPS.config.ident}])
 :where
 [?p ${INTERNAL_PROPS.config.ident} _]]`;
+
+export class ConfigPageRepoError extends Schema.TaggedError<ConfigPageRepoError>()(
+  'ConfigPageRepoError',
+  {
+    operation: Schema.String,
+    message: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
 
 export interface ConfigPageRecord {
   readonly pageUuid: string;
@@ -88,195 +99,229 @@ function readUuid(record: RawRecord): string {
   return '';
 }
 
-export async function findConfigPage(sdk: ILSPluginUser): Promise<ConfigPageRecord | null> {
-  const rows = await sdk.DB.datascriptQuery<unknown>(FIND_CONFIG_PAGE_QUERY);
-  if (!Array.isArray(rows) || rows.length === 0) {
-    return null;
-  }
-
-  interface Candidate {
-    readonly pageEntityId: number;
-    readonly pageUuid: string;
-    readonly title: string;
-    readonly createdAt: number;
-    readonly rawConfig: unknown;
-  }
-
-  const candidates: Candidate[] = [];
-  for (const row of rows) {
-    const record = Array.isArray(row) ? row[0] : row;
-    if (!isPlainRecord(record)) {
-      continue;
-    }
-    const rawId = readAttr(record, ':db/id', 'id');
-    const entityId = typeof rawId === 'number' && Number.isInteger(rawId) ? rawId : null;
-    const uuid = readUuid(record);
-    if (entityId === null || uuid.length === 0) {
-      continue;
-    }
-    const rawTitle = readAttr(record, ':block/title', 'title');
-    const title = typeof rawTitle === 'string' ? rawTitle : '';
-    const rawCreated = readAttr(
-      record,
-      ':logseq.property/created-at',
-      ':block/created-at',
-      'created-at',
-      'createdAt',
+export function findConfigPage(): Effect.Effect<ConfigPageRecord | null, LogseqSdkError, LogseqSdk> {
+  return Effect.gen(function* () {
+    const sdk = yield* LogseqSdk;
+    const rows = yield* trySdkPromise('DB.datascriptQuery(findConfigPage)', () =>
+      sdk.DB.datascriptQuery<unknown>(FIND_CONFIG_PAGE_QUERY),
     );
-    const createdAt =
-      typeof rawCreated === 'number' && Number.isFinite(rawCreated)
-        ? rawCreated
-        : Number.POSITIVE_INFINITY;
-    const rawConfig = readAttr(record, INTERNAL_PROPS.config.ident);
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return null;
+    }
 
-    candidates.push({
-      pageEntityId: entityId,
-      pageUuid: uuid,
-      title,
-      createdAt,
-      rawConfig,
+    interface Candidate {
+      readonly pageEntityId: number;
+      readonly pageUuid: string;
+      readonly title: string;
+      readonly createdAt: number;
+      readonly rawConfig: unknown;
+    }
+
+    const candidates: Candidate[] = [];
+    for (const row of rows) {
+      const record = Array.isArray(row) ? row[0] : row;
+      if (!isPlainRecord(record)) {
+        continue;
+      }
+      const rawId = readAttr(record, ':db/id', 'id');
+      const entityId = typeof rawId === 'number' && Number.isInteger(rawId) ? rawId : null;
+      const uuid = readUuid(record);
+      if (entityId === null || uuid.length === 0) {
+        continue;
+      }
+      const rawTitle = readAttr(record, ':block/title', 'title');
+      const title = typeof rawTitle === 'string' ? rawTitle : '';
+      const rawCreated = readAttr(
+        record,
+        ':logseq.property/created-at',
+        ':block/created-at',
+        'created-at',
+        'createdAt',
+      );
+      const createdAt =
+        typeof rawCreated === 'number' && Number.isFinite(rawCreated)
+          ? rawCreated
+          : Number.POSITIVE_INFINITY;
+      const rawConfig = readAttr(record, INTERNAL_PROPS.config.ident);
+
+      candidates.push({
+        pageEntityId: entityId,
+        pageUuid: uuid,
+        title,
+        createdAt,
+        rawConfig,
+      });
+    }
+
+    if (candidates.length === 0) {
+      return null;
+    }
+
+    candidates.sort((a, b) => {
+      if (a.createdAt !== b.createdAt) {
+        return a.createdAt - b.createdAt;
+      }
+      return a.pageEntityId - b.pageEntityId;
     });
-  }
 
-  if (candidates.length === 0) {
-    return null;
-  }
-
-  candidates.sort((a, b) => {
-    if (a.createdAt !== b.createdAt) {
-      return a.createdAt - b.createdAt;
+    const winner = candidates[0];
+    if (!winner) {
+      return null;
     }
-    return a.pageEntityId - b.pageEntityId;
+
+    return {
+      pageUuid: winner.pageUuid,
+      pageEntityId: winner.pageEntityId,
+      title: winner.title,
+      rawConfig: winner.rawConfig,
+    };
   });
-
-  const winner = candidates[0];
-  if (!winner) {
-    return null;
-  }
-
-  return {
-    pageUuid: winner.pageUuid,
-    pageEntityId: winner.pageEntityId,
-    title: winner.title,
-    rawConfig: winner.rawConfig,
-  };
 }
 
-export async function loadSharedConfig(sdk: ILSPluginUser): Promise<LoadSharedConfigResult> {
-  const found = await findConfigPage(sdk);
-  if (!found) {
-    return null;
-  }
-
-  const decoded =
-    typeof found.rawConfig === 'string'
-      ? decodeJsonPropertyValue(found.rawConfig)
-      : found.rawConfig;
-  if (decoded === null) {
-    return {
-      pageUuid: found.pageUuid,
-      pageEntityId: found.pageEntityId,
-      title: found.title,
-      error: 'Failed to decode graph shared config JSON value',
-      errorKind: 'json_decode',
-    };
-  }
-
-  const parsed = parseGraphSharedConfig(decoded);
-  if (!parsed.ok) {
-    return {
-      pageUuid: found.pageUuid,
-      pageEntityId: found.pageEntityId,
-      title: found.title,
-      error: parsed.error,
-      errorKind: 'schema_parse',
-    };
-  }
-
-  return {
-    pageUuid: found.pageUuid,
-    pageEntityId: found.pageEntityId,
-    title: found.title,
-    config: parsed.value,
-  };
-}
-
-async function resolveAvailableConfigPageTitle(sdk: ILSPluginUser): Promise<string> {
-  const basePage = await sdk.Editor.getPage(DEFAULT_CONFIG_PAGE_TITLE);
-  if (!basePage) {
-    return DEFAULT_CONFIG_PAGE_TITLE;
-  }
-  for (let i = 1; i <= 50; i += 1) {
-    const candidate = `${DEFAULT_CONFIG_PAGE_TITLE} (${i})`;
-    const existing = await sdk.Editor.getPage(candidate);
-    if (!existing) {
-      return candidate;
+export function loadSharedConfig(): Effect.Effect<
+  LoadSharedConfigResult,
+  LogseqSdkError,
+  LogseqSdk
+> {
+  return Effect.gen(function* () {
+    const found = yield* findConfigPage();
+    if (!found) {
+      return null;
     }
-  }
-  return `${DEFAULT_CONFIG_PAGE_TITLE} (${Date.now().toString(36)})`;
+
+    const decoded =
+      typeof found.rawConfig === 'string'
+        ? decodeJsonPropertyValue(found.rawConfig)
+        : found.rawConfig;
+    if (decoded === null) {
+      return {
+        pageUuid: found.pageUuid,
+        pageEntityId: found.pageEntityId,
+        title: found.title,
+        error: 'Failed to decode graph shared config JSON value',
+        errorKind: 'json_decode',
+      };
+    }
+
+    const parsed = parseGraphSharedConfig(decoded);
+    if (!parsed.ok) {
+      return {
+        pageUuid: found.pageUuid,
+        pageEntityId: found.pageEntityId,
+        title: found.title,
+        error: parsed.error,
+        errorKind: 'schema_parse',
+      };
+    }
+
+    return {
+      pageUuid: found.pageUuid,
+      pageEntityId: found.pageEntityId,
+      title: found.title,
+      config: parsed.value,
+    };
+  });
 }
 
-export async function saveSharedConfig(
-  sdk: ILSPluginUser,
+function resolveAvailableConfigPageTitle(): Effect.Effect<string, LogseqSdkError, LogseqSdk> {
+  return Effect.gen(function* () {
+    const sdk = yield* LogseqSdk;
+    const basePage = yield* trySdkPromise('Editor.getPage', () =>
+      sdk.Editor.getPage(DEFAULT_CONFIG_PAGE_TITLE),
+    );
+    if (!basePage) {
+      return DEFAULT_CONFIG_PAGE_TITLE;
+    }
+    for (let i = 1; i <= 50; i += 1) {
+      const candidate = `${DEFAULT_CONFIG_PAGE_TITLE} (${i})`;
+      const existing = yield* trySdkPromise('Editor.getPage', () => sdk.Editor.getPage(candidate));
+      if (!existing) {
+        return candidate;
+      }
+    }
+    return `${DEFAULT_CONFIG_PAGE_TITLE} (${Date.now().toString(36)})`;
+  });
+}
+
+export function saveSharedConfig(
   config: GraphSharedConfigV2,
   existingPageUuid?: string,
   options?: SaveSharedConfigOptions,
-): Promise<SaveSharedConfigResult> {
-  let writeCalls = 0;
+): Effect.Effect<SaveSharedConfigResult, LogseqSdkError | ConfigPageRepoError, LogseqSdk> {
+  return Effect.gen(function* () {
+    const sdk = yield* LogseqSdk;
+    let writeCalls = 0;
 
-  const propResult = await ensureInternalProperty(sdk, INTERNAL_PROPS.config);
-  writeCalls += propResult.writeCalls;
+    const propResult = yield* ensureInternalProperty(INTERNAL_PROPS.config);
+    writeCalls += propResult.writeCalls;
 
-  let targetPageUuid: string | null = null;
-  let targetPageEntityId = 0;
-  let targetTitle = DEFAULT_CONFIG_PAGE_TITLE;
-  let created = false;
+    let targetPageUuid: string | null = null;
+    let targetPageEntityId = 0;
+    let targetTitle = DEFAULT_CONFIG_PAGE_TITLE;
+    let created = false;
 
-  if (existingPageUuid) {
-    const existingPage = await sdk.Editor.getPage(existingPageUuid);
-    if (existingPage) {
-      targetPageUuid = existingPage.uuid;
-      targetPageEntityId = existingPage.id;
-      targetTitle = existingPage.title ?? existingPage.name ?? DEFAULT_CONFIG_PAGE_TITLE;
+    if (existingPageUuid) {
+      const existingPage = yield* trySdkPromise('Editor.getPage', () =>
+        sdk.Editor.getPage(existingPageUuid),
+      );
+      if (existingPage) {
+        targetPageUuid = existingPage.uuid;
+        targetPageEntityId = existingPage.id;
+        targetTitle = existingPage.title ?? existingPage.name ?? DEFAULT_CONFIG_PAGE_TITLE;
+      }
     }
-  }
 
-  if (targetPageUuid === null) {
-    const found = await findConfigPage(sdk);
-    if (found) {
-      targetPageUuid = found.pageUuid;
-      targetPageEntityId = found.pageEntityId;
-      targetTitle = found.title;
+    if (targetPageUuid === null) {
+      const found = yield* findConfigPage();
+      if (found) {
+        targetPageUuid = found.pageUuid;
+        targetPageEntityId = found.pageEntityId;
+        targetTitle = found.title;
+      }
     }
-  }
 
-  if (targetPageUuid === null) {
-    const title = await resolveAvailableConfigPageTitle(sdk);
-    const createdPage = await sdk.Editor.createPage(title, undefined, { redirect: false });
-    if (!createdPage) {
-      throw new Error(`Failed to create config page "${title}"`);
+    if (targetPageUuid === null) {
+      const title = yield* resolveAvailableConfigPageTitle();
+      const createdPage = yield* trySdkPromise('Editor.createPage', () =>
+        sdk.Editor.createPage(title, undefined, { redirect: false }),
+      );
+      if (!createdPage) {
+        return yield* Effect.fail(
+          new ConfigPageRepoError({
+            operation: 'Editor.createPage',
+            message: `Failed to create config page "${title}"`,
+          }),
+        );
+      }
+      writeCalls += 1;
+      created = true;
+      targetPageUuid = createdPage.uuid;
+      targetPageEntityId = createdPage.id;
+      targetTitle = createdPage.title ?? title;
+
+      const noticeText =
+        options?.noticeText ??
+        getMessages(options?.locale ?? DEFAULT_LOCALE).configPage.noticeText;
+      const pageUuidForNotice = targetPageUuid;
+      yield* trySdkPromise('Editor.insertBlock', () =>
+        sdk.Editor.insertBlock(pageUuidForNotice, noticeText, { sibling: false }),
+      );
+      writeCalls += 1;
     }
+
+    const serialized = serializeGraphSharedConfig(config);
+    const finalPageUuid = targetPageUuid;
+    yield* trySdkPromise('Editor.upsertBlockProperty', () =>
+      sdk.Editor.upsertBlockProperty(finalPageUuid, INTERNAL_PROPS.config.ident, serialized),
+    );
     writeCalls += 1;
-    created = true;
-    targetPageUuid = createdPage.uuid;
-    targetPageEntityId = createdPage.id;
-    targetTitle = createdPage.title ?? title;
 
-    const noticeText =
-      options?.noticeText ?? getMessages(options?.locale ?? DEFAULT_LOCALE).configPage.noticeText;
-    await sdk.Editor.insertBlock(targetPageUuid, noticeText, { sibling: false });
-    writeCalls += 1;
-  }
-
-  const serialized = serializeGraphSharedConfig(config);
-  await sdk.Editor.upsertBlockProperty(targetPageUuid, INTERNAL_PROPS.config.ident, serialized);
-  writeCalls += 1;
-
-  return {
-    pageUuid: targetPageUuid,
-    pageEntityId: targetPageEntityId,
-    title: targetTitle,
-    created,
-    writeCalls,
-  };
+    return {
+      pageUuid: finalPageUuid,
+      pageEntityId: targetPageEntityId,
+      title: targetTitle,
+      created,
+      writeCalls,
+    };
+  });
 }

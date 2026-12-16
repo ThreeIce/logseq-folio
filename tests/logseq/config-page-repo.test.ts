@@ -13,6 +13,8 @@ import {
   loadSharedConfig,
   saveSharedConfig,
 } from '../../src/logseq/config-page-repo';
+import { LogseqSdk } from '../../src/logseq/logseq-sdk';
+import { runEffect } from '../helpers/effect-test';
 
 describe('config-page-repo', () => {
   it('finds renamed config page via hidden property and deterministically picks earliest on duplicates', async () => {
@@ -64,11 +66,11 @@ describe('config-page-repo', () => {
       },
     } as unknown as ILSPluginUser;
 
-    const found = await findConfigPage(sdk);
+    const found = await runEffect(findConfigPage(), LogseqSdk.layer(sdk));
     expect(found?.pageUuid).toBe('cfg-renamed');
     expect(found?.title).toBe('My Custom Config Title');
 
-    const loaded = await loadSharedConfig(sdk);
+    const loaded = await runEffect(loadSharedConfig(), LogseqSdk.layer(sdk));
     expect(loaded).not.toBeNull();
     expect(loaded?.error).toBeUndefined();
     expect(loaded?.config).toEqual(config);
@@ -87,7 +89,7 @@ describe('config-page-repo', () => {
     const emptySdk = {
       DB: { datascriptQuery: vi.fn(async () => []) },
     } as unknown as ILSPluginUser;
-    expect(await loadSharedConfig(emptySdk)).toBeNull();
+    expect(await runEffect(loadSharedConfig(), LogseqSdk.layer(emptySdk))).toBeNull();
 
     const brokenSdk = {
       DB: {
@@ -104,7 +106,7 @@ describe('config-page-repo', () => {
       },
     } as unknown as ILSPluginUser;
 
-    const broken = await loadSharedConfig(brokenSdk);
+    const broken = await runEffect(loadSharedConfig(), LogseqSdk.layer(brokenSdk));
     expect(broken).not.toBeNull();
     expect(broken?.error).toBeTruthy();
     expect(broken?.errorKind).toBe('json_decode');
@@ -140,7 +142,7 @@ describe('config-page-repo', () => {
     } as unknown as ILSPluginUser;
 
     const config = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
-    const saved = await saveSharedConfig(sdk, config);
+    const saved = await runEffect(saveSharedConfig(config), LogseqSdk.layer(sdk));
 
     expect(saved.created).toBe(true);
     expect(saved.title).toBe(`${DEFAULT_CONFIG_PAGE_TITLE} (1)`);

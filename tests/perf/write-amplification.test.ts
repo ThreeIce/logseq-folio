@@ -5,6 +5,7 @@ import type {
   ILSPluginUser,
   PageEntity,
 } from '@logseq/libs/dist/LSPlugin';
+import * as Effect from 'effect/Effect';
 import { describe, expect, it } from 'vitest';
 import { createDefaultGraphConfig, type GraphSharedConfigV2 } from '../../src/config/graph-config';
 import type { LocalPluginSettings } from '../../src/config/local-config';
@@ -29,6 +30,7 @@ import type {
   SnapshotManagedBlock,
   SnapshotPageCandidate,
 } from '../../src/domain/types';
+import { LogseqSdk } from '../../src/logseq/logseq-sdk';
 import { loadGraphSnapshot } from '../../src/logseq/snapshot-loader';
 import {
   ReaderAuthError,
@@ -1119,13 +1121,17 @@ describe('write-amplification and scale regression suite', () => {
 
     const smallActiveProps = collectActiveBoundPropIdents(small.controller.getSnapshot().graphConfig!);
     small.db.resetCounters();
-    const smallSnap = await loadGraphSnapshot(small.db.createSdk(), smallActiveProps);
+    const smallSnap = await Effect.runPromise(
+      loadGraphSnapshot(smallActiveProps).pipe(Effect.provide(LogseqSdk.layer(small.db.createSdk()))),
+    );
     const smallQueries = small.db.datascriptQueries;
 
     const largeActiveProps = collectActiveBoundPropIdents(large.controller.getSnapshot().graphConfig!);
     large.db.resetCounters();
     const start = performance.now();
-    const largeSnap = await loadGraphSnapshot(large.db.createSdk(), largeActiveProps);
+    const largeSnap = await Effect.runPromise(
+      loadGraphSnapshot(largeActiveProps).pipe(Effect.provide(LogseqSdk.layer(large.db.createSdk()))),
+    );
     const elapsedMs = performance.now() - start;
     const largeQueries = large.db.datascriptQueries;
 

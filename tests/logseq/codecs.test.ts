@@ -1,4 +1,7 @@
 import type { ILSPluginUser, PageEntity } from '@logseq/libs/dist/LSPlugin';
+import * as Effect from 'effect/Effect';
+import * as Exit from 'effect/Exit';
+import * as Fiber from 'effect/Fiber';
 import { describe, expect, it, vi } from 'vitest';
 import {
   JournalDateResolver,
@@ -9,7 +12,8 @@ import {
   extractStringArray,
   formatJournalDayToIsoDate,
 } from '../../src/logseq/codecs';
-import { checkDbGraph, getCurrentGraphKey } from '../../src/logseq/db-guard';
+import { checkDbGraph, getCurrentGraphKey, LogseqSdk } from '../../src/logseq/logseq-sdk';
+import { runEffect } from '../helpers/effect-test';
 
 function createMockSdk(overrides: Partial<{
   checkCurrentIsDbGraph: () => Promise<boolean>;
@@ -39,18 +43,20 @@ function createMockSdk(overrides: Partial<{
   } as unknown as ILSPluginUser;
 }
 
-describe('db-guard', () => {
+describe('logseq-sdk', () => {
   it('checks DB graph status and derives graph key', async () => {
     const sdk = createMockSdk();
-    expect(await checkDbGraph(sdk)).toBe(true);
-    expect(await getCurrentGraphKey(sdk)).toBe('logseq_db_folio test');
+    expect(await runEffect(checkDbGraph(), LogseqSdk.layer(sdk))).toBe(true);
+    expect(await runEffect(getCurrentGraphKey(), LogseqSdk.layer(sdk))).toBe(
+      'logseq_db_folio test',
+    );
 
     const nonDbSdk = createMockSdk({
       checkCurrentIsDbGraph: vi.fn(async () => false),
       getCurrentGraph: vi.fn(async () => null),
     });
-    expect(await checkDbGraph(nonDbSdk)).toBe(false);
-    expect(await getCurrentGraphKey(nonDbSdk)).toBeNull();
+    expect(await runEffect(checkDbGraph(), LogseqSdk.layer(nonDbSdk))).toBe(false);
+    expect(await runEffect(getCurrentGraphKey(), LogseqSdk.layer(nonDbSdk))).toBeNull();
   });
 });
 
@@ -117,15 +123,21 @@ describe('codecs (A3, A4, A5)', () => {
       return { id: nextId, uuid: `j-${String(date)}`, title: String(date) } as unknown as PageEntity;
     });
     const sdk = createMockSdk({ createJournalPage });
-    const resolver = new JournalDateResolver(sdk);
+    const resolver = new JournalDateResolver();
 
-    const [r1, r2] = await Promise.all([
-      resolver.resolve('2026-12-05'),
-      resolver.resolve('2026-12-05'),
-    ]);
-    const r3 = await resolver.resolve('2026-12-05');
-    const r4 = await resolver.resolve('2026-12-06');
-    const rInvalid = await resolver.resolve('2026-02-30');
+    const [r1, r2, r3, r4, rInvalid] = await runEffect(
+      Effect.gen(function* () {
+        const [a, b] = yield* Effect.all(
+          [resolver.resolve('2026-12-05'), resolver.resolve('2026-12-05')],
+          { concurrency: 'unbounded' },
+        );
+        const c = yield* resolver.resolve('2026-12-05');
+        const d = yield* resolver.resolve('2026-12-06');
+        const inv = yield* resolver.resolve('2026-02-30');
+        return [a, b, c, d, inv] as const;
+      }),
+      LogseqSdk.layer(sdk),
+    );
 
     expect(r1).toEqual({ entityId: 901 });
     expect(r2).toEqual({ entityId: 901 });
@@ -141,10 +153,53 @@ describe('codecs (A3, A4, A5)', () => {
   it('uses pre-seeded journal dates without calling createJournalPage', async () => {
     const createJournalPage = vi.fn(async () => null);
     const sdk = createMockSdk({ createJournalPage });
-    const resolver = new JournalDateResolver(sdk, new Map([['2026-12-05', 777]]));
+    const resolver = new JournalDateResolver(new Map([['2026-12-05', 777]]));
 
-    expect(await resolver.resolve('2026-12-05')).toEqual({ entityId: 777 });
+    expect(await runEffect(resolver.resolve('2026-12-05'), LogseqSdk.layer(sdk))).toEqual({
+      entityId: 777,
+    });
     expect(createJournalPage).not.toHaveBeenCalled();
     expect(resolver.sdkCalls).toBe(0);
+  });
+
+  it('recovers cleanly after SDK failure and owner fiber interruption', async () => {
+    let attempt = 0;
+    let releaseFirstCall: (() => void) | null = null;
+    const createJournalPage = vi.fn(async (date: string | Date) => {
+      attempt += 1;
+      if (attempt === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirstCall = resolve;
+        });
+        return { id: 901, uuid: `j-${String(date)}`, title: String(date) } as unknown as PageEntity;
+      }
+      if (attempt === 2) {
+        throw new Error('transient journal failure');
+      }
+      return { id: 903, uuid: `j-${String(date)}`, title: String(date) } as unknown as PageEntity;
+    });
+    const sdk = createMockSdk({ createJournalPage });
+    const resolver = new JournalDateResolver();
+
+    const recovered = await runEffect(
+      Effect.gen(function* () {
+        const fiber = yield* Effect.forkChild(resolver.resolve('2026-12-07'));
+        yield* Effect.yieldNow;
+        yield* Fiber.interrupt(fiber);
+        const interruptExit = yield* Fiber.await(fiber);
+        expect(Exit.hasInterrupts(interruptExit)).toBe(true);
+        releaseFirstCall?.();
+
+        const failExit = yield* Effect.exit(resolver.resolve('2026-12-07'));
+        expect(Exit.isFailure(failExit)).toBe(true);
+
+        return yield* resolver.resolve('2026-12-07');
+      }),
+      LogseqSdk.layer(sdk),
+    );
+
+    expect(recovered).toEqual({ entityId: 903 });
+    expect(createJournalPage).toHaveBeenCalledTimes(3);
+    expect(resolver.sdkCalls).toBe(3);
   });
 });

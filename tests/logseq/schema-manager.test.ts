@@ -12,7 +12,9 @@ import {
   TAG_SPECS,
 } from '../../src/domain/schema-specs';
 import type { GraphSchemaCatalog } from '../../src/domain/types';
+import { LogseqSdk } from '../../src/logseq/logseq-sdk';
 import { attachPropertyToTag, provisionSchemaAndMounts } from '../../src/logseq/schema-manager';
+import { runEffect } from '../helpers/effect-test';
 
 function emptyCatalog(): GraphSchemaCatalog {
   return {
@@ -52,7 +54,10 @@ describe('schema-manager', () => {
 
     const config: GraphSharedConfigV2 = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
 
-    const result = await provisionSchemaAndMounts(sdk, config, emptyCatalog());
+    const result = await runEffect(
+      provisionSchemaAndMounts(config, emptyCatalog()),
+      LogseqSdk.layer(sdk),
+    );
 
     const upsertedKeys = upsertProperty.mock.calls.map((c) => c[0]);
     expect(upsertedKeys).toContain('config');
@@ -235,10 +240,13 @@ describe('schema-manager', () => {
       },
     } as unknown as ILSPluginUser;
 
-    const result = await provisionSchemaAndMounts(sdk, config, {
-      propertiesByIdent,
-      tagsByIdent,
-    });
+    const result = await runEffect(
+      provisionSchemaAndMounts(config, {
+        propertiesByIdent,
+        tagsByIdent,
+      }),
+      LogseqSdk.layer(sdk),
+    );
 
     expect(upsertProperty).not.toHaveBeenCalled();
     expect(updateBlock).not.toHaveBeenCalled();
@@ -264,10 +272,12 @@ describe('schema-manager', () => {
       },
     } as unknown as ILSPluginUser;
 
-    const res = await attachPropertyToTag(
-      sdk,
-      { id: 601, ident: TAG_SPECS.reference.defaultIdent, existingPropIds: [11, 22] },
-      { id: 33, ident: PROP_SPECS.title.defaultIdent },
+    const res = await runEffect(
+      attachPropertyToTag(
+        { id: 601, ident: TAG_SPECS.reference.defaultIdent, existingPropIds: [11, 22] },
+        { id: 33, ident: PROP_SPECS.title.defaultIdent },
+      ),
+      LogseqSdk.layer(sdk),
     );
 
     expect(res.usedFallback).toBe(true);
@@ -335,7 +345,10 @@ describe('schema-manager', () => {
       bindings: { ...base.bindings, tags: zeroEnabledTags, props: zeroEnabledProps },
     };
 
-    const zeroResult = await provisionSchemaAndMounts(sdk, zeroConfig, emptyCatalog());
+    const zeroResult = await runEffect(
+      provisionSchemaAndMounts(zeroConfig, emptyCatalog()),
+      LogseqSdk.layer(sdk),
+    );
     expect(upsertProperty.mock.calls.map((c) => c[0])).toEqual([
       'config',
       'source-anchors',
@@ -366,7 +379,10 @@ describe('schema-manager', () => {
       },
     };
 
-    const partialResult = await provisionSchemaAndMounts(sdk, partialConfig, emptyCatalog());
+    const partialResult = await runEffect(
+      provisionSchemaAndMounts(partialConfig, emptyCatalog()),
+      LogseqSdk.layer(sdk),
+    );
     const partialPropKeys = upsertProperty.mock.calls.map((c) => c[0]);
     expect(partialPropKeys).toEqual(['title', 'tags']);
     expect(createTag.mock.calls.map((c) => c[0])).toEqual(['Highlight']);
@@ -403,7 +419,10 @@ describe('schema-manager', () => {
       },
     };
 
-    const reenabledResult = await provisionSchemaAndMounts(sdk, reenabledConfig, emptyCatalog());
+    const reenabledResult = await runEffect(
+      provisionSchemaAndMounts(reenabledConfig, emptyCatalog()),
+      LogseqSdk.layer(sdk),
+    );
     expect(upsertProperty).not.toHaveBeenCalled();
     expect(createTag.mock.calls.map((c) => c[0])).toEqual(['Reference']);
     expect(addTagProperty).toHaveBeenCalledWith(expect.any(Number), PROP_SPECS.title.defaultIdent);

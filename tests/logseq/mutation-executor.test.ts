@@ -1,16 +1,21 @@
 import type { BlockEntity, IBatchBlock, ILSPluginUser, PageEntity } from '@logseq/libs/dist/LSPlugin';
+import * as Deferred from 'effect/Deferred';
+import * as Effect from 'effect/Effect';
+import * as Exit from 'effect/Exit';
+import * as Fiber from 'effect/Fiber';
 import { describe, expect, it, vi } from 'vitest';
 import { INTERNAL_PROPS, PROP_SPECS, TAG_SPECS } from '../../src/domain/schema-specs';
 import type { DocumentMutationPlan, PlannedBlockNode } from '../../src/domain/types';
 import { JournalDateResolver } from '../../src/logseq/codecs';
+import { LogseqSdk } from '../../src/logseq/logseq-sdk';
 import {
   executeDocumentMutationPlan,
-  MutationAbortError,
   MutationStepError,
   type MutationExecutionContext,
 } from '../../src/logseq/mutation-executor';
+import { runEffect } from '../helpers/effect-test';
 
-function createContext(sdk: ILSPluginUser, batchThreshold?: number): MutationExecutionContext {
+function createContext(batchThreshold?: number): MutationExecutionContext {
   return {
     propTypesByIdent: new Map([
       [PROP_SPECS.title.defaultIdent, 'default'],
@@ -24,9 +29,25 @@ function createContext(sdk: ILSPluginUser, batchThreshold?: number): MutationExe
       [TAG_SPECS.highlight.defaultIdent, 'tag-hl-uuid'],
       [':user.class/Author', 'tag-author-uuid'],
     ]),
-    journalDates: new JournalDateResolver(sdk),
+    journalDates: new JournalDateResolver(),
     ...(batchThreshold !== undefined ? { batchThreshold } : {}),
   };
+}
+
+function runPlan(
+  sdk: ILSPluginUser,
+  plan: DocumentMutationPlan,
+  ctx: MutationExecutionContext = createContext(),
+) {
+  return runEffect(executeDocumentMutationPlan(plan, ctx), LogseqSdk.layer(sdk));
+}
+
+function runPlanFailure(
+  sdk: ILSPluginUser,
+  plan: DocumentMutationPlan,
+  ctx: MutationExecutionContext = createContext(),
+) {
+  return runEffect(Effect.flip(executeDocumentMutationPlan(plan, ctx)), LogseqSdk.layer(sdk));
 }
 
 describe('mutation-executor', () => {
@@ -62,7 +83,7 @@ describe('mutation-executor', () => {
       warnings: [],
     };
 
-    const result = await executeDocumentMutationPlan(sdk, noOpPlan, createContext(sdk));
+    const result = await runPlan(sdk, noOpPlan);
     expect(result.isNoOp).toBe(true);
     expect(result.writeCalls).toBe(0);
     expect(createPage).not.toHaveBeenCalled();
@@ -154,7 +175,7 @@ describe('mutation-executor', () => {
       ],
     };
 
-    const result = await executeDocumentMutationPlan(sdk, plan, createContext(sdk));
+    const result = await runPlan(sdk, plan);
 
     expect(result.createdPages).toBe(2);
     expect(result.writeCalls).toBe(11);
@@ -226,7 +247,7 @@ describe('mutation-executor', () => {
       ],
     };
 
-    await expect(executeDocumentMutationPlan(sdk, plan, createContext(sdk))).rejects.toThrow(
+    await expect(runPlan(sdk, plan)).rejects.toThrow(
       'Simulated DB failure',
     );
     expect(writtenKeys).toContain(INTERNAL_PROPS.sourceAnchors.ident);
@@ -299,7 +320,7 @@ describe('mutation-executor', () => {
       ],
     };
 
-    const result = await executeDocumentMutationPlan(sdk, plan, createContext(sdk));
+    const result = await runPlan(sdk, plan);
     expect(insertBlock).toHaveBeenCalledWith('hl-existing-uuid', 'My new note', {
       customUUID: '33333333-3333-5333-8333-333333333333',
       sibling: false,
@@ -421,7 +442,7 @@ describe('mutation-executor', () => {
       ],
     };
 
-    const result = await executeDocumentMutationPlan(sdk, plan, createContext(sdk));
+    const result = await runPlan(sdk, plan);
 
     expect(insertBlock).toHaveBeenCalledTimes(1);
     expect(insertBlock).toHaveBeenCalledWith('ref-batch-uuid', 'Highlights', {
@@ -490,11 +511,11 @@ describe('mutation-executor', () => {
     };
 
     const ctx: MutationExecutionContext = {
-      ...createContext(sdk),
+      ...createContext(),
       existingPageUuids: new Set(['existing-person-uuid']),
     };
 
-    await expect(executeDocumentMutationPlan(sdk, plan, ctx)).rejects.toThrow(
+    await expect(runPlan(sdk, plan, ctx)).rejects.toThrow(
       /existing-person-uuid/,
     );
     expect(upsertBlockProperty).not.toHaveBeenCalled();
@@ -554,7 +575,7 @@ describe('mutation-executor', () => {
       ],
     };
 
-    await expect(executeDocumentMutationPlan(sdk, plan, createContext(sdk))).rejects.toThrow(
+    await expect(runPlan(sdk, plan)).rejects.toThrow(
       /batch-person-uuid/,
     );
     expect(upsertBlockProperty).not.toHaveBeenCalled();
@@ -595,15 +616,10 @@ describe('mutation-executor', () => {
       ],
     };
 
-    let caught: unknown;
-    try {
-      await executeDocumentMutationPlan(sdk, plan, createContext(sdk));
-    } catch (error) {
-      caught = error;
-    }
+    const err = await runPlanFailure(sdk, plan);
 
-    expect(caught).toBeInstanceOf(MutationStepError);
-    const err = caught as MutationStepError;
+    expect(err).toBeInstanceOf(MutationStepError);
+    expect(err._tag).toBe('MutationStepError');
     expect(err.step).toBe(`upsert-property(${PROP_SPECS.sourceUrl.defaultIdent})`);
     expect(err.message).toBe(
       `[upsert-property(${PROP_SPECS.sourceUrl.defaultIdent})] Error: DB write failed with invalid data`,
@@ -679,15 +695,10 @@ describe('mutation-executor', () => {
       ],
     };
 
-    let caught: unknown;
-    try {
-      await executeDocumentMutationPlan(sdk, plan, createContext(sdk, 2));
-    } catch (error) {
-      caught = error;
-    }
+    const err = await runPlanFailure(sdk, plan, createContext(2));
 
-    expect(caught).toBeInstanceOf(MutationStepError);
-    const err = caught as MutationStepError;
+    expect(err).toBeInstanceOf(MutationStepError);
+    expect(err._tag).toBe('MutationStepError');
     expect(err.step).toBe('insert-batch-block(3 nodes)');
     expect(err.message).toBe(
       '[insert-batch-block(3 nodes)] Error: DB write failed with invalid data',
@@ -747,15 +758,10 @@ describe('mutation-executor', () => {
       ],
     };
 
-    let caught: unknown;
-    try {
-      await executeDocumentMutationPlan(sdk, plan, createContext(sdk));
-    } catch (error) {
-      caught = error;
-    }
+    const err = await runPlanFailure(sdk, plan);
 
-    expect(caught).toBeInstanceOf(MutationStepError);
-    const err = caught as MutationStepError;
+    expect(err).toBeInstanceOf(MutationStepError);
+    expect(err._tag).toBe('MutationStepError');
     expect(err.step).toBe('insert-block(readwise-reader:highlight:abc)');
     expect(err.message).toBe(
       '[insert-block(readwise-reader:highlight:abc)] Error: Page name can\'t include "/".',
@@ -834,7 +840,7 @@ describe('mutation-executor', () => {
       ],
     };
 
-    const result = await executeDocumentMutationPlan(sdk, plan, createContext(sdk));
+    const result = await runPlan(sdk, plan);
     expect(result.isNoOp).toBe(false);
     expect(result.createdPages).toBe(1);
     expect(result.createdBlocks).toBe(1);
@@ -851,10 +857,12 @@ describe('mutation-executor', () => {
     );
   });
 
-  it('aborts cleanly before executing further ops when signal is aborted mid-plan', async () => {
-    const abortController = new AbortController();
+  it('aborts cleanly before executing further ops when fiber is interrupted mid-plan', async () => {
+    const firstStepStarted = Deferred.makeUnsafe<void>();
+    const releaseFirstStep = Deferred.makeUnsafe<void>();
     const createPage = vi.fn(async () => {
-      abortController.abort();
+      Deferred.doneUnsafe(firstStepStarted, Exit.void);
+      await Effect.runPromise(Deferred.await(releaseFirstStep));
       return { id: 401, uuid: 'node-page-uuid-401' };
     });
     const addBlockTag = vi.fn(async () => undefined);
@@ -894,14 +902,21 @@ describe('mutation-executor', () => {
       ],
     };
 
-    const ctx: MutationExecutionContext = {
-      ...createContext(sdk),
-      signal: abortController.signal,
-    };
-
-    await expect(executeDocumentMutationPlan(sdk, plan, ctx)).rejects.toBeInstanceOf(
-      MutationAbortError,
+    const exit = await runEffect(
+      Effect.gen(function* () {
+        const fiber = yield* Effect.forkChild(
+          executeDocumentMutationPlan(plan, createContext()),
+        );
+        yield* Deferred.await(firstStepStarted);
+        yield* Fiber.interrupt(fiber);
+        yield* Deferred.succeed(releaseFirstStep, undefined);
+        return yield* Fiber.await(fiber);
+      }),
+      LogseqSdk.layer(sdk),
     );
+
+    expect(Exit.isFailure(exit)).toBe(true);
+    expect(Exit.hasInterrupts(exit)).toBe(true);
     expect(createPage).toHaveBeenCalledTimes(1);
     expect(addBlockTag).not.toHaveBeenCalled();
   });
@@ -938,8 +953,8 @@ describe('mutation-executor', () => {
       ],
     };
 
-    const result = await executeDocumentMutationPlan(sdk, plan, {
-      ...createContext(sdk),
+    const result = await runPlan(sdk, plan, {
+      ...createContext(),
       sharedTempRefs,
     });
 

@@ -1,4 +1,6 @@
-import type { BlockIdentity, ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
+import type { BlockIdentity } from '@logseq/libs/dist/LSPlugin';
+import * as Effect from 'effect/Effect';
+import * as Schema from 'effect/Schema';
 import {
   extractPropEnablement,
   type GraphSharedConfigV2,
@@ -20,6 +22,16 @@ import type {
   PublicTagSlot,
   SnapshotPropertySchema,
 } from '../domain/types';
+import { LogseqSdk, type LogseqSdkError, trySdkPromise } from './logseq-sdk';
+
+export class SchemaManagerError extends Schema.TaggedError<SchemaManagerError>()(
+  'SchemaManagerError',
+  {
+    operation: Schema.String,
+    message: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
 
 export interface TagAttachTarget {
   readonly id: number;
@@ -67,345 +79,385 @@ function readUuidFromEntity(entity: unknown): string {
   return typeof raw === 'string' ? raw : '';
 }
 
-export async function ensureInternalProperty(
-  sdk: ILSPluginUser,
+export function ensureInternalProperty(
   spec: InternalPropSpec,
   catalog?: GraphSchemaCatalog,
-): Promise<{ readonly created: boolean; readonly writeCalls: number; readonly ident: string }> {
-  const inCatalog = catalog?.propertiesByIdent.get(spec.ident);
-  if (inCatalog) {
-    return { created: false, writeCalls: 0, ident: inCatalog.ident };
-  }
+): Effect.Effect<
+  { readonly created: boolean; readonly writeCalls: number; readonly ident: string },
+  LogseqSdkError,
+  LogseqSdk
+> {
+  return Effect.gen(function* () {
+    const inCatalog = catalog?.propertiesByIdent.get(spec.ident);
+    if (inCatalog) {
+      return { created: false, writeCalls: 0, ident: inCatalog.ident };
+    }
 
-  const existing = await sdk.Editor.getProperty(spec.key);
-  if (existing) {
-    return {
-      created: false,
-      writeCalls: 0,
-      ident: readIdentFromEntity(existing) ?? spec.ident,
-    };
-  }
+    const sdk = yield* LogseqSdk;
+    const existing = yield* trySdkPromise('Editor.getProperty', () =>
+      sdk.Editor.getProperty(spec.key),
+    );
+    if (existing) {
+      return {
+        created: false,
+        writeCalls: 0,
+        ident: readIdentFromEntity(existing) ?? spec.ident,
+      };
+    }
 
-  const created = await sdk.Editor.upsertProperty(spec.key, {
-    type: spec.type,
-    cardinality: spec.cardinality,
-    hide: spec.hide,
-    public: spec.public,
+    const created = yield* trySdkPromise('Editor.upsertProperty', () =>
+      sdk.Editor.upsertProperty(spec.key, {
+        type: spec.type,
+        cardinality: spec.cardinality,
+        hide: spec.hide,
+        public: spec.public,
+      }),
+    );
+
+    let ident = readIdentFromEntity(created);
+    if (ident === null) {
+      const refetched = yield* trySdkPromise('Editor.getProperty', () =>
+        sdk.Editor.getProperty(spec.key),
+      );
+      ident = readIdentFromEntity(refetched);
+    }
+
+    return { created: true, writeCalls: 1, ident: ident ?? spec.ident };
   });
-
-  const ident =
-    readIdentFromEntity(created) ??
-    readIdentFromEntity(await sdk.Editor.getProperty(spec.key)) ??
-    spec.ident;
-
-  return { created: true, writeCalls: 1, ident };
 }
 
-export async function attachPropertyToTag(
-  sdk: ILSPluginUser,
+export function attachPropertyToTag(
   tag: TagAttachTarget,
   prop: PropAttachTarget,
-): Promise<{ readonly usedFallback: boolean; readonly writeCalls: number }> {
-  try {
-    await sdk.Editor.addTagProperty(
-      tag.id as unknown as BlockIdentity,
-      prop.ident as unknown as BlockIdentity,
-    );
-    return { usedFallback: false, writeCalls: 1 };
-  } catch {
-    const mergedPropIds: number[] = [];
-    const seen = new Set<number>();
-    for (const id of tag.existingPropIds) {
-      if (Number.isInteger(id) && id > 0 && !seen.has(id)) {
-        seen.add(id);
-        mergedPropIds.push(id);
-      }
-    }
-    if (Number.isInteger(prop.id) && prop.id > 0 && !seen.has(prop.id)) {
-      mergedPropIds.push(prop.id);
-    }
-    await sdk.Editor.upsertBlockProperty(
-      tag.id,
-      ':logseq.property.class/properties',
-      mergedPropIds,
-      { entityId: true, reset: true },
-    );
-    return { usedFallback: true, writeCalls: 1 };
-  }
-}
+): Effect.Effect<
+  { readonly usedFallback: boolean; readonly writeCalls: number },
+  LogseqSdkError,
+  LogseqSdk
+> {
+  return Effect.gen(function* () {
+    const sdk = yield* LogseqSdk;
 
-export async function provisionSchemaAndMounts(
-  sdk: ILSPluginUser,
-  config: GraphSharedConfigV2,
-  catalog: GraphSchemaCatalog,
-): Promise<ProvisionSchemaResult> {
-  let createdCount = 0;
-  let writeCalls = 0;
+    const primary = trySdkPromise('Editor.addTagProperty', () =>
+      sdk.Editor.addTagProperty(
+        tag.id as unknown as BlockIdentity,
+        prop.ident as unknown as BlockIdentity,
+      ),
+    ).pipe(Effect.as({ usedFallback: false, writeCalls: 1 } as const));
 
-  const propsByIdent = new Map<string, SnapshotPropertySchema>(catalog.propertiesByIdent);
-  const tagsByIdent = new Map<string, MutableTagEntry>();
-  for (const [ident, tag] of catalog.tagsByIdent) {
-    tagsByIdent.set(ident, {
-      entityId: tag.entityId,
-      uuid: tag.uuid,
-      ident: tag.ident,
-      title: tag.title,
-      propertyIdents: [...tag.propertyIdents],
-    });
-  }
-
-  for (const internalSpec of Object.values(INTERNAL_PROPS)) {
-    const result = await ensureInternalProperty(sdk, internalSpec, catalog);
-    writeCalls += result.writeCalls;
-    if (result.created) {
-      createdCount += 1;
-    }
-  }
-
-  const enabledProps = extractPropEnablement(config);
-  const nextPropBindings: Record<PublicPropSlot, SlotBindingConfig> = {
-    ...config.bindings.props,
-  };
-
-  const enabledPropSpecs = getEnabledPropSpecs(enabledProps);
-  const defaultEnabledPropSpecs = enabledPropSpecs.filter(
-    (spec) => config.bindings.props[spec.slot].target.mode === 'default',
-  );
-  const uniqueDefaultSpecs = getUniqueDefaultPropSpecs(defaultEnabledPropSpecs);
-
-  for (const spec of uniqueDefaultSpecs) {
-    const sharingSlots = defaultEnabledPropSpecs
-      .filter((s) => s.defaultKey === spec.defaultKey)
-      .map((s) => s.slot);
-
-    let existingProp: SnapshotPropertySchema | undefined;
-    for (const slot of sharingSlots) {
-      const slotCfg = config.bindings.props[slot];
-      if (slotCfg.target.mode === 'default' && slotCfg.target.resolvedIdent) {
-        existingProp = propsByIdent.get(slotCfg.target.resolvedIdent);
-        if (existingProp) {
-          break;
+    const fallback = Effect.suspend(() => {
+      const mergedPropIds: number[] = [];
+      const seen = new Set<number>();
+      for (const id of tag.existingPropIds) {
+        if (Number.isInteger(id) && id > 0 && !seen.has(id)) {
+          seen.add(id);
+          mergedPropIds.push(id);
         }
       }
-    }
-    if (!existingProp) {
-      existingProp = propsByIdent.get(spec.defaultIdent);
-    }
-
-    if (existingProp) {
-      for (const slot of sharingSlots) {
-        nextPropBindings[slot] = {
-          ...config.bindings.props[slot],
-          target: { mode: 'default', resolvedIdent: existingProp.ident },
-        };
+      if (Number.isInteger(prop.id) && prop.id > 0 && !seen.has(prop.id)) {
+        mergedPropIds.push(prop.id);
       }
-      continue;
+      return trySdkPromise('Editor.upsertBlockProperty', () =>
+        sdk.Editor.upsertBlockProperty(
+          tag.id,
+          ':logseq.property.class/properties',
+          mergedPropIds,
+          { entityId: true, reset: true },
+        ),
+      ).pipe(Effect.as({ usedFallback: true, writeCalls: 1 } as const));
+    });
+
+    return yield* primary.pipe(Effect.catch(() => fallback));
+  });
+}
+
+export function provisionSchemaAndMounts(
+  config: GraphSharedConfigV2,
+  catalog: GraphSchemaCatalog,
+): Effect.Effect<ProvisionSchemaResult, LogseqSdkError | SchemaManagerError, LogseqSdk> {
+  return Effect.gen(function* () {
+    const sdk = yield* LogseqSdk;
+    let createdCount = 0;
+    let writeCalls = 0;
+
+    const propsByIdent = new Map<string, SnapshotPropertySchema>(catalog.propertiesByIdent);
+    const tagsByIdent = new Map<string, MutableTagEntry>();
+    for (const [ident, tag] of catalog.tagsByIdent) {
+      tagsByIdent.set(ident, {
+        entityId: tag.entityId,
+        uuid: tag.uuid,
+        ident: tag.ident,
+        title: tag.title,
+        propertyIdents: [...tag.propertyIdents],
+      });
     }
 
-    const fromSdk = await sdk.Editor.getProperty(spec.defaultKey);
-    if (fromSdk) {
-      const resolvedIdent = readIdentFromEntity(fromSdk) ?? spec.defaultIdent;
-      const entry: SnapshotPropertySchema = {
-        entityId: fromSdk.id,
-        uuid: fromSdk.uuid,
+    for (const internalSpec of Object.values(INTERNAL_PROPS)) {
+      const result = yield* ensureInternalProperty(internalSpec, catalog);
+      writeCalls += result.writeCalls;
+      if (result.created) {
+        createdCount += 1;
+      }
+    }
+
+    const enabledProps = extractPropEnablement(config);
+    const nextPropBindings: Record<PublicPropSlot, SlotBindingConfig> = {
+      ...config.bindings.props,
+    };
+
+    const enabledPropSpecs = getEnabledPropSpecs(enabledProps);
+    const defaultEnabledPropSpecs = enabledPropSpecs.filter(
+      (spec) => config.bindings.props[spec.slot].target.mode === 'default',
+    );
+    const uniqueDefaultSpecs = getUniqueDefaultPropSpecs(defaultEnabledPropSpecs);
+
+    for (const spec of uniqueDefaultSpecs) {
+      const sharingSlots = defaultEnabledPropSpecs
+        .filter((s) => s.defaultKey === spec.defaultKey)
+        .map((s) => s.slot);
+
+      let existingProp: SnapshotPropertySchema | undefined;
+      for (const slot of sharingSlots) {
+        const slotCfg = config.bindings.props[slot];
+        if (slotCfg.target.mode === 'default' && slotCfg.target.resolvedIdent) {
+          existingProp = propsByIdent.get(slotCfg.target.resolvedIdent);
+          if (existingProp) {
+            break;
+          }
+        }
+      }
+      if (!existingProp) {
+        existingProp = propsByIdent.get(spec.defaultIdent);
+      }
+
+      if (existingProp) {
+        for (const slot of sharingSlots) {
+          nextPropBindings[slot] = {
+            ...config.bindings.props[slot],
+            target: { mode: 'default', resolvedIdent: existingProp.ident },
+          };
+        }
+        continue;
+      }
+
+      const fromSdk = yield* trySdkPromise('Editor.getProperty', () =>
+        sdk.Editor.getProperty(spec.defaultKey),
+      );
+      if (fromSdk) {
+        const resolvedIdent = readIdentFromEntity(fromSdk) ?? spec.defaultIdent;
+        const entry: SnapshotPropertySchema = {
+          entityId: fromSdk.id,
+          uuid: fromSdk.uuid,
+          ident: resolvedIdent,
+          title: fromSdk.title || spec.defaultDisplayName,
+          type: spec.type,
+          cardinality: spec.cardinality,
+          hide: false,
+          classes: [],
+        };
+        propsByIdent.set(resolvedIdent, entry);
+        for (const slot of sharingSlots) {
+          nextPropBindings[slot] = {
+            ...config.bindings.props[slot],
+            target: { mode: 'default', resolvedIdent },
+          };
+        }
+        continue;
+      }
+
+      const created = yield* trySdkPromise('Editor.upsertProperty', () =>
+        sdk.Editor.upsertProperty(spec.defaultKey, {
+          type: spec.type,
+          cardinality: spec.cardinality,
+          hide: false,
+          public: true,
+        }),
+      );
+      writeCalls += 1;
+      createdCount += 1;
+
+      let actualIdent = readIdentFromEntity(created);
+      let actualUuid = readUuidFromEntity(created);
+      if (actualIdent === null || actualUuid.length === 0) {
+        const fetched = yield* trySdkPromise('Editor.getProperty', () =>
+          sdk.Editor.getProperty(spec.defaultKey),
+        );
+        if (fetched) {
+          actualIdent = actualIdent ?? readIdentFromEntity(fetched);
+          actualUuid = actualUuid || fetched.uuid;
+        }
+      }
+      const resolvedIdent = actualIdent ?? spec.defaultIdent;
+
+      if (spec.defaultDisplayName !== spec.defaultKey) {
+        yield* trySdkPromise('Editor.updateBlock', () =>
+          sdk.Editor.updateBlock(created.id, spec.defaultDisplayName),
+        );
+        writeCalls += 1;
+      }
+
+      yield* trySdkPromise('Editor.upsertBlockProperty', () =>
+        sdk.Editor.upsertBlockProperty(created.id, ':logseq.property/hide-empty-value', true),
+      );
+      writeCalls += 1;
+
+      propsByIdent.set(resolvedIdent, {
+        entityId: created.id,
+        uuid: actualUuid,
         ident: resolvedIdent,
-        title: fromSdk.title || spec.defaultDisplayName,
+        title: spec.defaultDisplayName,
         type: spec.type,
         cardinality: spec.cardinality,
         hide: false,
+        hideEmptyValue: true,
         classes: [],
-      };
-      propsByIdent.set(resolvedIdent, entry);
+      });
+
       for (const slot of sharingSlots) {
         nextPropBindings[slot] = {
           ...config.bindings.props[slot],
           target: { mode: 'default', resolvedIdent },
         };
       }
-      continue;
     }
 
-    const created = await sdk.Editor.upsertProperty(spec.defaultKey, {
-      type: spec.type,
-      cardinality: spec.cardinality,
-      hide: false,
-      public: true,
-    });
-    writeCalls += 1;
-    createdCount += 1;
+    const nextTagBindings: Record<PublicTagSlot, SlotBindingConfig> = {
+      ...config.bindings.tags,
+    };
 
-    let actualIdent = readIdentFromEntity(created);
-    let actualUuid = readUuidFromEntity(created);
-    if (actualIdent === null || actualUuid.length === 0) {
-      const fetched = await sdk.Editor.getProperty(spec.defaultKey);
-      if (fetched) {
-        actualIdent = actualIdent ?? readIdentFromEntity(fetched);
-        actualUuid = actualUuid || fetched.uuid;
+    for (const slot of PUBLIC_TAG_SLOTS) {
+      const spec = TAG_SPECS[slot];
+      const slotCfg = config.bindings.tags[slot];
+      if (!slotCfg.enabled || slotCfg.target.mode !== 'default') {
+        continue;
       }
-    }
-    const resolvedIdent = actualIdent ?? spec.defaultIdent;
 
-    if (spec.defaultDisplayName !== spec.defaultKey) {
-      await sdk.Editor.updateBlock(created.id, spec.defaultDisplayName);
+      const candidateIdent = slotCfg.target.resolvedIdent ?? spec.defaultIdent;
+      const existingTag = tagsByIdent.get(candidateIdent) ?? tagsByIdent.get(spec.defaultIdent);
+      if (existingTag) {
+        nextTagBindings[slot] = {
+          ...slotCfg,
+          target: { mode: 'default', resolvedIdent: existingTag.ident },
+        };
+        continue;
+      }
+
+      const fetchedTag = yield* trySdkPromise('Editor.getTag', () =>
+        sdk.Editor.getTag(candidateIdent),
+      );
+      if (fetchedTag) {
+        const resolvedIdent = readIdentFromEntity(fetchedTag) ?? candidateIdent;
+        tagsByIdent.set(resolvedIdent, {
+          entityId: fetchedTag.id,
+          uuid: fetchedTag.uuid,
+          ident: resolvedIdent,
+          title: fetchedTag.title ?? fetchedTag.name ?? spec.defaultName,
+          propertyIdents: [],
+        });
+        nextTagBindings[slot] = {
+          ...slotCfg,
+          target: { mode: 'default', resolvedIdent },
+        };
+        continue;
+      }
+
+      const createdTag = yield* trySdkPromise('Editor.createTag', () =>
+        sdk.Editor.createTag(spec.defaultName),
+      );
+      if (!createdTag) {
+        return yield* Effect.fail(
+          new SchemaManagerError({
+            operation: 'Editor.createTag',
+            message: `Failed to create default tag "${spec.defaultName}" for slot "${slot}"`,
+          }),
+        );
+      }
       writeCalls += 1;
-    }
+      createdCount += 1;
 
-    await sdk.Editor.upsertBlockProperty(
-      created.id,
-      ':logseq.property/hide-empty-value',
-      true,
-    );
-    writeCalls += 1;
-
-    propsByIdent.set(resolvedIdent, {
-      entityId: created.id,
-      uuid: actualUuid,
-      ident: resolvedIdent,
-      title: spec.defaultDisplayName,
-      type: spec.type,
-      cardinality: spec.cardinality,
-      hide: false,
-      hideEmptyValue: true,
-      classes: [],
-    });
-
-    for (const slot of sharingSlots) {
-      nextPropBindings[slot] = {
-        ...config.bindings.props[slot],
-        target: { mode: 'default', resolvedIdent },
-      };
-    }
-  }
-
-  const nextTagBindings: Record<PublicTagSlot, SlotBindingConfig> = {
-    ...config.bindings.tags,
-  };
-
-  for (const slot of PUBLIC_TAG_SLOTS) {
-    const spec = TAG_SPECS[slot];
-    const slotCfg = config.bindings.tags[slot];
-    if (!slotCfg.enabled || slotCfg.target.mode !== 'default') {
-      continue;
-    }
-
-    const candidateIdent = slotCfg.target.resolvedIdent ?? spec.defaultIdent;
-    const existingTag = tagsByIdent.get(candidateIdent) ?? tagsByIdent.get(spec.defaultIdent);
-    if (existingTag) {
-      nextTagBindings[slot] = {
-        ...slotCfg,
-        target: { mode: 'default', resolvedIdent: existingTag.ident },
-      };
-      continue;
-    }
-
-    const fetchedTag = await sdk.Editor.getTag(candidateIdent);
-    if (fetchedTag) {
-      const resolvedIdent = readIdentFromEntity(fetchedTag) ?? candidateIdent;
+      const resolvedIdent = readIdentFromEntity(createdTag) ?? spec.defaultIdent;
       tagsByIdent.set(resolvedIdent, {
-        entityId: fetchedTag.id,
-        uuid: fetchedTag.uuid,
+        entityId: createdTag.id,
+        uuid: createdTag.uuid,
         ident: resolvedIdent,
-        title: fetchedTag.title ?? fetchedTag.name ?? spec.defaultName,
+        title: createdTag.title ?? createdTag.name ?? spec.defaultName,
         propertyIdents: [],
       });
       nextTagBindings[slot] = {
         ...slotCfg,
         target: { mode: 'default', resolvedIdent },
       };
-      continue;
     }
 
-    const createdTag = await sdk.Editor.createTag(spec.defaultName);
-    if (!createdTag) {
-      throw new Error(`Failed to create default tag "${spec.defaultName}" for slot "${slot}"`);
-    }
-    writeCalls += 1;
-    createdCount += 1;
-
-    const resolvedIdent = readIdentFromEntity(createdTag) ?? spec.defaultIdent;
-    tagsByIdent.set(resolvedIdent, {
-      entityId: createdTag.id,
-      uuid: createdTag.uuid,
-      ident: resolvedIdent,
-      title: createdTag.title ?? createdTag.name ?? spec.defaultName,
-      propertyIdents: [],
-    });
-    nextTagBindings[slot] = {
-      ...slotCfg,
-      target: { mode: 'default', resolvedIdent },
+    const resolveTagIdentForSlot = (slot: PublicTagSlot): string => {
+      const target = nextTagBindings[slot].target;
+      return target.mode === 'existing'
+        ? target.ident
+        : (target.resolvedIdent ?? TAG_SPECS[slot].defaultIdent);
     };
-  }
 
-  const resolveTagIdentForSlot = (slot: PublicTagSlot): string => {
-    const target = nextTagBindings[slot].target;
-    return target.mode === 'existing'
-      ? target.ident
-      : (target.resolvedIdent ?? TAG_SPECS[slot].defaultIdent);
-  };
+    const resolvePropIdentForSlot = (slot: PublicPropSlot): string => {
+      const target = nextPropBindings[slot].target;
+      return target.mode === 'existing'
+        ? target.ident
+        : (target.resolvedIdent ?? PROP_SPECS[slot].defaultIdent);
+    };
 
-  const resolvePropIdentForSlot = (slot: PublicPropSlot): string => {
-    const target = nextPropBindings[slot].target;
-    return target.mode === 'existing'
-      ? target.ident
-      : (target.resolvedIdent ?? PROP_SPECS[slot].defaultIdent);
-  };
-
-  for (const tagSlot of PUBLIC_TAG_SLOTS) {
-    if (!nextTagBindings[tagSlot].enabled) {
-      continue;
-    }
-    const tag = tagsByIdent.get(resolveTagIdentForSlot(tagSlot));
-    if (!tag) {
-      continue;
-    }
-    const mountedPropSlots = getMountedPropSlotsForTag(tagSlot, enabledProps);
-    for (const propSlot of mountedPropSlots) {
-      const propIdent = resolvePropIdentForSlot(propSlot);
-      const prop = propsByIdent.get(propIdent);
-      if (!prop) {
+    for (const tagSlot of PUBLIC_TAG_SLOTS) {
+      if (!nextTagBindings[tagSlot].enabled) {
         continue;
       }
-      if (tag.propertyIdents.includes(prop.ident)) {
+      const tag = tagsByIdent.get(resolveTagIdentForSlot(tagSlot));
+      if (!tag) {
         continue;
       }
-
-      const existingPropIds: number[] = [];
-      for (const existingIdent of tag.propertyIdents) {
-        const existingProp = propsByIdent.get(existingIdent);
-        if (existingProp && existingProp.entityId > 0) {
-          existingPropIds.push(existingProp.entityId);
+      const mountedPropSlots = getMountedPropSlotsForTag(tagSlot, enabledProps);
+      for (const propSlot of mountedPropSlots) {
+        const propIdent = resolvePropIdentForSlot(propSlot);
+        const prop = propsByIdent.get(propIdent);
+        if (!prop) {
+          continue;
         }
+        if (tag.propertyIdents.includes(prop.ident)) {
+          continue;
+        }
+
+        const existingPropIds: number[] = [];
+        for (const existingIdent of tag.propertyIdents) {
+          const existingProp = propsByIdent.get(existingIdent);
+          if (existingProp && existingProp.entityId > 0) {
+            existingPropIds.push(existingProp.entityId);
+          }
+        }
+
+        const attachResult = yield* attachPropertyToTag(
+          {
+            id: tag.entityId,
+            ident: tag.ident,
+            existingPropIds,
+          },
+          {
+            id: prop.entityId,
+            ident: prop.ident,
+          },
+        );
+        writeCalls += attachResult.writeCalls;
+        tag.propertyIdents.push(prop.ident);
       }
-
-      const attachResult = await attachPropertyToTag(
-        sdk,
-        {
-          id: tag.entityId,
-          ident: tag.ident,
-          existingPropIds,
-        },
-        {
-          id: prop.entityId,
-          ident: prop.ident,
-        },
-      );
-      writeCalls += attachResult.writeCalls;
-      tag.propertyIdents.push(prop.ident);
     }
-  }
 
-  const updatedConfig: GraphSharedConfigV2 = {
-    ...config,
-    bindings: {
-      ...config.bindings,
-      tags: nextTagBindings,
-      props: nextPropBindings,
-    },
-  };
+    const updatedConfig: GraphSharedConfigV2 = {
+      ...config,
+      bindings: {
+        ...config.bindings,
+        tags: nextTagBindings,
+        props: nextPropBindings,
+      },
+    };
 
-  return {
-    updatedConfig,
-    createdCount,
-    writeCalls,
-  };
+    return {
+      updatedConfig,
+      createdCount,
+      writeCalls,
+    };
+  });
 }

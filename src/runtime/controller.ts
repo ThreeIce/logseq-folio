@@ -1,4 +1,5 @@
 import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
+import * as Effect from 'effect/Effect';
 import { CatalogManager } from '../catalog/catalog-manager';
 import { createLogseqFileStorageAdapter } from '../catalog/storage';
 import type {
@@ -37,7 +38,7 @@ import {
 } from '../i18n/dictionary';
 import { DEFAULT_LOCALE, resolveLocale, type SupportedLocale } from '../i18n/locale';
 import { loadSharedConfig, saveSharedConfig } from '../logseq/config-page-repo';
-import { checkDbGraph, getCurrentGraphKey } from '../logseq/db-guard';
+import { checkDbGraph, getCurrentGraphKey, LogseqSdk } from '../logseq/logseq-sdk';
 import {
   captureEditorContext,
   insertReferenceAtCapturedEditor,
@@ -217,6 +218,7 @@ let controllerRunSequence = 0;
 
 export class PluginController {
   private readonly sdk: ILSPluginUser;
+  private readonly sdkLayer: ReturnType<typeof LogseqSdk.layer>;
   private readonly readerClient: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'>;
   private readonly settingsAdapter: LocalSettingsAdapter;
   private readonly scheduler: SyncScheduler;
@@ -242,6 +244,7 @@ export class PluginController {
 
   constructor(options: PluginControllerOptions) {
     this.sdk = options.sdk;
+    this.sdkLayer = LogseqSdk.layer(options.sdk);
     this.readerClient = options.readerClient ?? new ReaderHttpClient();
     this.settingsAdapter = options.settingsAdapter ?? createLogseqSettingsAdapter(options.sdk);
     this.scheduler = options.scheduler ?? new SyncScheduler();
@@ -262,6 +265,10 @@ export class PluginController {
     this.unsubscribeCatalog = this.catalogManager.subscribe(() => {
       this.notify();
     });
+  }
+
+  private runSdk<A, E>(effect: Effect.Effect<A, E, LogseqSdk>): Promise<A> {
+    return Effect.runPromise(effect.pipe(Effect.provide(this.sdkLayer)));
   }
 
   getSnapshot(): ControllerSnapshot {
@@ -602,7 +609,7 @@ export class PluginController {
     this.dispatch({ type: 'BOOT_START', graphKey: null });
 
     try {
-      const [isDb] = await Promise.all([checkDbGraph(this.sdk), this.refreshLocale()]);
+      const [isDb] = await Promise.all([this.runSdk(checkDbGraph()), this.refreshLocale()]);
       if (epoch !== this.bootEpoch) {
         return this.getSnapshot();
       }
@@ -615,7 +622,7 @@ export class PluginController {
         return this.getSnapshot();
       }
 
-      const graphKey = await getCurrentGraphKey(this.sdk);
+      const graphKey = await this.runSdk(getCurrentGraphKey());
       if (epoch !== this.bootEpoch) {
         return this.getSnapshot();
       }
@@ -632,8 +639,8 @@ export class PluginController {
       this.dispatch({ type: 'BOOT_START', graphKey });
 
       const [loadedConfig, schemaCatalog] = await Promise.all([
-        loadSharedConfig(this.sdk),
-        loadSchemaCatalog(this.sdk),
+        this.runSdk(loadSharedConfig()),
+        this.runSdk(loadSchemaCatalog()),
       ]);
       if (epoch !== this.bootEpoch) {
         return this.getSnapshot();
@@ -758,7 +765,7 @@ export class PluginController {
   }
 
   async refreshSchemaCatalog(): Promise<GraphSchemaCatalog> {
-    const catalog = await loadSchemaCatalog(this.sdk);
+    const catalog = await this.runSdk(loadSchemaCatalog());
     this.schemaCatalog = catalog;
     this.notify();
     return catalog;
@@ -850,7 +857,7 @@ export class PluginController {
       };
     }
 
-    const catalog = await loadSchemaCatalog(this.sdk);
+    const catalog = await this.runSdk(loadSchemaCatalog());
     if (epoch !== this.bootEpoch) {
       return {
         ok: false,
@@ -884,16 +891,13 @@ export class PluginController {
     }
 
     try {
-      const provisioned = await provisionSchemaAndMounts(this.sdk, draftConfig, catalog);
+      const provisioned = await this.runSdk(provisionSchemaAndMounts(draftConfig, catalog));
       const configToSave: GraphSharedConfigV2 = {
         ...provisioned.updatedConfig,
         updatedAt: new Date(this.now()).toISOString(),
       };
-      const saved = await saveSharedConfig(
-        this.sdk,
-        configToSave,
-        this.configPageUuid ?? undefined,
-        { locale: this.locale },
+      const saved = await this.runSdk(
+        saveSharedConfig(configToSave, this.configPageUuid ?? undefined, { locale: this.locale }),
       );
 
       if (epoch !== this.bootEpoch) {
@@ -907,7 +911,7 @@ export class PluginController {
         };
       }
 
-      const refreshedCatalog = await loadSchemaCatalog(this.sdk);
+      const refreshedCatalog = await this.runSdk(loadSchemaCatalog());
       const baseLocal = this.localState ?? createDefaultGraphLocalState('fresh_init');
       const nextLocalState: PerGraphLocalState = {
         readwiseAccessToken: localPrefs.readwiseAccessToken.trim(),
@@ -1058,7 +1062,7 @@ export class PluginController {
       };
     }
 
-    const catalog = await loadSchemaCatalog(this.sdk);
+    const catalog = await this.runSdk(loadSchemaCatalog());
     if (epoch !== this.bootEpoch) {
       return {
         ok: false,
@@ -1089,18 +1093,15 @@ export class PluginController {
     }
 
     try {
-      const provisioned = await provisionSchemaAndMounts(this.sdk, nextConfig, catalog);
+      const provisioned = await this.runSdk(provisionSchemaAndMounts(nextConfig, catalog));
       const configToSave: GraphSharedConfigV2 = {
         ...provisioned.updatedConfig,
         updatedAt: new Date(this.now()).toISOString(),
       };
-      const saved = await saveSharedConfig(
-        this.sdk,
-        configToSave,
-        this.configPageUuid ?? undefined,
-        { locale: this.locale },
+      const saved = await this.runSdk(
+        saveSharedConfig(configToSave, this.configPageUuid ?? undefined, { locale: this.locale }),
       );
-      const refreshedCatalog = await loadSchemaCatalog(this.sdk);
+      const refreshedCatalog = await this.runSdk(loadSchemaCatalog());
 
       if (epoch !== this.bootEpoch) {
         return {
@@ -1344,7 +1345,7 @@ export class PluginController {
       return this.pickerError('not_initialized', { kind: 'picker_not_initialized' });
     }
 
-    const editorContext = await captureEditorContext(this.sdk, slashEventUuid);
+    const editorContext = await this.runSdk(captureEditorContext(slashEventUuid));
     if (
       epoch !== this.bootEpoch ||
       (this.lifecycle.status !== 'enabled' && this.lifecycle.status !== 'syncing') ||
@@ -1367,7 +1368,7 @@ export class PluginController {
   }
 
   async loadLocalAnchoredReferences(): Promise<ReadonlyMap<string, ReferencePageIdentity>> {
-    return loadAnchoredReferenceIndex(this.sdk);
+    return this.runSdk(loadAnchoredReferenceIndex());
   }
 
   async confirmImport(remoteDocId: string, titleHint?: string): Promise<ConfirmImportResult> {
@@ -1474,11 +1475,12 @@ export class PluginController {
               this.uiSurface = { kind: 'closed' };
               this.notify();
 
-              const insertOutcome = await insertReferenceAtCapturedEditor(
-                this.sdk,
-                outcome.page,
-                editorContext,
-                this.settleInsert ? { settle: this.settleInsert } : undefined,
+              const insertOutcome = await this.runSdk(
+                insertReferenceAtCapturedEditor(
+                  outcome.page,
+                  editorContext,
+                  this.settleInsert ? { settle: this.settleInsert } : undefined,
+                ),
               );
 
               if (epoch !== this.bootEpoch) {
