@@ -379,8 +379,10 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
         ? null
         : subtractSeconds(updatedAfter, DEFAULT_OVERLAP_SECONDS);
     catalogIngest = {
-      rawItems: hydrated.rawItems,
-      coverage: hydrated.catalogCoverage,
+      payload: {
+        rawItems: hydrated.rawItems,
+        catalogCoverage: hydrated.catalogCoverage,
+      },
       scanStartedAt: hydrated.scanStartedAt,
       maxRemoteUpdatedAt: hydrated.maxRemoteUpdatedAt,
       updatedAfterUsed,

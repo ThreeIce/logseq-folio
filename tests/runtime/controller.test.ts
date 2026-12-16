@@ -2,8 +2,12 @@ import type { BlockEntity, ILSPluginUser, PageEntity } from '@logseq/libs/dist/L
 import * as Effect from 'effect/Effect';
 import { describe, expect, it, vi } from 'vitest';
 import { formatUserError } from '../../src/i18n/dictionary';
-import { CatalogCacheStorage, computeTokenFingerprint } from '../../src/catalog/storage';
-import type { CatalogStoragePort } from '../../src/catalog/types';
+import { catalogDocsFileKey, computeTokenFingerprint } from '../../src/catalog/storage';
+import type { CatalogDocsCacheV1, CatalogStoragePort } from '../../src/catalog/types';
+import {
+  catalogHighlightsFileKey,
+  type CatalogHighlightsCacheV1,
+} from '../../src/sources/readwise/catalog-driver';
 import {
   computeAdmissionRuleHash,
   createDefaultGraphConfig,
@@ -129,6 +133,15 @@ interface GraphFixture {
   props: Map<string, { id: number; uuid: string; ident: string; key: string; title: string; type: string; cardinality: string }>;
   tags: Map<string, { id: number; uuid: string; ident: string; title: string; extendsIdents: string[]; propertyIdents: string[] }>;
   anchoredEntities?: Array<Record<string, unknown>>;
+}
+
+function createTestCatalogCacheWriter(port: CatalogStoragePort) {
+  return {
+    writeDocs: (configPageUuid: string, data: CatalogDocsCacheV1) =>
+      port.writeText(catalogDocsFileKey(configPageUuid), JSON.stringify(data)),
+    writeHighlights: (configPageUuid: string, data: CatalogHighlightsCacheV1) =>
+      port.writeText(catalogHighlightsFileKey(configPageUuid), JSON.stringify(data)),
+  };
 }
 
 function createMemoryCatalogStorage(): CatalogStoragePort {
@@ -1522,7 +1535,7 @@ describe('runtime/controller', () => {
     };
     const env = createMockControllerEnv(fixture, { byGraphKey: { [cfgUuid]: local } });
     const catalogStorage = createMemoryCatalogStorage();
-    const cache = new CatalogCacheStorage(catalogStorage);
+    const cache = createTestCatalogCacheWriter(catalogStorage);
     const fp = await computeTokenFingerprint(token);
     await cache.writeDocs(cfgUuid, {
       version: 1,
@@ -1611,7 +1624,7 @@ describe('runtime/controller', () => {
     };
     const env = createMockControllerEnv(fixture, { byGraphKey: { [cfgUuid]: local } });
     const catalogStorage = createMemoryCatalogStorage();
-    const cache = new CatalogCacheStorage(catalogStorage);
+    const cache = createTestCatalogCacheWriter(catalogStorage);
     const fp = await computeTokenFingerprint(token);
     await cache.writeHighlights(cfgUuid, {
       version: 1,
@@ -1777,7 +1790,7 @@ describe('runtime/controller', () => {
     };
     const env = createMockControllerEnv(fixture, { byGraphKey: { [cfgUuid]: local } });
     const catalogStorage = createMemoryCatalogStorage();
-    const cache = new CatalogCacheStorage(catalogStorage);
+    const cache = createTestCatalogCacheWriter(catalogStorage);
     const fp = await computeTokenFingerprint(token);
     await cache.writeHighlights(cfgUuid, {
       version: 1,
@@ -1901,7 +1914,7 @@ describe('runtime/controller', () => {
     const clock = new DeterministicClock('2026-12-07T10:00:00.000Z');
     const scheduler = new SyncScheduler(clock.api);
     const catalogStorage = createMemoryCatalogStorage();
-    const cache = new CatalogCacheStorage(catalogStorage);
+    const cache = createTestCatalogCacheWriter(catalogStorage);
     const fp = await computeTokenFingerprint(token);
     await cache.writeHighlights(cfgUuid, {
       version: 1,
@@ -2021,7 +2034,7 @@ describe('runtime/controller', () => {
     };
     const env = createMockControllerEnv(fixture, { byGraphKey: { [cfgUuid]: local } });
     const catalogStorage = createMemoryCatalogStorage();
-    const cache = new CatalogCacheStorage(catalogStorage);
+    const cache = createTestCatalogCacheWriter(catalogStorage);
     const fp = await computeTokenFingerprint(token);
 
     await cache.writeDocs(cfgUuid, {

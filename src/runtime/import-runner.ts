@@ -1,16 +1,10 @@
 import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
 import * as Cause from 'effect/Cause';
+import * as Clock from 'effect/Clock';
 import * as Effect from 'effect/Effect';
 import * as Exit from 'effect/Exit';
-import type { CatalogManager } from '../catalog/catalog-manager';
 import { redactError, redactText } from '../dev/redact';
-import type {
-  ReferencePageIdentity,
-  RemoteDocBundle,
-  RemoteDocumentNote,
-  RemoteHighlight,
-  UserFacingError,
-} from '../domain/types';
+import type { ReferencePageIdentity, RemoteDocBundle, UserFacingError } from '../domain/types';
 import {
   redactDescriptor,
   redactWarning,
@@ -19,27 +13,15 @@ import {
 } from '../i18n/descriptors';
 import { LogseqSdk } from '../logseq/logseq-sdk';
 import { executeDocumentMutationPlan } from '../logseq/mutation-executor';
+import { reconcileDocument } from '../reconcile/reconcile-doc';
 import {
   SourceAuthError,
+  SourceNotFoundError,
   SourceRateLimitError,
   SourceTransientError,
-} from '../sources/readwise/errors';
-import type { RawReaderItem, ReaderHttpClient } from '../sources/readwise/http-client';
-import {
-  createWaitHooks,
-  fetchAllListPages,
-  fetchItemById,
-  subtractSeconds,
-} from '../sources/readwise/list-pager';
-import {
-  READWISE_READER_SOURCE_ID,
-  classifyRawItem,
-  normalizeMultilineText,
-  parseRemoteDocumentMeta,
-  readNonEmptyString,
-  type CachedHighlightRecord,
-} from '../sources/readwise/parser';
-import { reconcileDocument } from '../reconcile/reconcile-doc';
+  type SingleDocCommitGate,
+  type SourceAdapter,
+} from '../sources/types';
 import {
   buildMutationExecutionContext,
   buildTokenSecrets,
@@ -48,12 +30,9 @@ import {
   type GraphJobTerminalFailure,
 } from './write-session';
 
-const HIGHLIGHT_DELTA_OVERLAP_SECONDS = 60;
-
 export interface ExecuteImportRunParams {
   readonly sdk: ILSPluginUser;
-  readonly readerClient: Pick<ReaderHttpClient, 'listPage'>;
-  readonly catalogManager: CatalogManager;
+  readonly sourceAdapter: Pick<SourceAdapter, 'fetchSingleDoc'>;
   readonly token: string;
   readonly remoteDocId: string;
   readonly signal?: AbortSignal;
@@ -74,25 +53,6 @@ export type ImportExecutionOutcome =
   | { readonly kind: 'transient_error'; readonly error: UserFacingError }
   | GraphJobTerminalFailure;
 
-function compareLex(a: string, b: string): number {
-  if (a < b) return -1;
-  if (a > b) return 1;
-  return 0;
-}
-
-function compareHighlights(a: RemoteHighlight, b: RemoteHighlight): number {
-  const offsetA = a.sortOrder.locationOffset ?? Number.POSITIVE_INFINITY;
-  const offsetB = b.sortOrder.locationOffset ?? Number.POSITIVE_INFINITY;
-  if (offsetA !== offsetB) {
-    return offsetA - offsetB;
-  }
-  const createdDiff = compareLex(a.sortOrder.createdAt, b.sortOrder.createdAt);
-  if (createdDiff !== 0) {
-    return createdDiff;
-  }
-  return compareLex(a.sortOrder.remoteHighlightId, b.sortOrder.remoteHighlightId);
-}
-
 function isAbortLikeError(error: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) {
     return true;
@@ -106,14 +66,29 @@ function createAbortError(message = 'Import aborted'): Error {
   return err;
 }
 
+function makeClockFromNow(nowFn: () => number): Clock.Clock {
+  const live = Effect.runSync(Clock.clockWith(Effect.succeed));
+  return {
+    currentTimeMillisUnsafe: () => nowFn(),
+    currentTimeMillis: Effect.sync(() => nowFn()),
+    monotonicTimeNanosUnsafe: () => BigInt(Math.floor(nowFn())) * 1_000_000n,
+    monotonicTimeNanos: Effect.sync(() => BigInt(Math.floor(nowFn())) * 1_000_000n),
+    currentTimeNanosUnsafe: () => BigInt(Math.floor(nowFn())) * 1_000_000n,
+    currentTimeNanos: Effect.sync(() => BigInt(Math.floor(nowFn())) * 1_000_000n),
+    sleep: (duration) => live.sleep(duration),
+  };
+}
+
 async function runSourceEffect<A, E>(
   effect: Effect.Effect<A, E>,
   signal?: AbortSignal,
+  now?: () => number,
 ): Promise<A> {
   if (signal?.aborted) {
     throw createAbortError();
   }
-  const exit = await Effect.runPromiseExit(effect, signal ? { signal } : undefined);
+  const provided = now ? Effect.provideService(effect, Clock.Clock, makeClockFromNow(now)) : effect;
+  const exit = await Effect.runPromiseExit(provided, signal ? { signal } : undefined);
   if (Exit.isSuccess(exit)) {
     return exit.value;
   }
@@ -123,77 +98,7 @@ async function runSourceEffect<A, E>(
   throw Cause.squash(exit.cause);
 }
 
-function pickFetchedDoc(
-  items: readonly RawReaderItem[],
-  remoteDocId: string,
-): RawReaderItem | null {
-  const exactDoc = items.find(
-    (item) => readNonEmptyString(item.id) === remoteDocId && classifyRawItem(item) === 'doc',
-  );
-  if (exactDoc) {
-    return exactDoc;
-  }
-  const exactAny = items.find((item) => readNonEmptyString(item.id) === remoteDocId);
-  if (exactAny) {
-    return exactAny;
-  }
-  const firstDoc = items.find((item) => classifyRawItem(item) === 'doc');
-  if (firstDoc) {
-    return firstDoc;
-  }
-  return items[0] ?? null;
-}
-
-function assembleSingleImportBundle(
-  rawDoc: RawReaderItem,
-  remoteDocId: string,
-  cachedHighlights: readonly CachedHighlightRecord[],
-): RemoteDocBundle {
-  const docMeta = parseRemoteDocumentMeta(rawDoc, remoteDocId);
-  const inlineDocNote = normalizeMultilineText(rawDoc.notes);
-  const documentNotes: readonly RemoteDocumentNote[] =
-    inlineDocNote.length > 0
-      ? [
-          {
-            sourceId: READWISE_READER_SOURCE_ID,
-            remoteNoteId: remoteDocId,
-            text: inlineDocNote,
-            updatedAt: docMeta.updatedAt,
-          },
-        ]
-      : [];
-
-  const highlights: RemoteHighlight[] = [];
-  for (const record of cachedHighlights) {
-    if (record.content.length === 0 && record.notes.length === 0) {
-      continue;
-    }
-    highlights.push({
-      sourceId: READWISE_READER_SOURCE_ID,
-      remoteHighlightId: record.id,
-      text: record.content,
-      note: record.notes,
-      tags: record.tags,
-      sourceItemUrl: record.url,
-      sortOrder: {
-        locationOffset: record.locationOffset,
-        createdAt: record.createdAt,
-        remoteHighlightId: record.id,
-      },
-      updatedAt: record.updatedAt,
-    });
-  }
-  highlights.sort(compareHighlights);
-
-  return {
-    doc: docMeta,
-    documentNotes,
-    highlights,
-    isCompleteChildrenSnapshot: true,
-  };
-}
-
-function mapReaderError(
+function mapSourceError(
   error: unknown,
   signal: AbortSignal | undefined,
   nowMs: number,
@@ -257,13 +162,7 @@ function mapReaderError(
 }
 
 type RemoteImportFetchResult =
-  | {
-      readonly kind: 'ok';
-      readonly rawDoc: RawReaderItem;
-      readonly deltaHighlights: readonly RawReaderItem[];
-      readonly deltaNotes: readonly RawReaderItem[];
-      readonly deltaStartedAt: string;
-    }
+  | { readonly kind: 'ok'; readonly bundle: RemoteDocBundle }
   | { readonly kind: 'not_found' }
   | { readonly kind: 'error'; readonly outcome: ImportExecutionOutcome };
 
@@ -315,6 +214,11 @@ export async function executeImportRun(
       }
     };
 
+    let resolveCommitGate!: (gate: SingleDocCommitGate) => void;
+    const commitGatePromise = new Promise<SingleDocCommitGate>((resolve) => {
+      resolveCommitGate = resolve;
+    });
+
     const sessionPromise = prepareGraphWriteSession({
       sdk: params.sdk,
       token: params.token,
@@ -322,115 +226,52 @@ export async function executeImportRun(
       now: nowFn,
     });
 
-    const remoteFetchPromise: Promise<RemoteImportFetchResult> = (async (): Promise<RemoteImportFetchResult> => {
-      let fetchedItems: readonly RawReaderItem[];
-      try {
-        fetchedItems = await runSourceEffect(
-          fetchItemById({
-            client: params.readerClient,
-            token: params.token,
-            id: params.remoteDocId,
-            hooks: createWaitHooks({ kind: 'fetch_doc' }, emitFetchProgress),
-          }),
-          fetchSignal,
-        );
-      } catch (error) {
-        return {
-          kind: 'error',
-          outcome: mapReaderError(error, fetchSignal, nowFn(), secrets),
-        };
-      }
-
-      if (fetchSignal.aborted) {
-        return { kind: 'error', outcome: { kind: 'cancelled' } };
-      }
-
-      const rawDoc = pickFetchedDoc(fetchedItems, params.remoteDocId);
-      if (rawDoc === null) {
-        return { kind: 'not_found' };
-      }
-
-      const hlState = await params.catalogManager.getHighlightsForImport(params.token);
-      if (fetchSignal.aborted) {
-        return { kind: 'error', outcome: { kind: 'cancelled' } };
-      }
-
-      const deltaStartedAt = new Date(nowFn()).toISOString();
-      const effectiveUpdatedAfter =
-        hlState.highlightsSyncedThrough !== null
-          ? subtractSeconds(hlState.highlightsSyncedThrough, HIGHLIGHT_DELTA_OVERLAP_SECONDS)
-          : undefined;
-
-      let deltaHighlights: readonly RawReaderItem[];
-      let deltaNotes: readonly RawReaderItem[];
-      try {
-        const hlPage = await runSourceEffect(
-          fetchAllListPages({
-            client: params.readerClient,
-            token: params.token,
-            baseParams:
-              effectiveUpdatedAfter !== undefined
-                ? { category: 'highlight', updatedAfter: effectiveUpdatedAfter }
-                : { category: 'highlight' },
-            onProgress: emitFetchProgress,
-          }),
-          fetchSignal,
-        );
-        deltaHighlights = hlPage.items;
-
-        if (effectiveUpdatedAfter !== undefined) {
-          const notePage = await runSourceEffect(
-            fetchAllListPages({
-              client: params.readerClient,
-              token: params.token,
-              baseParams: { category: 'note', updatedAfter: effectiveUpdatedAfter },
-              onProgress: emitFetchProgress,
-            }),
-            fetchSignal,
-          );
-          deltaNotes = notePage.items;
-        } else {
-          deltaNotes = [];
+    const remoteFetchPromise: Promise<RemoteImportFetchResult> = runSourceEffect(
+      params.sourceAdapter.fetchSingleDoc({
+        credentials: { token: params.token },
+        remoteDocId: params.remoteDocId,
+        beforeCommit: Effect.promise(() => commitGatePromise),
+        onProgress: emitFetchProgress,
+      }),
+      fetchSignal,
+      params.now,
+    )
+      .then((bundle): RemoteImportFetchResult => ({ kind: 'ok', bundle }))
+      .catch((error: unknown): RemoteImportFetchResult => {
+        if (error instanceof SourceNotFoundError) {
+          return { kind: 'not_found' };
         }
-      } catch (error) {
         return {
           kind: 'error',
-          outcome: mapReaderError(error, fetchSignal, nowFn(), secrets),
+          outcome: mapSourceError(error, fetchSignal, nowFn(), secrets),
         };
-      }
-
-      if (fetchSignal.aborted) {
-        return { kind: 'error', outcome: { kind: 'cancelled' } };
-      }
-
-      return {
-        kind: 'ok',
-        rawDoc,
-        deltaHighlights,
-        deltaNotes,
-        deltaStartedAt,
-      };
-    })().catch((error: unknown): RemoteImportFetchResult => ({
-      kind: 'error',
-      outcome: mapReaderError(error, fetchSignal, nowFn(), secrets),
-    }));
+      });
 
     let sessionResult;
     let remoteResult: RemoteImportFetchResult;
     try {
       sessionResult = await sessionPromise;
       if (!sessionResult.ok) {
+        resolveCommitGate({ commit: false });
         fetchAbortController.abort();
         return sessionResult.failure;
       }
 
       if (params.signal?.aborted) {
+        resolveCommitGate({ commit: false });
         fetchAbortController.abort();
         return { kind: 'cancelled' };
       }
 
+      resolveCommitGate({
+        commit: true,
+        includePureFeed:
+          sessionResult.session.sharedConfig.sources.readwiseReader.importRules.includePureFeed,
+      });
+
       remoteResult = await remoteFetchPromise;
     } finally {
+      resolveCommitGate({ commit: false });
       fetchAbortController.abort();
       params.signal?.removeEventListener('abort', onParentAbort);
     }
@@ -444,40 +285,12 @@ export async function executeImportRun(
     }
 
     if (remoteResult.kind === 'not_found') {
-      try {
-        await params.catalogManager.evictDoc(params.remoteDocId);
-      } catch (error) {
-        console.error(
-          '[logseq-folio] failed to evict missing doc from catalog cache',
-          redactError(error, secrets),
-        );
-      }
       return { kind: 'not_found', remoteDocId: params.remoteDocId };
     }
 
     const { sharedConfig, snapshot, bindings } = sessionResult.session;
     const warnings: SyncWarning[] = [...sessionResult.session.warnings];
-    const { rawDoc, deltaHighlights, deltaNotes, deltaStartedAt } = remoteResult;
-
-    try {
-      await params.catalogManager.mergeImportDelta({
-        token: params.token,
-        rawDoc,
-        deltaHighlights,
-        deltaNotes,
-        nextHighlightsWatermark: deltaStartedAt,
-        includePureFeed: sharedConfig.sources.readwiseReader.importRules.includePureFeed,
-      });
-    } catch (error) {
-      console.error(
-        '[logseq-folio] failed to merge import delta into catalog cache',
-        redactError(error, secrets),
-      );
-    }
-
-    const mergedState = await params.catalogManager.getHighlightsForImport(params.token);
-    const docHighlights = mergedState.byDocId[params.remoteDocId] ?? [];
-    const bundle = assembleSingleImportBundle(rawDoc, params.remoteDocId, docHighlights);
+    const { bundle } = remoteResult;
 
     if (params.signal?.aborted) {
       return { kind: 'cancelled' };

@@ -1,18 +1,25 @@
 import type { BlockEntity, ILSPluginUser, PageEntity } from '@logseq/libs/dist/LSPlugin';
 import * as Effect from 'effect/Effect';
+import * as Scope from 'effect/Scope';
 import { describe, expect, it, vi } from 'vitest';
-import { CatalogManager } from '../../src/catalog/catalog-manager';
+import { makeCatalogCoordinator } from '../../src/catalog/catalog-coordinator';
 import type { ProgressDescriptor } from '../../src/i18n/descriptors';
 import { formatProgress } from '../../src/i18n/dictionary';
 import {
-  CatalogCacheStorage,
+  catalogDocsFileKey,
   computeTokenFingerprint,
+  makeCatalogStorageFromPort,
 } from '../../src/catalog/storage';
 import type {
   CatalogDocsCacheV1,
-  CatalogHighlightsCacheV1,
   CatalogStoragePort,
 } from '../../src/catalog/types';
+import { createReadwiseSourceAdapter } from '../../src/sources/readwise/adapter';
+import {
+  catalogHighlightsFileKey,
+  createReadwiseCatalogDriver,
+  type CatalogHighlightsCacheV1,
+} from '../../src/sources/readwise/catalog-driver';
 import {
   createDefaultGraphConfig,
   extractPropEnablement,
@@ -41,6 +48,48 @@ import type {
   ReaderListPageResponse,
   ReaderListParams,
 } from '../../src/sources/readwise/http-client';
+
+function createTestCacheWriter(port: CatalogStoragePort) {
+  return {
+    writeDocs: (configPageUuid: string, data: CatalogDocsCacheV1) =>
+      port.writeText(catalogDocsFileKey(configPageUuid), JSON.stringify(data)),
+    writeHighlights: (configPageUuid: string, data: CatalogHighlightsCacheV1) =>
+      port.writeText(catalogHighlightsFileKey(configPageUuid), JSON.stringify(data)),
+  };
+}
+
+function createTestImportStack(
+  readerClient: {
+    readonly listPage: ReturnType<typeof mockListPage>;
+  },
+  port: CatalogStoragePort,
+) {
+  const storage = makeCatalogStorageFromPort(port);
+  const scope = Scope.makeUnsafe();
+  const driver = createReadwiseCatalogDriver(readerClient, storage);
+  const coordinator = Effect.runSync(
+    makeCatalogCoordinator({ driver, storage }).pipe(Scope.provide(scope)),
+  );
+  const sourceAdapter = createReadwiseSourceAdapter(
+    {
+      verifyAuth: () => Effect.succeed(true),
+      listPage: readerClient.listPage,
+    },
+    { catalog: driver, catalogCoordinator: coordinator },
+  );
+  return {
+    driver,
+    coordinator,
+    sourceAdapter,
+    bindGraph: (params: { configPageUuid: string; token: string; includePureFeed: boolean }) =>
+      Effect.runPromise(coordinator.bindGraph(params)),
+    getView: () => coordinator.getView(),
+    getHighlightsForImport: async (token: string) => {
+      const state = await Effect.runPromise(coordinator.getState());
+      return Effect.runPromise(driver.getHighlightsForImport(token, state.boundConfigPageUuid));
+    },
+  };
+}
 
 function mockListPage(
   fn: (
@@ -324,7 +373,7 @@ describe('runtime/import-runner', () => {
     });
 
     const { port } = createMemoryStoragePort();
-    const storage = new CatalogCacheStorage(port);
+    const storage = createTestCacheWriter(port);
     const fp = await computeTokenFingerprint(TEST_TOKEN);
 
     const warmHighlights: CatalogHighlightsCacheV1 = {
@@ -393,12 +442,8 @@ describe('runtime/import-runner', () => {
       },
     );
 
-    const catalogManager = new CatalogManager({
-      readerClient: { listPage },
-      storage,
-      now: () => Date.parse('2026-12-07T10:05:00.000Z'),
-    });
-    await catalogManager.bindGraph({
+    const stack = createTestImportStack({ listPage }, port);
+    await stack.bindGraph({
       configPageUuid: CONFIG_PAGE_UUID,
       token: TEST_TOKEN,
       includePureFeed: false,
@@ -407,8 +452,7 @@ describe('runtime/import-runner', () => {
     const phaseEvents: Array<{ phase: string; detail?: ProgressDescriptor }> = [];
     const outcome = await executeImportRun({
       sdk,
-      readerClient: { listPage },
-      catalogManager,
+      sourceAdapter: stack.sourceAdapter,
       token: TEST_TOKEN,
       remoteDocId: 'doc-warm',
       now: () => Date.parse('2026-12-07T10:05:00.000Z'),
@@ -475,7 +519,6 @@ describe('runtime/import-runner', () => {
     });
 
     const { port } = createMemoryStoragePort();
-    const storage = new CatalogCacheStorage(port);
     const requestedParams: ReaderListParams[] = [];
 
     const listPage = mockListPage(
@@ -525,12 +568,8 @@ describe('runtime/import-runner', () => {
       },
     );
 
-    const catalogManager = new CatalogManager({
-      readerClient: { listPage },
-      storage,
-      now: () => Date.parse('2026-12-07T11:00:00.000Z'),
-    });
-    await catalogManager.bindGraph({
+    const stack = createTestImportStack({ listPage }, port);
+    await stack.bindGraph({
       configPageUuid: CONFIG_PAGE_UUID,
       token: TEST_TOKEN,
       includePureFeed: false,
@@ -538,8 +577,7 @@ describe('runtime/import-runner', () => {
 
     const first = await executeImportRun({
       sdk,
-      readerClient: { listPage },
-      catalogManager,
+      sourceAdapter: stack.sourceAdapter,
       token: TEST_TOKEN,
       remoteDocId: 'doc-cold-1',
       now: () => Date.parse('2026-12-07T11:00:00.000Z'),
@@ -560,8 +598,7 @@ describe('runtime/import-runner', () => {
 
     const second = await executeImportRun({
       sdk,
-      readerClient: { listPage },
-      catalogManager,
+      sourceAdapter: stack.sourceAdapter,
       token: TEST_TOKEN,
       remoteDocId: 'doc-cold-2',
       now: () => Date.parse('2026-12-07T11:05:00.000Z'),
@@ -611,15 +648,11 @@ describe('runtime/import-runner', () => {
       },
     );
 
-    const catalogManager = new CatalogManager({
-      readerClient: { listPage },
-      storage: port,
-    });
+    const stack = createTestImportStack({ listPage }, port);
 
     const outcome = await executeImportRun({
       sdk,
-      readerClient: { listPage },
-      catalogManager,
+      sourceAdapter: stack.sourceAdapter,
       token: TEST_TOKEN,
       remoteDocId: 'doc-pure-feed',
     });
@@ -650,7 +683,7 @@ describe('runtime/import-runner', () => {
     });
 
     const { port } = createMemoryStoragePort();
-    const storage = new CatalogCacheStorage(port);
+    const storage = createTestCacheWriter(port);
     const fp = await computeTokenFingerprint(TEST_TOKEN);
 
     const cachedDocs: CatalogDocsCacheV1 = {
@@ -707,28 +740,24 @@ describe('runtime/import-runner', () => {
       results: [],
     }));
 
-    const catalogManager = new CatalogManager({
-      readerClient: { listPage },
-      storage,
-    });
-    await catalogManager.bindGraph({
+    const stack = createTestImportStack({ listPage }, port);
+    await stack.bindGraph({
       configPageUuid: CONFIG_PAGE_UUID,
       token: TEST_TOKEN,
       includePureFeed: false,
     });
-    expect(catalogManager.getView().entries).toHaveLength(1);
+    expect(stack.getView().entries).toHaveLength(1);
 
     const outcome = await executeImportRun({
       sdk,
-      readerClient: { listPage },
-      catalogManager,
+      sourceAdapter: stack.sourceAdapter,
       token: TEST_TOKEN,
       remoteDocId: 'doc-deleted',
     });
 
     expect(outcome).toEqual({ kind: 'not_found', remoteDocId: 'doc-deleted' });
-    expect(catalogManager.getView().entries).toHaveLength(0);
-    const hlAfter = await catalogManager.getHighlightsForImport(TEST_TOKEN);
+    expect(stack.getView().entries).toHaveLength(0);
+    const hlAfter = await stack.getHighlightsForImport(TEST_TOKEN);
     expect(hlAfter.byDocId['doc-deleted']).toBeUndefined();
     expect(writeCalls).toHaveLength(0);
   });
@@ -823,15 +852,11 @@ describe('runtime/import-runner', () => {
       },
     );
 
-    const catalogManager = new CatalogManager({
-      readerClient: { listPage },
-      storage: port,
-    });
+    const stack = createTestImportStack({ listPage }, port);
 
     const outcome = await executeImportRun({
       sdk,
-      readerClient: { listPage },
-      catalogManager,
+      sourceAdapter: stack.sourceAdapter,
       token: TEST_TOKEN,
       remoteDocId: 'doc-existing',
     });
@@ -951,7 +976,7 @@ describe('runtime/import-runner', () => {
     });
 
     const { port } = createMemoryStoragePort();
-    const storage = new CatalogCacheStorage(port);
+    const storage = createTestCacheWriter(port);
     const fp = await computeTokenFingerprint(TEST_TOKEN);
     await storage.writeHighlights(CONFIG_PAGE_UUID, {
       version: 1,
@@ -1023,11 +1048,8 @@ describe('runtime/import-runner', () => {
       },
     );
 
-    const catalogManager = new CatalogManager({
-      readerClient: { listPage },
-      storage,
-    });
-    await catalogManager.bindGraph({
+    const stack = createTestImportStack({ listPage }, port);
+    await stack.bindGraph({
       configPageUuid: CONFIG_PAGE_UUID,
       token: TEST_TOKEN,
       includePureFeed: false,
@@ -1035,8 +1057,7 @@ describe('runtime/import-runner', () => {
 
     const outcome = await executeImportRun({
       sdk,
-      readerClient: { listPage },
-      catalogManager,
+      sourceAdapter: stack.sourceAdapter,
       token: TEST_TOKEN,
       remoteDocId: 'doc-hl-clear',
       now: () => Date.parse('2026-12-07T09:25:00.000Z'),
@@ -1047,7 +1068,7 @@ describe('runtime/import-runner', () => {
       expect(outcome.action).toBe('updated');
     }
 
-    const hlCacheAfter = await catalogManager.getHighlightsForImport(TEST_TOKEN);
+    const hlCacheAfter = await stack.getHighlightsForImport(TEST_TOKEN);
     expect(hlCacheAfter.byDocId['doc-hl-clear']?.[0]?.notes).toBe('');
 
     const noteBlockUpdate = writeCalls.find(
@@ -1092,15 +1113,11 @@ describe('runtime/import-runner', () => {
       },
     );
 
-    const catalogManager = new CatalogManager({
-      readerClient: { listPage },
-      storage: port,
-    });
+    const stack = createTestImportStack({ listPage }, port);
 
     const outcome = await executeImportRun({
       sdk,
-      readerClient: { listPage },
-      catalogManager,
+      sourceAdapter: stack.sourceAdapter,
       token: TEST_TOKEN,
       remoteDocId: 'doc-dup-xyz123',
     });
@@ -1136,12 +1153,11 @@ describe('runtime/import-runner', () => {
         throw makeReadwiseAuthError(`Rejected Token ${TEST_TOKEN}`);
       }),
     };
-    const cm401 = new CatalogManager({ readerClient: client401, storage: port });
+    const stack401 = createTestImportStack(client401, port);
 
     const res401 = await executeImportRun({
       sdk,
-      readerClient: client401,
-      catalogManager: cm401,
+      sourceAdapter: stack401.sourceAdapter,
       token: TEST_TOKEN,
       remoteDocId: 'doc-any',
     });
@@ -1160,12 +1176,11 @@ describe('runtime/import-runner', () => {
         });
       }),
     };
-    const cm503 = new CatalogManager({ readerClient: client503, storage: port });
+    const stack503 = createTestImportStack(client503, port);
 
     const res503 = await executeImportRun({
       sdk,
-      readerClient: client503,
-      catalogManager: cm503,
+      sourceAdapter: stack503.sourceAdapter,
       token: TEST_TOKEN,
       remoteDocId: 'doc-any',
     });
@@ -1227,12 +1242,11 @@ describe('runtime/import-runner', () => {
     );
 
     const { port } = createMemoryStoragePort();
-    const catalogManager = new CatalogManager({ readerClient: { listPage }, storage: port });
+    const stack = createTestImportStack({ listPage }, port);
 
     const runPromise = executeImportRun({
       sdk,
-      readerClient: { listPage },
-      catalogManager,
+      sourceAdapter: stack.sourceAdapter,
       token: TEST_TOKEN,
       remoteDocId: 'doc-parallel',
       onPhase: (_phase, detail) => {
@@ -1286,13 +1300,12 @@ describe('runtime/import-runner', () => {
       ),
     };
 
-    const cmFail = new CatalogManager({ readerClient: slowRejectingClient, storage: port });
-    const mergeSpy = vi.spyOn(cmFail, 'mergeImportDelta');
+    const failStack = createTestImportStack(slowRejectingClient, port);
+    const mergeSpy = vi.spyOn(failStack.driver, 'mergeImportDelta');
 
     const failOutcome = await executeImportRun({
       sdk: missingConfigSdk,
-      readerClient: slowRejectingClient,
-      catalogManager: cmFail,
+      sourceAdapter: failStack.sourceAdapter,
       token: TEST_TOKEN,
       remoteDocId: 'doc-fail',
     });
@@ -1354,11 +1367,10 @@ describe('runtime/import-runner', () => {
       },
     );
 
-    const catalogManager = new CatalogManager({ readerClient: { listPage }, storage: port });
+    const stack = createTestImportStack({ listPage }, port);
     const outcome = await executeImportRun({
       sdk,
-      readerClient: { listPage },
-      catalogManager,
+      sourceAdapter: stack.sourceAdapter,
       token: TEST_TOKEN,
       remoteDocId: 'doc-import-disabled',
     });

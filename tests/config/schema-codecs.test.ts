@@ -2,20 +2,17 @@ import { Clock, Effect, Fiber, Scope } from 'effect';
 import { TestClock } from 'effect/testing';
 import { describe, expect, it } from 'vitest';
 import {
-  CatalogCacheStorage,
   CatalogStorage,
   catalogDocsFileKey,
-  catalogHighlightsFileKey,
   computeTokenFingerprint,
-  createLogseqFileStorageAdapter,
   parseCatalogDocsCache,
-  parseCatalogHighlightsCache,
 } from '../../src/catalog/storage';
-import type {
-  CatalogDocsCacheV1,
-  CatalogHighlightsCacheV1,
-  CatalogStoragePort,
-} from '../../src/catalog/types';
+import type { CatalogDocsCacheV1, CatalogStoragePort } from '../../src/catalog/types';
+import {
+  catalogHighlightsFileKey,
+  parseCatalogHighlightsCache,
+  type CatalogHighlightsCacheV1,
+} from '../../src/sources/readwise/catalog-driver';
 import {
   createDefaultGraphConfig,
   parseGraphSharedConfig,
@@ -320,7 +317,7 @@ describe('CatalogStorage Schema codecs, Semaphore serialization, and Effect test
     ).toBeNull();
   });
 
-  it('serializes concurrent writes per key via Effect Semaphore(1) in CatalogStorage and CatalogCacheStorage', async () => {
+  it('serializes concurrent writes per key via Effect Semaphore(1) in CatalogStorage', async () => {
     const events: string[] = [];
     let activeSameKey = 0;
     let maxConcurrentSameKey = 0;
@@ -399,22 +396,33 @@ describe('CatalogStorage Schema codecs, Semaphore serialization, and Effect test
       `end:${catalogDocsFileKey('graph-1')}`,
     ]);
 
-    const cache = new CatalogCacheStorage(createMemoryPort().port);
+    const memPort = createMemoryPort().port;
     const hlCache: CatalogHighlightsCacheV1 = {
       version: 1,
       tokenFingerprint: '0123456789abcdef',
       highlightsSyncedThrough: null,
       byDocId: {},
     };
-    await cache.writeHighlights('graph-2', hlCache);
-    expect(await cache.readHighlights('graph-2')).toEqual(hlCache);
-    await cache.removeAll('graph-2');
-    expect(await cache.readHighlights('graph-2')).toBeNull();
+    const hlKey = catalogHighlightsFileKey('graph-2');
+    const hlRead = await runEffect(
+      Effect.gen(function* () {
+        const storage = yield* CatalogStorage;
+        yield* storage.writeText(hlKey, JSON.stringify(hlCache));
+        const raw = yield* storage.readText(hlKey);
+        const parsed = raw === null ? null : parseCatalogHighlightsCache(raw);
+        yield* storage.removeKey(hlKey);
+        const afterRemove = yield* storage.readText(hlKey);
+        return { parsed, afterRemove };
+      }),
+      CatalogStorage.layerFromPort(memPort),
+    );
+    expect(hlRead.parsed).toEqual(hlCache);
+    expect(hlRead.afterRemove).toBeNull();
   });
 
-  it('adapts Logseq FileStorage and runs scoped / TestClock helpers cleanly', async () => {
+  it('adapts Logseq FileStorage via CatalogStorage.layerFromLogseqFileStorage and runs scoped / TestClock helpers cleanly', async () => {
     const store = new Map<string, string>();
-    const adapter = createLogseqFileStorageAdapter({
+    const fsLayer = CatalogStorage.layerFromLogseqFileStorage({
       FileStorage: {
         hasItem: async (k: string) => store.has(k),
         getItem: async (k: string) => store.get(k),
@@ -428,11 +436,21 @@ describe('CatalogStorage Schema codecs, Semaphore serialization, and Effect test
     });
 
     const key = catalogHighlightsFileKey('cfg-1');
-    expect(await adapter.readText(key)).toBeNull();
-    await adapter.writeText(key, '{"ok":true}');
-    expect(await adapter.readText(key)).toBe('{"ok":true}');
-    await adapter.remove(key);
-    expect(await adapter.readText(key)).toBeNull();
+    const fsOps = await runEffect(
+      Effect.gen(function* () {
+        const storage = yield* CatalogStorage;
+        const initial = yield* storage.readText(key);
+        yield* storage.writeText(key, '{"ok":true}');
+        const written = yield* storage.readText(key);
+        yield* storage.removeKey(key);
+        const afterRemove = yield* storage.readText(key);
+        return { initial, written, afterRemove };
+      }),
+      fsLayer,
+    );
+    expect(fsOps.initial).toBeNull();
+    expect(fsOps.written).toBe('{"ok":true}');
+    expect(fsOps.afterRemove).toBeNull();
 
     let finalized = false;
     const scopedValue = await runEffectScoped(

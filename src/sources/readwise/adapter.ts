@@ -1,5 +1,8 @@
+import * as Clock from 'effect/Clock';
 import * as Effect from 'effect/Effect';
+import type { CatalogCoordinator } from '../../catalog/catalog-coordinator';
 import type { ReadwiseAdmissionRules } from '../../config/graph-config';
+import { redactError } from '../../dev/redact';
 import type { RemoteDocBundle } from '../../domain/types';
 import type {
   SourceAdapter,
@@ -9,10 +12,12 @@ import type {
   SourceSyncBatch,
   SourceSyncContext,
 } from '../types';
+import type { ReadwiseCatalogDriver, ReadwiseSyncCatalogPayload } from './catalog-driver';
+import { assembleSingleImportBundle, mergeHighlightsAndNotes } from './catalog-mapper';
 import { makeReadwiseNotFoundError } from './errors';
 import type { RawReaderItem, ReaderHttpClient } from './http-client';
-import { fetchAndHydrateReaderBundles, type SyncCatalogCoverage } from './hydrator';
-import { createWaitHooks, fetchItemById } from './list-pager';
+import { fetchAndHydrateReaderBundles } from './hydrator';
+import { createWaitHooks, fetchAllListPages, fetchItemById, subtractSeconds } from './list-pager';
 import {
   READWISE_READER_SOURCE_ID,
   assembleDocumentBundles,
@@ -20,9 +25,13 @@ import {
   readNonEmptyString,
 } from './parser';
 
-export interface ReadwiseSyncCatalogPayload {
-  readonly rawItems: readonly RawReaderItem[];
-  readonly catalogCoverage: SyncCatalogCoverage;
+export type { ReadwiseSyncCatalogPayload };
+
+const HIGHLIGHT_DELTA_OVERLAP_SECONDS = 60;
+
+export interface ReadwiseSourceAdapterOptions {
+  readonly catalog?: ReadwiseCatalogDriver;
+  readonly catalogCoordinator?: CatalogCoordinator;
 }
 
 function pickFetchedDoc(
@@ -46,12 +55,31 @@ function pickFetchedDoc(
   return items[0] ?? null;
 }
 
+function buildTokenSecrets(token: string): readonly string[] {
+  const trimmed = token.trim();
+  const secrets: string[] = [];
+  if (token.length > 0) {
+    secrets.push(token);
+  }
+  if (trimmed.length > 0 && trimmed !== token) {
+    secrets.push(trimmed);
+  }
+  return secrets;
+}
+
 export class ReadwiseSourceAdapter implements SourceAdapter {
   readonly sourceId = READWISE_READER_SOURCE_ID;
+  readonly catalog?: ReadwiseCatalogDriver;
   private readonly client: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'>;
+  private readonly catalogCoordinator?: CatalogCoordinator;
 
-  constructor(client: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'>) {
+  constructor(
+    client: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'>,
+    options?: ReadwiseSourceAdapterOptions,
+  ) {
     this.client = client;
+    this.catalog = options?.catalog;
+    this.catalogCoordinator = options?.catalogCoordinator;
   }
 
   verifyCredentials(credentials: SourceCredentials): Effect.Effect<boolean, SourceError> {
@@ -92,32 +120,130 @@ export class ReadwiseSourceAdapter implements SourceAdapter {
 
   fetchSingleDoc(ctx: SourceSingleDocContext): Effect.Effect<RemoteDocBundle, SourceError> {
     const client = this.client;
+    const catalog = this.catalog;
+    const coordinator = this.catalogCoordinator;
+    const token = ctx.credentials.token;
+    const secrets = buildTokenSecrets(token);
+
     return Effect.gen(function* () {
       const items = yield* fetchItemById({
         client,
-        token: ctx.credentials.token,
+        token,
         id: ctx.remoteDocId,
         hooks: createWaitHooks({ kind: 'fetch_doc' }, ctx.onProgress),
       });
       const rawDoc = pickFetchedDoc(items, ctx.remoteDocId);
+
       if (rawDoc === null) {
+        const gate = ctx.beforeCommit
+          ? yield* ctx.beforeCommit
+          : { commit: true, includePureFeed: ctx.includePureFeed };
+        if (gate.commit) {
+          if (coordinator) {
+            yield* coordinator.evictDoc(ctx.remoteDocId).pipe(
+              Effect.catchDefect((error) =>
+                Effect.sync(() => {
+                  console.error(
+                    '[logseq-folio] failed to evict missing doc from catalog cache',
+                    redactError(error, secrets),
+                  );
+                }),
+              ),
+            );
+          } else if (catalog) {
+            yield* catalog.evictHighlightsForDoc(ctx.remoteDocId, null, null);
+          }
+        }
         return yield* Effect.fail(makeReadwiseNotFoundError(ctx.remoteDocId));
       }
-      const bundles = assembleDocumentBundles({
-        items: [rawDoc],
-        isCompleteChildrenSnapshot: false,
+
+      if (!catalog) {
+        const bundles = assembleDocumentBundles({
+          items: [rawDoc],
+          isCompleteChildrenSnapshot: false,
+        });
+        const bundle = bundles[0];
+        if (!bundle) {
+          return yield* Effect.fail(makeReadwiseNotFoundError(ctx.remoteDocId));
+        }
+        return bundle;
+      }
+
+      const initialState = coordinator ? yield* coordinator.getState() : null;
+      const hlState = yield* catalog.getHighlightsForImport(
+        token,
+        initialState?.boundConfigPageUuid ?? null,
+      );
+      const deltaStartedAt = new Date(yield* Clock.currentTimeMillis).toISOString();
+      const effectiveUpdatedAfter =
+        hlState.highlightsSyncedThrough !== null
+          ? subtractSeconds(hlState.highlightsSyncedThrough, HIGHLIGHT_DELTA_OVERLAP_SECONDS)
+          : undefined;
+
+      const hlPage = yield* fetchAllListPages({
+        client,
+        token,
+        baseParams:
+          effectiveUpdatedAfter !== undefined
+            ? { category: 'highlight', updatedAfter: effectiveUpdatedAfter }
+            : { category: 'highlight' },
+        onProgress: ctx.onProgress,
       });
-      const bundle = bundles[0];
-      if (!bundle) {
-        return yield* Effect.fail(makeReadwiseNotFoundError(ctx.remoteDocId));
+      const deltaHighlights = hlPage.items;
+
+      let deltaNotes: readonly RawReaderItem[] = [];
+      if (effectiveUpdatedAfter !== undefined) {
+        const notePage = yield* fetchAllListPages({
+          client,
+          token,
+          baseParams: { category: 'note', updatedAfter: effectiveUpdatedAfter },
+          onProgress: ctx.onProgress,
+        });
+        deltaNotes = notePage.items;
       }
-      return bundle;
+
+      const gate = ctx.beforeCommit
+        ? yield* ctx.beforeCommit
+        : { commit: true, includePureFeed: ctx.includePureFeed };
+
+      let mergedByDocId = mergeHighlightsAndNotes(hlState.byDocId, [
+        ...deltaHighlights,
+        ...deltaNotes,
+      ]);
+
+      if (gate.commit) {
+        const host = coordinator ? coordinator.createDriverHost() : null;
+        mergedByDocId = yield* catalog
+          .mergeImportDelta(host, {
+            token,
+            rawDoc,
+            deltaHighlights,
+            deltaNotes,
+            nextHighlightsWatermark: deltaStartedAt,
+            includePureFeed: gate.includePureFeed ?? ctx.includePureFeed ?? false,
+          })
+          .pipe(
+            Effect.catchDefect((error) =>
+              Effect.sync(() => {
+                console.error(
+                  '[logseq-folio] failed to merge import delta into catalog cache',
+                  redactError(error, secrets),
+                );
+                return mergedByDocId;
+              }),
+            ),
+          );
+      }
+
+      const docHighlights = mergedByDocId[ctx.remoteDocId] ?? [];
+      return assembleSingleImportBundle(rawDoc, ctx.remoteDocId, docHighlights);
     });
   }
 }
 
 export function createReadwiseSourceAdapter(
   client: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'>,
+  options?: ReadwiseSourceAdapterOptions,
 ): ReadwiseSourceAdapter {
-  return new ReadwiseSourceAdapter(client);
+  return new ReadwiseSourceAdapter(client, options);
 }

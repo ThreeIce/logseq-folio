@@ -23,6 +23,7 @@ import {
   getUniqueDefaultPropSpecs,
 } from '../../src/domain/schema-specs';
 import type { GraphSnapshot, RemoteDocumentMeta } from '../../src/domain/types';
+import type { ReadwiseSyncCatalogPayload } from '../../src/sources/readwise/catalog-driver';
 import {
   makeReadwiseAuthError,
   makeReadwiseTransientError,
@@ -527,8 +528,9 @@ describe('runtime/sync-runner', () => {
     expect(fingerprintCommits.length).toBeGreaterThanOrEqual(1);
 
     expect(outcome.catalogIngest).toBeDefined();
-    expect(outcome.catalogIngest?.coverage).toBe('incremental');
-    expect(outcome.catalogIngest?.rawItems.map((i) => i.id)).toEqual(
+    const catalogPayload = outcome.catalogIngest?.payload as ReadwiseSyncCatalogPayload | undefined;
+    expect(catalogPayload?.catalogCoverage).toBe('incremental');
+    expect(catalogPayload?.rawItems.map((i) => i.id)).toEqual(
       expect.arrayContaining(['doc-1', 'doc-2']),
     );
     expect(outcome.catalogIngest?.updatedAfterUsed).toBe('2026-12-05T08:59:00.000Z');

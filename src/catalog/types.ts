@@ -1,10 +1,5 @@
 import type { UserFacingError } from '../domain/types';
 import type { ProgressDescriptor } from '../i18n/descriptors';
-import type { RawReaderItem, ReaderLocationFilter } from '../sources/readwise/http-client';
-import type { SyncCatalogCoverage } from '../sources/readwise/hydrator';
-import type { CachedHighlightRecord } from '../sources/readwise/parser';
-
-export type { CachedHighlightRecord };
 
 export interface CatalogEntry {
   readonly remoteDocId: string;
@@ -23,10 +18,6 @@ export interface CatalogEntry {
   readonly sortTimestampMs: number;
 }
 
-export function isPureFeedCatalogEntry(entry: CatalogEntry): boolean {
-  return entry.location === 'feed' && !entry.hasHighlight && !entry.hasDocumentNote;
-}
-
 export type CatalogCompleteness = 'phase1_library_only' | 'complete';
 
 export interface CatalogDocsCacheV1 {
@@ -39,19 +30,12 @@ export interface CatalogDocsCacheV1 {
   readonly entries: readonly CatalogEntry[];
 }
 
-export interface CatalogHighlightsCacheV1 {
-  readonly version: 1;
-  readonly tokenFingerprint: string;
-  readonly highlightsSyncedThrough: string | null;
-  readonly byDocId: Readonly<Record<string, readonly CachedHighlightRecord[]>>;
-}
-
 export type CatalogFreshnessState =
   | { readonly kind: 'empty' }
   | {
       readonly kind: 'cold_phase1_library';
       readonly loadedCount: number;
-      readonly currentLocation: ReaderLocationFilter;
+      readonly currentLocation: string;
       readonly detail: ProgressDescriptor;
     }
   | {
@@ -95,8 +79,7 @@ export interface CatalogSnapshotView {
 }
 
 export interface CatalogIngestSyncParams {
-  readonly rawItems: readonly RawReaderItem[];
-  readonly coverage: SyncCatalogCoverage;
+  readonly payload: unknown;
   readonly scanStartedAt: string;
   readonly maxRemoteUpdatedAt: string | null;
   readonly updatedAfterUsed: string | null;

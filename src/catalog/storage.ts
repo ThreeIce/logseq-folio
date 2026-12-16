@@ -5,12 +5,7 @@ import * as Layer from 'effect/Layer';
 import * as Option from 'effect/Option';
 import * as Schema from 'effect/Schema';
 import * as Semaphore from 'effect/Semaphore';
-import type {
-  CachedHighlightRecord,
-  CatalogDocsCacheV1,
-  CatalogHighlightsCacheV1,
-  CatalogStoragePort,
-} from './types';
+import type { CatalogDocsCacheV1, CatalogStoragePort } from './types';
 
 function fnv1a32(input: Uint8Array, seed: number): number {
   let hash = seed >>> 0;
@@ -43,10 +38,6 @@ export function catalogDocsFileKey(configPageUuid: string): string {
   return `catalog-docs-v1-${configPageUuid}.json`;
 }
 
-export function catalogHighlightsFileKey(configPageUuid: string): string {
-  return `catalog-highlights-v1-${configPageUuid}.json`;
-}
-
 export const CatalogEntrySchema = Schema.Struct({
   remoteDocId: Schema.NonEmptyString,
   title: Schema.String,
@@ -64,18 +55,6 @@ export const CatalogEntrySchema = Schema.Struct({
   sortTimestampMs: Schema.Finite,
 });
 
-export const CachedHighlightRecordSchema = Schema.Struct({
-  id: Schema.NonEmptyString,
-  parentDocId: Schema.NonEmptyString,
-  content: Schema.String,
-  notes: Schema.String,
-  tags: Schema.Array(Schema.String),
-  url: Schema.NullOr(Schema.String),
-  locationOffset: Schema.NullOr(Schema.Finite),
-  createdAt: Schema.String,
-  updatedAt: Schema.String,
-});
-
 export const CatalogDocsCacheV1Schema = Schema.Struct({
   version: Schema.Literal(1),
   tokenFingerprint: Schema.NonEmptyString,
@@ -86,34 +65,12 @@ export const CatalogDocsCacheV1Schema = Schema.Struct({
   entries: Schema.Array(CatalogEntrySchema),
 });
 
-export const CatalogHighlightsCacheV1Schema = Schema.Struct({
-  version: Schema.Literal(1),
-  tokenFingerprint: Schema.NonEmptyString,
-  highlightsSyncedThrough: Schema.NullOr(Schema.String),
-  byDocId: Schema.Record(Schema.String, Schema.Array(CachedHighlightRecordSchema)),
-});
-
 const decodeDocsCacheOption = Schema.decodeUnknownOption(
   Schema.fromJsonString(CatalogDocsCacheV1Schema),
-);
-const decodeHighlightsCacheOption = Schema.decodeUnknownOption(
-  Schema.fromJsonString(CatalogHighlightsCacheV1Schema),
 );
 
 export function parseCatalogDocsCache(raw: string): CatalogDocsCacheV1 | null {
   return Option.getOrNull(decodeDocsCacheOption(raw));
-}
-
-export function parseCatalogHighlightsCache(raw: string): CatalogHighlightsCacheV1 | null {
-  const decoded = Option.getOrNull(decodeHighlightsCacheOption(raw));
-  if (decoded === null) {
-    return null;
-  }
-  const byDocId: Record<string, readonly CachedHighlightRecord[]> = { ...decoded.byDocId };
-  return {
-    ...decoded,
-    byDocId,
-  };
 }
 
 export class CatalogStorageError extends Schema.TaggedError<CatalogStorageError>()(
@@ -150,6 +107,9 @@ function makeKeyedSemaphore(): KeyedSemaphore {
 }
 
 export interface CatalogStorageShape {
+  readonly readText: (key: string) => Effect.Effect<string | null, CatalogStorageError>;
+  readonly writeText: (key: string, content: string) => Effect.Effect<void, CatalogStorageError>;
+  readonly removeKey: (key: string) => Effect.Effect<void, CatalogStorageError>;
   readonly readDocs: (
     configPageUuid: string,
   ) => Effect.Effect<CatalogDocsCacheV1 | null, CatalogStorageError>;
@@ -158,42 +118,25 @@ export interface CatalogStorageShape {
     cache: CatalogDocsCacheV1,
   ) => Effect.Effect<void, CatalogStorageError>;
   readonly removeDocs: (configPageUuid: string) => Effect.Effect<void, CatalogStorageError>;
-  readonly readHighlights: (
-    configPageUuid: string,
-  ) => Effect.Effect<CatalogHighlightsCacheV1 | null, CatalogStorageError>;
-  readonly writeHighlights: (
-    configPageUuid: string,
-    cache: CatalogHighlightsCacheV1,
-  ) => Effect.Effect<void, CatalogStorageError>;
-  readonly removeHighlights: (
-    configPageUuid: string,
-  ) => Effect.Effect<void, CatalogStorageError>;
-  readonly removeAll: (configPageUuid: string) => Effect.Effect<void, CatalogStorageError>;
 }
 
-function makeCatalogStorageFromPort(port: CatalogStoragePort): CatalogStorageShape {
+function buildCatalogStorageShape(rawPort: CatalogStoragePort): CatalogStorageShape {
   const lock = makeKeyedSemaphore();
 
-  const readKey = <T>(
-    key: string,
-    parse: (raw: string) => T | null,
-  ): Effect.Effect<T | null, CatalogStorageError> =>
+  const readText = (key: string): Effect.Effect<string | null, CatalogStorageError> =>
     lock.withKeyLock(
       key,
       Effect.tryPromise({
-        try: async () => {
-          const raw = await port.readText(key);
-          return raw === null ? null : parse(raw);
-        },
+        try: () => rawPort.readText(key),
         catch: (cause) => new CatalogStorageError({ operation: 'read', key, cause }),
       }),
     );
 
-  const writeKey = (key: string, serialized: string): Effect.Effect<void, CatalogStorageError> =>
+  const writeText = (key: string, content: string): Effect.Effect<void, CatalogStorageError> =>
     lock.withKeyLock(
       key,
       Effect.tryPromise({
-        try: () => port.writeText(key, serialized),
+        try: () => rawPort.writeText(key, content),
         catch: (cause) => new CatalogStorageError({ operation: 'write', key, cause }),
       }),
     );
@@ -202,31 +145,53 @@ function makeCatalogStorageFromPort(port: CatalogStoragePort): CatalogStorageSha
     lock.withKeyLock(
       key,
       Effect.tryPromise({
-        try: () => port.remove(key),
+        try: () => rawPort.remove(key),
         catch: (cause) => new CatalogStorageError({ operation: 'remove', key, cause }),
       }),
     );
 
   return {
+    readText,
+    writeText,
+    removeKey,
     readDocs: (configPageUuid) =>
-      readKey(catalogDocsFileKey(configPageUuid), parseCatalogDocsCache),
-    writeDocs: (configPageUuid, cache) =>
-      writeKey(catalogDocsFileKey(configPageUuid), JSON.stringify(cache)),
-    removeDocs: (configPageUuid) => removeKey(catalogDocsFileKey(configPageUuid)),
-    readHighlights: (configPageUuid) =>
-      readKey(catalogHighlightsFileKey(configPageUuid), parseCatalogHighlightsCache),
-    writeHighlights: (configPageUuid, cache) =>
-      writeKey(catalogHighlightsFileKey(configPageUuid), JSON.stringify(cache)),
-    removeHighlights: (configPageUuid) => removeKey(catalogHighlightsFileKey(configPageUuid)),
-    removeAll: (configPageUuid) =>
-      Effect.all(
-        [
-          removeKey(catalogDocsFileKey(configPageUuid)),
-          removeKey(catalogHighlightsFileKey(configPageUuid)),
-        ],
-        { concurrency: 'unbounded', discard: true },
+      Effect.map(readText(catalogDocsFileKey(configPageUuid)), (raw) =>
+        raw === null ? null : parseCatalogDocsCache(raw),
       ),
+    writeDocs: (configPageUuid, cache) =>
+      writeText(catalogDocsFileKey(configPageUuid), JSON.stringify(cache)),
+    removeDocs: (configPageUuid) => removeKey(catalogDocsFileKey(configPageUuid)),
   };
+}
+
+export function makeCatalogStorageFromPort(port: CatalogStoragePort): CatalogStorageShape {
+  return buildCatalogStorageShape(port);
+}
+
+export function makeCatalogStorageFromLogseqFileStorage(
+  sdk: Pick<ILSPluginUser, 'FileStorage'>,
+): CatalogStorageShape {
+  const fs = sdk.FileStorage;
+  return buildCatalogStorageShape({
+    async readText(key: string): Promise<string | null> {
+      const exists = await fs.hasItem(key);
+      if (!exists) {
+        return null;
+      }
+      const value: unknown = await fs.getItem(key);
+      return typeof value === 'string' ? value : null;
+    },
+    writeText(key: string, content: string): Promise<void> {
+      return fs.setItem(key, content);
+    },
+    async remove(key: string): Promise<void> {
+      const exists = await fs.hasItem(key);
+      if (!exists) {
+        return;
+      }
+      await fs.removeItem(key);
+    },
+  });
 }
 
 export class CatalogStorage extends Context.Service<CatalogStorage, CatalogStorageShape>()(
@@ -238,90 +203,5 @@ export class CatalogStorage extends Context.Service<CatalogStorage, CatalogStora
   static readonly layerFromLogseqFileStorage = (
     sdk: Pick<ILSPluginUser, 'FileStorage'>,
   ): Layer.Layer<CatalogStorage> =>
-    Layer.sync(CatalogStorage, () =>
-      makeCatalogStorageFromPort(createLogseqFileStorageAdapter(sdk)),
-    );
-}
-
-export function createLogseqFileStorageAdapter(
-  sdk: Pick<ILSPluginUser, 'FileStorage'>,
-): CatalogStoragePort {
-  const lock = makeKeyedSemaphore();
-  const fs = sdk.FileStorage;
-
-  return {
-    readText(key: string): Promise<string | null> {
-      return Effect.runPromise(
-        lock.withKeyLock(
-          key,
-          Effect.tryPromise(async () => {
-            const exists = await fs.hasItem(key);
-            if (!exists) {
-              return null;
-            }
-            const value: unknown = await fs.getItem(key);
-            return typeof value === 'string' ? value : null;
-          }),
-        ),
-      );
-    },
-    writeText(key: string, content: string): Promise<void> {
-      return Effect.runPromise(
-        lock.withKeyLock(
-          key,
-          Effect.tryPromise(() => fs.setItem(key, content)),
-        ),
-      );
-    },
-    remove(key: string): Promise<void> {
-      return Effect.runPromise(
-        lock.withKeyLock(
-          key,
-          Effect.tryPromise(async () => {
-            const exists = await fs.hasItem(key);
-            if (!exists) {
-              return;
-            }
-            await fs.removeItem(key);
-          }),
-        ),
-      );
-    },
-  };
-}
-
-export class CatalogCacheStorage {
-  private readonly service: CatalogStorageShape;
-
-  constructor(port: CatalogStoragePort) {
-    this.service = makeCatalogStorageFromPort(port);
-  }
-
-  readDocs(configPageUuid: string): Promise<CatalogDocsCacheV1 | null> {
-    return Effect.runPromise(this.service.readDocs(configPageUuid));
-  }
-
-  writeDocs(configPageUuid: string, cache: CatalogDocsCacheV1): Promise<void> {
-    return Effect.runPromise(this.service.writeDocs(configPageUuid, cache));
-  }
-
-  removeDocs(configPageUuid: string): Promise<void> {
-    return Effect.runPromise(this.service.removeDocs(configPageUuid));
-  }
-
-  readHighlights(configPageUuid: string): Promise<CatalogHighlightsCacheV1 | null> {
-    return Effect.runPromise(this.service.readHighlights(configPageUuid));
-  }
-
-  writeHighlights(configPageUuid: string, cache: CatalogHighlightsCacheV1): Promise<void> {
-    return Effect.runPromise(this.service.writeHighlights(configPageUuid, cache));
-  }
-
-  removeHighlights(configPageUuid: string): Promise<void> {
-    return Effect.runPromise(this.service.removeHighlights(configPageUuid));
-  }
-
-  removeAll(configPageUuid: string): Promise<void> {
-    return Effect.runPromise(this.service.removeAll(configPageUuid));
-  }
+    Layer.sync(CatalogStorage, () => makeCatalogStorageFromLogseqFileStorage(sdk));
 }

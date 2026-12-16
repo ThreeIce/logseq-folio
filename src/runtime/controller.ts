@@ -1,9 +1,17 @@
 import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
 import * as Cause from 'effect/Cause';
+import * as Clock from 'effect/Clock';
 import * as Effect from 'effect/Effect';
 import * as Exit from 'effect/Exit';
-import { CatalogManager } from '../catalog/catalog-manager';
-import { createLogseqFileStorageAdapter } from '../catalog/storage';
+import * as Scope from 'effect/Scope';
+import {
+  makeCatalogCoordinator,
+  type CatalogCoordinator,
+} from '../catalog/catalog-coordinator';
+import {
+  makeCatalogStorageFromLogseqFileStorage,
+  makeCatalogStorageFromPort,
+} from '../catalog/storage';
 import type {
   CatalogIngestSyncParams,
   CatalogSnapshotView,
@@ -49,6 +57,11 @@ import {
 } from '../logseq/reference-inserter';
 import { provisionSchemaAndMounts } from '../logseq/schema-manager';
 import { loadAnchoredReferenceIndex, loadSchemaCatalog } from '../logseq/snapshot-loader';
+import {
+  createReadwiseSourceAdapter,
+  type ReadwiseSourceAdapter,
+} from '../sources/readwise/adapter';
+import { createReadwiseCatalogDriver } from '../sources/readwise/catalog-driver';
 import { SourceAuthError } from '../sources/readwise/errors';
 import { ReaderHttpClient } from '../sources/readwise/http-client';
 import { createInitialLifecycleState, reduceLifecycleState, type LifecycleEvent } from './fsm';
@@ -225,7 +238,10 @@ export class PluginController {
   private readonly readerClient: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'>;
   private readonly settingsAdapter: LocalSettingsAdapter;
   private readonly scheduler: SyncScheduler;
-  private readonly catalogManager: CatalogManager;
+  private readonly catalogScope: Scope.Closeable;
+  private readonly catalogCoordinator: CatalogCoordinator;
+  private readonly sourceAdapter: ReadwiseSourceAdapter;
+  private readonly customClock?: Clock.Clock;
   private readonly unsubscribeCatalog: () => void;
   private readonly settleInsert?: () => Promise<void>;
   private readonly now: () => number;
@@ -253,21 +269,55 @@ export class PluginController {
     this.scheduler = options.scheduler ?? new SyncScheduler();
     this.settleInsert = options.settleInsert;
     this.now = options.now ?? (() => Date.now());
+    if (options.now) {
+      const nowFn = options.now;
+      const liveClock = Effect.runSync(Clock.clockWith(Effect.succeed));
+      this.customClock = {
+        currentTimeMillisUnsafe: () => nowFn(),
+        currentTimeMillis: Effect.sync(() => nowFn()),
+        monotonicTimeNanosUnsafe: () => BigInt(Math.floor(nowFn())) * 1_000_000n,
+        monotonicTimeNanos: Effect.sync(() => BigInt(Math.floor(nowFn())) * 1_000_000n),
+        currentTimeNanosUnsafe: () => BigInt(Math.floor(nowFn())) * 1_000_000n,
+        currentTimeNanos: Effect.sync(() => BigInt(Math.floor(nowFn())) * 1_000_000n),
+        sleep: (duration) => liveClock.sleep(duration),
+      };
+    }
 
-    const storagePort: CatalogStoragePort =
-      options.catalogStorage ??
-      (typeof options.sdk.FileStorage?.hasItem === 'function'
-        ? createLogseqFileStorageAdapter(options.sdk)
-        : createInMemoryCatalogStoragePort());
+    const storageShape = options.catalogStorage
+      ? makeCatalogStorageFromPort(options.catalogStorage)
+      : typeof options.sdk.FileStorage?.hasItem === 'function'
+        ? makeCatalogStorageFromLogseqFileStorage(options.sdk)
+        : makeCatalogStorageFromPort(createInMemoryCatalogStoragePort());
 
-    this.catalogManager = new CatalogManager({
-      readerClient: this.readerClient,
-      storage: storagePort,
-      now: this.now,
+    this.catalogScope = Scope.makeUnsafe();
+    const catalogDriver = createReadwiseCatalogDriver(this.readerClient, storageShape);
+    this.catalogCoordinator = Effect.runSync(
+      makeCatalogCoordinator({
+        driver: catalogDriver,
+        storage: storageShape,
+      }).pipe(Scope.provide(this.catalogScope)),
+    );
+    this.sourceAdapter = createReadwiseSourceAdapter(this.readerClient, {
+      catalog: catalogDriver,
+      catalogCoordinator: this.catalogCoordinator,
     });
-    this.unsubscribeCatalog = this.catalogManager.subscribe(() => {
+    this.unsubscribeCatalog = this.catalogCoordinator.subscribe(() => {
       this.notify();
     });
+  }
+
+  private runCatalog<A, E>(effect: Effect.Effect<A, E>): Promise<A> {
+    const provided = this.customClock
+      ? Effect.provideService(effect, Clock.Clock, this.customClock)
+      : effect;
+    return Effect.runPromise(provided);
+  }
+
+  private runCatalogBg(effect: Effect.Effect<void>): void {
+    const provided = this.customClock
+      ? Effect.provideService(effect, Clock.Clock, this.customClock)
+      : effect;
+    void Effect.runPromiseExit(provided);
   }
 
   private runSdk<A, E>(effect: Effect.Effect<A, E, LogseqSdk>): Promise<A> {
@@ -284,7 +334,7 @@ export class PluginController {
       localState: this.localState,
       schemaCatalog: this.schemaCatalog,
       lastReport: this.lastReport,
-      catalog: this.catalogManager.getView(),
+      catalog: this.catalogCoordinator.getView(),
       uiSurface: this.uiSurface,
     };
   }
@@ -447,11 +497,13 @@ export class PluginController {
     includePureFeed: boolean,
   ): Promise<void> {
     try {
-      await this.catalogManager.bindGraph({
-        configPageUuid,
-        token,
-        includePureFeed,
-      });
+      await this.runCatalog(
+        this.catalogCoordinator.bindGraph({
+          configPageUuid,
+          token,
+          includePureFeed,
+        }),
+      );
     } catch (error) {
       const secrets = buildTokenSecrets(token);
       console.error('[logseq-folio] failed to bind catalog cache', redactError(error, secrets));
@@ -463,7 +515,7 @@ export class PluginController {
     tokenForRedaction: string,
   ): Promise<void> {
     try {
-      await this.catalogManager.ingestFromSync(ingestParams);
+      await this.runCatalog(this.catalogCoordinator.ingestFromSync(ingestParams));
     } catch (error) {
       const secrets = buildTokenSecrets(tokenForRedaction);
       console.error(
@@ -514,7 +566,7 @@ export class PluginController {
 
     switch (failure.kind) {
       case 'token_invalidated': {
-        this.catalogManager.cancelActiveScan();
+        this.runCatalogBg(this.catalogCoordinator.cancelActiveScan());
         const baseLocal = this.localState ?? localStateFallback;
         if (baseLocal !== null) {
           const disabledLocal: PerGraphLocalState = {
@@ -534,7 +586,7 @@ export class PluginController {
       }
 
       case 'config_missing': {
-        this.catalogManager.unbindGraph();
+        this.runCatalogBg(this.catalogCoordinator.unbindGraph());
         const tokenForRedaction = (this.localState ?? localStateFallback)?.readwiseAccessToken ?? '';
         this.graphConfig = null;
         this.configPageUuid = null;
@@ -550,7 +602,7 @@ export class PluginController {
       }
 
       case 'invalid_config': {
-        this.catalogManager.cancelActiveScan();
+        this.runCatalogBg(this.catalogCoordinator.cancelActiveScan());
         const baseLocal = this.localState ?? localStateFallback;
         if (baseLocal !== null) {
           const disabledLocal: PerGraphLocalState = {
@@ -570,7 +622,7 @@ export class PluginController {
       }
 
       case 'unsupported_graph': {
-        this.catalogManager.unbindGraph();
+        this.runCatalogBg(this.catalogCoordinator.unbindGraph());
         this.uiSurface = { kind: 'closed' };
         this.dispatch({
           type: 'GRAPH_UNSUPPORTED',
@@ -599,7 +651,7 @@ export class PluginController {
     const epoch = this.bootEpoch;
     this.coordinator.abortAll('graph_changed');
     this.coordinator = new GraphTaskCoordinator();
-    this.catalogManager.unbindGraph();
+    this.runCatalogBg(this.catalogCoordinator.unbindGraph());
     this.scheduler.clear();
     this.activeSyncPromise = null;
     this.graphKey = null;
@@ -1163,11 +1215,13 @@ export class PluginController {
           };
         }
       } else if (nextIncludePureFeed !== prevIncludePureFeed) {
-        void this.catalogManager.alignIncludePureFeed({
-          token: nextToken,
-          nextIncludePureFeed,
-          onAuthError: this.createCatalogAuthErrorHandler(epoch),
-        });
+        this.runCatalogBg(
+          this.catalogCoordinator.alignIncludePureFeed({
+            token: nextToken,
+            nextIncludePureFeed,
+            onAuthError: this.createCatalogAuthErrorHandler(epoch),
+          }),
+        );
       }
 
       if (this.lifecycle.status === 'enabled') {
@@ -1274,7 +1328,7 @@ export class PluginController {
 
   async disableForCurrentGraph(): Promise<void> {
     this.coordinator.cancelActiveSync('user');
-    this.catalogManager.cancelActiveScan();
+    this.runCatalogBg(this.catalogCoordinator.cancelActiveScan());
     this.scheduler.clear();
     this.activeSyncPromise = null;
     this.uiSurface = { kind: 'closed' };
@@ -1304,9 +1358,9 @@ export class PluginController {
     }
     if (
       this.uiSurface.kind === 'import_picker' &&
-      this.catalogManager.getView().freshness.kind !== 'rebuilding'
+      this.catalogCoordinator.getView().freshness.kind !== 'rebuilding'
     ) {
-      this.catalogManager.cancelActiveScan();
+      this.runCatalogBg(this.catalogCoordinator.cancelActiveScan());
     }
     this.uiSurface = { kind: 'closed' };
     this.notify();
@@ -1362,11 +1416,13 @@ export class PluginController {
     this.uiSurface = { kind: 'import_picker', editorContext };
     this.notify();
 
-    void this.catalogManager.ensureFreshForPicker({
-      token: this.localState.readwiseAccessToken,
-      includePureFeed: this.graphConfig.sources.readwiseReader.importRules.includePureFeed,
-      onAuthError: this.createCatalogAuthErrorHandler(epoch),
-    });
+    this.runCatalogBg(
+      this.catalogCoordinator.ensureFreshForPicker({
+        token: this.localState.readwiseAccessToken,
+        includePureFeed: this.graphConfig.sources.readwiseReader.importRules.includePureFeed,
+        onAuthError: this.createCatalogAuthErrorHandler(epoch),
+      }),
+    );
 
     return { ok: true };
   }
@@ -1395,7 +1451,7 @@ export class PluginController {
     const token = localStateAtStart.readwiseAccessToken;
     const editorContext =
       this.uiSurface.kind === 'import_picker' ? this.uiSurface.editorContext : null;
-    const catalogTitle = this.catalogManager
+    const catalogTitle = this.catalogCoordinator
       .getView()
       .entries.find((entry) => entry.remoteDocId === remoteDocId)?.title;
     const resolvedTitleHint =
@@ -1406,7 +1462,7 @@ export class PluginController {
     controllerRunSequence += 1;
     const importId = `import-${this.now().toString(36)}-${controllerRunSequence.toString(36)}`;
 
-    this.catalogManager.cancelActiveScan();
+    this.runCatalogBg(this.catalogCoordinator.cancelActiveScan());
     const coordinator = this.coordinator;
 
     try {
@@ -1445,8 +1501,7 @@ export class PluginController {
 
           const outcome = await executeImportRun({
             sdk: this.sdk,
-            readerClient: this.readerClient,
-            catalogManager: this.catalogManager,
+            sourceAdapter: this.sourceAdapter,
             token,
             remoteDocId,
             signal,
@@ -1603,11 +1658,13 @@ export class PluginController {
       return;
     }
     const epoch = this.bootEpoch;
-    await this.catalogManager.rebuildFull({
-      token: this.localState.readwiseAccessToken,
-      includePureFeed: this.graphConfig.sources.readwiseReader.importRules.includePureFeed,
-      onAuthError: this.createCatalogAuthErrorHandler(epoch),
-    });
+    await this.runCatalog(
+      this.catalogCoordinator.rebuildFull({
+        token: this.localState.readwiseAccessToken,
+        includePureFeed: this.graphConfig.sources.readwiseReader.importRules.includePureFeed,
+        onAuthError: this.createCatalogAuthErrorHandler(epoch),
+      }),
+    );
   }
 
   triggerSync(trigger: SyncTrigger = 'manual'): Promise<SyncExecutionOutcome | null> {
@@ -1761,7 +1818,7 @@ export class PluginController {
   async handleGraphChanged(): Promise<ControllerSnapshot> {
     this.coordinator.abortAll('graph_changed');
     this.coordinator = new GraphTaskCoordinator();
-    this.catalogManager.unbindGraph();
+    await this.runCatalog(this.catalogCoordinator.unbindGraph());
     this.scheduler.clear();
     this.activeSyncPromise = null;
     this.uiSurface = { kind: 'closed' };
@@ -1776,7 +1833,7 @@ export class PluginController {
     this.activeSyncPromise = null;
     this.uiSurface = { kind: 'closed' };
     this.unsubscribeCatalog();
-    this.catalogManager.unbindGraph();
+    void Effect.runPromiseExit(Scope.close(this.catalogScope, Exit.void));
     this.listeners.clear();
   }
 }
