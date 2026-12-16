@@ -11,6 +11,7 @@ import {
 } from '../domain/anchors';
 import { PUBLIC_PROP_SLOTS, getEnabledPropSpecs } from '../domain/schema-specs';
 import type { ExtractedPropValue, PropSpec } from '../domain/schema-specs';
+import type { SyncWarning } from '../i18n/descriptors';
 import type {
   AnchorKey,
   ContainerRole,
@@ -217,7 +218,7 @@ function buildPropertyWrite(
   ctx: ReconcileContext,
   nodePageState: NodePageBatchState,
   nodePageCreateOps: CreateNodePageOp[],
-  warnings: string[],
+  warnings: SyncWarning[],
 ): PlannedPropertyWrite | null {
   if (!isExtractedValueNonEmpty(extracted)) {
     return null;
@@ -260,7 +261,11 @@ function buildPropertyWrite(
   if (spec.type === 'datetime') {
     const ms = Date.parse(scalarStr);
     if (!Number.isFinite(ms)) {
-      warnings.push(`Invalid datetime value "${scalarStr}" for slot "${spec.slot}"`);
+      warnings.push({
+        code: 'INVALID_DATETIME_VALUE',
+        slot: spec.slot,
+        value: scalarStr,
+      });
       return null;
     }
     return {
@@ -306,7 +311,7 @@ function reconcileExistingProps(params: {
   readonly ctx: ReconcileContext;
   readonly nodePageState: NodePageBatchState;
   readonly nodePageCreateOps: CreateNodePageOp[];
-  readonly warnings: string[];
+  readonly warnings: SyncWarning[];
 }): { readonly writes: PlannedPropertyWrite[]; readonly removals: string[] } {
   const writes: PlannedPropertyWrite[] = [];
   const writtenIdents = new Set<string>();
@@ -436,7 +441,7 @@ export async function reconcileDocument(
 
   const nodePageCreateOps: CreateNodePageOp[] = [];
   const docOps: MutationOp[] = [];
-  const warnings: string[] = [];
+  const warnings: SyncWarning[] = [];
 
   const existingPage = ctx.snapshot.pagesBySourceAnchor.get(docAnchor);
   const enabledProps = getPropEnablementFromBindings(ctx.bindings);

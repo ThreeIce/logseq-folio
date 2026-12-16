@@ -8,6 +8,7 @@ import type {
   PluginLifecycleState,
   ReferencePageIdentity,
 } from '../../src/domain/types';
+import type { SupportedLocale } from '../../src/i18n/locale';
 import type {
   ConfirmImportResult,
   ControllerListener,
@@ -41,6 +42,7 @@ function makeEntry(overrides: Partial<CatalogEntry> & { readonly remoteDocId: st
 }
 
 function createFakePickerController(options: {
+  readonly locale?: SupportedLocale;
   readonly entries?: readonly CatalogEntry[];
   readonly freshness?: CatalogFreshnessState;
   readonly lifecycle?: PluginLifecycleState;
@@ -56,6 +58,7 @@ function createFakePickerController(options: {
       nextPollAt: null,
       lastReport: null,
     },
+    locale: options.locale ?? 'zh-CN',
     graphKey: 'logseq_db_picker_test',
     graphConfig: createDefaultGraphConfig('2026-12-07T00:00:00.000Z'),
     configPageUuid: 'cfg-picker-1',
@@ -119,6 +122,7 @@ function createFakePickerController(options: {
       emit({ uiSurface: { kind: 'closed' } });
     }),
     openSettingsPanel: vi.fn(),
+    refreshLocale: vi.fn(async () => snapshot.locale),
   };
 
   return {
@@ -380,7 +384,7 @@ describe('ImportPicker (Variant A compact command palette)', () => {
         kind: 'cold_phase1_library',
         loadedCount: 2,
         currentLocation: 'later',
-        detail: '正在拉取 later',
+        detail: { kind: 'catalog_fetching_location', location: 'later' },
       },
     });
 
@@ -409,7 +413,7 @@ describe('ImportPicker (Variant A compact command palette)', () => {
         freshness: {
           kind: 'cold_phase2_annotations',
           loadedCount: 3,
-          detail: '正在扫描批注',
+          detail: { kind: 'catalog_hydrating_annotations' },
         },
         entries: [
           makeEntry({
@@ -467,7 +471,12 @@ describe('ImportPicker (Variant A compact command palette)', () => {
           trigger: 'poll',
           startedAt: '2026-12-07T10:01:00.000Z',
           phase: 'fetching_remote',
-          detail: '拉取中',
+          detail: {
+            kind: 'fetching_page',
+            scope: { kind: 'full' },
+            pageCount: 1,
+            totalFetched: 0,
+          },
           processedDocs: 0,
           totalDocs: 0,
           cancellable: true,
@@ -587,11 +596,13 @@ describe('ImportPicker (Variant A compact command palette)', () => {
           ? {
               ok: false,
               kind: 'not_found',
+              descriptor: { kind: 'import_not_found' },
               message: '该文章在 Readwise Reader 中已不存在，已从本地目录缓存移除',
             }
           : {
               ok: false,
               kind: 'token_invalidated',
+              descriptor: { kind: 'token_invalid' },
               message: 'Readwise Token 已失效，请重新验证',
             },
     });
@@ -618,7 +629,7 @@ describe('ImportPicker (Variant A compact command palette)', () => {
     await flushUi();
 
     const authBanner = container.querySelector('.folio-picker-error');
-    expect(authBanner?.textContent).toContain('Readwise Token 已失效');
+    expect(authBanner?.textContent).toContain('Readwise Access Token 无效或已过期');
     assertNoRefreshOrRetryButtons(container);
 
     const settingsBtn = Array.from(authBanner?.querySelectorAll('button') ?? []).find((b) =>
@@ -701,7 +712,11 @@ describe('ImportPicker (Variant A compact command palette)', () => {
           remoteDocId: 'doc_1',
           title: 'Alpha Guide',
           phase: 'fetching_doc',
-          detail: 'category=highlight 触发 Readwise 429 限流，等待 5 秒后重试...',
+          detail: {
+            kind: 'wait_rate_limit',
+            scope: { kind: 'category', category: 'highlight' },
+            waitSeconds: 5,
+          },
           startedAt: '2026-12-07T10:00:00.000Z',
         },
         lastReport: null,
@@ -740,5 +755,139 @@ describe('ImportPicker (Variant A compact command palette)', () => {
       warnings: [],
     });
     await flushUi();
+  });
+
+  it('renders English UI copy and reactively switches import_error and metadata on live locale change', async () => {
+    const entries = [
+      makeEntry({
+        remoteDocId: 'doc_renamed',
+        title: 'Designing Data-Intensive / Applications #1',
+        authors: ['Martin Kleppmann'],
+        publication: "O'Reilly",
+        updatedAt: '2026-12-07T09:55:00.000Z',
+      }),
+      makeEntry({
+        remoteDocId: 'doc_new',
+        title: 'Rust Async Internals',
+        authors: ['Jane Doe'],
+        sourceUrl: 'https://blog.rust-lang.org/async',
+        updatedAt: '2026-12-07T07:00:00.000Z',
+      }),
+    ];
+    const localPages = new Map<string, ReferencePageIdentity>([
+      ['doc_renamed', { entityId: 1, uuid: 'u-1', title: 'DDIA Notes' }],
+    ]);
+
+    let failMode: 'not_found' | 'token_invalidated' = 'not_found';
+    const { controller, emit } = createFakePickerController({
+      locale: 'en',
+      entries,
+      localPages,
+      freshness: {
+        kind: 'cold_phase2_annotations',
+        loadedCount: 2,
+        detail: { kind: 'catalog_hydrating_annotations' },
+      },
+      confirmImport: async () =>
+        failMode === 'not_found'
+          ? {
+              ok: false,
+              kind: 'not_found',
+              descriptor: { kind: 'import_not_found' },
+              message: 'unused',
+            }
+          : {
+              ok: false,
+              kind: 'token_invalidated',
+              descriptor: { kind: 'token_invalid' },
+              message: 'unused',
+            },
+    });
+
+    const container = createContainer();
+    const nowMs = Date.parse('2026-12-07T10:00:00.000Z');
+    render(
+      h(ImportPicker, {
+        controller,
+        onOpenSettings: vi.fn(),
+        now: () => nowMs,
+      }),
+      container,
+    );
+    await flushUi();
+
+    expect(container.querySelector('.folio-picker')?.getAttribute('aria-label')).toBe(
+      'Import from Readwise Reader',
+    );
+    const input = container.querySelector<HTMLInputElement>('.folio-picker-input')!;
+    expect(input.placeholder).toContain('Search title, local page');
+
+    const rows = Array.from(container.querySelectorAll<HTMLButtonElement>('.folio-picker-row'));
+    expect(rows[0]?.querySelector('.folio-picker-pill')?.textContent?.trim()).toBe('● Imported');
+    expect(rows[0]?.querySelector('.folio-picker-action-hint')?.textContent?.trim()).toBe(
+      '↵ Update & Ref',
+    );
+    expect(rows[0]?.querySelector('.folio-picker-meta')?.textContent).toContain('5m ago');
+    expect(rows[0]?.querySelector('.folio-picker-local-title')?.textContent).toContain(
+      'Local: DDIA Notes',
+    );
+    expect(rows[1]?.querySelector('.folio-picker-action-hint')?.textContent?.trim()).toBe(
+      '↵ Import',
+    );
+    expect(rows[1]?.querySelector('.folio-picker-meta')?.textContent).toContain('3h ago');
+
+    expect(container.querySelector('.folio-picker-footer')?.textContent).toContain(
+      'Hydrating annotated Feed documents in background',
+    );
+    expect(container.querySelector('.folio-picker-count')?.textContent).toBe('2 total');
+
+    emit({
+      catalog: {
+        freshness: {
+          kind: 'ready',
+          completeness: 'complete',
+          loadedCount: 2,
+          lastSyncedAt: '2026-12-07T10:00:00.000Z',
+          lastError: null,
+        },
+        entries,
+        includesPureFeed: false,
+        lastSyncedAt: '2026-12-07T10:00:00.000Z',
+      },
+    });
+    await flushUi();
+
+    expect(container.querySelector('.folio-picker-hints')?.textContent).toContain('Select');
+    expect(container.querySelector('.folio-picker-hints')?.textContent).toContain('Import');
+    expect(container.querySelector('.folio-picker-hints')?.textContent).toContain('Close');
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await flushUi();
+    const errBanner = container.querySelector('.folio-picker-error');
+    expect(errBanner?.textContent).toContain(
+      'Failed to import "Designing Data-Intensive / Applications #1":',
+    );
+    expect(errBanner?.textContent).toContain(
+      'This document no longer exists in Readwise Reader and was removed from the local catalog cache',
+    );
+
+    emit({ locale: 'zh-CN' });
+    await flushUi();
+    expect(errBanner?.textContent).toContain(
+      '导入《Designing Data-Intensive / Applications #1》失败：',
+    );
+    expect(errBanner?.textContent).toContain(
+      '该文章在 Readwise Reader 中已不存在，已从本地目录缓存移除',
+    );
+    expect(container.querySelector('.folio-picker-count')?.textContent).toBe('共 2 篇');
+
+    failMode = 'token_invalidated';
+    emit({ locale: 'en' });
+    await flushUi();
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await flushUi();
+    const tokenBanner = container.querySelector('.folio-picker-error');
+    expect(tokenBanner?.textContent).toContain('Readwise Access Token is invalid or expired');
+    expect(tokenBanner?.textContent).toContain('Open Readwise Settings');
   });
 });

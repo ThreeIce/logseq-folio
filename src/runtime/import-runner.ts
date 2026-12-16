@@ -9,6 +9,12 @@ import type {
   UserFacingError,
 } from '../domain/types';
 import {
+  redactDescriptor,
+  redactWarning,
+  type ProgressDescriptor,
+  type SyncWarning,
+} from '../i18n/descriptors';
+import {
   executeDocumentMutationPlan,
   MutationAbortError,
 } from '../logseq/mutation-executor';
@@ -52,7 +58,7 @@ export interface ExecuteImportRunParams {
   readonly remoteDocId: string;
   readonly signal?: AbortSignal;
   readonly now?: () => number;
-  readonly onPhase?: (phase: 'fetching_doc' | 'writing_graph', detail?: string) => void;
+  readonly onPhase?: (phase: 'fetching_doc' | 'writing_graph', detail?: ProgressDescriptor) => void;
 }
 
 export type ImportExecutionOutcome =
@@ -61,7 +67,7 @@ export type ImportExecutionOutcome =
       readonly remoteDocId: string;
       readonly page: ReferencePageIdentity;
       readonly action: 'created' | 'updated' | 'noop';
-      readonly warnings: readonly string[];
+      readonly warnings: readonly SyncWarning[];
     }
   | { readonly kind: 'not_found'; readonly remoteDocId: string }
   | { readonly kind: 'cancelled' }
@@ -176,26 +182,43 @@ function mapReaderError(
   if (error instanceof ReaderAuthError) {
     return {
       kind: 'token_invalidated',
-      error: createRedactedUserError(error.code, error.message, true, nowMs, secrets),
+      error: createRedactedUserError(
+        error.code,
+        { kind: 'token_invalid' },
+        true,
+        nowMs,
+        secrets,
+        error.message,
+      ),
     };
   }
   if (isAbortLikeError(error, signal)) {
     return { kind: 'cancelled' };
   }
   if (error instanceof ReaderTransientError) {
+    const detail = redactText(error.message, secrets);
     return {
       kind: 'transient_error',
-      error: createRedactedUserError(error.code, error.message, true, nowMs, secrets),
+      error: createRedactedUserError(
+        error.code,
+        error.status === 429 ? { kind: 'rate_limited' } : { kind: 'raw', detail },
+        true,
+        nowMs,
+        secrets,
+        error.message,
+      ),
     };
   }
+  const detail = redactError(error, secrets);
   return {
     kind: 'transient_error',
     error: createRedactedUserError(
       'IMPORT_FETCH_FAILED',
-      redactError(error, secrets),
+      { kind: 'raw', detail },
       true,
       nowMs,
       secrets,
+      detail,
     ),
   };
 }
@@ -236,7 +259,7 @@ export async function executeImportRun(
         kind: 'token_invalidated',
         error: createRedactedUserError(
           'READER_AUTH_INVALID',
-          'Readwise access token is missing',
+          { kind: 'token_missing' },
           true,
           nowFn(),
           secrets,
@@ -253,9 +276,9 @@ export async function executeImportRun(
     };
     params.signal?.addEventListener('abort', onParentAbort, { once: true });
 
-    const emitFetchProgress = (detail: string) => {
+    const emitFetchProgress = (detail: ProgressDescriptor) => {
       if (!fetchSignal.aborted) {
-        params.onPhase?.('fetching_doc', detail);
+        params.onPhase?.('fetching_doc', redactDescriptor(detail, secrets));
       }
     };
 
@@ -274,7 +297,7 @@ export async function executeImportRun(
           token: params.token,
           id: params.remoteDocId,
           signal: fetchSignal,
-          hooks: createWaitHooks('拉取文档', emitFetchProgress),
+          hooks: createWaitHooks({ kind: 'fetch_doc' }, emitFetchProgress),
         });
       } catch (error) {
         return {
@@ -394,7 +417,7 @@ export async function executeImportRun(
     }
 
     const { sharedConfig, snapshot, bindings } = sessionResult.session;
-    const warnings: string[] = [...sessionResult.session.warnings];
+    const warnings: SyncWarning[] = [...sessionResult.session.warnings];
     const { rawDoc, deltaHighlights, deltaNotes, deltaStartedAt } = remoteResult;
 
     try {
@@ -430,7 +453,7 @@ export async function executeImportRun(
     });
 
     for (const warning of plan.warnings) {
-      warnings.push(redactText(warning, secrets));
+      warnings.push(redactWarning(warning, secrets));
     }
 
     if (params.signal?.aborted) {
@@ -451,14 +474,16 @@ export async function executeImportRun(
       if (isAbortLikeError(error, params.signal)) {
         return { kind: 'cancelled' };
       }
+      const detail = redactError(error, secrets);
       return {
         kind: 'transient_error',
         error: createRedactedUserError(
           'IMPORT_WRITE_FAILED',
-          redactError(error, secrets),
+          { kind: 'raw', detail },
           true,
           nowFn(),
           secrets,
+          detail,
         ),
       };
     }
@@ -477,7 +502,7 @@ export async function executeImportRun(
           kind: 'transient_error',
           error: createRedactedUserError(
             'IMPORT_PAGE_UNRESOLVED',
-            `Created page reference "${plan.targetPage.tempId}" could not be resolved`,
+            { kind: 'import_page_unresolved', tempId: plan.targetPage.tempId },
             true,
             nowFn(),
             secrets,
@@ -508,14 +533,16 @@ export async function executeImportRun(
     if (isAbortLikeError(error, params.signal)) {
       return { kind: 'cancelled' };
     }
+    const detail = redactError(error, secrets);
     return {
       kind: 'transient_error',
       error: createRedactedUserError(
         'IMPORT_UNEXPECTED_ERROR',
-        redactError(error, secrets),
+        { kind: 'raw', detail },
         true,
         nowFn(),
         secrets,
+        detail,
       ),
     };
   }

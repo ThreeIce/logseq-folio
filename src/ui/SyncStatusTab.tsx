@@ -1,11 +1,17 @@
 import type { PerGraphLocalState } from '../config/local-config';
 import type {
   DisabledReason,
-  ImportRunPhase,
   PluginLifecycleState,
   SyncReport,
-  SyncRunPhase,
 } from '../domain/types';
+import {
+  formatProgress,
+  formatSyncWarning,
+  formatUnsupportedGraphReason,
+  formatUserError,
+  type I18nDictionary,
+} from '../i18n/dictionary';
+import { useI18n } from './i18n';
 
 export interface SyncStatusTabProps {
   readonly lifecycle: PluginLifecycleState;
@@ -24,60 +30,9 @@ export interface SyncStatusTabProps {
   readonly onCancelSync: () => void;
 }
 
-const DISABLED_REASON_COPY: Readonly<
-  Record<
-    DisabledReason,
-    { readonly isError: boolean; readonly title: string; readonly detail: string }
-  >
-> = {
-  fresh_install: {
-    isError: false,
-    title: '尚未初始化',
-    detail: '当前对图谱零写入。请先在 Readwise 与 Schema 页完成配置，再执行初始化。',
-  },
-  device_join: {
-    isError: false,
-    title: '检测到图谱共享配置',
-    detail: '已读取共享规则与映射。请在本机 Readwise 页填写 Access Token 后完成初始化。',
-  },
-  token_missing: {
-    isError: false,
-    title: '尚未配置 Readwise Access Token',
-    detail: '请前往 Readwise 页填写本机 Access Token，再执行初始化。',
-  },
-  token_invalidated: {
-    isError: true,
-    title: 'Readwise Access Token 已失效',
-    detail: '后台轮询已停止且现有图谱配置已保留。请前往 Readwise 页更新有效 Token 后重新初始化。',
-  },
-  user_disabled: {
-    isError: false,
-    title: '本机同步已停用',
-    detail: '图谱共享配置与游标已保留。需要恢复时请验证 Token 并初始化。',
-  },
-  invalid_config: {
-    isError: true,
-    title: '图谱共享配置异常',
-    detail: '共享配置校验未通过或格式损坏。请核对 Schema 映射与规则后重新保存。',
-  },
-};
-
-const SYNC_PHASE_LABELS: Readonly<Record<SyncRunPhase, string>> = {
-  checking_auth: '校验 Readwise Token',
-  fetching_remote: '拉取 Readwise Reader 文档与高亮',
-  hydrating_remote: '补全父文档与历史高亮',
-  loading_snapshot: '读取 Logseq DB 图谱快照',
-  reconciling: '计算差异与写入计划',
-  applying_mutations: '写入 Logseq DB',
-  finalizing: '保存本机同步游标',
-};
-
-const IMPORT_PHASE_LABELS: Readonly<Record<ImportRunPhase, string>> = {
-  preempting_sync: '正在安全暂停后台同步',
-  fetching_doc: '正在拉取最新文档与高亮',
-  writing_graph: '正在写入 Logseq DB 图谱',
-  inserting_ref: '正在光标处插入页面引用',
-};
+function isErrorDisabledReason(reason: DisabledReason): boolean {
+  return reason === 'token_invalidated' || reason === 'invalid_config';
+}
 
 function formatShortTime(iso: string | null | undefined): string {
   if (!iso) {
@@ -93,34 +48,24 @@ function formatShortTime(iso: string | null | undefined): string {
   return `${hh}:${mm}`;
 }
 
-function formatReportStatus(status: SyncReport['status']): string {
-  switch (status) {
-    case 'success':
-      return '完成';
-    case 'partial_failure':
-      return '部分失败';
-    case 'failed':
-      return '失败';
-    case 'cancelled':
-      return '已取消';
-  }
-}
-
-function formatReportSummary(report: SyncReport): string {
+function formatReportSummary(
+  report: SyncReport,
+  summary: I18nDictionary['syncStatus']['reportSummary'],
+): string {
   const parts: string[] = [];
   if (report.createdPages > 0) {
-    parts.push(`新增 ${report.createdPages} 篇`);
+    parts.push(summary.created(report.createdPages));
   }
   if (report.updatedPages > 0) {
-    parts.push(`更新 ${report.updatedPages} 篇`);
+    parts.push(summary.updated(report.updatedPages));
   }
   if (report.docErrors.length > 0) {
-    parts.push(`${report.docErrors.length} 篇失败`);
+    parts.push(summary.failed(report.docErrors.length));
   }
   if (parts.length === 0) {
-    return report.status === 'cancelled' ? '未写入变更' : '无新增或变更';
+    return report.status === 'cancelled' ? summary.cancelledEmpty : summary.empty;
   }
-  return parts.join('，');
+  return parts.join(summary.separator);
 }
 
 export function SyncStatusTab(props: SyncStatusTabProps) {
@@ -140,6 +85,7 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
     onDisableAutoSync,
     onCancelSync,
   } = props;
+  const { locale, t } = useI18n();
 
   if (lifecycle.status === 'booting') {
     return (
@@ -147,7 +93,7 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
         <div class="folio-row-text">
           <div class="folio-row-title">
             <span class="folio-dot folio-dot--idle" />
-            <span>正在检测当前图谱...</span>
+            <span>{t.syncStatus.booting}</span>
           </div>
         </div>
       </div>
@@ -157,8 +103,8 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
   if (lifecycle.status === 'unsupported_graph') {
     return (
       <div class="folio-notice" role="alert">
-        <div class="folio-notice-title">仅支持 Logseq DB 图谱</div>
-        <div>{lifecycle.reason}</div>
+        <div class="folio-notice-title">{t.app.unsupportedGraphTitle}</div>
+        <div>{formatUnsupportedGraphReason(locale, lifecycle.reason)}</div>
       </div>
     );
   }
@@ -169,19 +115,17 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
         <div class="folio-row-text">
           <div class="folio-row-title">
             <span class="folio-dot folio-dot--run" />
-            <span>正在初始化...</span>
+            <span>{t.syncStatus.initializingTitle}</span>
           </div>
-          <div class="folio-row-desc">
-            正在验证 Token、按需创建默认 Tag/属性并写入图谱专属配置页。
-          </div>
+          <div class="folio-row-desc">{t.syncStatus.initializingDesc}</div>
         </div>
       </div>
     );
   }
 
   if (lifecycle.status === 'disabled') {
-    const copy = DISABLED_REASON_COPY[lifecycle.reason];
-    const hasError = copy.isError || lifecycle.lastError !== null;
+    const copy = t.syncStatus.disabledReasons[lifecycle.reason];
+    const hasError = isErrorDisabledReason(lifecycle.reason) || lifecycle.lastError !== null;
     const handleGoToConfig =
       lifecycle.reason === 'invalid_config' ? onGoToSchema : onGoToReadwise;
     return (
@@ -194,7 +138,9 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
           <div class="folio-row-desc">{copy.detail}</div>
           {lifecycle.lastError && (
             <div class="folio-row-desc">
-              {lifecycle.lastError.code}：{lifecycle.lastError.message}
+              {lifecycle.lastError.code}
+              {t.syncStatus.codeMessageSeparator}
+              {formatUserError(locale, lifecycle.lastError)}
             </div>
           )}
         </div>
@@ -205,7 +151,7 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
             disabled={isBusy}
             onClick={handleGoToConfig}
           >
-            前往配置
+            {t.syncStatus.configureButton}
           </button>
           <button
             type="button"
@@ -226,11 +172,12 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
       run.totalDocs > 0
         ? Math.min(100, Math.round((run.processedDocs / run.totalDocs) * 100))
         : 20;
-    const progressDetail =
-      run.detail ??
-      (run.totalDocs > 0
-        ? `${SYNC_PHASE_LABELS[run.phase]}（${run.processedDocs} / ${run.totalDocs}）`
-        : SYNC_PHASE_LABELS[run.phase]);
+    const phaseLabel = t.syncStatus.syncPhases[run.phase];
+    const progressDetail = run.detail
+      ? formatProgress(locale, run.detail)
+      : run.totalDocs > 0
+        ? t.syncStatus.syncingProgressWithCount(phaseLabel, run.processedDocs, run.totalDocs)
+        : phaseLabel;
 
     return (
       <div class="folio-row folio-row--stack">
@@ -238,7 +185,7 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
           <div class="folio-row-text">
             <div class="folio-row-title">
               <span class="folio-dot folio-dot--run" />
-              <span>正在同步 Readwise Reader</span>
+              <span>{t.syncStatus.syncingTitle}</span>
             </div>
             <div class="folio-row-desc">{progressDetail}</div>
           </div>
@@ -248,7 +195,7 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
             disabled={!run.cancellable}
             onClick={onCancelSync}
           >
-            取消
+            {t.syncStatus.cancelButton}
           </button>
         </div>
         <div class="folio-progress-track">
@@ -276,11 +223,14 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
         <div class="folio-notice folio-import-banner" role="status">
           <div class="folio-row-title">
             <span class="folio-dot folio-dot--run" />
-            <span>正在导入单篇文档</span>
-            <span class="folio-badge folio-badge--run">单篇导入占用写通道</span>
+            <span>{t.syncStatus.importingTitle}</span>
+            <span class="folio-badge folio-badge--run">{t.syncStatus.importingBadge}</span>
           </div>
           <div class="folio-row-desc">
-            《{lifecycle.activeImport.title}》 · {IMPORT_PHASE_LABELS[lifecycle.activeImport.phase]}
+            {t.syncStatus.importingDetail(
+              lifecycle.activeImport.title,
+              t.syncStatus.importPhases[lifecycle.activeImport.phase],
+            )}
           </div>
         </div>
       )}
@@ -290,11 +240,11 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
           <div class="folio-row-text">
             <div class="folio-row-title">
               <span class={`folio-dot ${hasReportError ? 'folio-dot--err' : 'folio-dot--ok'}`} />
-              <span>自动同步运行中</span>
+              <span>{t.syncStatus.autoSyncActiveTitle}</span>
             </div>
             <div class="folio-row-desc">
-              每 {effectivePollMinutes} 分钟自动增量同步
-              {nextPollAt ? ` · 下次同步 ${formatShortTime(nextPollAt)}` : ''}
+              {t.syncStatus.autoSyncActiveDesc(effectivePollMinutes)}
+              {nextPollAt ? t.syncStatus.nextSyncSuffix(formatShortTime(nextPollAt)) : ''}
             </div>
           </div>
           <div class="folio-row-actions">
@@ -304,7 +254,7 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
               disabled={controlsDisabled}
               onClick={() => void onDisableAutoSync()}
             >
-              停用自动同步
+              {t.syncStatus.pauseAutoSync}
             </button>
             <button
               type="button"
@@ -312,7 +262,7 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
               disabled={controlsDisabled}
               onClick={() => void onTriggerSync()}
             >
-              立即同步
+              {t.syncStatus.syncNow}
             </button>
           </div>
         </div>
@@ -321,10 +271,10 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
           <div class="folio-row-text">
             <div class="folio-row-title">
               <span class={`folio-dot ${hasReportError ? 'folio-dot--err' : 'folio-dot--idle'}`} />
-              <span>已初始化 · 自动同步未启用</span>
+              <span>{t.syncStatus.autoSyncPausedTitle}</span>
             </div>
             <div class="folio-row-desc">
-              启用自动同步后将立即执行一次同步，并按每 {effectivePollMinutes} 分钟增量轮询。
+              {t.syncStatus.autoSyncPausedDesc(effectivePollMinutes)}
             </div>
           </div>
           <div class="folio-row-actions">
@@ -334,7 +284,7 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
               disabled={controlsDisabled}
               onClick={() => void onTriggerSync()}
             >
-              立即同步
+              {t.syncStatus.syncNow}
             </button>
             <button
               type="button"
@@ -342,7 +292,7 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
               disabled={controlsDisabled}
               onClick={() => void onEnableAutoSync()}
             >
-              启用自动同步
+              {t.syncStatus.enableAutoSync}
             </button>
           </div>
         </div>
@@ -351,19 +301,23 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
       {lastReport && (lastReport.fatalError !== null || lastReport.docErrors.length > 0) ? (
         <div class="folio-notice folio-notice--err" role="alert">
           <div>
-            <strong>上次同步（{formatShortTime(lastReport.finishedAt)}）：</strong>
-            {formatReportSummary(lastReport)}
+            <strong>{t.syncStatus.lastSyncErrorPrefix(formatShortTime(lastReport.finishedAt))}</strong>
+            {formatReportSummary(lastReport, t.syncStatus.reportSummary)}
           </div>
           {lastReport.fatalError && (
             <div class="folio-row-desc">
-              {lastReport.fatalError.code}：{lastReport.fatalError.message}
+              {lastReport.fatalError.code}
+              {t.syncStatus.codeMessageSeparator}
+              {formatUserError(locale, lastReport.fatalError)}
             </div>
           )}
           {lastReport.docErrors.length > 0 && (
             <ul class="folio-err-list">
               {lastReport.docErrors.map((err) => (
                 <li key={err.remoteDocId}>
-                  <strong>{err.title ?? err.remoteDocId}</strong>：{err.message}
+                  <strong>{err.title ?? err.remoteDocId}</strong>
+                  {t.syncStatus.codeMessageSeparator}
+                  {err.rawMessage}
                 </li>
               ))}
             </ul>
@@ -372,13 +326,19 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
       ) : (
         <div class="folio-row">
           <div class="folio-row-text">
-            <div class="folio-row-title">上次同步</div>
+            <div class="folio-row-title">{t.syncStatus.lastSyncTitle}</div>
             <div class="folio-row-desc">
               {lastReport
-                ? `${formatShortTime(lastReport.finishedAt)} ${formatReportStatus(lastReport.status)} · ${formatReportSummary(lastReport)}`
+                ? t.syncStatus.lastSyncSummaryLine(
+                    formatShortTime(lastReport.finishedAt),
+                    t.syncStatus.reportStatuses[lastReport.status],
+                    formatReportSummary(lastReport, t.syncStatus.reportSummary),
+                  )
                 : localState?.readwiseCursor.lastSuccessAt
-                  ? `${formatShortTime(localState.readwiseCursor.lastSuccessAt)} 完成`
-                  : '尚未同步'}
+                  ? t.syncStatus.lastSyncCompletedAt(
+                      formatShortTime(localState.readwiseCursor.lastSuccessAt),
+                    )
+                  : t.syncStatus.neverSynced}
             </div>
           </div>
         </div>
@@ -386,10 +346,12 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
 
       {lastReport && lastReport.warnings.length > 0 && (
         <div class="folio-notice">
-          <div class="folio-notice-title">提醒（{lastReport.warnings.length}）</div>
+          <div class="folio-notice-title">
+            {t.syncStatus.warningsTitle(lastReport.warnings.length)}
+          </div>
           <ul class="folio-err-list">
             {lastReport.warnings.map((warning, idx) => (
-              <li key={idx}>{warning}</li>
+              <li key={idx}>{formatSyncWarning(locale, warning)}</li>
             ))}
           </ul>
         </div>

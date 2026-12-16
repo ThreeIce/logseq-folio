@@ -5,13 +5,12 @@ import {
   type GraphSharedConfigV2,
 } from '../config/graph-config';
 import { INTERNAL_PROPS } from '../domain/schema-specs';
+import { getMessages } from '../i18n/dictionary';
+import { DEFAULT_LOCALE, type SupportedLocale } from '../i18n/locale';
 import { decodeJsonPropertyValue } from './codecs';
 import { ensureInternalProperty } from './schema-manager';
 
 export const DEFAULT_CONFIG_PAGE_TITLE = 'Logseq Folio Config';
-
-const CONFIG_PAGE_NOTICE_TEXT =
-  '本页由 Logseq Folio 插件自动维护，用于跨设备同步图谱共享配置。你可以重命名本页，但请勿删除本页或清除隐藏配置属性。';
 
 const FIND_CONFIG_PAGE_QUERY = `[:find (pull ?p [:db/id :block/uuid :block/title :block/created-at :logseq.property/created-at ${INTERNAL_PROPS.config.ident}])
 :where
@@ -32,6 +31,7 @@ export type LoadSharedConfigResult =
       readonly title: string;
       readonly config: GraphSharedConfigV2;
       readonly error?: undefined;
+      readonly errorKind?: undefined;
     }
   | {
       readonly pageUuid: string;
@@ -39,7 +39,13 @@ export type LoadSharedConfigResult =
       readonly title: string;
       readonly config?: undefined;
       readonly error: string;
+      readonly errorKind: 'json_decode' | 'schema_parse';
     };
+
+export interface SaveSharedConfigOptions {
+  readonly locale?: SupportedLocale;
+  readonly noticeText?: string;
+}
 
 export interface SaveSharedConfigResult {
   readonly pageUuid: string;
@@ -172,6 +178,7 @@ export async function loadSharedConfig(sdk: ILSPluginUser): Promise<LoadSharedCo
       pageEntityId: found.pageEntityId,
       title: found.title,
       error: 'Failed to decode graph shared config JSON value',
+      errorKind: 'json_decode',
     };
   }
 
@@ -182,6 +189,7 @@ export async function loadSharedConfig(sdk: ILSPluginUser): Promise<LoadSharedCo
       pageEntityId: found.pageEntityId,
       title: found.title,
       error: parsed.error,
+      errorKind: 'schema_parse',
     };
   }
 
@@ -212,6 +220,7 @@ export async function saveSharedConfig(
   sdk: ILSPluginUser,
   config: GraphSharedConfigV2,
   existingPageUuid?: string,
+  options?: SaveSharedConfigOptions,
 ): Promise<SaveSharedConfigResult> {
   let writeCalls = 0;
 
@@ -253,7 +262,9 @@ export async function saveSharedConfig(
     targetPageEntityId = createdPage.id;
     targetTitle = createdPage.title ?? title;
 
-    await sdk.Editor.insertBlock(targetPageUuid, CONFIG_PAGE_NOTICE_TEXT, { sibling: false });
+    const noticeText =
+      options?.noticeText ?? getMessages(options?.locale ?? DEFAULT_LOCALE).configPage.noticeText;
+    await sdk.Editor.insertBlock(targetPageUuid, noticeText, { sibling: false });
     writeCalls += 1;
   }
 

@@ -16,26 +16,21 @@ import type {
   ResolvedPropBinding,
   ResolvedTagBinding,
 } from '../domain/types';
+import type {
+  ValidationIssue,
+  ValidationIssueCode,
+  ValidationWarning,
+} from '../i18n/descriptors';
 import { isValidTitleReplacement, type GraphSharedConfigV2 } from './graph-config';
 
-export type ValidationIssueCode =
-  | 'MISSING_TAG'
-  | 'MISSING_PROPERTY'
-  | 'INCOMPATIBLE_PROPERTY_TYPE'
-  | 'INCOMPATIBLE_PROPERTY_CARDINALITY'
-  | 'MISSING_MULTI_CLASS_DEFAULT'
-  | 'INVALID_MULTI_CLASS_DEFAULT'
-  | 'INVALID_TITLE_SANITIZATION';
-
-export interface ValidationIssue {
-  readonly code: ValidationIssueCode;
-  readonly slot: PublicTagSlot | PublicPropSlot | 'titleSanitization';
-  readonly ident: string;
-  readonly message: string;
-}
+export type { ValidationIssue, ValidationIssueCode, ValidationWarning };
 
 export type ConfigValidationResult =
-  | { readonly ok: true; readonly resolved: ResolvedBindings; readonly warnings: readonly string[] }
+  | {
+      readonly ok: true;
+      readonly resolved: ResolvedBindings;
+      readonly warnings: readonly ValidationWarning[];
+    }
   | { readonly ok: false; readonly issues: readonly ValidationIssue[] };
 
 export interface ValidateConfigOptions {
@@ -111,7 +106,7 @@ export function validateAndResolveConfig(
   opts: ValidateConfigOptions,
 ): ConfigValidationResult {
   const issues: ValidationIssue[] = [];
-  const warnings: string[] = [];
+  const warnings: ValidationWarning[] = [];
 
   if (
     !isValidTitleReplacement(config.titleSanitization.slashReplacement) ||
@@ -121,7 +116,6 @@ export function validateAndResolveConfig(
       code: 'INVALID_TITLE_SANITIZATION',
       slot: 'titleSanitization',
       ident: 'titleSanitization',
-      message: '页面标题替代符不能包含 /、#、[、] 或换行符',
     });
   }
 
@@ -170,7 +164,6 @@ export function validateAndResolveConfig(
         code: 'MISSING_TAG',
         slot,
         ident: targetIdent,
-        message: `Bound tag "${targetIdent}" for slot "${slot}" does not exist in graph`,
       });
     }
   }
@@ -199,7 +192,8 @@ export function validateAndResolveConfig(
           code: 'INCOMPATIBLE_PROPERTY_TYPE',
           slot,
           ident: existingProp.ident,
-          message: `Property "${existingProp.ident}" for slot "${slot}" has type "${existingProp.type}", expected "${spec.type}"`,
+          actualType: existingProp.type,
+          expectedType: spec.type,
         });
       }
       if (existingProp.cardinality !== spec.cardinality) {
@@ -207,7 +201,8 @@ export function validateAndResolveConfig(
           code: 'INCOMPATIBLE_PROPERTY_CARDINALITY',
           slot,
           ident: existingProp.ident,
-          message: `Property "${existingProp.ident}" for slot "${slot}" has cardinality "${existingProp.cardinality}", expected "${spec.cardinality}"`,
+          actualCardinality: existingProp.cardinality,
+          expectedCardinality: spec.cardinality,
         });
       }
       resolvedProps[slot] = {
@@ -240,7 +235,6 @@ export function validateAndResolveConfig(
         code: 'MISSING_PROPERTY',
         slot,
         ident: targetIdent,
-        message: `Bound property "${targetIdent}" for slot "${slot}" does not exist in graph`,
       });
     }
   }
@@ -274,30 +268,42 @@ export function validateAndResolveConfig(
       const configuredDefault = config.bindings.multiClassDefaultTagIdents[slot];
       if (!configuredDefault) {
         if (opts.allowMultiClassFallback) {
-          defaultNewTagIdent = allowedBusinessTagIdents[0] ?? null;
-          warnings.push(
-            `Node property "${resolvedProp.ident}" for slot "${slot}" has multiple allowed classes; falling back to "${defaultNewTagIdent}" until a default tag is selected in settings`,
-          );
+          const fallbackTagIdent = allowedBusinessTagIdents[0] ?? null;
+          defaultNewTagIdent = fallbackTagIdent;
+          if (fallbackTagIdent !== null) {
+            warnings.push({
+              code: 'MULTI_CLASS_DEFAULT_FALLBACK',
+              slot,
+              propIdent: resolvedProp.ident,
+              fallbackTagIdent,
+            });
+          }
         } else {
           issues.push({
             code: 'MISSING_MULTI_CLASS_DEFAULT',
             slot,
             ident: resolvedProp.ident,
-            message: `Node property "${resolvedProp.ident}" for slot "${slot}" restricts multiple tags and requires a default tag selection`,
           });
         }
       } else if (!allowedBusinessTagIdents.includes(configuredDefault)) {
         if (opts.allowMultiClassFallback) {
-          defaultNewTagIdent = allowedBusinessTagIdents[0] ?? null;
-          warnings.push(
-            `Configured default tag "${configuredDefault}" for slot "${slot}" is no longer allowed; falling back to "${defaultNewTagIdent}"`,
-          );
+          const fallbackTagIdent = allowedBusinessTagIdents[0] ?? null;
+          defaultNewTagIdent = fallbackTagIdent;
+          if (fallbackTagIdent !== null) {
+            warnings.push({
+              code: 'INVALID_MULTI_CLASS_DEFAULT_FALLBACK',
+              slot,
+              configuredDefault,
+              fallbackTagIdent,
+            });
+          }
         } else {
           issues.push({
             code: 'INVALID_MULTI_CLASS_DEFAULT',
             slot,
             ident: resolvedProp.ident,
-            message: `Configured default tag "${configuredDefault}" for slot "${slot}" is not in allowed classes [${allowedBusinessTagIdents.join(', ')}]`,
+            configuredDefault,
+            allowedClasses: [...allowedBusinessTagIdents],
           });
         }
       } else {

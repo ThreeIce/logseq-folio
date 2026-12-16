@@ -1,3 +1,4 @@
+import type { ProgressDescriptor, ReaderListScope } from '../i18n/descriptors';
 import type {
   RawReaderItem,
   ReaderHttpClient,
@@ -21,7 +22,7 @@ export interface FetchAllListPagesParams {
   readonly baseParams: ReaderListParams;
   readonly signal?: AbortSignal;
   readonly onPage?: (items: readonly RawReaderItem[], pageCount: number) => void | Promise<void>;
-  readonly onProgress?: (detail: string) => void;
+  readonly onProgress?: (progress: ProgressDescriptor) => void;
   readonly getTotalFetched?: () => number;
 }
 
@@ -46,42 +47,41 @@ export function subtractSeconds(isoTimestamp: string, seconds: number): string {
   return new Date(parsedMs - seconds * 1000).toISOString();
 }
 
-export function describeListScope(params: ReaderListParams): string {
+export function describeListScope(params: ReaderListParams): ReaderListScope {
   if (params.location) {
-    return `location=${params.location}`;
+    return { kind: 'location', location: params.location };
   }
   if (params.category) {
-    return `category=${params.category}`;
+    return { kind: 'category', category: params.category };
   }
   if (params.updatedAfter) {
-    return '增量列表';
+    return { kind: 'incremental' };
   }
-  return '全量列表';
+  return { kind: 'full' };
 }
 
 export function createWaitHooks(
-  scopeLabel: string,
-  onProgress?: (detail: string) => void,
+  scope: ReaderListScope,
+  onProgress?: (progress: ProgressDescriptor) => void,
 ): ReaderListHooks | undefined {
   if (!onProgress) {
     return undefined;
   }
   return {
     onWait: ({ reason, waitMs, detail }) => {
-      const secs = Math.max(1, Math.ceil(waitMs / 1000));
+      const waitSeconds = Math.max(1, Math.ceil(waitMs / 1000));
       if (reason === 'rate_limit') {
-        onProgress(`${scopeLabel} 触发 Readwise 429 限流，等待 ${secs} 秒后重试...`);
+        onProgress({ kind: 'wait_rate_limit', scope, waitSeconds });
       } else if (reason === 'retry') {
         const trimmedDetail = detail?.trim();
-        if (trimmedDetail) {
-          onProgress(
-            `${scopeLabel} 请求异常（${trimmedDetail.slice(0, 80)}），等待 ${secs} 秒后重试...`,
-          );
-        } else {
-          onProgress(`${scopeLabel} 请求异常，等待 ${secs} 秒后重试...`);
-        }
+        onProgress({
+          kind: 'wait_retry',
+          scope,
+          waitSeconds,
+          ...(trimmedDetail ? { detail: trimmedDetail } : {}),
+        });
       } else {
-        onProgress(`${scopeLabel} 遵循速率限制，等待 ${secs} 秒后继续...`);
+        onProgress({ kind: 'wait_throttle', scope, waitSeconds });
       }
     },
   };
@@ -93,16 +93,19 @@ export async function fetchAllListPages(
   const { client, token, baseParams, signal, onPage, onProgress, getTotalFetched } = params;
   let cursor: string | undefined = baseParams.pageCursor;
   const seenCursors = new Set<string>();
-  const scopeLabel = describeListScope(baseParams);
-  const hooks = createWaitHooks(scopeLabel, onProgress);
+  const scope = describeListScope(baseParams);
+  const hooks = createWaitHooks(scope, onProgress);
   const collected: RawReaderItem[] = [];
   let pageCount = 0;
 
   while (true) {
     pageCount += 1;
-    onProgress?.(
-      `正在拉取 ${scopeLabel} 第 ${pageCount} 页（累计 ${getTotalFetched?.() ?? collected.length} 条）...`,
-    );
+    onProgress?.({
+      kind: 'fetching_page',
+      scope,
+      pageCount,
+      totalFetched: getTotalFetched?.() ?? collected.length,
+    });
     const page = await client.listPage(
       token,
       cursor ? { ...baseParams, pageCursor: cursor } : baseParams,
@@ -111,9 +114,13 @@ export async function fetchAllListPages(
     );
     collected.push(...page.results);
     await onPage?.(page.results, pageCount);
-    onProgress?.(
-      `已拉取 ${scopeLabel} 第 ${pageCount} 页（本页 ${page.results.length} 条，累计 ${getTotalFetched?.() ?? collected.length} 条）`,
-    );
+    onProgress?.({
+      kind: 'fetched_page',
+      scope,
+      pageCount,
+      pageSize: page.results.length,
+      totalFetched: getTotalFetched?.() ?? collected.length,
+    });
 
     if (!page.nextPageCursor || seenCursors.has(page.nextPageCursor)) {
       break;

@@ -1,5 +1,6 @@
 import type { BlockEntity, ILSPluginUser, PageEntity } from '@logseq/libs/dist/LSPlugin';
 import { describe, expect, it, vi } from 'vitest';
+import { formatUserError } from '../../src/i18n/dictionary';
 import { CatalogCacheStorage, computeTokenFingerprint } from '../../src/catalog/storage';
 import type { CatalogStoragePort } from '../../src/catalog/types';
 import {
@@ -499,7 +500,9 @@ describe('runtime/controller', () => {
 
     expect(res.ok).toBe(false);
     if (!res.ok) {
-      expect(res.error.message).not.toContain(badToken);
+      expect(res.error.descriptor).toEqual({ kind: 'token_invalid' });
+      expect(res.error.rawDetail).not.toContain(badToken);
+      expect(formatUserError('en', res.error)).not.toContain(badToken);
     }
     expect(controller.getSnapshot().lifecycle).toMatchObject({
       status: 'disabled',
@@ -1251,7 +1254,10 @@ describe('runtime/controller', () => {
       expect(snap.lifecycle.status).toBe('disabled');
       if (snap.lifecycle.status === 'disabled') {
         expect(snap.lifecycle.lastError?.code).toBe('BOOT_FAILED');
-        expect(snap.lifecycle.lastError?.message).toContain('DataScript query error');
+        expect(snap.lifecycle.lastError?.descriptor.kind).toBe('raw');
+        if (snap.lifecycle.lastError) {
+          expect(formatUserError('en', snap.lifecycle.lastError)).toContain('DataScript query error');
+        }
       }
     } finally {
       consoleErrorSpy.mockRestore();
@@ -2330,5 +2336,72 @@ describe('runtime/controller', () => {
       reason: 'invalid_config',
     });
     invalidController.dispose();
+  });
+
+  it('tracks ControllerSnapshot.locale via refreshLocale() across boot, openSettingsPanel, and openImportPicker', async () => {
+    const { fixture } = createProvisionedGraphFixture('graph-locale');
+    const cfgUuid = fixture.configPage!.uuid;
+    const env = createMockControllerEnv(fixture, {
+      byGraphKey: {
+        [cfgUuid]: {
+          ...createDefaultGraphLocalState('fresh_init'),
+          readwiseAccessToken: 'rw_locale_token',
+          enabled: true,
+        },
+      },
+    });
+
+    let preferredLanguage: string | undefined = 'zh-CN';
+    env.sdk.App.getUserConfigs = vi.fn(async () => ({ preferredLanguage }) as never);
+
+    const controller = new PluginController({
+      sdk: env.sdk,
+      readerClient: {
+        verifyAuth: vi.fn(async () => true),
+        listPage: vi.fn(async () => ({ count: 0, nextPageCursor: null, results: [] })),
+      },
+      settingsAdapter: env.settingsAdapter,
+      catalogStorage: createMemoryCatalogStorage(),
+    });
+
+    expect(controller.getSnapshot().locale).toBe('en');
+
+    const bootSnap = await controller.boot();
+    expect(bootSnap.locale).toBe('zh-CN');
+
+    preferredLanguage = 'zh-TW';
+    controller.openSettingsPanel('sync');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(controller.getSnapshot().locale).toBe('en');
+
+    preferredLanguage = 'zh-Hans';
+    const pickerRes = await controller.openImportPicker();
+    expect(pickerRes.ok).toBe(true);
+    expect(controller.getSnapshot().locale).toBe('zh-CN');
+
+    controller.dispose();
+
+    const blockedGraph = createEmptyGraphFixture('graph-locale-blocked', true);
+    const blockedEnv = createMockControllerEnv(blockedGraph);
+    let blockedLang = 'en';
+    blockedEnv.sdk.App.getUserConfigs = vi.fn(async () => ({ preferredLanguage: blockedLang }) as never);
+    const blockedController = new PluginController({
+      sdk: blockedEnv.sdk,
+      settingsAdapter: blockedEnv.settingsAdapter,
+      catalogStorage: createMemoryCatalogStorage(),
+    });
+    await blockedController.boot();
+    expect(blockedController.getSnapshot().locale).toBe('en');
+
+    blockedLang = 'zh-CN';
+    const blockedPickerRes = await blockedController.openImportPicker();
+    expect(blockedPickerRes.ok).toBe(false);
+    if (!blockedPickerRes.ok) {
+      expect(blockedPickerRes.reason).toBe('not_initialized');
+      expect(blockedPickerRes.message).toContain('初始化');
+    }
+    expect(blockedController.getSnapshot().locale).toBe('zh-CN');
+    blockedController.dispose();
   });
 });

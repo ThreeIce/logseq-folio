@@ -14,7 +14,7 @@ import {
 
 const SAMPLE_ERROR: UserFacingError = {
   code: 'TEST_ERR',
-  message: 'Something failed',
+  descriptor: { kind: 'raw', detail: 'Something failed' },
   recoverable: true,
   occurredAt: '2026-12-05T12:00:00.000Z',
 };
@@ -65,12 +65,12 @@ describe('runtime/fsm', () => {
     const unsupported = reduceLifecycleState(initial, {
       type: 'GRAPH_UNSUPPORTED',
       graphKey: null,
-      reason: 'Markdown graph not supported',
+      reason: 'not_db_graph',
     });
     expect(unsupported).toEqual({
       status: 'unsupported_graph',
       graphKey: null,
-      reason: 'Markdown graph not supported',
+      reason: 'not_db_graph',
     });
   });
 

@@ -1,8 +1,10 @@
-import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
+import type { CommandUnregister, ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
 import { h, render } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import { redactError } from '../dev/redact';
 import type { PluginLifecycleState } from '../domain/types';
+import { getMessages } from '../i18n/dictionary';
+import { DEFAULT_LOCALE, type SupportedLocale } from '../i18n/locale';
 import type { PluginController, UiSurfaceState } from '../runtime/controller';
 import { App } from './App';
 import { ImportPicker } from './ImportPicker';
@@ -33,8 +35,41 @@ const HOST_THEME_CSS_PROP_MAP: readonly (readonly [string, string])[] = [
   ['--ls-error-text-color', '--folio-danger-fg'],
 ];
 
+interface HostFontCssPropSpec {
+  readonly folioProp: '--folio-font-sans' | '--folio-font-mono';
+  readonly candidates: readonly [string, ...string[]];
+  readonly fallback: string;
+}
+
+const HOST_FONT_CSS_PROP_SPECS: readonly HostFontCssPropSpec[] = [
+  {
+    folioProp: '--folio-font-sans',
+    candidates: ['--ls-font-family', '--ls-ui-font-family', '--font-sans'],
+    fallback:
+      "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif",
+  },
+  {
+    folioProp: '--folio-font-mono',
+    candidates: ['--ls-code-font-family', '--ct-code-font-family', '--font-mono'],
+    fallback: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+  },
+];
+
+const INVALID_HOST_FONT_VALUES = new Set([
+  'inherit',
+  'initial',
+  'unset',
+  'revert',
+  'revert-layer',
+  'none',
+  'normal',
+]);
+
 const HOST_THEME_CSS_PROPS: string[] = Array.from(
-  new Set(HOST_THEME_CSS_PROP_MAP.map(([hostProp]) => hostProp)),
+  new Set([
+    ...HOST_THEME_CSS_PROP_MAP.map(([hostProp]) => hostProp),
+    ...HOST_FONT_CSS_PROP_SPECS.flatMap(({ candidates }) => candidates),
+  ]),
 );
 
 const HOST_TOOLBAR_STYLE = `
@@ -83,32 +118,36 @@ const HOST_TOOLBAR_STYLE = `
 }
 `;
 
-export function getToolbarBadgeState(lifecycle: PluginLifecycleState): ToolbarBadgeState {
+export function getToolbarBadgeState(
+  lifecycle: PluginLifecycleState,
+  locale: SupportedLocale = DEFAULT_LOCALE,
+): ToolbarBadgeState {
+  const toolbar = getMessages(locale).toolbar;
   switch (lifecycle.status) {
     case 'unsupported_graph':
       return {
         status: 'unsupported_graph',
-        tooltip: 'Logseq Folio: 当前图谱不受支持（仅支持 Logseq DB）',
+        tooltip: toolbar.unsupportedGraph,
       };
     case 'syncing':
       return {
         status: 'syncing',
-        tooltip: `Logseq Folio: 正在同步（${lifecycle.run.processedDocs}/${lifecycle.run.totalDocs}）`,
+        tooltip: toolbar.syncing(lifecycle.run.processedDocs, lifecycle.run.totalDocs),
       };
     case 'importing':
       return {
         status: 'syncing',
-        tooltip: `Logseq Folio: 正在导入《${lifecycle.activeImport.title}》...`,
+        tooltip: toolbar.importing(lifecycle.activeImport.title),
       };
     case 'initializing':
       return {
         status: 'syncing',
-        tooltip: 'Logseq Folio: 正在初始化配置...',
+        tooltip: toolbar.initializing,
       };
     case 'booting':
       return {
         status: 'disabled',
-        tooltip: 'Logseq Folio: 正在加载...',
+        tooltip: toolbar.booting,
       };
     case 'disabled': {
       const hasError =
@@ -118,24 +157,24 @@ export function getToolbarBadgeState(lifecycle: PluginLifecycleState): ToolbarBa
       if (hasError) {
         return {
           status: 'error',
-          tooltip: 'Logseq Folio: 同步已暂停，请检查配置或 Token',
+          tooltip: toolbar.disabledError,
         };
       }
       return {
         status: 'disabled',
-        tooltip: 'Logseq Folio: 未启用（点击打开设置面板）',
+        tooltip: toolbar.disabledIdle,
       };
     }
     case 'enabled':
       if (lifecycle.lastReport?.status === 'failed') {
         return {
           status: 'error',
-          tooltip: 'Logseq Folio: 上次同步失败（点击查看详情）',
+          tooltip: toolbar.lastSyncFailed,
         };
       }
       return {
         status: 'enabled',
-        tooltip: 'Logseq Folio: 已启用同步（点击打开面板）',
+        tooltip: toolbar.enabled,
       };
   }
 }
@@ -160,6 +199,36 @@ function applyThemeMode(mode: unknown): void {
   document.documentElement.dataset.theme = mode === 'dark' ? 'dark' : 'light';
 }
 
+function parseHostFontValue(raw: unknown): string | null {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  if (INVALID_HOST_FONT_VALUES.has(trimmed.toLowerCase())) {
+    return null;
+  }
+  if (/[;{}]/.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+function resolveHostFontStack(
+  values: Record<string, string | undefined> | null,
+  spec: HostFontCssPropSpec,
+): string | null {
+  for (const candidate of spec.candidates) {
+    const resolved = parseHostFontValue(values?.[candidate]);
+    if (resolved !== null) {
+      return `${resolved}, ${spec.fallback}`;
+    }
+  }
+  return null;
+}
+
 function applyResolvedThemeTokens(values: Record<string, string | undefined> | null): void {
   if (typeof document === 'undefined' || !document.documentElement) {
     return;
@@ -172,6 +241,14 @@ function applyResolvedThemeTokens(values: Record<string, string | undefined> | n
       style.setProperty(folioProp, trimmed);
     } else {
       style.removeProperty(folioProp);
+    }
+  }
+  for (const spec of HOST_FONT_CSS_PROP_SPECS) {
+    const fontStack = resolveHostFontStack(values, spec);
+    if (fontStack !== null) {
+      style.setProperty(spec.folioProp, fontStack);
+    } else {
+      style.removeProperty(spec.folioProp);
     }
   }
 }
@@ -205,6 +282,59 @@ function RootSurface(props: {
     focusToken,
     onOpenSettings: (tab) => controller.openSettingsPanel(tab),
   });
+}
+
+function syncDocumentLang(locale: SupportedLocale): void {
+  if (typeof document === 'undefined' || !document.documentElement) {
+    return;
+  }
+  document.documentElement.lang = locale;
+}
+
+export function registerLocalizedCommandPalette(
+  sdk: ILSPluginUser,
+  controller: PluginController,
+  key: string,
+  getLabel: (locale: SupportedLocale) => string,
+  action: () => void | Promise<void>,
+): () => void {
+  if (typeof sdk.App?.registerCommandPalette !== 'function') {
+    return () => undefined;
+  }
+
+  let currentLocale = controller.getSnapshot().locale;
+  let unregister: CommandUnregister | false | undefined = sdk.App.registerCommandPalette(
+    {
+      key,
+      label: getLabel(currentLocale),
+    },
+    action,
+  );
+
+  const unsubscribe = controller.subscribe((snapshot) => {
+    if (snapshot.locale === currentLocale) {
+      return;
+    }
+    currentLocale = snapshot.locale;
+    if (typeof unregister === 'function') {
+      unregister();
+    }
+    unregister = sdk.App.registerCommandPalette(
+      {
+        key,
+        label: getLabel(currentLocale),
+      },
+      action,
+    );
+  });
+
+  return () => {
+    unsubscribe();
+    if (typeof unregister === 'function') {
+      unregister();
+    }
+    unregister = false;
+  };
 }
 
 export function mountPluginUI(sdk: ILSPluginUser, controller: PluginController): () => void {
@@ -269,23 +399,21 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: PluginController):
     });
   }
 
-  if (typeof sdk.App?.registerCommandPalette === 'function') {
-    sdk.App.registerCommandPalette(
-      {
-        key: 'logseq-folio-open-panel',
-        label: 'Logseq Folio: Open Panel',
-      },
-      openPanel,
-    );
-  }
+  const disposeOpenPanelCommand = registerLocalizedCommandPalette(
+    sdk,
+    controller,
+    'logseq-folio-open-panel',
+    (locale) => getMessages(locale).commands.openPanel,
+    openPanel,
+  );
 
   let lastBadgeKey = '';
-  const syncToolbar = (lifecycle: PluginLifecycleState) => {
+  const syncToolbar = (lifecycle: PluginLifecycleState, locale: SupportedLocale) => {
     if (typeof sdk.App?.registerUIItem !== 'function') {
       return;
     }
-    const badge = getToolbarBadgeState(lifecycle);
-    const nextKey = `${badge.status}|${badge.tooltip}`;
+    const badge = getToolbarBadgeState(lifecycle, locale);
+    const nextKey = `${locale}|${badge.status}|${badge.tooltip}`;
     if (nextKey === lastBadgeKey) {
       return;
     }
@@ -307,10 +435,12 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: PluginController):
     }
   };
 
-  syncToolbar(initialSnapshot.lifecycle);
+  syncDocumentLang(initialSnapshot.locale);
+  syncToolbar(initialSnapshot.lifecycle, initialSnapshot.locale);
 
   const unsubscribeController = controller.subscribe((snapshot) => {
-    syncToolbar(snapshot.lifecycle);
+    syncDocumentLang(snapshot.locale);
+    syncToolbar(snapshot.lifecycle, snapshot.locale);
     const nextKind = snapshot.uiSurface.kind;
     if (nextKind === prevSurfaceKind) {
       return;
@@ -392,6 +522,9 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: PluginController):
   const handleUiVisibleChanged = (payload: { visible: boolean }) => {
     if (payload?.visible === true) {
       syncHostThemeTokens();
+      if (typeof controller.refreshLocale === 'function') {
+        void controller.refreshLocale();
+      }
       if (controller.getSnapshot().uiSurface.kind === 'import_picker') {
         pickerFocusToken += 1;
         renderRoot();
@@ -420,6 +553,7 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: PluginController):
 
   return () => {
     disposed = true;
+    disposeOpenPanelCommand();
     unsubscribeController();
     if (typeof offThemeModeChanged === 'function') {
       offThemeModeChanged();

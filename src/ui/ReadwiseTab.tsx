@@ -5,7 +5,10 @@ import type {
   ReadwiseImportRules,
 } from '../config/graph-config';
 import { MIN_POLL_INTERVAL_MINUTES } from '../config/local-config';
+import { formatProgress, formatUserError, type I18nDictionary } from '../i18n/dictionary';
+import type { SupportedLocale } from '../i18n/locale';
 import type { TokenTestResult } from '../runtime/controller';
+import { useI18n } from './i18n';
 
 export interface ReadwiseTabProps {
   readonly graphKey: string | null;
@@ -55,12 +58,14 @@ function formatCacheTime(iso: string | null | undefined): string {
 function summarizeCatalogFreshness(
   freshness: CatalogFreshnessState,
   entryCount: number,
+  locale: SupportedLocale,
+  cacheFreshness: I18nDictionary['readwise']['cacheFreshness'],
 ): CacheStatusSummary {
   switch (freshness.kind) {
     case 'empty':
       return {
         dotClass: null,
-        label: '未建立',
+        label: cacheFreshness.empty,
         detail: null,
         docCount: entryCount,
         isEmpty: true,
@@ -74,8 +79,8 @@ function summarizeCatalogFreshness(
     case 'expanding_feed':
       return {
         dotClass: 'folio-dot--run',
-        label: '正在拉取...',
-        detail: freshness.detail,
+        label: cacheFreshness.fetching,
+        detail: formatProgress(locale, freshness.detail),
         docCount: Math.max(entryCount, freshness.loadedCount),
         isEmpty: false,
         isActiveScan: true,
@@ -85,7 +90,7 @@ function summarizeCatalogFreshness(
     case 'refreshing_incremental':
       return {
         dotClass: 'folio-dot--run',
-        label: '正在增量刷新...',
+        label: cacheFreshness.refreshing,
         detail: null,
         docCount: Math.max(entryCount, freshness.loadedCount),
         isEmpty: false,
@@ -96,8 +101,8 @@ function summarizeCatalogFreshness(
     case 'rebuilding':
       return {
         dotClass: 'folio-dot--run',
-        label: '正在重建...',
-        detail: freshness.detail,
+        label: cacheFreshness.rebuilding,
+        detail: formatProgress(locale, freshness.detail),
         docCount: freshness.loadedCount,
         isEmpty: false,
         isActiveScan: true,
@@ -107,16 +112,19 @@ function summarizeCatalogFreshness(
     case 'ready':
       return {
         dotClass: freshness.lastError ? 'folio-dot--err' : 'folio-dot--ok',
-        label: freshness.completeness === 'complete' ? '已就绪' : '部分就绪',
+        label:
+          freshness.completeness === 'complete'
+            ? cacheFreshness.readyComplete
+            : cacheFreshness.readyPartial,
         detail:
           freshness.completeness === 'phase1_library_only'
-            ? '已完成主体目录拉取，下次打开选择框时将自动补全带批注条目。'
+            ? cacheFreshness.readyPartialDetail
             : null,
         docCount: Math.max(entryCount, freshness.loadedCount),
         isEmpty: false,
         isActiveScan: false,
         isRebuilding: false,
-        errorMessage: freshness.lastError?.message ?? null,
+        errorMessage: freshness.lastError ? formatUserError(locale, freshness.lastError) : null,
       };
   }
 }
@@ -162,6 +170,7 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
     onImportRulesChange,
     onRebuildCatalogCache,
   } = props;
+  const { locale, t } = useI18n();
 
   const [showToken, setShowToken] = useState(false);
   const [tagDraft, setTagDraft] = useState('');
@@ -175,7 +184,7 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
     | { readonly status: 'idle' }
     | { readonly status: 'running' }
     | { readonly status: 'done' }
-    | { readonly status: 'error'; readonly message: string }
+    | { readonly status: 'error'; readonly detail: string }
   >({ status: 'idle' });
 
   useEffect(() => {
@@ -228,12 +237,17 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
     } catch (error) {
       setRebuildState({
         status: 'error',
-        message: error instanceof Error ? error.message : String(error),
+        detail: error instanceof Error ? error.message : String(error),
       });
     }
   };
 
-  const cacheSummary = summarizeCatalogFreshness(catalog.freshness, catalog.entries.length);
+  const cacheSummary = summarizeCatalogFreshness(
+    catalog.freshness,
+    catalog.entries.length,
+    locale,
+    t.readwise.cacheFreshness,
+  );
   const isRebuildingNow = cacheSummary.isRebuilding || rebuildState.status === 'running';
   const rebuildButtonDisabled =
     disabled || !canRebuildCatalog || cacheSummary.isActiveScan || isRebuildingNow;
@@ -241,30 +255,30 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
     catalog.freshness.kind === 'ready'
       ? (catalog.freshness.lastSyncedAt ?? catalog.lastSyncedAt)
       : catalog.lastSyncedAt;
-  const scopeLabel = catalog.includesPureFeed ? '包含纯 Feed' : '不含纯 Feed';
+  const scopeLabel = catalog.includesPureFeed
+    ? t.readwise.importSettings.scopeIncludesPureFeed
+    : t.readwise.importSettings.scopeExcludesPureFeed;
 
   return (
     <div class="folio-groups">
-      <section class="folio-group" aria-label="连接">
+      <section class="folio-group" aria-label={t.readwise.connection.sectionTitle}>
         <div class="folio-group-head">
-          <span class="folio-group-title">连接</span>
+          <span class="folio-group-title">{t.readwise.connection.sectionTitle}</span>
         </div>
 
         <div class="folio-item folio-item--stack">
           <div class="folio-row-text">
             <label class="folio-row-title" for="folio-readwise-token">
-              Readwise Access Token
+              {t.readwise.connection.tokenLabel}
             </label>
-            <div class="folio-row-desc">
-              仅保存在本机，按图谱独立，绝不写入图谱页面或日志。
-            </div>
+            <div class="folio-row-desc">{t.readwise.connection.tokenDesc}</div>
           </div>
           <div class="folio-input-row">
             <input
               id="folio-readwise-token"
               type={showToken ? 'text' : 'password'}
               class="folio-input"
-              placeholder="粘贴 Readwise Access Token"
+              placeholder={t.readwise.connection.tokenPlaceholder}
               autocomplete="off"
               disabled={disabled}
               value={token}
@@ -276,7 +290,7 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
               disabled={disabled}
               onClick={() => setShowToken((prev) => !prev)}
             >
-              {showToken ? '隐藏' : '显示'}
+              {showToken ? t.readwise.connection.hide : t.readwise.connection.show}
             </button>
             <button
               type="button"
@@ -284,30 +298,36 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
               disabled={disabled || tokenTest.status === 'testing'}
               onClick={() => void handleTestClick()}
             >
-              {tokenTest.status === 'testing' ? '测试中...' : '测试连接'}
+              {tokenTest.status === 'testing'
+                ? t.readwise.connection.testing
+                : t.readwise.connection.testConnection}
             </button>
           </div>
 
           {tokenTest.status === 'ok' && (
-            <div class="folio-notice folio-notice--ok">连接验证通过（Readwise Token 有效）</div>
+            <div class="folio-notice folio-notice--ok">{t.readwise.connection.testOk}</div>
           )}
           {tokenTest.status === 'error' && (
-            <div class="folio-notice folio-notice--err">连接验证失败：{tokenTest.message}</div>
+            <div class="folio-notice folio-notice--err">
+              {t.readwise.connection.testError(tokenTest.message)}
+            </div>
           )}
         </div>
       </section>
 
-      <section class="folio-group" aria-label="同步设置">
+      <section class="folio-group" aria-label={t.readwise.syncSettings.sectionTitle}>
         <div class="folio-group-head">
-          <span class="folio-group-title">同步设置</span>
+          <span class="folio-group-title">{t.readwise.syncSettings.sectionTitle}</span>
         </div>
 
         <div class="folio-item">
           <div class="folio-row-text">
             <label class="folio-row-title" for="folio-poll-interval">
-              自动同步间隔（分钟）
+              {t.readwise.syncSettings.pollIntervalLabel}
             </label>
-            <div class="folio-row-desc">最小 {MIN_POLL_INTERVAL_MINUTES} 分钟，默认 30 分钟。</div>
+            <div class="folio-row-desc">
+              {t.readwise.syncSettings.pollIntervalDesc(MIN_POLL_INTERVAL_MINUTES)}
+            </div>
           </div>
           <input
             id="folio-poll-interval"
@@ -326,13 +346,11 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
 
         <div class="folio-item">
           <div class="folio-row-text">
-            <div class="folio-row-title">排除纯 Feed 信息流</div>
-            <div class="folio-row-desc">
-              跳过无高亮且无文档笔记的 Feed 条目（避免被 RSS 自动标签带入，并加速首次全量扫描）；含高亮或文档笔记的 Feed 仍按下方规则同步。
-            </div>
+            <div class="folio-row-title">{t.readwise.syncSettings.excludePureFeedTitle}</div>
+            <div class="folio-row-desc">{t.readwise.syncSettings.excludePureFeedDesc}</div>
           </div>
           <FlatSwitch
-            label="排除纯 Feed 信息流"
+            label={t.readwise.syncSettings.excludePureFeedTitle}
             checked={admission.excludePureFeed}
             disabled={disabled}
             onChange={(checked) =>
@@ -346,11 +364,11 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
 
         <div class="folio-item">
           <div class="folio-row-text">
-            <div class="folio-row-title">含 Highlight 的文章</div>
-            <div class="folio-row-desc">文档包含至少一条高亮时自动同步。</div>
+            <div class="folio-row-title">{t.readwise.syncSettings.includeHighlightsTitle}</div>
+            <div class="folio-row-desc">{t.readwise.syncSettings.includeHighlightsDesc}</div>
           </div>
           <FlatSwitch
-            label="含 Highlight 的文章"
+            label={t.readwise.syncSettings.includeHighlightsTitle}
             checked={admission.includeWithHighlights}
             disabled={disabled}
             onChange={(checked) =>
@@ -364,11 +382,11 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
 
         <div class="folio-item">
           <div class="folio-row-text">
-            <div class="folio-row-title">含 Document Note 的文章</div>
-            <div class="folio-row-desc">文档包含非空文档笔记时自动同步。</div>
+            <div class="folio-row-title">{t.readwise.syncSettings.includeDocNoteTitle}</div>
+            <div class="folio-row-desc">{t.readwise.syncSettings.includeDocNoteDesc}</div>
           </div>
           <FlatSwitch
-            label="含 Document Note 的文章"
+            label={t.readwise.syncSettings.includeDocNoteTitle}
             checked={admission.includeWithDocumentNote}
             disabled={disabled}
             onChange={(checked) =>
@@ -383,18 +401,16 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
         <div class="folio-item folio-item--stack">
           <div class="folio-row-text">
             <label class="folio-row-title" for="folio-sync-tag-input">
-              指定同步标签
+              {t.readwise.syncSettings.syncTagsTitle}
             </label>
-            <div class="folio-row-desc">
-              带有以下任意 Reader 标签的文章也会同步（不区分大小写）。
-            </div>
+            <div class="folio-row-desc">{t.readwise.syncSettings.syncTagsDesc}</div>
           </div>
           <div class="folio-input-row">
             <input
               id="folio-sync-tag-input"
               type="text"
               class="folio-input"
-              placeholder="输入标签名，例如 logseq"
+              placeholder={t.readwise.syncSettings.syncTagsPlaceholder}
               disabled={disabled}
               value={tagDraft}
               onInput={(e) => setTagDraft((e.target as HTMLInputElement).value)}
@@ -411,7 +427,7 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
               disabled={disabled || tagDraft.trim().length === 0}
               onClick={addSyncTag}
             >
-              添加
+              {t.readwise.syncSettings.addButton}
             </button>
           </div>
           {admission.syncTags.length > 0 && (
@@ -422,7 +438,7 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
                   <button
                     type="button"
                     class="folio-chip-remove"
-                    aria-label={`移除同步标签 ${tag}`}
+                    aria-label={t.readwise.syncSettings.removeTagAriaLabel(tag)}
                     disabled={disabled}
                     onClick={() => removeSyncTag(tag)}
                   >
@@ -435,20 +451,18 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
         </div>
       </section>
 
-      <section class="folio-group" aria-label="导入设置">
+      <section class="folio-group" aria-label={t.readwise.importSettings.sectionTitle}>
         <div class="folio-group-head">
-          <span class="folio-group-title">导入设置</span>
+          <span class="folio-group-title">{t.readwise.importSettings.sectionTitle}</span>
         </div>
 
         <div class="folio-item">
           <div class="folio-row-text">
-            <div class="folio-row-title">包含纯 Feed 信息流</div>
-            <div class="folio-row-desc">
-              关闭时，纯 Feed 条目不会纳入本机 Catalog Cache 与 /import from readwise 搜索范围（含高亮或非空 Document Note 的 Feed 文档仍可搜索与导入），且不影响上方 Sync Scope。
-            </div>
+            <div class="folio-row-title">{t.readwise.importSettings.includePureFeedTitle}</div>
+            <div class="folio-row-desc">{t.readwise.importSettings.includePureFeedDesc}</div>
           </div>
           <FlatSwitch
-            label="包含纯 Feed 信息流"
+            label={t.readwise.importSettings.includePureFeedTitle}
             checked={importRules.includePureFeed}
             disabled={disabled}
             onChange={(checked) =>
@@ -462,7 +476,7 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
         <div class="folio-item folio-item--stack">
           <div class="folio-cache-row">
             <div class="folio-row-text">
-              <div class="folio-row-title">本机 Catalog Cache</div>
+              <div class="folio-row-title">{t.readwise.importSettings.catalogCacheTitle}</div>
               {cacheSummary.isEmpty ? (
                 <div class="folio-row-desc">{cacheSummary.label}</div>
               ) : (
@@ -472,13 +486,17 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
                     <span>{cacheSummary.label}</span>
                   </span>
                   <span>·</span>
-                  <span>{cacheSummary.docCount} 篇</span>
+                  <span>{t.readwise.importSettings.docCount(cacheSummary.docCount)}</span>
                   <span>·</span>
                   <span>{scopeLabel}</span>
                   {effectiveLastSyncedAt && (
                     <>
                       <span>·</span>
-                      <span>{formatCacheTime(effectiveLastSyncedAt)} 刷新</span>
+                      <span>
+                        {t.readwise.importSettings.updatedAt(
+                          formatCacheTime(effectiveLastSyncedAt),
+                        )}
+                      </span>
                     </>
                   )}
                 </div>
@@ -493,23 +511,27 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
               disabled={rebuildButtonDisabled}
               onClick={() => void handleRebuildClick()}
             >
-              {isRebuildingNow ? '重建中...' : cacheSummary.isEmpty ? '建立本地缓存' : '重建本地缓存'}
+              {isRebuildingNow
+                ? t.readwise.importSettings.rebuildingButton
+                : cacheSummary.isEmpty
+                  ? t.readwise.importSettings.buildCacheButton
+                  : t.readwise.importSettings.rebuildCacheButton}
             </button>
           </div>
 
           {isRebuildingNow && (
             <div class="folio-notice" role="status">
-              {cacheSummary.detail ?? '正在全量重获取 Readwise 目录缓存...'}
+              {cacheSummary.detail ?? t.readwise.importSettings.rebuildingFallback}
             </div>
           )}
           {!isRebuildingNow && rebuildState.status === 'error' && (
             <div class="folio-notice folio-notice--err" role="alert">
-              重建本地缓存失败：{rebuildState.message}
+              {t.readwise.importSettings.rebuildError(rebuildState.detail)}
             </div>
           )}
           {!isRebuildingNow && rebuildState.status !== 'error' && cacheSummary.errorMessage && (
             <div class="folio-notice folio-notice--err" role="alert">
-              缓存更新异常：{cacheSummary.errorMessage}
+              {t.readwise.importSettings.cacheError(cacheSummary.errorMessage)}
             </div>
           )}
         </div>

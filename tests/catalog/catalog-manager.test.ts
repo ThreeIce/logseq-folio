@@ -498,7 +498,8 @@ describe('CatalogManager', () => {
     const rateLimitedView = manager.getView();
     if (rateLimitedView.freshness.kind === 'ready') {
       expect(rateLimitedView.freshness.lastError?.code).toBe('READER_RATE_LIMITED');
-      expect(rateLimitedView.freshness.lastError?.detail).not.toContain(token);
+      expect(rateLimitedView.freshness.lastError?.descriptor).toEqual({ kind: 'rate_limited' });
+      expect(rateLimitedView.freshness.lastError?.rawDetail).not.toContain(token);
     }
 
     const onAuthError = vi.fn();
@@ -508,7 +509,8 @@ describe('CatalogManager', () => {
     expect(manager.getView().entries).toHaveLength(2);
     const authErrView = manager.getView();
     if (authErrView.freshness.kind === 'ready') {
-      expect(authErrView.freshness.lastError?.detail).not.toContain(token);
+      expect(authErrView.freshness.lastError?.descriptor).toEqual({ kind: 'token_invalid' });
+      expect(authErrView.freshness.lastError?.rawDetail).not.toContain(token);
     }
   });
 

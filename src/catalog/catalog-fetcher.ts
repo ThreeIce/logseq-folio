@@ -1,3 +1,4 @@
+import type { ProgressDescriptor } from '../i18n/descriptors';
 import type {
   RawReaderItem,
   ReaderHttpClient,
@@ -229,7 +230,7 @@ export interface Phase1LibraryScanParams {
     entries: readonly CatalogEntry[],
     location: ReaderLocationFilter,
   ) => void | Promise<void>;
-  readonly onProgress?: (detail: string, location: ReaderLocationFilter) => void;
+  readonly onProgress?: (progress: ProgressDescriptor, location: ReaderLocationFilter) => void;
 }
 
 export interface Phase1LibraryScanResult {
@@ -290,7 +291,7 @@ export interface Phase2AnnotationScanParams {
   readonly existingEntries?: ReadonlyMap<string, CatalogEntry>;
   readonly existingHighlightsByDocId?: Readonly<Record<string, readonly CachedHighlightRecord[]>>;
   readonly signal?: AbortSignal;
-  readonly onProgress?: (detail: string) => void;
+  readonly onProgress?: (progress: ProgressDescriptor) => void;
   readonly onHighlightsReady?: (
     highlightsByDocId: Readonly<Record<string, readonly CachedHighlightRecord[]>>,
   ) => void | Promise<void>;
@@ -396,12 +397,16 @@ export async function runPhase2AnnotationScan(
   }
 
   const hydratedById = new Map<string, CatalogEntry>();
-  const hydrateHooks = createWaitHooks('补全批注父文档', onProgress);
+  const hydrateHooks = createWaitHooks({ kind: 'hydrate_annotation_parents' }, onProgress);
   let hydratedIndex = 0;
 
   for (const docId of missingDocIds) {
     hydratedIndex += 1;
-    onProgress?.(`正在补全带批注文档（${hydratedIndex} / ${missingDocIds.size}）...`);
+    onProgress?.({
+      kind: 'hydrating_annotated_docs',
+      current: hydratedIndex,
+      total: missingDocIds.size,
+    });
     const results = await fetchItemById({
       client,
       token,
@@ -440,7 +445,7 @@ export interface FullAllScanParams {
   readonly token: string;
   readonly signal?: AbortSignal;
   readonly onBatch?: (entries: readonly CatalogEntry[]) => void | Promise<void>;
-  readonly onProgress?: (detail: string) => void;
+  readonly onProgress?: (progress: ProgressDescriptor) => void;
 }
 
 export interface FullAllScanResult {
@@ -530,7 +535,7 @@ export interface FeedOnlyScanParams {
   readonly existingEntries?: ReadonlyMap<string, CatalogEntry>;
   readonly signal?: AbortSignal;
   readonly onBatch?: (entries: readonly CatalogEntry[]) => void | Promise<void>;
-  readonly onProgress?: (detail: string) => void;
+  readonly onProgress?: (progress: ProgressDescriptor) => void;
 }
 
 export interface FeedOnlyScanResult {
@@ -585,7 +590,7 @@ export interface IncrementalDeltaScanParams {
   readonly knownDocIds: ReadonlySet<string>;
   readonly knownHighlightParentDocById?: ReadonlyMap<string, string>;
   readonly signal?: AbortSignal;
-  readonly onProgress?: (detail: string) => void;
+  readonly onProgress?: (progress: ProgressDescriptor) => void;
 }
 
 export interface IncrementalDeltaScanResult {
@@ -645,7 +650,7 @@ export async function runIncrementalDeltaScan(
   });
   requestCount += pageResult.pageCount;
 
-  const hydrateHooks = createWaitHooks('补全增量父文档', onProgress);
+  const hydrateHooks = createWaitHooks({ kind: 'hydrate_incremental_parents' }, onProgress);
 
   const fetchParent = async (id: string): Promise<void> => {
     if (fetchedById.has(id) || itemsById.has(id)) {

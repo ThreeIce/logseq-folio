@@ -8,10 +8,15 @@ import type {
   SyncRunPhase,
   UserFacingError,
 } from '../domain/types';
+import type { ProgressDescriptor, UnsupportedGraphReason } from '../i18n/descriptors';
 
 export type LifecycleEvent =
   | { readonly type: 'BOOT_START'; readonly graphKey: string | null }
-  | { readonly type: 'GRAPH_UNSUPPORTED'; readonly graphKey: string | null; readonly reason: string }
+  | {
+      readonly type: 'GRAPH_UNSUPPORTED';
+      readonly graphKey: string | null;
+      readonly reason: UnsupportedGraphReason;
+    }
   | {
       readonly type: 'BOOT_DISABLED';
       readonly graphKey: string;
@@ -39,7 +44,7 @@ export type LifecycleEvent =
   | {
       readonly type: 'SYNC_PROGRESS';
       readonly phase?: SyncRunPhase;
-      readonly detail?: string;
+      readonly detail?: ProgressDescriptor;
       readonly processedDocs?: number;
       readonly totalDocs?: number;
       readonly cancellable?: boolean;
@@ -55,7 +60,7 @@ export type LifecycleEvent =
       readonly type: 'IMPORT_PROGRESS';
       readonly phase: ImportRunPhase;
       readonly title?: string;
-      readonly detail?: string;
+      readonly detail?: ProgressDescriptor;
     }
   | { readonly type: 'IMPORT_COMPLETED'; readonly nextPollAt: string | null }
   | { readonly type: 'JOB_TOKEN_INVALIDATED'; readonly error: UserFacingError }

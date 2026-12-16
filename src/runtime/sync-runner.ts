@@ -11,6 +11,12 @@ import type {
   UserFacingError,
 } from '../domain/types';
 import {
+  redactDescriptor,
+  redactWarning,
+  type ProgressDescriptor,
+  type SyncWarning,
+} from '../i18n/descriptors';
+import {
   executeDocumentMutationPlan,
   MutationAbortError,
   MutationStepError,
@@ -41,7 +47,7 @@ const DEFAULT_OVERLAP_SECONDS = 60;
 
 export interface SyncProgressUpdate {
   readonly phase?: SyncRunPhase;
-  readonly detail?: string;
+  readonly detail?: ProgressDescriptor;
   readonly processedDocs?: number;
   readonly totalDocs?: number;
   readonly cancellable?: boolean;
@@ -135,7 +141,7 @@ function buildTerminalReport(params: {
   readonly createdBlocks?: number;
   readonly updatedBlocks?: number;
   readonly totalWriteCalls?: number;
-  readonly warnings?: readonly string[];
+  readonly warnings?: readonly SyncWarning[];
   readonly docErrors?: readonly DocumentSyncError[];
   readonly fatalError?: UserFacingError | null;
 }): SyncReport {
@@ -214,7 +220,7 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
     }
 
     const { sharedConfig, snapshot, bindings } = sessionResult.session;
-    const warnings: string[] = [...sessionResult.session.warnings];
+    const warnings: SyncWarning[] = [...sessionResult.session.warnings];
     const updatedAfter = fullRescan ? null : prevCursor.lastUpdatedAfter;
 
     if (isNetworkCancelled()) {
@@ -252,14 +258,21 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
           params.onProgress?.({ phase, cancellable: true });
         },
         onProgress: (detail) => {
-          params.onProgress?.({ detail, cancellable: true });
+          params.onProgress?.({ detail: redactDescriptor(detail, secrets), cancellable: true });
         },
       });
     } catch (error) {
       if (error instanceof ReaderAuthError) {
         return {
           kind: 'token_invalidated',
-          error: createRedactedUserError(error.code, error.message, true, nowFn(), secrets),
+          error: createRedactedUserError(
+            error.code,
+            { kind: 'token_invalid' },
+            true,
+            nowFn(),
+            secrets,
+            error.message,
+          ),
         };
       }
       if (error instanceof ReaderAbortError || isNetworkCancelled()) {
@@ -279,6 +292,7 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
         };
       }
       if (error instanceof ReaderTransientError) {
+        const detail = redactText(error.message, secrets);
         return {
           kind: 'completed',
           report: buildTerminalReport({
@@ -289,12 +303,22 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
             status: 'failed',
             fullRescan,
             warnings,
-            fatalError: createRedactedUserError(error.code, error.message, true, nowFn(), secrets),
+            fatalError: createRedactedUserError(
+              error.code,
+              error.status === 429
+                ? { kind: 'rate_limited' }
+                : { kind: 'raw', detail },
+              true,
+              nowFn(),
+              secrets,
+              error.message,
+            ),
           }),
           nextCursor: prevCursor,
           preempted: false,
         };
       }
+      const unexpectedDetail = redactError(error, secrets);
       return {
         kind: 'completed',
         report: buildTerminalReport({
@@ -307,10 +331,11 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
           warnings,
           fatalError: createRedactedUserError(
             'READER_SYNC_ERROR',
-            redactError(error, secrets),
+            { kind: 'raw', detail: unexpectedDetail },
             true,
             nowFn(),
             secrets,
+            unexpectedDetail,
           ),
         }),
         nextCursor: prevCursor,
@@ -357,7 +382,7 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
 
     params.onProgress?.({
       phase: 'reconciling',
-      detail: `正在计算 ${admittedDocCount} 篇准入文档的最小差异计划...`,
+      detail: { kind: 'reconciling_docs', admittedDocCount },
       processedDocs: 0,
       totalDocs: admittedDocCount,
       cancellable: true,
@@ -397,7 +422,7 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
     const totalPlans = batchResult.plans.length;
     params.onProgress?.({
       phase: 'applying_mutations',
-      detail: `正在写入 ${totalPlans} 篇文档...`,
+      detail: { kind: 'applying_mutations', totalPlans },
       processedDocs: 0,
       totalDocs: totalPlans,
       cancellable: true,
@@ -429,7 +454,7 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
       }
 
       for (const warning of plan.warnings) {
-        warnings.push(redactText(warning, secrets));
+        warnings.push(redactWarning(warning, secrets));
       }
 
       try {
@@ -468,7 +493,7 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
           remoteDocId: plan.remoteDocId,
           title: rawTitle,
           code: 'DOC_MUTATION_FAILED',
-          message: redactedMessage,
+          rawMessage: redactedMessage,
           occurredAt: new Date(nowFn()).toISOString(),
         });
       }
@@ -599,6 +624,7 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
         ...(catalogIngest !== undefined ? { catalogIngest } : {}),
       };
     }
+    const unexpectedDetail = redactError(error, secrets);
     return {
       kind: 'completed',
       report: buildTerminalReport({
@@ -610,10 +636,11 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
         fullRescan,
         fatalError: createRedactedUserError(
           'SYNC_UNEXPECTED_ERROR',
-          redactError(error, secrets),
+          { kind: 'raw', detail: unexpectedDetail },
           true,
           nowFn(),
           secrets,
+          unexpectedDetail,
         ),
       }),
       nextCursor: prevCursor,

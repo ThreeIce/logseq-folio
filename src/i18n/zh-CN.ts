@@ -1,0 +1,408 @@
+import type { I18nDictionary } from './dictionary';
+
+export const zhCNMessages = {
+  commands: {
+    syncNow: 'Logseq Folio: 立即同步',
+    openPanel: 'Logseq Folio: 打开面板',
+  },
+  toolbar: {
+    unsupportedGraph: 'Logseq Folio: 当前图谱不受支持（仅支持 Logseq DB）',
+    syncing: (processedDocs, totalDocs) =>
+      `Logseq Folio: 正在同步（${processedDocs}/${totalDocs}）`,
+    importing: (title) => `Logseq Folio: 正在导入《${title}》...`,
+    initializing: 'Logseq Folio: 正在初始化配置...',
+    booting: 'Logseq Folio: 正在加载...',
+    disabledError: 'Logseq Folio: 同步已暂停，请检查配置或 Token',
+    disabledIdle: 'Logseq Folio: 未启用（点击打开设置面板）',
+    lastSyncFailed: 'Logseq Folio: 上次同步失败（点击查看详情）',
+    enabled: 'Logseq Folio: 已启用同步（点击打开面板）',
+  },
+  configPage: {
+    noticeText:
+      '本页由 Logseq Folio 插件自动维护，用于跨设备同步图谱共享配置。你可以重命名本页，但请勿删除本页或清除隐藏配置属性。',
+  },
+  relativeTime: {
+    justNow: '刚刚',
+    minutesAgo: (minutes) => `${minutes} 分钟前`,
+    hoursAgo: (hours) => `${hours} 小时前`,
+    daysAgo: (days) => `${days} 天前`,
+  },
+  app: {
+    tabs: {
+      sync: '同步状态',
+      readwise: 'Readwise',
+      schema: 'Schema',
+    },
+    noGraphDetected: '未检测到图谱',
+    actions: {
+      freshInstall: '初始化',
+      invalidConfig: '确认并重新保存配置',
+      verifyTokenAndInit: '验证 Token 并初始化',
+      booting: '正在检测图谱...',
+      unsupportedGraph: '当前图谱不支持',
+      initializing: '正在初始化...',
+      syncing: '同步中...',
+      importing: '导入中...',
+      saveSettings: '保存设置',
+    },
+    settingsSaved: '设置已保存。',
+    pendingDefaultTags: (count) => `${count} 项待选新建节点默认 Tag`,
+    unsavedChanges: '有未保存更改',
+    footerMetaSeparator: ' · ',
+    dialogAriaLabel: 'Logseq Folio 设置与同步',
+    navAriaLabel: 'Logseq Folio 导航',
+    refreshingSchema: '刷新中...',
+    refreshSchema: '刷新 Schema',
+    closePanel: '关闭面板',
+    unsupportedGraphTitle: '仅支持 Logseq DB 图谱',
+    validationFailedTitle: '配置校验未通过',
+    saveConfirm: {
+      ariaLabel: '确认修改 Schema 映射或启停状态',
+      title: '确认修改 Schema 映射或启停状态？',
+      body: '本次变更仅影响后续同步与导入，不会迁移或清理历史页面上的旧 Tag 与旧属性。',
+      cancel: '取消',
+      confirm: '确认保存',
+    },
+  },
+  syncStatus: {
+    booting: '正在检测当前图谱...',
+    initializingTitle: '正在初始化...',
+    initializingDesc: '正在验证 Token、按需创建默认 Tag/属性并写入图谱专属配置页。',
+    configureButton: '前往配置',
+    syncingTitle: '正在同步 Readwise Reader',
+    cancelButton: '取消',
+    syncingProgressWithCount: (phaseLabel, processedDocs, totalDocs) =>
+      `${phaseLabel}（${processedDocs} / ${totalDocs}）`,
+    importingTitle: '正在导入单篇文档',
+    importingBadge: '单篇导入占用写通道',
+    importingDetail: (title, phaseLabel) => `《${title}》 · ${phaseLabel}`,
+    autoSyncActiveTitle: '自动同步运行中',
+    autoSyncActiveDesc: (minutes) => `每 ${minutes} 分钟自动增量同步`,
+    nextSyncSuffix: (time) => ` · 下次同步 ${time}`,
+    pauseAutoSync: '停用自动同步',
+    syncNow: '立即同步',
+    autoSyncPausedTitle: '已初始化 · 自动同步未启用',
+    autoSyncPausedDesc: (minutes) =>
+      `启用自动同步后将立即执行一次同步，并按每 ${minutes} 分钟增量轮询。`,
+    enableAutoSync: '启用自动同步',
+    lastSyncErrorPrefix: (time) => `上次同步（${time}）：`,
+    lastSyncTitle: '上次同步',
+    lastSyncSummaryLine: (time, statusLabel, summary) => `${time} ${statusLabel} · ${summary}`,
+    lastSyncCompletedAt: (time) => `${time} 完成`,
+    neverSynced: '尚未同步',
+    warningsTitle: (count) => `提醒（${count}）`,
+    codeMessageSeparator: '：',
+    disabledReasons: {
+      fresh_install: {
+        title: '尚未初始化',
+        detail: '当前对图谱零写入。请先在 Readwise 与 Schema 页完成配置，再执行初始化。',
+      },
+      device_join: {
+        title: '检测到图谱共享配置',
+        detail: '已读取共享规则与映射。请在本机 Readwise 页填写 Access Token 后完成初始化。',
+      },
+      token_missing: {
+        title: '尚未配置 Readwise Access Token',
+        detail: '请前往 Readwise 页填写本机 Access Token，再执行初始化。',
+      },
+      token_invalidated: {
+        title: 'Readwise Access Token 已失效',
+        detail: '后台轮询已停止且现有图谱配置已保留。请前往 Readwise 页更新有效 Token 后重新初始化。',
+      },
+      user_disabled: {
+        title: '本机同步已停用',
+        detail: '图谱共享配置与游标已保留。需要恢复时请验证 Token 并初始化。',
+      },
+      invalid_config: {
+        title: '图谱共享配置异常',
+        detail: '共享配置校验未通过或格式损坏。请核对 Schema 映射与规则后重新保存。',
+      },
+    },
+    syncPhases: {
+      checking_auth: '校验 Readwise Token',
+      fetching_remote: '拉取 Readwise Reader 文档与高亮',
+      hydrating_remote: '补全父文档与历史高亮',
+      loading_snapshot: '读取 Logseq DB 图谱快照',
+      reconciling: '计算差异与写入计划',
+      applying_mutations: '写入 Logseq DB',
+      finalizing: '保存本机同步游标',
+    },
+    importPhases: {
+      preempting_sync: '正在安全暂停后台同步',
+      fetching_doc: '正在拉取最新文档与高亮',
+      writing_graph: '正在写入 Logseq DB 图谱',
+      inserting_ref: '正在光标处插入页面引用',
+    },
+    reportStatuses: {
+      success: '完成',
+      partial_failure: '部分失败',
+      failed: '失败',
+      cancelled: '已取消',
+    },
+    reportSummary: {
+      created: (count) => `新增 ${count} 篇`,
+      updated: (count) => `更新 ${count} 篇`,
+      failed: (count) => `${count} 篇失败`,
+      separator: '，',
+      cancelledEmpty: '未写入变更',
+      empty: '无新增或变更',
+    },
+  },
+  readwise: {
+    cacheFreshness: {
+      empty: '未建立',
+      fetching: '正在拉取...',
+      refreshing: '正在增量刷新...',
+      rebuilding: '正在重建...',
+      readyComplete: '已就绪',
+      readyPartial: '部分就绪',
+      readyPartialDetail: '已完成主体目录拉取，下次打开选择框时将自动补全带批注条目。',
+    },
+    connection: {
+      sectionTitle: '连接',
+      tokenLabel: 'Readwise Access Token',
+      tokenDesc: '仅保存在本机，按图谱独立，绝不写入图谱页面或日志。',
+      tokenPlaceholder: '粘贴 Readwise Access Token',
+      show: '显示',
+      hide: '隐藏',
+      testing: '测试中...',
+      testConnection: '测试连接',
+      testOk: '连接验证通过（Readwise Token 有效）',
+      testError: (message) => `连接验证失败：${message}`,
+    },
+    syncSettings: {
+      sectionTitle: '同步设置',
+      pollIntervalLabel: '自动同步间隔（分钟）',
+      pollIntervalDesc: (minMinutes) => `最小 ${minMinutes} 分钟，默认 30 分钟。`,
+      excludePureFeedTitle: '排除纯 Feed 信息流',
+      excludePureFeedDesc:
+        '跳过无高亮且无文档笔记的 Feed 条目（避免被 RSS 自动标签带入，并加速首次全量扫描）；含高亮或文档笔记的 Feed 仍按下方规则同步。',
+      includeHighlightsTitle: '含 Highlight 的文章',
+      includeHighlightsDesc: '文档包含至少一条高亮时自动同步。',
+      includeDocNoteTitle: '含 Document Note 的文章',
+      includeDocNoteDesc: '文档包含非空文档笔记时自动同步。',
+      syncTagsTitle: '指定同步标签',
+      syncTagsDesc: '带有以下任意 Reader 标签的文章也会同步（不区分大小写）。',
+      syncTagsPlaceholder: '输入标签名，例如 logseq',
+      addButton: '添加',
+      removeTagAriaLabel: (tag) => `移除同步标签 ${tag}`,
+    },
+    importSettings: {
+      sectionTitle: '导入设置',
+      includePureFeedTitle: '包含纯 Feed 信息流',
+      includePureFeedDesc:
+        '关闭时，纯 Feed 条目不会纳入本机 Catalog Cache 与 /import from readwise 搜索范围（含高亮或非空 Document Note 的 Feed 文档仍可搜索与导入），且不影响上方 Sync Scope。',
+      catalogCacheTitle: '本机 Catalog Cache',
+      scopeIncludesPureFeed: '包含纯 Feed',
+      scopeExcludesPureFeed: '不含纯 Feed',
+      docCount: (count) => `${count} 篇`,
+      updatedAt: (time) => `${time} 刷新`,
+      rebuildingButton: '重建中...',
+      buildCacheButton: '建立本地缓存',
+      rebuildCacheButton: '重建本地缓存',
+      rebuildingFallback: '正在全量重获取 Readwise 目录缓存...',
+      rebuildError: (message) => `重建本地缓存失败：${message}`,
+      cacheError: (message) => `缓存更新异常：${message}`,
+    },
+  },
+  schema: {
+    typeMismatch: (expectedType, actualType) =>
+      `类型不兼容：需 ${expectedType}，当前 ${actualType}`,
+    cardinalityMismatch: (expectedCardinality, actualCardinality) =>
+      `基数不兼容：需 ${expectedCardinality}，当前 ${actualCardinality}`,
+    enableTagAriaLabel: (tagName) => `启用 #${tagName}`,
+    tagSlotAriaLabel: (tagName) => `Tag 槽位 ${tagName}`,
+    cardinalityMany: '多值',
+    cardinalityOne: '单值',
+    enablePropAriaLabel: (displayName, slot) => `启用 ${displayName} (${slot})`,
+    propSlotAriaLabel: (displayName, slot) => `属性槽位 ${displayName} (${slot})`,
+    defaultNewNodeTag: '新建节点默认 Tag',
+    multiClassTagPickerAriaLabel: (displayName, slot) =>
+      `${displayName} (${slot}) 新建节点默认 Tag`,
+    titleSanitizationTitle: '标题字符转义',
+    slashReplacementLabel: '/ 替代符',
+    hashReplacementLabel: '# 替代符',
+    replacementDesc: '留空则直接移除',
+    replacementPlaceholder: '留空',
+    referencePageTitle: '文献页面',
+    documentNoteBlockTitle: '文档笔记块',
+    highlightBlockTitle: '高亮摘录块',
+  },
+  searchSelect: {
+    defaultLabel: '默认',
+    notFoundInGraph: '图谱中未找到',
+    incompatibleFallback: '不兼容',
+    optionsAriaLabel: (ariaLabel) => `${ariaLabel} 选项`,
+    searchAriaLabel: (ariaLabel) => `搜索 ${ariaLabel}`,
+    searchPlaceholder: '搜索显示名或 ident...',
+    defaultOptionTitle: (label) => `默认 · ${label}`,
+    noMatchingItems: '未找到匹配项',
+    truncatedNotice: (matched, max) =>
+      `已匹配 ${matched} 项，仅显示前 ${max} 项，请继续输入关键词缩小范围。`,
+    tagPickerNotAllowed: '默认 Tag 不在当前属性限定列表中',
+    tagPickerEmpty: '请选择新建节点默认 Tag',
+    tagPickerPlaceholder: '选择默认 Tag',
+    tagPickerSectionLabel: '新建节点默认 Tag',
+  },
+  importPicker: {
+    importPhases: {
+      preempting_sync: '正在安全暂停后台同步...',
+      fetching_doc: '正在拉取最新元数据与高亮...',
+      writing_graph: '正在写入图谱...',
+      inserting_ref: '正在插入页面引用...',
+    },
+    freshness: {
+      fetchingLibrary: '正在拉取 Readwise 目录',
+      fetchingAll: '正在拉取 Readwise 全部目录',
+      fetchingWithCount: (detail, loadedCount) => `${detail}（已加载 ${loadedCount} 篇）`,
+      hydratingAnnotations: '正在后台补全带批注的 Feed 文档…',
+      expandingFeed: '正在后台补全纯 Feed 文档…',
+      rebuilding: (loadedCount) => `正在后台重建目录缓存（已加载 ${loadedCount} 篇）…`,
+      refreshing: '正在后台增量更新目录…',
+    },
+    empty: {
+      noMatches: '未找到匹配的 Readwise 文档',
+      fetching: (loadedCount) => `正在拉取 Readwise 目录（已加载 ${loadedCount} 篇）…`,
+      preparing: '正在准备 Readwise 目录…',
+      noneAvailable: '暂无可导入的 Readwise 文档',
+    },
+    count: {
+      showingOf: (max, total) => `显示前 ${max} / 共 ${total} 篇`,
+      matched: (total) => `匹配 ${total} 篇`,
+      total: (total) => `共 ${total} 篇`,
+    },
+    dialogAriaLabel: '从 Readwise Reader 导入',
+    searchAriaLabel: '搜索 Readwise Reader 文档',
+    searchPlaceholder: '搜索标题、本地页名、作者、来源、标签或链接...',
+    clearSearchAriaLabel: '清空搜索',
+    importingBanner: (title, detail) => `正在导入《${title}》 · ${detail}`,
+    importErrorPrefix: (title) => `导入《${title}》失败：`,
+    openReadwiseSettings: '前往 Readwise 设置',
+    openSettings: '前往设置面板',
+    listAriaLabel: 'Readwise 文档列表',
+    importedPill: '● 已导入',
+    localTitlePrefix: '本地: ',
+    actionUpdateAndRef: '↵ 更新并引用',
+    actionImport: '↵ 导入',
+    hintSelect: '选择',
+    hintImport: '导入',
+    hintClose: '关闭',
+  },
+  descriptors: {
+    issueSeparator: '；',
+    unsupportedGraphReasons: {
+      not_db_graph: '当前打开的是传统 Markdown 图谱，请切换到 Logseq DB 图谱后再使用。',
+      no_active_graph: '当前未检测到活动图谱，请先打开一个 Logseq DB 图谱。',
+    },
+    listScopes: {
+      location: (location) => `location=${location}`,
+      category: (category) => `category=${category}`,
+      incremental: '增量列表',
+      full: '全量列表',
+      fetchDoc: '拉取文档',
+      hydrateParents: '补全父实体',
+      hydrateAnnotationParents: '补全批注父文档',
+      hydrateIncrementalParents: '补全增量父文档',
+    },
+    progress: {
+      waitRateLimit: (scopeLabel, waitSeconds) =>
+        `${scopeLabel} 触发 Readwise 429 限流，等待 ${waitSeconds} 秒后重试...`,
+      waitRetry: (scopeLabel, waitSeconds, detail) => {
+        const trimmed = detail?.trim();
+        return trimmed
+          ? `${scopeLabel} 请求异常（${trimmed.slice(0, 80)}），等待 ${waitSeconds} 秒后重试...`
+          : `${scopeLabel} 请求异常，等待 ${waitSeconds} 秒后重试...`;
+      },
+      waitThrottle: (scopeLabel, waitSeconds) =>
+        `${scopeLabel} 遵循速率限制，等待 ${waitSeconds} 秒后继续...`,
+      fetchingPage: (scopeLabel, pageCount, totalFetched) =>
+        `正在拉取 ${scopeLabel} 第 ${pageCount} 页（累计 ${totalFetched} 条）...`,
+      fetchedPage: (scopeLabel, pageCount, pageSize, totalFetched) =>
+        `已拉取 ${scopeLabel} 第 ${pageCount} 页（本页 ${pageSize} 条，累计 ${totalFetched} 条）`,
+      retryingDoc: (remoteDocId) => `正在重试拉取文档 ${remoteDocId}...`,
+      hydratingAnnotationParents: (current, total) =>
+        `正在补全孤儿批注父实体（${current} / ${total}）...`,
+      hydratingHighlightParents: (current, total) =>
+        `正在补全孤儿高亮父文档（${current} / ${total}）...`,
+      hydratingAnnotatedDocs: (current, total) =>
+        `正在补全带批注文档（${current} / ${total}）...`,
+      catalogFetchingAll: '正在拉取全部 Readwise 文档...',
+      catalogFetchingLibrary: '正在拉取 Library 目录...',
+      catalogFetchingLocation: (location) => `正在拉取 location=${location}...`,
+      catalogHydratingAnnotations: '正在补全高亮与批注文档...',
+      catalogExpandingFeed: '正在补充纯 Feed 文档...',
+      catalogRebuildingAll: '正在重建本地目录缓存...',
+      catalogRebuildingLibrary: '正在重建 Library 缓存...',
+      catalogRebuildingAnnotations: '正在重建高亮与批注索引...',
+      reconcilingDocs: (admittedDocCount) =>
+        `正在计算 ${admittedDocCount} 篇准入文档的最小差异计划...`,
+      applyingMutations: (totalPlans) => `正在写入 ${totalPlans} 篇文档...`,
+    },
+    validationIssues: {
+      invalidTitleSanitization: '页面标题替代符不能包含 /、#、[、] 或换行符',
+      missingTag: (ident, slot) => `槽位「${slot}」绑定的 Tag「${ident}」在当前图谱中不存在`,
+      missingProperty: (ident, slot) => `槽位「${slot}」绑定的属性「${ident}」在当前图谱中不存在`,
+      incompatiblePropertyType: (ident, slot, actualType, expectedType) =>
+        `槽位「${slot}」的属性「${ident}」类型为「${actualType}」，需要「${expectedType}」`,
+      incompatiblePropertyCardinality: (ident, slot, actualCardinality, expectedCardinality) =>
+        `槽位「${slot}」的属性「${ident}」基数为「${actualCardinality}」，需要「${expectedCardinality}」`,
+      missingMultiClassDefault: (ident, slot) =>
+        `槽位「${slot}」的节点属性「${ident}」限定了多个 Tag，请在设置中选择新建节点默认 Tag`,
+      invalidMultiClassDefault: (configuredDefault, slot, allowedClasses) =>
+        `槽位「${slot}」配置的默认 Tag「${configuredDefault}」不在允许列表 [${allowedClasses.join(', ')}] 中`,
+    },
+    syncWarnings: {
+      multiClassDefaultFallback: (propIdent, slot, fallbackTagIdent) =>
+        `槽位「${slot}」的节点属性「${propIdent}」允许多个 Tag，在设置指定默认 Tag 前暂回退为「${fallbackTagIdent}」`,
+      invalidMultiClassDefaultFallback: (configuredDefault, slot, fallbackTagIdent) =>
+        `槽位「${slot}」配置的默认 Tag「${configuredDefault}」已失效，暂回退为「${fallbackTagIdent}」`,
+      invalidDatetimeValue: (value, slot) => `槽位「${slot}」的日期时间值「${value}」格式无效`,
+    },
+    errors: {
+      configMissing: '当前图谱中缺少插件共享配置页',
+      configMalformed: (detail) =>
+        detail && detail.trim().length > 0 ? detail : '图谱共享配置格式异常',
+      configMalformedJsonDecode: (detail) =>
+        detail && detail.trim().length > 0
+          ? `解析图谱共享配置 JSON 失败：${detail}`
+          : '解析图谱共享配置 JSON 失败',
+      configMalformedSchemaParse: (detail) =>
+        detail && detail.trim().length > 0
+          ? `图谱共享配置校验失败：${detail}`
+          : '图谱共享配置未通过校验',
+      configBindingsInvalid: (formattedIssues) => formattedIssues,
+      tokenMissing: '尚未填写 Readwise Access Token',
+      tokenInvalid: 'Readwise Access Token 无效或已过期',
+      rateLimited: 'Readwise API 触发限流，稍后将自动重试',
+      catalogRefreshFailed: 'Readwise 目录刷新失败',
+      catalogError: 'Readwise 目录操作失败',
+      invalidLifecycleState: (operation, status) =>
+        operation === 'initialize'
+          ? `当前处于「${status}」状态，无法执行初始化`
+          : `当前处于「${status}」状态，无法保存配置`,
+      graphChangedDuringOperation: (operation) =>
+        operation === 'initialize'
+          ? '初始化过程中检测到当前图谱已切换'
+          : '保存配置过程中检测到当前图谱已切换',
+      importPageUnresolved: (tempId) => `无法解析新建页面引用「${tempId}」`,
+      insertContextMissing: '未找到原编辑块上下文，页面已成功导入',
+      insertBlockMissing: '原编辑块已不存在，页面已成功导入',
+      insertUnsupportedFallback: '当前宿主不支持块内容回退写入，页面已成功导入',
+      insertFailed: '插入页面引用失败，页面已成功导入',
+      pickerUnsupportedGraph: '当前图谱不受支持，Logseq Folio 仅支持 Logseq DB 图谱',
+      pickerBooting: 'Logseq Folio 正在初始化中，请稍候重试',
+      pickerBusyImporting: '正在导入另一篇文章，请稍候完成',
+      pickerTokenInvalidated: 'Readwise Access Token 已失效，请打开设置面板重新验证 Token',
+      pickerInvalidConfig: '图谱共享配置异常，请打开设置面板修复配置',
+      pickerNotInitialized: '请先打开 Logseq Folio 设置面板完成初始化并配置 Readwise Token',
+      pickerGraphStateChanged: '图谱状态已变化，请重新触发命令',
+      importUnavailableBusy: '正在导入另一篇文章，请稍候完成',
+      importUnavailableNotReady: '插件尚未就绪，请先在设置面板完成初始化',
+      importUnavailableStateChanged: '插件状态已变化，无法继续导入',
+      importCancelledGraphChanged: '图谱已切换，导入已取消',
+      importCancelled: '导入已取消',
+      importNotFound: '该文章在 Readwise Reader 中已不存在，已从本地目录缓存移除',
+      tokenRequiredBeforeInit: '请先填写 Readwise Access Token 后再执行初始化。',
+    },
+  },
+} satisfies I18nDictionary;

@@ -1,8 +1,9 @@
 import '@logseq/libs';
 import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
 import { redactError } from './dev/redact';
+import { getMessages } from './i18n/dictionary';
 import { PluginController, type ControllerSnapshot } from './runtime/controller';
-import { mountPluginUI } from './ui/bridge';
+import { mountPluginUI, registerLocalizedCommandPalette } from './ui/bridge';
 
 export interface PluginInitResult {
   readonly isDbGraph: boolean;
@@ -30,17 +31,20 @@ export async function initializePlugin(sdk: ILSPluginUser = logseq): Promise<Plu
   const controller = new PluginController({ sdk });
   activeController = controller;
   const disposeUi = mountPluginUI(sdk, controller);
-  activeUiDispose = disposeUi;
-
-  sdk.App.registerCommandPalette(
-    {
-      key: 'logseq-folio-sync-now',
-      label: 'Logseq Folio: Sync Now',
-    },
+  const disposeSyncCommand = registerLocalizedCommandPalette(
+    sdk,
+    controller,
+    'logseq-folio-sync-now',
+    (locale) => getMessages(locale).commands.syncNow,
     async () => {
       await controller.triggerSync('manual');
     },
   );
+  const disposeAllUi = () => {
+    disposeSyncCommand();
+    disposeUi();
+  };
+  activeUiDispose = disposeAllUi;
 
   if (typeof sdk.Editor?.registerSlashCommand === 'function') {
     sdk.Editor.registerSlashCommand('import from readwise', async (event) => {
@@ -97,8 +101,8 @@ export async function initializePlugin(sdk: ILSPluginUser = logseq): Promise<Plu
       if (typeof offGraphChanged === 'function') {
         offGraphChanged();
       }
-      disposeUi();
-      if (activeUiDispose === disposeUi) {
+      disposeAllUi();
+      if (activeUiDispose === disposeAllUi) {
         activeUiDispose = null;
       }
       controller.dispose();

@@ -25,6 +25,17 @@ import type {
   SyncTrigger,
   UserFacingError,
 } from '../domain/types';
+import {
+  redactDescriptor,
+  type ErrorDescriptor,
+  type SyncWarning,
+} from '../i18n/descriptors';
+import {
+  formatErrorDescriptor,
+  formatUnsupportedGraphReason,
+  formatUserError,
+} from '../i18n/dictionary';
+import { DEFAULT_LOCALE, resolveLocale, type SupportedLocale } from '../i18n/locale';
 import { loadSharedConfig, saveSharedConfig } from '../logseq/config-page-repo';
 import { checkDbGraph, getCurrentGraphKey } from '../logseq/db-guard';
 import {
@@ -61,7 +72,7 @@ export type ConfirmImportResult =
       readonly page: ReferencePageIdentity;
       readonly action: 'created' | 'updated' | 'noop';
       readonly insertOutcome: ReferenceInsertOutcome;
-      readonly warnings: readonly string[];
+      readonly warnings: readonly SyncWarning[];
     }
   | {
       readonly ok: false;
@@ -71,6 +82,8 @@ export type ConfirmImportResult =
         | 'transient_error'
         | 'unavailable'
         | GraphJobTerminalFailure['kind'];
+      readonly descriptor: ErrorDescriptor;
+      readonly rawDetail?: string;
       readonly message: string;
       readonly error?: UserFacingError;
     };
@@ -86,6 +99,8 @@ export type OpenImportPickerResult =
         | 'invalid_config'
         | 'busy_importing'
         | 'booting';
+      readonly descriptor: ErrorDescriptor;
+      readonly rawDetail?: string;
       readonly message: string;
     };
 
@@ -126,6 +141,7 @@ function createInMemoryCatalogStoragePort(): CatalogStoragePort {
 
 export interface ControllerSnapshot {
   readonly lifecycle: PluginLifecycleState;
+  readonly locale: SupportedLocale;
   readonly graphKey: string | null;
   readonly graphConfig: GraphSharedConfigV2 | null;
   readonly configPageUuid: string | null;
@@ -212,6 +228,8 @@ export class PluginController {
 
   private coordinator: GraphTaskCoordinator = new GraphTaskCoordinator();
   private lifecycle: PluginLifecycleState = createInitialLifecycleState();
+  private locale: SupportedLocale = DEFAULT_LOCALE;
+  private localeSyncSeq = 0;
   private graphKey: string | null = null;
   private graphConfig: GraphSharedConfigV2 | null = null;
   private configPageUuid: string | null = null;
@@ -249,6 +267,7 @@ export class PluginController {
   getSnapshot(): ControllerSnapshot {
     return {
       lifecycle: this.lifecycle,
+      locale: this.locale,
       graphKey: this.graphKey,
       graphConfig: this.graphConfig,
       configPageUuid: this.configPageUuid,
@@ -281,16 +300,80 @@ export class PluginController {
 
   private makeError(
     code: string,
-    message: string,
+    descriptor: ErrorDescriptor,
     recoverable: boolean,
     secrets: readonly string[] = [],
+    rawDetail?: string,
   ): UserFacingError {
     return {
       code,
-      message: redactText(message, secrets),
+      descriptor: redactDescriptor(descriptor, secrets),
+      ...(rawDetail !== undefined ? { rawDetail: redactText(rawDetail, secrets) } : {}),
       recoverable,
       occurredAt: new Date(this.now()).toISOString(),
     };
+  }
+
+  private pickerError(
+    reason: Extract<OpenImportPickerResult, { readonly ok: false }>['reason'],
+    descriptor: ErrorDescriptor,
+    rawDetail?: string,
+  ): OpenImportPickerResult {
+    return {
+      ok: false,
+      reason,
+      descriptor,
+      ...(rawDetail !== undefined ? { rawDetail } : {}),
+      message: formatErrorDescriptor(this.locale, descriptor),
+    };
+  }
+
+  private confirmImportError(
+    kind: Extract<ConfirmImportResult, { readonly ok: false }>['kind'],
+    descriptor: ErrorDescriptor,
+    options?: {
+      readonly error?: UserFacingError;
+      readonly rawDetail?: string;
+      readonly message?: string;
+    },
+  ): ConfirmImportResult {
+    const rawDetail = options?.rawDetail ?? options?.error?.rawDetail;
+    const message =
+      options?.message ??
+      (options?.error
+        ? formatUserError(this.locale, options.error)
+        : formatErrorDescriptor(this.locale, descriptor));
+    return {
+      ok: false,
+      kind,
+      descriptor,
+      ...(rawDetail !== undefined ? { rawDetail } : {}),
+      message,
+      ...(options?.error !== undefined ? { error: options.error } : {}),
+    };
+  }
+
+  async refreshLocale(): Promise<SupportedLocale> {
+    if (typeof this.sdk.App?.getUserConfigs !== 'function') {
+      return this.locale;
+    }
+    const epoch = this.bootEpoch;
+    this.localeSyncSeq += 1;
+    const seq = this.localeSyncSeq;
+    try {
+      const configs = await Promise.resolve(this.sdk.App.getUserConfigs());
+      if (epoch !== this.bootEpoch || seq !== this.localeSyncSeq) {
+        return this.locale;
+      }
+      const nextLocale = resolveLocale(configs?.preferredLanguage);
+      if (nextLocale !== this.locale) {
+        this.locale = nextLocale;
+        this.notify();
+      }
+      return this.locale;
+    } catch {
+      return this.locale;
+    }
   }
 
   private async persistGraphLocalState(
@@ -390,7 +473,13 @@ export class PluginController {
       if (epoch !== this.bootEpoch) {
         return;
       }
-      const userError = this.makeError(error.code, error.message, true, secrets);
+      const userError = this.makeError(
+        error.code,
+        { kind: 'token_invalid' },
+        true,
+        secrets,
+        error.message,
+      );
       void this.applyJobTerminalFailure(
         { kind: 'token_invalidated', error: userError },
         epoch,
@@ -513,7 +602,7 @@ export class PluginController {
     this.dispatch({ type: 'BOOT_START', graphKey: null });
 
     try {
-      const isDb = await checkDbGraph(this.sdk);
+      const [isDb] = await Promise.all([checkDbGraph(this.sdk), this.refreshLocale()]);
       if (epoch !== this.bootEpoch) {
         return this.getSnapshot();
       }
@@ -521,7 +610,7 @@ export class PluginController {
         this.dispatch({
           type: 'GRAPH_UNSUPPORTED',
           graphKey: null,
-          reason: 'Logseq Folio only supports Logseq DB graphs',
+          reason: 'not_db_graph',
         });
         return this.getSnapshot();
       }
@@ -534,7 +623,7 @@ export class PluginController {
         this.dispatch({
           type: 'GRAPH_UNSUPPORTED',
           graphKey: null,
-          reason: 'No active Logseq graph detected',
+          reason: 'no_active_graph',
         });
         return this.getSnapshot();
       }
@@ -578,8 +667,14 @@ export class PluginController {
           reason: 'invalid_config',
           error: this.makeError(
             'INVALID_GRAPH_CONFIG',
-            loadedConfig.error ?? 'Graph shared configuration is malformed',
+            {
+              kind: 'config_malformed',
+              ...(loadedConfig.errorKind !== undefined ? { errorKind: loadedConfig.errorKind } : {}),
+              ...(loadedConfig.error !== undefined ? { detail: loadedConfig.error } : {}),
+            },
             true,
+            [],
+            loadedConfig.error,
           ),
         });
         return this.getSnapshot();
@@ -656,7 +751,7 @@ export class PluginController {
         type: 'BOOT_DISABLED',
         graphKey: this.graphKey ?? '',
         reason: 'invalid_config',
-        error: this.makeError('BOOT_FAILED', message, true, secrets),
+        error: this.makeError('BOOT_FAILED', { kind: 'raw', detail: message }, true, secrets, message),
       });
       return this.getSnapshot();
     }
@@ -691,7 +786,11 @@ export class PluginController {
         ok: false,
         error: this.makeError(
           'INVALID_LIFECYCLE_STATE',
-          `Cannot initialize plugin while in "${this.lifecycle.status}" state`,
+          {
+            kind: 'invalid_lifecycle_state',
+            operation: 'initialize',
+            status: this.lifecycle.status,
+          },
           true,
         ),
       };
@@ -710,7 +809,11 @@ export class PluginController {
       if (epoch !== this.bootEpoch) {
         return {
           ok: false,
-          error: this.makeError('GRAPH_CHANGED', 'Active graph changed during initialization', true),
+          error: this.makeError(
+            'GRAPH_CHANGED',
+            { kind: 'graph_changed_during_operation', operation: 'initialize' },
+            true,
+          ),
         };
       }
       const isAuthFailure = error instanceof ReaderAuthError;
@@ -719,11 +822,13 @@ export class PluginController {
           ? 'token_missing'
           : 'token_invalidated'
         : previousReason;
+      const detail = redactError(error, secrets);
       const userError = this.makeError(
         isAuthFailure ? error.code : 'TOKEN_VERIFY_FAILED',
-        redactError(error, secrets),
+        isAuthFailure ? { kind: 'token_invalid' } : { kind: 'raw', detail },
         true,
         secrets,
+        detail,
       );
       this.dispatch({
         type: 'INIT_FAILED',
@@ -737,7 +842,11 @@ export class PluginController {
     if (epoch !== this.bootEpoch) {
       return {
         ok: false,
-        error: this.makeError('GRAPH_CHANGED', 'Active graph changed during initialization', true),
+        error: this.makeError(
+          'GRAPH_CHANGED',
+          { kind: 'graph_changed_during_operation', operation: 'initialize' },
+          true,
+        ),
       };
     }
 
@@ -745,7 +854,11 @@ export class PluginController {
     if (epoch !== this.bootEpoch) {
       return {
         ok: false,
-        error: this.makeError('GRAPH_CHANGED', 'Active graph changed during initialization', true),
+        error: this.makeError(
+          'GRAPH_CHANGED',
+          { kind: 'graph_changed_during_operation', operation: 'initialize' },
+          true,
+        ),
       };
     }
     this.schemaCatalog = catalog;
@@ -757,7 +870,7 @@ export class PluginController {
     if (!validation.ok) {
       const userError = this.makeError(
         'INVALID_CONFIG_BINDINGS',
-        validation.issues.map((issue) => issue.message).join('; '),
+        { kind: 'config_bindings_invalid', issues: validation.issues },
         true,
         secrets,
       );
@@ -780,12 +893,17 @@ export class PluginController {
         this.sdk,
         configToSave,
         this.configPageUuid ?? undefined,
+        { locale: this.locale },
       );
 
       if (epoch !== this.bootEpoch) {
         return {
           ok: false,
-          error: this.makeError('GRAPH_CHANGED', 'Active graph changed during initialization', true),
+          error: this.makeError(
+            'GRAPH_CHANGED',
+            { kind: 'graph_changed_during_operation', operation: 'initialize' },
+            true,
+          ),
         };
       }
 
@@ -806,7 +924,11 @@ export class PluginController {
       if (epoch !== this.bootEpoch) {
         return {
           ok: false,
-          error: this.makeError('GRAPH_CHANGED', 'Active graph changed during initialization', true),
+          error: this.makeError(
+            'GRAPH_CHANGED',
+            { kind: 'graph_changed_during_operation', operation: 'initialize' },
+            true,
+          ),
         };
       }
 
@@ -823,7 +945,11 @@ export class PluginController {
       if (epoch !== this.bootEpoch) {
         return {
           ok: false,
-          error: this.makeError('GRAPH_CHANGED', 'Active graph changed during initialization', true),
+          error: this.makeError(
+            'GRAPH_CHANGED',
+            { kind: 'graph_changed_during_operation', operation: 'initialize' },
+            true,
+          ),
         };
       }
 
@@ -849,11 +975,13 @@ export class PluginController {
         configPageUuid: saved.pageUuid,
       };
     } catch (error) {
+      const detail = redactError(error, secrets);
       const userError = this.makeError(
         'INIT_PROVISION_FAILED',
-        redactError(error, secrets),
+        { kind: 'raw', detail },
         true,
         secrets,
+        detail,
       );
       if (epoch === this.bootEpoch) {
         this.dispatch({
@@ -880,7 +1008,11 @@ export class PluginController {
         ok: false,
         error: this.makeError(
           'INVALID_LIFECYCLE_STATE',
-          `Cannot save config while in "${this.lifecycle.status}" state`,
+          {
+            kind: 'invalid_lifecycle_state',
+            operation: 'save_config',
+            status: this.lifecycle.status,
+          },
           true,
         ),
       };
@@ -900,13 +1032,16 @@ export class PluginController {
       try {
         await this.readerClient.verifyAuth(nextToken);
       } catch (error) {
+        const isAuthFailure = error instanceof ReaderAuthError;
+        const detail = redactError(error, secrets);
         return {
           ok: false,
           error: this.makeError(
-            error instanceof ReaderAuthError ? error.code : 'TOKEN_VERIFY_FAILED',
-            redactError(error, secrets),
+            isAuthFailure ? error.code : 'TOKEN_VERIFY_FAILED',
+            isAuthFailure ? { kind: 'token_invalid' } : { kind: 'raw', detail },
             true,
             secrets,
+            detail,
           ),
         };
       }
@@ -915,7 +1050,11 @@ export class PluginController {
     if (epoch !== this.bootEpoch) {
       return {
         ok: false,
-        error: this.makeError('GRAPH_CHANGED', 'Active graph changed while saving config', true),
+        error: this.makeError(
+          'GRAPH_CHANGED',
+          { kind: 'graph_changed_during_operation', operation: 'save_config' },
+          true,
+        ),
       };
     }
 
@@ -923,7 +1062,11 @@ export class PluginController {
     if (epoch !== this.bootEpoch) {
       return {
         ok: false,
-        error: this.makeError('GRAPH_CHANGED', 'Active graph changed while saving config', true),
+        error: this.makeError(
+          'GRAPH_CHANGED',
+          { kind: 'graph_changed_during_operation', operation: 'save_config' },
+          true,
+        ),
       };
     }
     this.schemaCatalog = catalog;
@@ -937,7 +1080,7 @@ export class PluginController {
         ok: false,
         error: this.makeError(
           'INVALID_CONFIG_BINDINGS',
-          validation.issues.map((issue) => issue.message).join('; '),
+          { kind: 'config_bindings_invalid', issues: validation.issues },
           true,
           secrets,
         ),
@@ -951,13 +1094,22 @@ export class PluginController {
         ...provisioned.updatedConfig,
         updatedAt: new Date(this.now()).toISOString(),
       };
-      const saved = await saveSharedConfig(this.sdk, configToSave, this.configPageUuid ?? undefined);
+      const saved = await saveSharedConfig(
+        this.sdk,
+        configToSave,
+        this.configPageUuid ?? undefined,
+        { locale: this.locale },
+      );
       const refreshedCatalog = await loadSchemaCatalog(this.sdk);
 
       if (epoch !== this.bootEpoch) {
         return {
           ok: false,
-          error: this.makeError('GRAPH_CHANGED', 'Active graph changed while saving config', true),
+          error: this.makeError(
+            'GRAPH_CHANGED',
+            { kind: 'graph_changed_during_operation', operation: 'save_config' },
+            true,
+          ),
         };
       }
 
@@ -979,7 +1131,11 @@ export class PluginController {
       if (epoch !== this.bootEpoch) {
         return {
           ok: false,
-          error: this.makeError('GRAPH_CHANGED', 'Active graph changed while saving config', true),
+          error: this.makeError(
+            'GRAPH_CHANGED',
+            { kind: 'graph_changed_during_operation', operation: 'save_config' },
+            true,
+          ),
         };
       }
 
@@ -994,7 +1150,11 @@ export class PluginController {
         if (epoch !== this.bootEpoch) {
           return {
             ok: false,
-            error: this.makeError('GRAPH_CHANGED', 'Active graph changed while saving config', true),
+            error: this.makeError(
+              'GRAPH_CHANGED',
+              { kind: 'graph_changed_during_operation', operation: 'save_config' },
+              true,
+            ),
           };
         }
       } else if (nextIncludePureFeed !== prevIncludePureFeed) {
@@ -1030,13 +1190,15 @@ export class PluginController {
         configPageUuid: saved.pageUuid,
       };
     } catch (error) {
+      const detail = redactError(error, secrets);
       return {
         ok: false,
         error: this.makeError(
           'SAVE_CONFIG_FAILED',
-          redactError(error, secrets),
+          { kind: 'raw', detail },
           true,
           secrets,
+          detail,
         ),
       };
     }
@@ -1128,6 +1290,7 @@ export class PluginController {
   openSettingsPanel(initialTab: SettingsTabId = 'sync'): void {
     this.uiSurface = { kind: 'panel', initialTab };
     this.notify();
+    void this.refreshLocale();
   }
 
   closeUiSurface(): void {
@@ -1145,46 +1308,28 @@ export class PluginController {
   }
 
   async openImportPicker(slashEventUuid?: string): Promise<OpenImportPickerResult> {
+    const epoch = this.bootEpoch;
+    await this.refreshLocale();
+    if (epoch !== this.bootEpoch) {
+      return this.pickerError('booting', { kind: 'picker_graph_state_changed' });
+    }
+
     switch (this.lifecycle.status) {
       case 'unsupported_graph':
-        return {
-          ok: false,
-          reason: 'unsupported_graph',
-          message: '当前图谱不受支持，Logseq Folio 仅支持 Logseq DB 图谱',
-        };
+        return this.pickerError('unsupported_graph', { kind: 'picker_unsupported_graph' });
       case 'booting':
       case 'initializing':
-        return {
-          ok: false,
-          reason: 'booting',
-          message: 'Logseq Folio 正在初始化中，请稍候重试',
-        };
+        return this.pickerError('booting', { kind: 'picker_booting' });
       case 'importing':
-        return {
-          ok: false,
-          reason: 'busy_importing',
-          message: '正在导入另一篇文章，请稍候完成',
-        };
+        return this.pickerError('busy_importing', { kind: 'picker_busy_importing' });
       case 'disabled': {
         if (this.lifecycle.reason === 'token_invalidated') {
-          return {
-            ok: false,
-            reason: 'token_invalidated',
-            message: 'Readwise Access Token 已失效，请打开设置面板重新验证 Token',
-          };
+          return this.pickerError('token_invalidated', { kind: 'picker_token_invalidated' });
         }
         if (this.lifecycle.reason === 'invalid_config') {
-          return {
-            ok: false,
-            reason: 'invalid_config',
-            message: '图谱共享配置异常，请打开设置面板修复配置',
-          };
+          return this.pickerError('invalid_config', { kind: 'picker_invalid_config' });
         }
-        return {
-          ok: false,
-          reason: 'not_initialized',
-          message: '请先打开 Logseq Folio 设置面板完成初始化并配置 Readwise Token',
-        };
+        return this.pickerError('not_initialized', { kind: 'picker_not_initialized' });
       }
       case 'enabled':
       case 'syncing':
@@ -1196,14 +1341,9 @@ export class PluginController {
       this.localState === null ||
       this.localState.readwiseAccessToken.trim().length === 0
     ) {
-      return {
-        ok: false,
-        reason: 'not_initialized',
-        message: '请先打开 Logseq Folio 设置面板完成初始化并配置 Readwise Token',
-      };
+      return this.pickerError('not_initialized', { kind: 'picker_not_initialized' });
     }
 
-    const epoch = this.bootEpoch;
     const editorContext = await captureEditorContext(this.sdk, slashEventUuid);
     if (
       epoch !== this.bootEpoch ||
@@ -1211,11 +1351,7 @@ export class PluginController {
       this.graphConfig === null ||
       this.localState === null
     ) {
-      return {
-        ok: false,
-        reason: 'booting',
-        message: '图谱状态已变化，请重新触发命令',
-      };
+      return this.pickerError('booting', { kind: 'picker_graph_state_changed' });
     }
 
     this.uiSurface = { kind: 'import_picker', editorContext };
@@ -1236,11 +1372,7 @@ export class PluginController {
 
   async confirmImport(remoteDocId: string, titleHint?: string): Promise<ConfirmImportResult> {
     if (this.lifecycle.status === 'importing') {
-      return {
-        ok: false,
-        kind: 'unavailable',
-        message: '正在导入另一篇文章，请稍候完成',
-      };
+      return this.confirmImportError('unavailable', { kind: 'import_unavailable_busy' });
     }
     if (
       (this.lifecycle.status !== 'enabled' && this.lifecycle.status !== 'syncing') ||
@@ -1249,11 +1381,7 @@ export class PluginController {
       this.localState === null ||
       this.localState.readwiseAccessToken.trim().length === 0
     ) {
-      return {
-        ok: false,
-        kind: 'unavailable',
-        message: '插件尚未就绪，请先在设置面板完成初始化',
-      };
+      return this.confirmImportError('unavailable', { kind: 'import_unavailable_not_ready' });
     }
 
     const epoch = this.bootEpoch;
@@ -1282,26 +1410,21 @@ export class PluginController {
         remoteDocId,
         task: async (signal) => {
           if (epoch !== this.bootEpoch) {
-            return {
-              ok: false,
-              kind: 'cancelled',
-              message: '图谱已切换，导入已取消',
-            };
+            return this.confirmImportError('cancelled', {
+              kind: 'import_cancelled_graph_changed',
+            });
           }
           if (this.lifecycle.status !== 'enabled') {
             if (this.lifecycle.status === 'disabled' && this.lifecycle.reason === 'token_invalidated') {
-              return {
-                ok: false,
-                kind: 'token_invalidated',
-                message: this.lifecycle.lastError?.message ?? 'Readwise Access Token 已失效',
+              const descriptor: ErrorDescriptor =
+                this.lifecycle.lastError?.descriptor ?? { kind: 'token_invalid' };
+              return this.confirmImportError('token_invalidated', descriptor, {
                 ...(this.lifecycle.lastError ? { error: this.lifecycle.lastError } : {}),
-              };
+              });
             }
-            return {
-              ok: false,
-              kind: 'unavailable',
-              message: '插件状态已变化，无法继续导入',
-            };
+            return this.confirmImportError('unavailable', {
+              kind: 'import_unavailable_state_changed',
+            });
           }
 
           this.dispatch({
@@ -1336,11 +1459,9 @@ export class PluginController {
           });
 
           if (epoch !== this.bootEpoch) {
-            return {
-              ok: false,
-              kind: 'cancelled',
-              message: '图谱已切换，导入已取消',
-            };
+            return this.confirmImportError('cancelled', {
+              kind: 'import_cancelled_graph_changed',
+            });
           }
 
           switch (outcome.kind) {
@@ -1361,15 +1482,14 @@ export class PluginController {
               );
 
               if (epoch !== this.bootEpoch) {
-                return {
-                  ok: false,
-                  kind: 'cancelled',
-                  message: '图谱已切换，导入已取消',
-                };
+                return this.confirmImportError('cancelled', {
+                  kind: 'import_cancelled_graph_changed',
+                });
               }
 
               if (!insertOutcome.ok && typeof this.sdk.UI?.showMsg === 'function') {
-                await Promise.resolve(this.sdk.UI.showMsg(insertOutcome.message, 'warning')).catch(
+                const insertMessage = formatErrorDescriptor(this.locale, insertOutcome.descriptor);
+                await Promise.resolve(this.sdk.UI.showMsg(insertMessage, 'warning')).catch(
                   () => undefined,
                 );
               }
@@ -1394,13 +1514,16 @@ export class PluginController {
             case 'invalid_config':
             case 'unsupported_graph': {
               await this.applyJobTerminalFailure(outcome, epoch, configPageUuid, localStateAtStart);
-              return {
-                ok: false,
-                kind: outcome.kind,
-                message:
-                  outcome.kind === 'unsupported_graph' ? outcome.reason : outcome.error.message,
-                ...(outcome.kind !== 'unsupported_graph' ? { error: outcome.error } : {}),
-              };
+              if (outcome.kind === 'unsupported_graph') {
+                return this.confirmImportError(
+                  outcome.kind,
+                  { kind: 'picker_unsupported_graph' },
+                  { message: formatUnsupportedGraphReason(this.locale, outcome.reason) },
+                );
+              }
+              return this.confirmImportError(outcome.kind, outcome.error.descriptor, {
+                error: outcome.error,
+              });
             }
 
             case 'not_found': {
@@ -1408,11 +1531,7 @@ export class PluginController {
                 type: 'IMPORT_COMPLETED',
                 nextPollAt: this.scheduler.getNextPollAt(),
               });
-              return {
-                ok: false,
-                kind: 'not_found',
-                message: '该文章在 Readwise Reader 中已不存在，已从本地目录缓存移除',
-              };
+              return this.confirmImportError('not_found', { kind: 'import_not_found' });
             }
 
             case 'transient_error': {
@@ -1420,12 +1539,9 @@ export class PluginController {
                 type: 'IMPORT_COMPLETED',
                 nextPollAt: this.scheduler.getNextPollAt(),
               });
-              return {
-                ok: false,
-                kind: 'transient_error',
-                message: outcome.error.message,
+              return this.confirmImportError('transient_error', outcome.error.descriptor, {
                 error: outcome.error,
-              };
+              });
             }
 
             case 'cancelled': {
@@ -1433,11 +1549,7 @@ export class PluginController {
                 type: 'IMPORT_COMPLETED',
                 nextPollAt: this.scheduler.getNextPollAt(),
               });
-              return {
-                ok: false,
-                kind: 'cancelled',
-                message: '导入已取消',
-              };
+              return this.confirmImportError('cancelled', { kind: 'import_cancelled' });
             }
           }
         },
@@ -1449,25 +1561,19 @@ export class PluginController {
       });
     } catch (error) {
       if (error instanceof ImportAlreadyActiveError) {
-        return {
-          ok: false,
-          kind: 'unavailable',
-          message: '正在导入另一篇文章，请稍候完成',
-        };
+        return this.confirmImportError('unavailable', { kind: 'import_unavailable_busy' });
       }
       if (error instanceof ReaderAbortError) {
-        return {
-          ok: false,
-          kind: 'cancelled',
-          message: '图谱已切换，导入已取消',
-        };
+        return this.confirmImportError('cancelled', { kind: 'import_cancelled_graph_changed' });
       }
       const secrets = buildTokenSecrets(token);
+      const detail = redactError(error, secrets);
       const userError = this.makeError(
         'IMPORT_UNEXPECTED_ERROR',
-        redactError(error, secrets),
+        { kind: 'raw', detail },
         true,
         secrets,
+        detail,
       );
       if (epoch === this.bootEpoch && this.getSnapshot().lifecycle.status === 'importing') {
         this.dispatch({
@@ -1475,12 +1581,9 @@ export class PluginController {
           nextPollAt: this.scheduler.getNextPollAt(),
         });
       }
-      return {
-        ok: false,
-        kind: 'transient_error',
-        message: userError.message,
+      return this.confirmImportError('transient_error', userError.descriptor, {
         error: userError,
-      };
+      });
     }
   }
 

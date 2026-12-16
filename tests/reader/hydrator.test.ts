@@ -1,6 +1,7 @@
 import { performance } from 'node:perf_hooks';
 import { describe, expect, it } from 'vitest';
 import type { ReadwiseAdmissionRules } from '../../src/config/graph-config';
+import type { ProgressDescriptor } from '../../src/i18n/descriptors';
 import type {
   RawReaderItem,
   ReaderHttpClient,
@@ -8,6 +9,7 @@ import type {
   ReaderListParams,
 } from '../../src/reader/http-client';
 import { fetchAndHydrateReaderBundles, subtractSeconds } from '../../src/reader/hydrator';
+import { formatProgress } from '../../src/i18n/dictionary';
 
 const DEFAULT_RULES: ReadwiseAdmissionRules = {
   excludePureFeed: true,
@@ -554,7 +556,7 @@ describe('fetchAndHydrateReaderBundles', () => {
   });
 
   it('surfaces retry wait detail (truncated to 80 chars) and fallback text via onProgress', async () => {
-    const progressMessages: string[] = [];
+    const progressDescriptors: ProgressDescriptor[] = [];
     const longDetail = `Error: ${'x'.repeat(120)}`;
     let callCount = 0;
 
@@ -581,15 +583,39 @@ describe('fetchAndHydrateReaderBundles', () => {
       rules: DEFAULT_RULES,
       anchoredDocIds: new Set(),
       anchoredHighlightDocIds: new Set(),
-      onProgress: (msg) => progressMessages.push(msg),
+      onProgress: (progress) => progressDescriptors.push(progress),
     });
 
-    expect(progressMessages).toContain('增量列表 请求异常（HTTP 502），等待 2 秒后重试...');
-    expect(progressMessages).toContain(
+    expect(progressDescriptors).toContainEqual({
+      kind: 'wait_retry',
+      scope: { kind: 'incremental' },
+      waitSeconds: 2,
+      detail: 'HTTP 502',
+    });
+    expect(progressDescriptors).toContainEqual({
+      kind: 'wait_retry',
+      scope: { kind: 'incremental' },
+      waitSeconds: 4,
+      detail: longDetail,
+    });
+    expect(progressDescriptors).toContainEqual({
+      kind: 'wait_retry',
+      scope: { kind: 'incremental' },
+      waitSeconds: 1,
+    });
+    expect(progressDescriptors).toContainEqual({
+      kind: 'wait_rate_limit',
+      scope: { kind: 'incremental' },
+      waitSeconds: 5,
+    });
+
+    const formattedZh = progressDescriptors.map((p) => formatProgress('zh-CN', p));
+    expect(formattedZh).toContain('增量列表 请求异常（HTTP 502），等待 2 秒后重试...');
+    expect(formattedZh).toContain(
       `增量列表 请求异常（${longDetail.slice(0, 80)}），等待 4 秒后重试...`,
     );
-    expect(progressMessages).toContain('增量列表 请求异常，等待 1 秒后重试...');
-    expect(progressMessages).toContain('增量列表 触发 Readwise 429 限流，等待 5 秒后重试...');
+    expect(formattedZh).toContain('增量列表 请求异常，等待 1 秒后重试...');
+    expect(formattedZh).toContain('增量列表 触发 Readwise 429 限流，等待 5 秒后重试...');
   });
 
   it('backfills historical highlights for anchored pendingRetryDocIds in incremental mode so partial-failure retries recover missing highlights', async () => {

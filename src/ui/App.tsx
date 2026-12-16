@@ -27,24 +27,30 @@ import type {
   PluginLifecycleState,
   PublicPropSlot,
   PublicTagSlot,
+  UserFacingError,
 } from '../domain/types';
+import type { ErrorDescriptor } from '../i18n/descriptors';
+import {
+  formatErrorDescriptor,
+  formatUnsupportedGraphReason,
+  formatUserError,
+  formatValidationIssue,
+  getMessages,
+  type I18nDictionary,
+} from '../i18n/dictionary';
+import type { SupportedLocale } from '../i18n/locale';
 import type {
   ControllerSnapshot,
   PluginController,
   SettingsTabId,
 } from '../runtime/controller';
+import { I18nProvider, useI18n } from './i18n';
 import { ReadwiseTab } from './ReadwiseTab';
 import { SchemaTab } from './SchemaTab';
 import { SyncStatusTab } from './SyncStatusTab';
 import './styles.css';
 
 export type AppTab = SettingsTabId;
-
-const TAB_TITLES: Readonly<Record<AppTab, string>> = {
-  sync: '同步状态',
-  readwise: 'Readwise',
-  schema: 'Schema',
-};
 
 export interface AppProps {
   readonly controller: PluginController;
@@ -58,8 +64,22 @@ interface LocalPrefsDraft {
 }
 
 type ActionFeedback =
-  | { readonly tone: 'success'; readonly message: string }
-  | { readonly tone: 'error'; readonly message: string };
+  | { readonly tone: 'success'; readonly kind: 'settings_saved' }
+  | { readonly tone: 'error'; readonly error: UserFacingError }
+  | { readonly tone: 'error'; readonly descriptor: ErrorDescriptor };
+
+function formatActionFeedback(locale: SupportedLocale, feedback: ActionFeedback): string {
+  if (feedback.tone === 'success') {
+    switch (feedback.kind) {
+      case 'settings_saved':
+        return getMessages(locale).app.settingsSaved;
+    }
+  }
+  if ('error' in feedback) {
+    return formatUserError(locale, feedback.error);
+  }
+  return formatErrorDescriptor(locale, feedback.descriptor);
+}
 
 function isNodePropSlot(slot: PublicPropSlot): slot is NodePropSlot {
   return (NODE_PROP_SLOTS as readonly string[]).includes(slot);
@@ -82,9 +102,9 @@ function areConfigsEqual(a: GraphSharedConfigV2, b: GraphSharedConfigV2): boolea
   );
 }
 
-function formatShortGraphName(graphKey: string | null): string {
+function formatShortGraphName(graphKey: string | null, noGraphDetected: string): string {
   if (!graphKey) {
-    return '未检测到图谱';
+    return noGraphDetected;
   }
   const trimmed = graphKey.trim();
   const withoutPrefix = trimmed.replace(/^logseq_(?:db|local)_/i, '');
@@ -127,36 +147,40 @@ function getSidebarDotClass(snapshot: ControllerSnapshot): string {
 
 function getDisabledPrimaryLabel(
   reason: Extract<PluginLifecycleState, { readonly status: 'disabled' }>['reason'],
+  actions: I18nDictionary['app']['actions'],
 ): string {
   switch (reason) {
     case 'fresh_install':
-      return '初始化';
+      return actions.freshInstall;
     case 'invalid_config':
-      return '确认并重新保存配置';
+      return actions.invalidConfig;
     case 'device_join':
     case 'token_missing':
     case 'token_invalidated':
     case 'user_disabled':
-      return '验证 Token 并初始化';
+      return actions.verifyTokenAndInit;
   }
 }
 
-function getPrimaryActionLabel(lifecycle: PluginLifecycleState): string {
+function getPrimaryActionLabel(
+  lifecycle: PluginLifecycleState,
+  actions: I18nDictionary['app']['actions'],
+): string {
   switch (lifecycle.status) {
     case 'booting':
-      return '正在检测图谱...';
+      return actions.booting;
     case 'unsupported_graph':
-      return '当前图谱不支持';
+      return actions.unsupportedGraph;
     case 'initializing':
-      return '正在初始化...';
+      return actions.initializing;
     case 'syncing':
-      return '同步中...';
+      return actions.syncing;
     case 'importing':
-      return '导入中...';
+      return actions.importing;
     case 'enabled':
-      return '保存设置';
+      return actions.saveSettings;
     case 'disabled':
-      return getDisabledPrimaryLabel(lifecycle.reason);
+      return getDisabledPrimaryLabel(lifecycle.reason, actions);
   }
 }
 
@@ -219,6 +243,27 @@ export function App(props: AppProps) {
     setSnapshot(controller.getSnapshot());
     return controller.subscribe(setSnapshot);
   }, [controller]);
+
+  return (
+    <I18nProvider locale={snapshot.locale}>
+      <AppContent
+        controller={controller}
+        snapshot={snapshot}
+        onClose={onClose}
+        initialTab={initialTab}
+      />
+    </I18nProvider>
+  );
+}
+
+function AppContent(props: {
+  readonly controller: PluginController;
+  readonly snapshot: ControllerSnapshot;
+  readonly onClose?: () => void;
+  readonly initialTab: AppTab;
+}) {
+  const { controller, snapshot, onClose, initialTab } = props;
+  const { locale, t } = useI18n();
 
   const [activeTab, setActiveTab] = useState<AppTab>(initialTab);
   const [draftConfig, setDraftConfig] = useState<GraphSharedConfigV2>(
@@ -391,7 +436,7 @@ export function App(props: AppProps) {
     lifecycle.status === 'initializing' ||
     lifecycle.status === 'syncing' ||
     lifecycle.status === 'importing';
-  const primaryLabel = getPrimaryActionLabel(lifecycle);
+  const primaryLabel = getPrimaryActionLabel(lifecycle, t.app.actions);
   const canSubmit =
     !isUnsupported &&
     !isBusy &&
@@ -417,7 +462,10 @@ export function App(props: AppProps) {
     } catch (error) {
       setFeedback({
         tone: 'error',
-        message: error instanceof Error ? error.message : String(error),
+        descriptor: {
+          kind: 'raw',
+          detail: error instanceof Error ? error.message : String(error),
+        },
       });
     } finally {
       setIsRefreshingSchema(false);
@@ -589,7 +637,7 @@ export function App(props: AppProps) {
       setActiveTab('readwise');
       setFeedback({
         tone: 'error',
-        message: '请先填写 Readwise Access Token 后再执行初始化。',
+        descriptor: { kind: 'token_required_before_init' },
       });
       return;
     }
@@ -606,7 +654,7 @@ export function App(props: AppProps) {
       } else {
         setFeedback({
           tone: 'error',
-          message: result.error.message,
+          error: result.error,
         });
       }
     } finally {
@@ -629,12 +677,12 @@ export function App(props: AppProps) {
         setIsLocalEdited(false);
         setFeedback({
           tone: 'success',
-          message: '设置已保存。',
+          kind: 'settings_saved',
         });
       } else {
         setFeedback({
           tone: 'error',
-          message: result.error.message,
+          error: result.error,
         });
       }
     } finally {
@@ -667,7 +715,10 @@ export function App(props: AppProps) {
     } catch (error) {
       setFeedback({
         tone: 'error',
-        message: error instanceof Error ? error.message : String(error),
+        descriptor: {
+          kind: 'raw',
+          detail: error instanceof Error ? error.message : String(error),
+        },
       });
     } finally {
       setIsSubmitting(false);
@@ -682,7 +733,10 @@ export function App(props: AppProps) {
     } catch (error) {
       setFeedback({
         tone: 'error',
-        message: error instanceof Error ? error.message : String(error),
+        descriptor: {
+          kind: 'raw',
+          detail: error instanceof Error ? error.message : String(error),
+        },
       });
     } finally {
       setIsSubmitting(false);
@@ -696,16 +750,16 @@ export function App(props: AppProps) {
 
   const showFooter = activeTab !== 'sync' && !isUnsupported;
   const hasValidationErrors = !isUnsupported && validation !== null && !validation.ok;
-  const shortGraphName = formatShortGraphName(snapshot.graphKey);
+  const shortGraphName = formatShortGraphName(snapshot.graphKey, t.app.noGraphDetected);
   const sidebarDotClass = getSidebarDotClass(snapshot);
   const footerMetaParts: string[] = [];
   if (activeTab === 'schema' && pendingMultiClassCount > 0) {
-    footerMetaParts.push(`${pendingMultiClassCount} 项待选新建节点默认 Tag`);
+    footerMetaParts.push(t.app.pendingDefaultTags(pendingMultiClassCount));
   }
   if (lifecycle.status === 'enabled' && hasUnsavedChanges) {
-    footerMetaParts.push('有未保存更改');
+    footerMetaParts.push(t.app.unsavedChanges);
   }
-  const footerMetaText = footerMetaParts.join(' · ');
+  const footerMetaText = footerMetaParts.join(t.app.footerMetaSeparator);
 
   return (
     <div
@@ -716,18 +770,18 @@ export function App(props: AppProps) {
         }
       }}
     >
-      <div class="folio-shell" role="dialog" aria-modal="true" aria-label="Logseq Folio 设置与同步">
+      <div class="folio-shell" role="dialog" aria-modal="true" aria-label={t.app.dialogAriaLabel}>
         <aside class="folio-sidebar">
           <div>
             <div class="folio-sidebar-brand">Logseq Folio</div>
-            <nav class="folio-sidebar-nav" aria-label="Logseq Folio 导航">
+            <nav class="folio-sidebar-nav" aria-label={t.app.navAriaLabel}>
               <button
                 type="button"
                 class="folio-nav-item"
                 aria-current={activeTab === 'sync' ? 'page' : undefined}
                 onClick={() => handleSelectTab('sync')}
               >
-                同步状态
+                {t.app.tabs.sync}
               </button>
               <button
                 type="button"
@@ -735,7 +789,7 @@ export function App(props: AppProps) {
                 aria-current={activeTab === 'readwise' ? 'page' : undefined}
                 onClick={() => handleSelectTab('readwise')}
               >
-                Readwise
+                {t.app.tabs.readwise}
               </button>
               <button
                 type="button"
@@ -743,7 +797,7 @@ export function App(props: AppProps) {
                 aria-current={activeTab === 'schema' ? 'page' : undefined}
                 onClick={() => handleSelectTab('schema')}
               >
-                Schema
+                {t.app.tabs.schema}
               </button>
             </nav>
           </div>
@@ -755,7 +809,7 @@ export function App(props: AppProps) {
 
         <div class="folio-main-col">
           <header class="folio-pane-header">
-            <div class="folio-pane-title">{TAB_TITLES[activeTab]}</div>
+            <div class="folio-pane-title">{t.app.tabs[activeTab]}</div>
             <div class="folio-pane-header-right">
               {activeTab === 'schema' && (
                 <button
@@ -764,13 +818,13 @@ export function App(props: AppProps) {
                   disabled={isUnsupported || isBusy || isRefreshingSchema}
                   onClick={() => void handleRefreshSchema()}
                 >
-                  {isRefreshingSchema ? '刷新中...' : '刷新 Schema'}
+                  {isRefreshingSchema ? t.app.refreshingSchema : t.app.refreshSchema}
                 </button>
               )}
               <button
                 type="button"
                 class="folio-close-btn"
-                aria-label="关闭面板"
+                aria-label={t.app.closePanel}
                 onClick={() => onClose?.()}
               >
                 ×
@@ -781,8 +835,8 @@ export function App(props: AppProps) {
           <main class="folio-content">
             {isUnsupported && activeTab !== 'sync' && (
               <div class="folio-notice" role="alert">
-                <div class="folio-notice-title">仅支持 Logseq DB 图谱</div>
-                <div>{lifecycle.reason}</div>
+                <div class="folio-notice-title">{t.app.unsupportedGraphTitle}</div>
+                <div>{formatUnsupportedGraphReason(locale, lifecycle.reason)}</div>
               </div>
             )}
 
@@ -851,10 +905,12 @@ export function App(props: AppProps) {
             <div class="folio-alerts">
               {hasValidationErrors && validation && !validation.ok && (
                 <div class="folio-notice folio-notice--err" role="alert">
-                  <div class="folio-notice-title">配置校验未通过</div>
+                  <div class="folio-notice-title">{t.app.validationFailedTitle}</div>
                   <ul class="folio-err-list">
                     {validation.issues.map((issue, idx) => (
-                      <li key={`${issue.code}-${issue.slot}-${idx}`}>{issue.message}</li>
+                      <li key={`${issue.code}-${issue.slot}-${idx}`}>
+                        {formatValidationIssue(locale, issue)}
+                      </li>
                     ))}
                   </ul>
                 </div>
@@ -867,7 +923,7 @@ export function App(props: AppProps) {
                   }`}
                   role={feedback.tone === 'error' ? 'alert' : 'status'}
                 >
-                  {feedback.message}
+                  {formatActionFeedback(locale, feedback)}
                 </div>
               )}
             </div>
@@ -894,7 +950,7 @@ export function App(props: AppProps) {
               class="folio-confirm-overlay"
               role="alertdialog"
               aria-modal="true"
-              aria-label="确认修改 Schema 映射或启停状态"
+              aria-label={t.app.saveConfirm.ariaLabel}
               onKeyDown={(e) => {
                 if (e.key === 'Escape') {
                   e.preventDefault();
@@ -904,17 +960,15 @@ export function App(props: AppProps) {
               }}
             >
               <div class="folio-confirm-dialog">
-                <div class="folio-confirm-title">确认修改 Schema 映射或启停状态？</div>
-                <div class="folio-confirm-body">
-                  本次变更仅影响后续同步与导入，不会迁移或清理历史页面上的旧 Tag 与旧属性。
-                </div>
+                <div class="folio-confirm-title">{t.app.saveConfirm.title}</div>
+                <div class="folio-confirm-body">{t.app.saveConfirm.body}</div>
                 <div class="folio-confirm-actions">
                   <button
                     type="button"
                     class="folio-btn"
                     onClick={() => setSaveConfirmOpen(false)}
                   >
-                    取消
+                    {t.app.saveConfirm.cancel}
                   </button>
                   <button
                     type="button"
@@ -922,7 +976,7 @@ export function App(props: AppProps) {
                     disabled={isSubmitting}
                     onClick={() => void executeSave()}
                   >
-                    确认保存
+                    {t.app.saveConfirm.confirm}
                   </button>
                 </div>
               </div>

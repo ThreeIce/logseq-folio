@@ -11,6 +11,13 @@ import type {
   SourceId,
   UserFacingError,
 } from '../domain/types';
+import {
+  redactDescriptor,
+  redactWarning,
+  type ErrorDescriptor,
+  type SyncWarning,
+  type UnsupportedGraphReason,
+} from '../i18n/descriptors';
 import { JournalDateResolver } from '../logseq/codecs';
 import { loadSharedConfig } from '../logseq/config-page-repo';
 import { checkDbGraph } from '../logseq/db-guard';
@@ -33,14 +40,14 @@ export type GraphJobTerminalFailure =
     }
   | {
       readonly kind: 'unsupported_graph';
-      readonly reason: string;
+      readonly reason: UnsupportedGraphReason;
     };
 
 export interface PreparedGraphWriteSession {
   readonly sharedConfig: GraphSharedConfigV2;
   readonly snapshot: GraphSnapshot;
   readonly bindings: ResolvedBindings;
-  readonly warnings: readonly string[];
+  readonly warnings: readonly SyncWarning[];
   readonly secrets: readonly string[];
   readonly token: string;
 }
@@ -76,16 +83,16 @@ export function buildTokenSecrets(token: string): readonly string[] {
 
 export function createRedactedUserError(
   code: string,
-  message: string,
+  descriptor: ErrorDescriptor,
   recoverable: boolean,
   nowMs: number,
   secrets: readonly string[],
-  detail?: string,
+  rawDetail?: string,
 ): UserFacingError {
   return {
     code,
-    message: redactText(message, secrets),
-    ...(detail !== undefined ? { detail: redactText(detail, secrets) } : {}),
+    descriptor: redactDescriptor(descriptor, secrets),
+    ...(rawDetail !== undefined ? { rawDetail: redactText(rawDetail, secrets) } : {}),
     recoverable,
     occurredAt: new Date(nowMs).toISOString(),
   };
@@ -211,7 +218,7 @@ export async function prepareGraphWriteSession(
       ok: false,
       failure: {
         kind: 'unsupported_graph',
-        reason: 'Logseq Folio only supports Logseq DB graphs',
+        reason: 'not_db_graph',
       },
     };
   }
@@ -224,7 +231,7 @@ export async function prepareGraphWriteSession(
         kind: 'config_missing',
         error: createRedactedUserError(
           'CONFIG_PAGE_MISSING',
-          'Shared plugin configuration page is missing from this graph',
+          { kind: 'config_missing' },
           true,
           nowFn(),
           secrets,
@@ -239,10 +246,15 @@ export async function prepareGraphWriteSession(
         kind: 'invalid_config',
         error: createRedactedUserError(
           'INVALID_GRAPH_CONFIG',
-          loadedConfig.error ?? 'Graph shared configuration is malformed',
+          {
+            kind: 'config_malformed',
+            ...(loadedConfig.errorKind !== undefined ? { errorKind: loadedConfig.errorKind } : {}),
+            ...(loadedConfig.error !== undefined ? { detail: loadedConfig.error } : {}),
+          },
           true,
           nowFn(),
           secrets,
+          loadedConfig.error,
         ),
       },
     };
@@ -269,7 +281,7 @@ export async function prepareGraphWriteSession(
         kind: 'invalid_config',
         error: createRedactedUserError(
           'INVALID_CONFIG_BINDINGS',
-          validation.issues.map((issue) => issue.message).join('; '),
+          { kind: 'config_bindings_invalid', issues: validation.issues },
           true,
           nowFn(),
           secrets,
@@ -285,7 +297,7 @@ export async function prepareGraphWriteSession(
         kind: 'token_invalidated',
         error: createRedactedUserError(
           'READER_AUTH_INVALID',
-          'Readwise access token is missing',
+          { kind: 'token_missing' },
           true,
           nowFn(),
           secrets,
@@ -300,7 +312,7 @@ export async function prepareGraphWriteSession(
       sharedConfig,
       snapshot,
       bindings: validation.resolved,
-      warnings: [...validation.warnings],
+      warnings: validation.warnings.map((warning) => redactWarning(warning, secrets)),
       secrets,
       token: params.token,
     },

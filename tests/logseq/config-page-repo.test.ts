@@ -6,6 +6,7 @@ import {
   serializeGraphSharedConfig,
 } from '../../src/config/graph-config';
 import { INTERNAL_PROPS } from '../../src/domain/schema-specs';
+import { getMessages } from '../../src/i18n/dictionary';
 import {
   DEFAULT_CONFIG_PAGE_TITLE,
   findConfigPage,
@@ -106,6 +107,7 @@ describe('config-page-repo', () => {
     const broken = await loadSharedConfig(brokenSdk);
     expect(broken).not.toBeNull();
     expect(broken?.error).toBeTruthy();
+    expect(broken?.errorKind).toBe('json_decode');
     expect(broken?.config).toBeUndefined();
   });
 
@@ -148,6 +150,11 @@ describe('config-page-repo', () => {
       redirect: false,
     });
     expect(insertBlock).toHaveBeenCalledTimes(1);
+    expect(insertBlock).toHaveBeenCalledWith(
+      'new-cfg-uuid',
+      getMessages('en').configPage.noticeText,
+      { sibling: false },
+    );
     expect(upsertBlockProperty).toHaveBeenCalledWith(
       'new-cfg-uuid',
       INTERNAL_PROPS.config.ident,

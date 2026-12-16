@@ -1,4 +1,6 @@
 import type { ReferencePageIdentity } from '../domain/types';
+import { formatRelativeTimeText } from '../i18n/dictionary';
+import type { SupportedLocale } from '../i18n/locale';
 import type { CatalogEntry } from './types';
 
 export interface CatalogSearchResultItem {
@@ -34,25 +36,12 @@ export function extractSourceDomain(url: string | null): string | null {
   }
 }
 
-export function formatRelativeTimeZh(isoOrMs: string | number, nowMs: number): string {
-  const targetMs = typeof isoOrMs === 'number' ? isoOrMs : Date.parse(isoOrMs);
-  if (!Number.isFinite(targetMs)) {
-    return '';
-  }
-  const diffMs = nowMs - targetMs;
-  if (diffMs < 60_000) {
-    return '刚刚';
-  }
-  if (diffMs < 3_600_000) {
-    return `${Math.floor(diffMs / 60_000)} 分钟前`;
-  }
-  if (diffMs < 86_400_000) {
-    return `${Math.floor(diffMs / 3_600_000)} 小时前`;
-  }
-  if (diffMs < 30 * 86_400_000) {
-    return `${Math.floor(diffMs / 86_400_000)} 天前`;
-  }
-  return new Date(targetMs).toISOString().slice(0, 10);
+export function formatRelativeTime(
+  isoOrMs: string | number,
+  nowMs: number,
+  locale: SupportedLocale,
+): string {
+  return formatRelativeTimeText(locale, isoOrMs, nowMs);
 }
 
 function tokenizeQuery(rawQuery: string): readonly string[] {

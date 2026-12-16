@@ -141,6 +141,11 @@ class InMemoryLogseqDb {
   editingCursorPos: number | null = null;
   readonly uiMessages: Array<{ readonly content: string; readonly status?: string }> = [];
   readonly slashCommands = new Map<string, (e: { uuid: string }) => Promise<void> | void>();
+  readonly commandPaletteCalls: Array<{
+    readonly key: string;
+    readonly label: string;
+    readonly unregisterSpy: ReturnType<typeof vi.fn>;
+  }> = [];
   onHideMainUI?: (opts?: { restoreEditingCursor?: boolean }) => void;
   onInsertAtCursor?: (text: string) => void;
 
@@ -582,7 +587,11 @@ class InMemoryLogseqDb {
           name: this.graphKey,
           path: `/graphs/${this.graphKey}`,
         }),
-        registerCommandPalette: () => false,
+        registerCommandPalette: (opts: { key: string; label: string }) => {
+          const unregisterSpy = vi.fn();
+          this.commandPaletteCalls.push({ key: opts.key, label: opts.label, unregisterSpy });
+          return unregisterSpy;
+        },
         onCurrentGraphChanged: () => () => undefined,
       },
       DB: {
@@ -2222,32 +2231,81 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
   });
 
   it('5. /import from readwise slash command on uninitialized graph shows guidance and opens readwise settings tab', async () => {
-    const db = new InMemoryLogseqDb('graph-v2-slash-uninit');
-    const sdk = db.createSdk();
+    const dbEn = new InMemoryLogseqDb('graph-v2-slash-uninit-en');
+    const sdkEn = dbEn.createSdk();
 
-    const init = await initializePlugin(sdk);
+    const initEn = await initializePlugin(sdkEn);
     try {
-      expect(init.snapshot.lifecycle).toEqual({
+      expect(initEn.snapshot.locale).toBe('en');
+      expect(initEn.snapshot.lifecycle).toEqual({
         status: 'disabled',
-        graphKey: 'graph-v2-slash-uninit',
+        graphKey: 'graph-v2-slash-uninit-en',
         reason: 'fresh_install',
         lastError: null,
       });
+      expect(dbEn.commandPaletteCalls.map((c) => `${c.key}=${c.label}`)).toEqual([
+        'logseq-folio-open-panel=Logseq Folio: Open Panel',
+        'logseq-folio-sync-now=Logseq Folio: Sync Now',
+        'logseq-folio-dev-smoke-probe=Logseq Folio [Dev]: Run Phase-0 Smoke Probe',
+        'logseq-folio-dev-v2-probe=Logseq Folio [Dev]: Run v2 Import Contract Probe',
+      ]);
 
-      const handler = db.slashCommands.get('import from readwise');
+      const handler = dbEn.slashCommands.get('import from readwise');
       expect(handler).toBeTypeOf('function');
 
       await handler?.({ uuid: 'some-block-uuid' });
 
-      expect(db.uiMessages.length).toBe(1);
-      expect(db.uiMessages[0]?.status).toBe('warning');
-      expect(db.uiMessages[0]?.content).toContain('初始化');
-      expect(init.controller.getSnapshot().uiSurface).toEqual({
+      expect(dbEn.uiMessages.length).toBe(1);
+      expect(dbEn.uiMessages[0]?.status).toBe('warning');
+      expect(dbEn.uiMessages[0]?.content).toContain('initialize');
+      expect(initEn.controller.getSnapshot().uiSurface).toEqual({
+        kind: 'panel',
+        initialTab: 'readwise',
+      });
+
+      sdkEn.App.getUserConfigs = async () => ({ preferredLanguage: 'zh-CN' }) as never;
+      await handler?.({ uuid: 'some-block-uuid' });
+      expect(dbEn.uiMessages.length).toBe(2);
+      expect(dbEn.uiMessages[1]?.content).toContain('初始化');
+      expect(dbEn.commandPaletteCalls[0]?.unregisterSpy).toHaveBeenCalledTimes(1);
+      expect(dbEn.commandPaletteCalls[1]?.unregisterSpy).toHaveBeenCalledTimes(1);
+      expect(dbEn.commandPaletteCalls.slice(4).map((c) => `${c.key}=${c.label}`)).toEqual([
+        'logseq-folio-open-panel=Logseq Folio: 打开面板',
+        'logseq-folio-sync-now=Logseq Folio: 立即同步',
+      ]);
+    } finally {
+      initEn.controller.dispose();
+    }
+
+    const dbZh = new InMemoryLogseqDb('graph-v2-slash-uninit-zh');
+    const sdkZh = dbZh.createSdk();
+    sdkZh.App.getUserConfigs = async () => ({ preferredLanguage: 'zh-CN' }) as never;
+
+    const initZh = await initializePlugin(sdkZh);
+    try {
+      expect(initZh.snapshot.locale).toBe('zh-CN');
+      expect(dbZh.commandPaletteCalls.map((c) => `${c.key}=${c.label}`)).toEqual([
+        'logseq-folio-open-panel=Logseq Folio: Open Panel',
+        'logseq-folio-sync-now=Logseq Folio: Sync Now',
+        'logseq-folio-dev-smoke-probe=Logseq Folio [Dev]: Run Phase-0 Smoke Probe',
+        'logseq-folio-dev-v2-probe=Logseq Folio [Dev]: Run v2 Import Contract Probe',
+        'logseq-folio-open-panel=Logseq Folio: 打开面板',
+        'logseq-folio-sync-now=Logseq Folio: 立即同步',
+      ]);
+      expect(dbZh.commandPaletteCalls[0]?.unregisterSpy).toHaveBeenCalledTimes(1);
+      expect(dbZh.commandPaletteCalls[1]?.unregisterSpy).toHaveBeenCalledTimes(1);
+      const handler = dbZh.slashCommands.get('import from readwise');
+      await handler?.({ uuid: 'some-block-uuid' });
+
+      expect(dbZh.uiMessages.length).toBe(1);
+      expect(dbZh.uiMessages[0]?.status).toBe('warning');
+      expect(dbZh.uiMessages[0]?.content).toContain('初始化');
+      expect(initZh.controller.getSnapshot().uiSurface).toEqual({
         kind: 'panel',
         initialTab: 'readwise',
       });
     } finally {
-      init.controller.dispose();
+      initZh.controller.dispose();
     }
   });
 

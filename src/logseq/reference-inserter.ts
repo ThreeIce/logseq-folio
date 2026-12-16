@@ -1,5 +1,6 @@
 import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
 import type { ReferencePageIdentity } from '../domain/types';
+import type { ErrorDescriptor } from '../i18n/descriptors';
 
 export interface CapturedEditorContext {
   readonly blockUuid: string;
@@ -16,7 +17,8 @@ export type ReferenceInsertOutcome =
   | {
       readonly ok: false;
       readonly reason: 'block_missing' | 'insert_failed';
-      readonly message: string;
+      readonly descriptor: ErrorDescriptor;
+      readonly rawDetail?: string;
     };
 
 export interface InsertReferenceOptions {
@@ -193,7 +195,7 @@ export async function insertReferenceAtCapturedEditor(
     return {
       ok: false,
       reason: 'block_missing',
-      message: '未找到原编辑块上下文，页面已成功导入',
+      descriptor: { kind: 'insert_context_missing' },
     };
   }
 
@@ -209,7 +211,7 @@ export async function insertReferenceAtCapturedEditor(
           return {
             ok: false,
             reason: 'block_missing',
-            message: '原编辑块已不存在，页面已成功导入',
+            descriptor: { kind: 'insert_block_missing' },
           };
         }
       } catch {
@@ -243,7 +245,7 @@ export async function insertReferenceAtCapturedEditor(
     return {
       ok: false,
       reason: 'insert_failed',
-      message: '当前宿主不支持块内容回退写入，页面已成功导入',
+      descriptor: { kind: 'insert_unsupported_fallback' },
     };
   }
 
@@ -253,7 +255,7 @@ export async function insertReferenceAtCapturedEditor(
       return {
         ok: false,
         reason: 'block_missing',
-        message: '原编辑块已不存在，页面已成功导入',
+        descriptor: { kind: 'insert_block_missing' },
       };
     }
 
@@ -266,14 +268,15 @@ export async function insertReferenceAtCapturedEditor(
       method: 'block_splice',
     };
   } catch (error) {
-    const message =
+    const rawDetail =
       error instanceof Error && error.message.trim().length > 0
-        ? error.message
-        : '插入页面引用失败，页面已成功导入';
+        ? error.message.trim()
+        : undefined;
     return {
       ok: false,
       reason: 'insert_failed',
-      message,
+      descriptor: { kind: 'insert_failed' },
+      ...(rawDetail !== undefined ? { rawDetail } : {}),
     };
   }
 }

@@ -1,6 +1,7 @@
 import type { RefObject } from 'preact';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { BindingTarget } from '../config/graph-config';
+import { useI18n } from './i18n';
 
 export interface SearchSelectDefaultOption {
   readonly label: string;
@@ -77,12 +78,12 @@ function computeDropdownPlacement(
   const boundBottom = shellRect ? shellRect.bottom - 8 : window.innerHeight - 8;
   const spaceBelow = boundBottom - triggerRect.bottom - 4;
   const spaceAbove = triggerRect.top - boundTop - 4;
-  const openUpward = spaceBelow < 180 && spaceAbove > spaceBelow;
+  const openUpward = spaceBelow < 200 && spaceAbove > spaceBelow;
 
   const availableVertical = openUpward ? spaceAbove : spaceBelow;
   const optionsMaxHeight = Math.min(
-    210,
-    Math.max(88, Math.floor(availableVertical - chromeHeight)),
+    240,
+    Math.max(96, Math.floor(availableVertical - chromeHeight)),
   );
 
   const style: Record<string, string> = {
@@ -182,6 +183,7 @@ function handleDropdownKeyDown(
 
 export function SearchSelect(props: SearchSelectProps) {
   const { id, ariaLabel, defaultOption, options, value, disabled = false, onChange } = props;
+  const { t } = useI18n();
   const [isOpen, setIsOpen] = useState(false);
   const [placement, setPlacement] = useState<DropdownPlacement | null>(null);
   const [query, setQuery] = useState('');
@@ -201,7 +203,7 @@ export function SearchSelect(props: SearchSelectProps) {
       setQuery('');
     },
     () => {
-      setPlacement(computeDropdownPlacement(rootRef.current, 360, 52));
+      setPlacement(computeDropdownPlacement(rootRef.current, 430, 56));
     },
   );
 
@@ -214,7 +216,7 @@ export function SearchSelect(props: SearchSelectProps) {
   const selectedSummary = useMemo(() => {
     if (value.mode === 'default') {
       return {
-        label: '默认',
+        label: t.searchSelect.defaultLabel,
         isCustom: false,
         warningText: null as string | null,
       };
@@ -225,16 +227,18 @@ export function SearchSelect(props: SearchSelectProps) {
       return {
         label: `→ ${value.ident}`,
         isCustom: true,
-        warningText: '图谱中未找到',
+        warningText: t.searchSelect.notFoundInGraph,
       };
     }
 
     return {
       label: `→ ${matched.title}`,
       isCustom: true,
-      warningText: matched.compatible ? null : (matched.incompatibilityReason ?? '不兼容'),
+      warningText: matched.compatible
+        ? null
+        : (matched.incompatibilityReason ?? t.searchSelect.incompatibleFallback),
     };
-  }, [value, options]);
+  }, [value, options, t.searchSelect]);
 
   const trimmedQuery = query.trim().toLowerCase();
 
@@ -242,9 +246,10 @@ export function SearchSelect(props: SearchSelectProps) {
     if (trimmedQuery.length === 0) {
       return true;
     }
-    const text = `默认 ${defaultOption.label} ${defaultOption.ident}`.toLowerCase();
+    const text =
+      `${t.searchSelect.defaultLabel} default 默认 ${defaultOption.label} ${defaultOption.ident}`.toLowerCase();
     return text.includes(trimmedQuery);
-  }, [trimmedQuery, defaultOption]);
+  }, [trimmedQuery, defaultOption, t.searchSelect.defaultLabel]);
 
   const filteredOptions = useMemo(() => {
     if (!isOpen) {
@@ -315,7 +320,7 @@ export function SearchSelect(props: SearchSelectProps) {
           }
           setIsOpen((prev) => {
             if (!prev) {
-              setPlacement(computeDropdownPlacement(rootRef.current, 360, 52));
+              setPlacement(computeDropdownPlacement(rootRef.current, 430, 56));
             }
             return !prev;
           });
@@ -332,14 +337,14 @@ export function SearchSelect(props: SearchSelectProps) {
           class="folio-ss-dropdown"
           style={placement?.style}
           role="listbox"
-          aria-label={`${ariaLabel} 选项`}
+          aria-label={t.searchSelect.optionsAriaLabel(ariaLabel)}
         >
           <input
             ref={searchInputRef}
             type="text"
             class="folio-input"
-            aria-label={`搜索 ${ariaLabel}`}
-            placeholder="搜索显示名或 ident..."
+            aria-label={t.searchSelect.searchAriaLabel(ariaLabel)}
+            placeholder={t.searchSelect.searchPlaceholder}
             value={query}
             onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
           />
@@ -362,8 +367,11 @@ export function SearchSelect(props: SearchSelectProps) {
                   <span class="folio-ss-check" aria-hidden="true">
                     {value.mode === 'default' ? '✓' : ''}
                   </span>
-                  <span class="folio-ss-opt-title" title={`默认 · ${defaultOption.label}`}>
-                    默认 · {defaultOption.label}
+                  <span
+                    class="folio-ss-opt-title"
+                    title={t.searchSelect.defaultOptionTitle(defaultOption.label)}
+                  >
+                    {t.searchSelect.defaultOptionTitle(defaultOption.label)}
                   </span>
                 </span>
                 <span class="folio-ss-opt-right">
@@ -402,7 +410,9 @@ export function SearchSelect(props: SearchSelectProps) {
                     <span class="folio-mono">{option.ident}</span>
                     {option.metaText && <span class="folio-ss-reason">{option.metaText}</span>}
                     {!option.compatible && option.incompatibilityReason && (
-                      <span class="folio-ss-reason">{option.incompatibilityReason}</span>
+                      <span class="folio-ss-reason" title={option.incompatibilityReason}>
+                        {option.incompatibilityReason}
+                      </span>
                     )}
                   </span>
                 </button>
@@ -410,13 +420,13 @@ export function SearchSelect(props: SearchSelectProps) {
             })}
 
             {!showDefaultOption && visibleOptions.length === 0 && (
-              <div class="folio-ss-empty">未找到匹配项</div>
+              <div class="folio-ss-empty">{t.searchSelect.noMatchingItems}</div>
             )}
           </div>
 
           {filteredOptions.length > MAX_RENDERED_OPTIONS && (
             <div class="folio-ss-empty">
-              已匹配 {filteredOptions.length} 项，仅显示前 {MAX_RENDERED_OPTIONS} 项，请继续输入关键词缩小范围。
+              {t.searchSelect.truncatedNotice(filteredOptions.length, MAX_RENDERED_OPTIONS)}
             </div>
           )}
         </div>
@@ -427,6 +437,7 @@ export function SearchSelect(props: SearchSelectProps) {
 
 export function TagPicker(props: TagPickerProps) {
   const { id, ariaLabel, options, value, disabled = false, onChange } = props;
+  const { t } = useI18n();
   const [isOpen, setIsOpen] = useState(false);
   const [placement, setPlacement] = useState<DropdownPlacement | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -436,16 +447,16 @@ export function TagPicker(props: TagPickerProps) {
   };
 
   useDropdownDismiss(rootRef, isOpen, disabled, closeDropdown, () => {
-    setPlacement(computeDropdownPlacement(rootRef.current, 260, 36));
+    setPlacement(computeDropdownPlacement(rootRef.current, 296, 38));
   });
 
   const selectedOption = value ? (options.find((opt) => opt.ident === value) ?? null) : null;
   const hasSelection = selectedOption !== null;
   const warningText =
     value && !selectedOption
-      ? '默认 Tag 不在当前属性限定列表中'
+      ? t.searchSelect.tagPickerNotAllowed
       : !value
-        ? '请选择新建节点默认 Tag'
+        ? t.searchSelect.tagPickerEmpty
         : null;
 
   const triggerClasses = [
@@ -460,7 +471,7 @@ export function TagPicker(props: TagPickerProps) {
     ? `#${selectedOption.title}`
     : value
       ? value
-      : '选择默认 Tag';
+      : t.searchSelect.tagPickerPlaceholder;
 
   return (
     <div
@@ -482,7 +493,7 @@ export function TagPicker(props: TagPickerProps) {
           }
           setIsOpen((prev) => {
             if (!prev) {
-              setPlacement(computeDropdownPlacement(rootRef.current, 260, 36));
+              setPlacement(computeDropdownPlacement(rootRef.current, 296, 38));
             }
             return !prev;
           });
@@ -499,9 +510,9 @@ export function TagPicker(props: TagPickerProps) {
           class="folio-ss-dropdown folio-ss-dropdown--narrow"
           style={placement?.style}
           role="listbox"
-          aria-label={`${ariaLabel} 选项`}
+          aria-label={t.searchSelect.optionsAriaLabel(ariaLabel)}
         >
-          <div class="folio-ss-section-label">新建节点默认 Tag</div>
+          <div class="folio-ss-section-label">{t.searchSelect.tagPickerSectionLabel}</div>
           <div
             class="folio-ss-options"
             style={

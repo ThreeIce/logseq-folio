@@ -22,6 +22,8 @@ import type {
   SnapshotPropertySchema,
   SnapshotTagSchema,
 } from '../domain/types';
+import type { I18nDictionary } from '../i18n/dictionary';
+import { useI18n } from './i18n';
 import {
   SearchSelect,
   TagPicker,
@@ -69,6 +71,7 @@ function buildPropOptionsForShape(
   props: readonly SnapshotPropertySchema[],
   expectedType: PropValueType,
   expectedCardinality: Cardinality,
+  schemaCopy: I18nDictionary['schema'],
 ): SearchSelectOption[] {
   const compatible: SearchSelectOption[] = [];
   const incompatible: SearchSelectOption[] = [];
@@ -80,9 +83,9 @@ function buildPropOptionsForShape(
 
     let incompatibilityReason: string | undefined;
     if (!typeMatches) {
-      incompatibilityReason = `类型不兼容：需 ${expectedType}，当前 ${prop.type}`;
+      incompatibilityReason = schemaCopy.typeMismatch(expectedType, prop.type);
     } else if (!cardinalityMatches) {
-      incompatibilityReason = `基数不兼容：需 ${expectedCardinality}，当前 ${prop.cardinality}`;
+      incompatibilityReason = schemaCopy.cardinalityMismatch(expectedCardinality, prop.cardinality);
     }
 
     const title = prop.title || prop.ident;
@@ -159,6 +162,7 @@ export function SchemaTab(props: SchemaTabProps) {
     onPropBindingChange,
     onMultiClassDefaultChange,
   } = props;
+  const { t } = useI18n();
 
   const tagOptions = useMemo(() => {
     if (!schemaCatalog) {
@@ -188,11 +192,14 @@ export function SchemaTab(props: SchemaTabProps) {
       const spec = PROP_SPECS[slot];
       const shapeKey = `${spec.type}:${spec.cardinality}`;
       if (!map.has(shapeKey)) {
-        map.set(shapeKey, buildPropOptionsForShape(sortedProps, spec.type, spec.cardinality));
+        map.set(
+          shapeKey,
+          buildPropOptionsForShape(sortedProps, spec.type, spec.cardinality, t.schema),
+        );
       }
     }
     return map;
-  }, [schemaCatalog]);
+  }, [schemaCatalog, t.schema]);
 
   const refPropSlots = useMemo(
     () => PUBLIC_PROP_SLOTS.filter((slot) => PROP_SPECS[slot].mountOn === 'reference'),
@@ -225,7 +232,7 @@ export function SchemaTab(props: SchemaTabProps) {
           <div class="folio-flat-left">
             <FlatCheckbox
               checked={slotCfg.enabled}
-              ariaLabel={`启用 #${spec.defaultName}`}
+              ariaLabel={t.schema.enableTagAriaLabel(spec.defaultName)}
               disabled={disabled}
               onToggle={() => onTagEnabledChange(slot, !slotCfg.enabled)}
             />
@@ -236,7 +243,7 @@ export function SchemaTab(props: SchemaTabProps) {
             {slotCfg.enabled && (
               <SearchSelect
                 id={`folio-tag-select-${slot}`}
-                ariaLabel={`Tag 槽位 ${spec.defaultName}`}
+                ariaLabel={t.schema.tagSlotAriaLabel(spec.defaultName)}
                 defaultOption={{
                   label: liveDefaultTag?.title || spec.defaultName,
                   ident: defaultIdent,
@@ -283,7 +290,8 @@ export function SchemaTab(props: SchemaTabProps) {
       title: schemaCatalog?.tagsByIdent.get(tagIdent)?.title || tagIdent,
     }));
 
-    const cardLabel = spec.cardinality === 'many' ? '多值' : '单值';
+    const cardLabel =
+      spec.cardinality === 'many' ? t.schema.cardinalityMany : t.schema.cardinalityOne;
 
     return (
       <div
@@ -296,7 +304,7 @@ export function SchemaTab(props: SchemaTabProps) {
           <div class="folio-flat-left">
             <FlatCheckbox
               checked={slotCfg.enabled}
-              ariaLabel={`启用 ${spec.defaultDisplayName} (${slot})`}
+              ariaLabel={t.schema.enablePropAriaLabel(spec.defaultDisplayName, slot)}
               disabled={disabled}
               onToggle={() => onPropEnabledChange(slot, !slotCfg.enabled)}
             />
@@ -310,7 +318,7 @@ export function SchemaTab(props: SchemaTabProps) {
             {slotCfg.enabled && (
               <SearchSelect
                 id={`folio-prop-select-${slot}`}
-                ariaLabel={`属性槽位 ${spec.defaultDisplayName} (${slot})`}
+                ariaLabel={t.schema.propSlotAriaLabel(spec.defaultDisplayName, slot)}
                 defaultOption={{
                   label: liveDefaultProp?.title || spec.defaultDisplayName,
                   ident: defaultIdent,
@@ -332,11 +340,14 @@ export function SchemaTab(props: SchemaTabProps) {
               <span class="folio-sub-branch" aria-hidden="true">
                 └
               </span>
-              新建节点默认 Tag
+              {t.schema.defaultNewNodeTag}
             </span>
             <TagPicker
               id={`folio-multiclass-select-${spec.slot}`}
-              ariaLabel={`${spec.defaultDisplayName} (${spec.slot}) 新建节点默认 Tag`}
+              ariaLabel={t.schema.multiClassTagPickerAriaLabel(
+                spec.defaultDisplayName,
+                spec.slot,
+              )}
               options={tagPickerOptions}
               value={draftConfig.bindings.multiClassDefaultTagIdents[spec.slot] ?? null}
               disabled={disabled}
@@ -354,7 +365,7 @@ export function SchemaTab(props: SchemaTabProps) {
                 <span class="folio-sub-branch" aria-hidden="true">
                   └
                 </span>
-                新建节点默认 Tag
+                {t.schema.defaultNewNodeTag}
               </span>
               <span class="folio-map-static-tag">
                 #{schemaCatalog?.tagsByIdent.get(allowedBusinessTagIdents[0])?.title ||
@@ -368,25 +379,25 @@ export function SchemaTab(props: SchemaTabProps) {
 
   return (
     <div class="folio-groups">
-      <section class="folio-group" aria-label="标题字符转义">
+      <section class="folio-group" aria-label={t.schema.titleSanitizationTitle}>
         <div class="folio-group-head">
-          <span class="folio-group-title">标题字符转义</span>
+          <span class="folio-group-title">{t.schema.titleSanitizationTitle}</span>
         </div>
 
         <div class="folio-inline-pair">
           <div class="folio-inline-field">
             <div>
               <label class="folio-inline-title" for="folio-slash-replacement">
-                / 替代符
+                {t.schema.slashReplacementLabel}
               </label>
-              <div class="folio-inline-desc">留空则直接移除</div>
+              <div class="folio-inline-desc">{t.schema.replacementDesc}</div>
             </div>
             <input
               id="folio-slash-replacement"
               type="text"
               class="folio-rep-input"
-              aria-label="/ 替代符"
-              placeholder="留空移除"
+              aria-label={t.schema.slashReplacementLabel}
+              placeholder={t.schema.replacementPlaceholder}
               disabled={disabled}
               value={draftConfig.titleSanitization.slashReplacement}
               onInput={(e) =>
@@ -401,16 +412,16 @@ export function SchemaTab(props: SchemaTabProps) {
           <div class="folio-inline-field">
             <div>
               <label class="folio-inline-title" for="folio-hash-replacement">
-                # 替代符
+                {t.schema.hashReplacementLabel}
               </label>
-              <div class="folio-inline-desc">留空则直接移除</div>
+              <div class="folio-inline-desc">{t.schema.replacementDesc}</div>
             </div>
             <input
               id="folio-hash-replacement"
               type="text"
               class="folio-rep-input"
-              aria-label="# 替代符"
-              placeholder="留空移除"
+              aria-label={t.schema.hashReplacementLabel}
+              placeholder={t.schema.replacementPlaceholder}
               disabled={disabled}
               value={draftConfig.titleSanitization.hashReplacement}
               onInput={(e) =>
@@ -424,24 +435,24 @@ export function SchemaTab(props: SchemaTabProps) {
         </div>
       </section>
 
-      <section class="folio-group" aria-label="文献页面">
+      <section class="folio-group" aria-label={t.schema.referencePageTitle}>
         <div class="folio-group-head">
-          <span class="folio-group-title">文献页面</span>
+          <span class="folio-group-title">{t.schema.referencePageTitle}</span>
         </div>
         {renderTagRow('reference')}
         {refPropSlots.map(renderPropRow)}
       </section>
 
-      <section class="folio-group" aria-label="文档笔记块">
+      <section class="folio-group" aria-label={t.schema.documentNoteBlockTitle}>
         <div class="folio-group-head">
-          <span class="folio-group-title">文档笔记块</span>
+          <span class="folio-group-title">{t.schema.documentNoteBlockTitle}</span>
         </div>
         {renderTagRow('documentNote')}
       </section>
 
-      <section class="folio-group" aria-label="高亮摘录块">
+      <section class="folio-group" aria-label={t.schema.highlightBlockTitle}>
         <div class="folio-group-head">
-          <span class="folio-group-title">高亮摘录块</span>
+          <span class="folio-group-title">{t.schema.highlightBlockTitle}</span>
         </div>
         {renderTagRow('highlight')}
         {highlightPropSlots.map(renderPropRow)}

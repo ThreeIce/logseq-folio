@@ -1,5 +1,6 @@
 import { redactError, redactText } from '../dev/redact';
 import type { UserFacingError } from '../domain/types';
+import { redactDescriptor, type ErrorDescriptor } from '../i18n/descriptors';
 import {
   type RawReaderItem,
   ReaderAbortError,
@@ -137,30 +138,44 @@ function getRawUpdatedAt(raw: RawReaderItem): string | null {
   );
 }
 
+function buildTokenSecrets(token: string): readonly string[] {
+  const trimmed = token.trim();
+  const secrets: string[] = [];
+  if (token.length > 0) {
+    secrets.push(token);
+  }
+  if (trimmed.length > 0 && trimmed !== token) {
+    secrets.push(trimmed);
+  }
+  return secrets;
+}
+
 function toUserFacingError(error: unknown, token: string, nowIso: string): UserFacingError {
-  const secrets = token.trim().length > 0 ? [token, token.trim()] : [];
+  const secrets = buildTokenSecrets(token);
   if (error instanceof ReaderAuthError) {
     return {
       code: error.code,
-      message: 'Readwise Access Token 无效或已过期',
-      detail: redactText(error.message, secrets),
+      descriptor: { kind: 'token_invalid' },
+      rawDetail: redactText(error.message, secrets),
       recoverable: true,
       occurredAt: nowIso,
     };
   }
   if (error instanceof ReaderTransientError) {
+    const descriptor: ErrorDescriptor =
+      error.status === 429 ? { kind: 'rate_limited' } : { kind: 'catalog_refresh_failed' };
     return {
       code: error.code,
-      message: error.status === 429 ? 'Readwise API 触发限流，稍后将自动重试' : 'Readwise 目录刷新失败',
-      detail: redactText(error.message, secrets),
+      descriptor,
+      rawDetail: redactText(error.message, secrets),
       recoverable: true,
       occurredAt: nowIso,
     };
   }
   return {
     code: 'CATALOG_ERROR',
-    message: 'Readwise 目录操作失败',
-    detail: redactError(error, secrets),
+    descriptor: { kind: 'catalog_error' },
+    rawDetail: redactError(error, secrets),
     recoverable: true,
     occurredAt: nowIso,
   };
@@ -498,11 +513,12 @@ export class CatalogManager {
     return this.runTrackedScan('cold', async (signal, epoch, scanId) => {
       const scanStartedAt = new Date(this.now()).toISOString();
 
+      const secrets = buildTokenSecrets(token);
       if (includePureFeed) {
         this.freshness = {
           kind: 'cold_full_all',
           loadedCount: 0,
-          detail: '正在拉取全部 Readwise 文档...',
+          detail: { kind: 'catalog_fetching_all' },
         };
         this.emit();
 
@@ -516,7 +532,7 @@ export class CatalogManager {
               this.freshness = {
                 kind: 'cold_full_all',
                 loadedCount: this.docsById.size,
-                detail,
+                detail: redactDescriptor(detail, secrets),
               };
               this.emit();
             },
@@ -532,7 +548,7 @@ export class CatalogManager {
                 detail:
                   this.freshness.kind === 'cold_full_all'
                     ? this.freshness.detail
-                    : '正在拉取全部 Readwise 文档...',
+                    : { kind: 'catalog_fetching_all' },
               };
               this.emit();
             },
@@ -596,7 +612,7 @@ export class CatalogManager {
         kind: 'cold_phase1_library',
         loadedCount: 0,
         currentLocation: 'new',
-        detail: '正在拉取 Library 目录...',
+        detail: { kind: 'catalog_fetching_library' },
       };
       this.emit();
 
@@ -611,7 +627,7 @@ export class CatalogManager {
               kind: 'cold_phase1_library',
               loadedCount: this.docsById.size,
               currentLocation: location,
-              detail: `正在拉取 location=${location}...`,
+              detail: { kind: 'catalog_fetching_location', location },
             };
             this.emit();
           },
@@ -621,7 +637,7 @@ export class CatalogManager {
               kind: 'cold_phase1_library',
               loadedCount: this.docsById.size,
               currentLocation: location,
-              detail,
+              detail: redactDescriptor(detail, secrets),
             };
             this.emit();
           },
@@ -638,7 +654,7 @@ export class CatalogManager {
               detail:
                 this.freshness.kind === 'cold_phase1_library'
                   ? this.freshness.detail
-                  : `正在拉取 location=${location}...`,
+                  : { kind: 'catalog_fetching_location', location },
             };
             this.emit();
           },
@@ -740,10 +756,11 @@ export class CatalogManager {
     scanId: number,
     onAuthError?: (error: ReaderAuthError) => void,
   ): Promise<boolean> {
+    const secrets = buildTokenSecrets(token);
     this.freshness = {
       kind: 'cold_phase2_annotations',
       loadedCount: this.docsById.size,
-      detail: '正在补全高亮与批注文档...',
+      detail: { kind: 'catalog_hydrating_annotations' },
     };
     this.emit();
 
@@ -770,7 +787,7 @@ export class CatalogManager {
           this.freshness = {
             kind: 'cold_phase2_annotations',
             loadedCount: this.docsById.size,
-            detail,
+            detail: redactDescriptor(detail, secrets),
           };
           this.emit();
         },
@@ -1145,10 +1162,11 @@ export class CatalogManager {
     scanId: number,
     onAuthError?: (error: ReaderAuthError) => void,
   ): Promise<void> {
+    const secrets = buildTokenSecrets(token);
     this.freshness = {
       kind: 'expanding_feed',
       loadedCount: this.docsById.size,
-      detail: '正在补充纯 Feed 文档...',
+      detail: { kind: 'catalog_expanding_feed' },
     };
     this.emit();
 
@@ -1163,7 +1181,7 @@ export class CatalogManager {
           this.freshness = {
             kind: 'expanding_feed',
             loadedCount: this.docsById.size,
-            detail,
+            detail: redactDescriptor(detail, secrets),
           };
           this.emit();
         },
@@ -1179,7 +1197,7 @@ export class CatalogManager {
             detail:
               this.freshness.kind === 'expanding_feed'
                 ? this.freshness.detail
-                : '正在补充纯 Feed 文档...',
+                : { kind: 'catalog_expanding_feed' },
           };
           this.emit();
         },
@@ -1253,12 +1271,13 @@ export class CatalogManager {
       const stagingDocs = new Map<string, CatalogEntry>();
       let stagingHighlightsByDocId: Readonly<Record<string, readonly CachedHighlightRecord[]>> = {};
 
+      const secrets = buildTokenSecrets(params.token);
       const initialPhase = params.includePureFeed ? 'all' : 'library';
       this.freshness = {
         kind: 'rebuilding',
         phase: initialPhase,
         loadedCount: 0,
-        detail: '正在重建本地目录缓存...',
+        detail: { kind: 'catalog_rebuilding_all' },
       };
       this.emit();
 
@@ -1274,7 +1293,7 @@ export class CatalogManager {
                 kind: 'rebuilding',
                 phase: 'all',
                 loadedCount: stagingDocs.size,
-                detail,
+                detail: redactDescriptor(detail, secrets),
               };
               this.emit();
             },
@@ -1290,7 +1309,7 @@ export class CatalogManager {
                 detail:
                   this.freshness.kind === 'rebuilding'
                     ? this.freshness.detail
-                    : '正在重建本地目录缓存...',
+                    : { kind: 'catalog_rebuilding_all' },
               };
               this.emit();
             },
@@ -1312,7 +1331,7 @@ export class CatalogManager {
                 kind: 'rebuilding',
                 phase: 'library',
                 loadedCount: stagingDocs.size,
-                detail,
+                detail: redactDescriptor(detail, secrets),
               };
               this.emit();
             },
@@ -1328,7 +1347,7 @@ export class CatalogManager {
                 detail:
                   this.freshness.kind === 'rebuilding'
                     ? this.freshness.detail
-                    : '正在重建 Library 缓存...',
+                    : { kind: 'catalog_rebuilding_library' },
               };
               this.emit();
             },
@@ -1343,7 +1362,7 @@ export class CatalogManager {
             kind: 'rebuilding',
             phase: 'annotations',
             loadedCount: stagingDocs.size,
-            detail: '正在重建高亮与批注索引...',
+            detail: { kind: 'catalog_rebuilding_annotations' },
           };
           this.emit();
 
@@ -1359,7 +1378,7 @@ export class CatalogManager {
                 kind: 'rebuilding',
                 phase: 'annotations',
                 loadedCount: stagingDocs.size,
-                detail,
+                detail: redactDescriptor(detail, secrets),
               };
               this.emit();
             },

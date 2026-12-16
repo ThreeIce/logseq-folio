@@ -1,6 +1,8 @@
 import type { BlockEntity, ILSPluginUser, PageEntity } from '@logseq/libs/dist/LSPlugin';
 import { describe, expect, it, vi } from 'vitest';
 import { CatalogManager } from '../../src/catalog/catalog-manager';
+import type { ProgressDescriptor } from '../../src/i18n/descriptors';
+import { formatProgress } from '../../src/i18n/dictionary';
 import {
   CatalogCacheStorage,
   computeTokenFingerprint,
@@ -379,7 +381,7 @@ describe('runtime/import-runner', () => {
       includePureFeed: false,
     });
 
-    const phaseEvents: Array<{ phase: string; detail?: string }> = [];
+    const phaseEvents: Array<{ phase: string; detail?: ProgressDescriptor }> = [];
     const outcome = await executeImportRun({
       sdk,
       readerClient: { listPage },
@@ -399,11 +401,21 @@ describe('runtime/import-runner', () => {
     expect(phaseEvents[phaseEvents.length - 1]).toEqual({ phase: 'writing_graph', detail: undefined });
     expect(
       phaseEvents.some(
-        (e) => e.phase === 'fetching_doc' && e.detail?.includes('category=highlight'),
+        (e) =>
+          e.phase === 'fetching_doc' &&
+          e.detail?.kind === 'fetching_page' &&
+          e.detail.scope.kind === 'category' &&
+          e.detail.scope.category === 'highlight',
       ),
     ).toBe(true);
     expect(
-      phaseEvents.some((e) => e.phase === 'fetching_doc' && e.detail?.includes('category=note')),
+      phaseEvents.some(
+        (e) =>
+          e.phase === 'fetching_doc' &&
+          e.detail?.kind === 'fetching_page' &&
+          e.detail.scope.kind === 'category' &&
+          e.detail.scope.category === 'note',
+      ),
     ).toBe(true);
 
     expect(outcome.kind).toBe('imported');
@@ -1112,8 +1124,9 @@ describe('runtime/import-runner', () => {
     });
     expect(res401.kind).toBe('token_invalidated');
     if (res401.kind === 'token_invalidated') {
-      expect(res401.error.message).not.toContain(TEST_TOKEN);
-      expect(res401.error.message).toContain('[REDACTED]');
+      expect(res401.error.descriptor).toEqual({ kind: 'token_invalid' });
+      expect(res401.error.rawDetail).not.toContain(TEST_TOKEN);
+      expect(res401.error.rawDetail).toContain('[REDACTED]');
     }
 
     const client503 = {
@@ -1136,7 +1149,10 @@ describe('runtime/import-runner', () => {
     expect(res503.kind).toBe('transient_error');
     if (res503.kind === 'transient_error') {
       expect(res503.error.code).toBe('READER_HTTP_503');
-      expect(res503.error.message).not.toContain(TEST_TOKEN);
+      expect(res503.error.rawDetail).not.toContain(TEST_TOKEN);
+      if (res503.error.descriptor.kind === 'raw') {
+        expect(res503.error.descriptor.detail).not.toContain(TEST_TOKEN);
+      }
     }
   });
 
@@ -1166,7 +1182,7 @@ describe('runtime/import-runner', () => {
     });
 
     let fetchStarted = false;
-    const details: string[] = [];
+    const details: ProgressDescriptor[] = [];
     const listPage = vi.fn(
       async (
         _token: string,
@@ -1209,7 +1225,15 @@ describe('runtime/import-runner', () => {
 
     const outcome = await runPromise;
     expect(outcome.kind).toBe('imported');
-    expect(details.some((d) => d.includes('429 限流') && d.includes('5 秒'))).toBe(true);
+    expect(
+      details.some((d) => d.kind === 'wait_rate_limit' && d.waitSeconds === 5),
+    ).toBe(true);
+    expect(
+      details.some((d) => {
+        const msg = formatProgress('zh-CN', d);
+        return msg.includes('429 限流') && msg.includes('5 秒');
+      }),
+    ).toBe(true);
 
     const { sdk: missingConfigSdk } = createMockSdk({
       isDbGraph: true,

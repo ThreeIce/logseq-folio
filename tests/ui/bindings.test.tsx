@@ -1,4 +1,7 @@
 // @vitest-environment happy-dom
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
 import { h, render } from 'preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -25,7 +28,11 @@ import type {
   PluginController,
 } from '../../src/runtime/controller';
 import { App } from '../../src/ui/App';
-import { mountPluginUI } from '../../src/ui/bridge';
+import {
+  getToolbarBadgeState,
+  mountPluginUI,
+  registerLocalizedCommandPalette,
+} from '../../src/ui/bridge';
 
 function flushUi(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
@@ -65,12 +72,13 @@ function makeCatalogEntry(id: string): CatalogEntry {
   };
 }
 
-type PartialControllerSnapshot = Omit<ControllerSnapshot, 'catalog' | 'uiSurface'> &
-  Partial<Pick<ControllerSnapshot, 'catalog' | 'uiSurface'>>;
+type PartialControllerSnapshot = Omit<ControllerSnapshot, 'catalog' | 'uiSurface' | 'locale'> &
+  Partial<Pick<ControllerSnapshot, 'catalog' | 'uiSurface' | 'locale'>>;
 
 function completeSnapshot(partial: PartialControllerSnapshot): ControllerSnapshot {
   return {
     ...partial,
+    locale: partial.locale ?? 'zh-CN',
     catalog: partial.catalog ?? {
       freshness: { kind: 'empty' },
       entries: [],
@@ -141,6 +149,7 @@ function createFakeController(initial: PartialControllerSnapshot) {
     }),
     confirmImport: vi.fn(),
     loadLocalAnchoredReferences: vi.fn(async () => new Map()),
+    refreshLocale: vi.fn(async () => snapshot.locale),
   };
 
   return {
@@ -176,6 +185,7 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
     }
     document.body.innerHTML = '';
     document.documentElement.removeAttribute('data-theme');
+    document.documentElement.removeAttribute('lang');
     document.documentElement.removeAttribute('style');
     vi.restoreAllMocks();
   });
@@ -1298,7 +1308,7 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
           kind: 'rebuilding',
           phase: 'library',
           loadedCount: 42,
-          detail: '正在重建主体目录（42 篇）',
+          detail: { kind: 'catalog_rebuilding_library' },
         },
         entries: [],
         includesPureFeed: false,
@@ -1308,7 +1318,7 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
     await flushUi();
 
     expect(container.textContent).toContain('正在重建...');
-    expect(container.textContent).toContain('正在重建主体目录（42 篇）');
+    expect(container.textContent).toContain('正在重建 Library 缓存...');
     expect(findRebuildBtn().disabled).toBe(true);
     expect(findRebuildBtn().textContent).toBe('重建中...');
 
@@ -1317,22 +1327,22 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
         kind: 'cold_phase1_library',
         loadedCount: 10,
         currentLocation: 'new',
-        detail: '正在拉取新收件箱',
+        detail: { kind: 'catalog_fetching_location', location: 'new' },
       },
       {
         kind: 'cold_phase2_annotations',
         loadedCount: 15,
-        detail: '正在补全带批注文档',
+        detail: { kind: 'catalog_hydrating_annotations' },
       },
       {
         kind: 'cold_full_all',
         loadedCount: 25,
-        detail: '正在全量拉取目录',
+        detail: { kind: 'catalog_fetching_all' },
       },
       {
         kind: 'expanding_feed',
         loadedCount: 30,
-        detail: '正在补拉 Feed 目录',
+        detail: { kind: 'catalog_expanding_feed' },
       },
     ];
 
@@ -1485,7 +1495,7 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
         reason: 'invalid_config',
         lastError: {
           code: 'INVALID_GRAPH_CONFIG',
-          message: 'Graph shared configuration is malformed',
+          descriptor: { kind: 'config_malformed' },
           recoverable: true,
           occurredAt: '2026-12-05T00:00:00.000Z',
         },
@@ -1624,6 +1634,8 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
       '--ls-link-text-color': '#60a5fa',
       '--ls-selection-background-color': 'rgba(96, 165, 250, 0.25)',
       '--ls-error-text-color': '#f87171',
+      '--ls-font-family': '  "LXGW WenKai"  ',
+      '--ct-code-font-family': '"JetBrains Mono"',
     };
 
     const mockSdk = {
@@ -1688,9 +1700,10 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
       expect.objectContaining({ key: 'logseq-folio-toolbar' }),
     );
     expect(mockSdk.App.registerCommandPalette).toHaveBeenCalledWith(
-      { key: 'logseq-folio-open-panel', label: 'Logseq Folio: Open Panel' },
+      { key: 'logseq-folio-open-panel', label: 'Logseq Folio: 打开面板' },
       expect.any(Function),
     );
+    expect(document.documentElement.lang).toBe('zh-CN');
     expect(mockSdk.setMainUIInlineStyle).toHaveBeenCalledWith({
       position: 'fixed',
       top: 0,
@@ -1712,7 +1725,23 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
     expect(document.documentElement.style.getPropertyValue('--folio-fg')).toBe('');
     expect(document.documentElement.style.getPropertyValue('--folio-fg-muted')).toBe('');
     expect(mockSdk.UI.resolveThemeCssPropsVals).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        '--ls-font-family',
+        '--ls-ui-font-family',
+        '--font-sans',
+        '--ls-code-font-family',
+        '--ct-code-font-family',
+        '--font-mono',
+      ]),
+    );
+    expect(mockSdk.UI.resolveThemeCssPropsVals).toHaveBeenCalledWith(
       expect.not.arrayContaining(['--ls-primary-text-color', '--ls-secondary-text-color']),
+    );
+    expect(document.documentElement.style.getPropertyValue('--folio-font-sans')).toBe(
+      '"LXGW WenKai", -apple-system, BlinkMacSystemFont, \'Segoe UI\', \'PingFang SC\', \'Microsoft YaHei\', sans-serif',
+    );
+    expect(document.documentElement.style.getPropertyValue('--folio-font-mono')).toBe(
+      '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
     );
     expect(document.documentElement.style.getPropertyValue('--folio-accent')).toBe('#60a5fa');
     expect(document.documentElement.style.getPropertyValue('--folio-mark-bg')).toBe(
@@ -1723,6 +1752,12 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
       '--ls-primary-background-color': '#ffffff',
       '--ls-secondary-background-color': '   ',
       '--ls-error-text-color': undefined,
+      '--ls-font-family': 'inherit',
+      '--ls-ui-font-family': '   ',
+      '--font-sans': 'Inter',
+      '--ls-code-font-family': 'unset',
+      '--ct-code-font-family': 'none',
+      '--font-mono': '; } body {}',
     };
     themeModeHandler?.({ mode: 'light' });
     await flushUi();
@@ -1736,16 +1771,26 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
     expect(document.documentElement.style.getPropertyValue('--folio-border-strong')).toBe('');
     expect(document.documentElement.style.getPropertyValue('--folio-accent')).toBe('');
     expect(document.documentElement.style.getPropertyValue('--folio-mark-bg')).toBe('');
+    expect(document.documentElement.style.getPropertyValue('--folio-font-sans')).toBe(
+      "Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif",
+    );
+    expect(document.documentElement.style.getPropertyValue('--folio-font-mono')).toBe('');
 
     resolvedThemeVals = {
       '--ls-primary-background-color': '#f5f2eb',
       '--ls-primary-text-color': '#2b2620',
+      '--ls-font-family': 'Revert-Layer',
+      '--ls-ui-font-family': 'NORMAL',
+      '--font-sans': 'initial',
+      '--ls-code-font-family': 'revert',
     };
     themeChangedHandler?.({ name: 'Sepia', mode: 'light' });
     await flushUi();
     expect(mockSdk.UI.resolveThemeCssPropsVals).toHaveBeenCalledTimes(3);
     expect(document.documentElement.style.getPropertyValue('--folio-bg-page')).toBe('#f5f2eb');
     expect(document.documentElement.style.getPropertyValue('--folio-fg')).toBe('');
+    expect(document.documentElement.style.getPropertyValue('--folio-font-sans')).toBe('');
+    expect(document.documentElement.style.getPropertyValue('--folio-font-mono')).toBe('');
 
     emit({
       ...spies.getSnapshot(),
@@ -1781,6 +1826,7 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
     }
     await flushUi();
     expect(mockSdk.UI.resolveThemeCssPropsVals).toHaveBeenCalledTimes(5);
+    expect(spies.refreshLocale).toHaveBeenCalledTimes(1);
 
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     await flushUi();
@@ -1849,5 +1895,607 @@ describe('Preact Main UI (3-Tab Settings: 同步状态, Readwise, Schema)', () =
     expect(offThemeChangedSpy).toHaveBeenCalledTimes(1);
     expect(mockSdk.off).toHaveBeenCalledWith('ui:visible:changed', expect.any(Function));
     expect(appRoot.innerHTML).toBe('');
+  });
+
+  it('renders English UI copy across Sync Status, Readwise, and Schema tabs', async () => {
+    const container = createContainer();
+    const savedConfig = createDefaultGraphConfig('2026-12-06T00:00:00.000Z');
+    const catalog = makeCatalog({
+      tags: [
+        {
+          entityId: 10,
+          uuid: 't-10',
+          ident: ':user.class/Person',
+          title: 'Person',
+          extendsIdents: [],
+          propertyIdents: [],
+        },
+        {
+          entityId: 11,
+          uuid: 't-11',
+          ident: ':user.class/Org',
+          title: 'Organization',
+          extendsIdents: [],
+          propertyIdents: [],
+        },
+      ],
+      props: [
+        {
+          entityId: 201,
+          uuid: 'p-201',
+          ident: ':user.property/wrong-type',
+          title: 'Wrong Type Prop',
+          type: 'url',
+          cardinality: 'one',
+          classes: [],
+        },
+        {
+          entityId: 202,
+          uuid: 'p-202',
+          ident: ':user.property/wrong-card',
+          title: 'Wrong Card Prop',
+          type: 'node',
+          cardinality: 'one',
+          classes: [],
+        },
+        {
+          entityId: 203,
+          uuid: 'p-203',
+          ident: ':plugin.property.logseq-folio/author',
+          title: 'Author',
+          type: 'node',
+          cardinality: 'many',
+          classes: [BUILTIN_CLASS_IDENTS.page, ':user.class/Person', ':user.class/Org'],
+        },
+      ],
+    });
+
+    const { controller, emit } = createFakeController({
+      locale: 'en',
+      lifecycle: {
+        status: 'disabled',
+        graphKey: 'logseq_db_en-test',
+        reason: 'fresh_install',
+        lastError: null,
+      },
+      graphKey: 'logseq_db_en-test',
+      graphConfig: null,
+      configPageUuid: null,
+      localState: createDefaultGraphLocalState('fresh_init'),
+      schemaCatalog: catalog,
+      lastReport: null,
+    });
+
+    render(h(App, { controller, initialTab: 'sync' }), container);
+    await flushUi();
+
+    const navButtons = Array.from(container.querySelectorAll('.folio-nav-item'));
+    expect(navButtons.map((btn) => btn.textContent?.trim())).toEqual([
+      'Sync Status',
+      'Readwise',
+      'Schema',
+    ]);
+    expect(container.querySelector('.folio-pane-title')?.textContent).toBe('Sync Status');
+    expect(container.textContent).toContain('Not initialized');
+    expect(container.textContent).toContain('Configure');
+    expect(container.textContent).toContain('Initialize');
+
+    emit({
+      locale: 'en',
+      lifecycle: {
+        status: 'enabled',
+        graphKey: 'logseq_db_en-test',
+        nextPollAt: '2026-12-06T12:30:00.000Z',
+        lastReport: {
+          runId: 'sync-en-1',
+          trigger: 'manual',
+          status: 'success',
+          startedAt: '2026-12-06T12:00:00.000Z',
+          finishedAt: '2026-12-06T12:01:00.000Z',
+          fullRescan: false,
+          fetchedDocCount: 3,
+          admittedDocCount: 2,
+          createdPages: 1,
+          updatedPages: 1,
+          noOpDocs: 0,
+          createdBlocks: 2,
+          updatedBlocks: 0,
+          totalWriteCalls: 5,
+          warnings: [
+            {
+              code: 'INVALID_DATETIME_VALUE',
+              slot: 'publishedDate',
+              value: 'bad-date',
+            },
+          ],
+          docErrors: [],
+          fatalError: null,
+        },
+      },
+      graphKey: 'logseq_db_en-test',
+      graphConfig: savedConfig,
+      configPageUuid: 'cfg-en',
+      localState: {
+        ...createDefaultGraphLocalState('fresh_init'),
+        enabled: true,
+        autoSyncEnabled: true,
+        readwiseAccessToken: 'rw_en_tok',
+      },
+      schemaCatalog: catalog,
+      lastReport: {
+        runId: 'sync-en-1',
+        trigger: 'manual',
+        status: 'success',
+        startedAt: '2026-12-06T12:00:00.000Z',
+        finishedAt: '2026-12-06T12:01:00.000Z',
+        fullRescan: false,
+        fetchedDocCount: 3,
+        admittedDocCount: 2,
+        createdPages: 1,
+        updatedPages: 1,
+        noOpDocs: 0,
+        createdBlocks: 2,
+        updatedBlocks: 0,
+        totalWriteCalls: 5,
+        warnings: [
+          {
+            code: 'INVALID_DATETIME_VALUE',
+            slot: 'publishedDate',
+            value: 'bad-date',
+          },
+        ],
+        docErrors: [],
+        fatalError: null,
+      },
+    });
+    await flushUi();
+
+    expect(container.textContent).toContain('Auto-sync active');
+    expect(container.textContent).toContain('Pause Auto-Sync');
+    expect(container.textContent).toContain('Sync Now');
+    expect(container.textContent).toContain('1 created, 1 updated');
+    expect(container.textContent).toContain('Warnings (1)');
+    expect(container.textContent).toContain('Invalid datetime value "bad-date" for slot "publishedDate"');
+
+    clickElement(navButtons[1]!);
+    await flushUi();
+
+    expect(container.querySelector('.folio-pane-title')?.textContent).toBe('Readwise');
+    expect(
+      Array.from(container.querySelectorAll('.folio-group-title')).map((el) =>
+        el.textContent?.trim(),
+      ),
+    ).toEqual(['Connection', 'Sync Settings', 'Import Settings']);
+    expect(
+      container.querySelector('button[role="switch"][aria-label="Exclude pure Feed items"]'),
+    ).not.toBeNull();
+    expect(
+      container.querySelector('button[role="switch"][aria-label="Include pure Feed items"]'),
+    ).not.toBeNull();
+    expect(container.textContent).toContain('Local Catalog Cache');
+    expect(container.textContent).toContain('Not built');
+    expect(container.textContent).toContain('Build Local Cache');
+
+    clickElement(navButtons[2]!);
+    await flushUi();
+
+    expect(container.querySelector('.folio-pane-title')?.textContent).toBe('Schema');
+    expect(
+      Array.from(container.querySelectorAll('.folio-group-title')).map((el) =>
+        el.textContent?.trim(),
+      ),
+    ).toEqual([
+      'Title Sanitization',
+      'Reference Page',
+      'Document Note Block',
+      'Highlight Block',
+    ]);
+    expect(container.querySelector('.folio-pane-header-right')?.textContent).toContain(
+      'Refresh Schema',
+    );
+    expect(container.querySelector('#folio-slash-replacement')?.getAttribute('placeholder')).toBe(
+      'Omit',
+    );
+    expect(container.textContent).toContain('#Reference');
+    expect(container.textContent).toContain('#DocumentNote');
+    expect(container.textContent).toContain('#Highlight');
+    expect(container.textContent).toContain('Default tag for new nodes');
+    expect(container.textContent).toContain('1 default new-node tag pending');
+
+    const authorTrigger = container.querySelector('#folio-prop-select-author') as HTMLButtonElement;
+    expect(authorTrigger.textContent).toContain('Default');
+    clickElement(authorTrigger);
+    await flushUi();
+
+    const reasonEls = Array.from(container.querySelectorAll('.folio-ss-reason')).filter(
+      (el) => el.getAttribute('title') !== null,
+    );
+    expect(reasonEls.length).toBe(2);
+    expect(reasonEls.some((el) => el.textContent?.includes('Type: need node (got url)'))).toBe(true);
+    expect(reasonEls.some((el) => el.textContent?.includes('Card.: need many (got one)'))).toBe(
+      true,
+    );
+    expect(reasonEls[0]?.getAttribute('title')).toBe(reasonEls[0]?.textContent);
+  });
+
+  it('SearchSelect matches both default and 默认 queries in both en and zh-CN', async () => {
+    const container = createContainer();
+    const { controller, emit } = createFakeController({
+      locale: 'en',
+      lifecycle: {
+        status: 'disabled',
+        graphKey: 'ss-bilingual-db',
+        reason: 'fresh_install',
+        lastError: null,
+      },
+      graphKey: 'ss-bilingual-db',
+      graphConfig: null,
+      configPageUuid: null,
+      localState: createDefaultGraphLocalState('fresh_init'),
+      schemaCatalog: makeCatalog(),
+      lastReport: null,
+    });
+
+    render(h(App, { controller, initialTab: 'schema' }), container);
+    await flushUi();
+
+    const trigger = container.querySelector('#folio-prop-select-author') as HTMLButtonElement;
+    clickElement(trigger);
+    await flushUi();
+
+    const enInput = container.querySelector(
+      'input[aria-label="Search Property slot Author (author)"]',
+    ) as HTMLInputElement;
+    expect(enInput).not.toBeNull();
+
+    inputText(enInput, 'default');
+    await flushUi();
+    expect(container.querySelectorAll('[role="option"]').length).toBe(1);
+    expect(container.querySelector('[role="option"]')?.textContent).toContain('Default · Author');
+
+    inputText(enInput, '默认');
+    await flushUi();
+    expect(container.querySelectorAll('[role="option"]').length).toBe(1);
+    expect(container.querySelector('[role="option"]')?.textContent).toContain('Default · Author');
+
+    inputText(enInput, 'zzz-no-match');
+    await flushUi();
+    expect(container.querySelectorAll('[role="option"]').length).toBe(0);
+    expect(container.querySelector('.folio-ss-empty')?.textContent).toBe('No matching items');
+
+    emit({
+      ...controller.getSnapshot(),
+      locale: 'zh-CN',
+    });
+    await flushUi();
+
+    const zhInput = container.querySelector(
+      'input[aria-label="搜索 属性槽位 Author (author)"]',
+    ) as HTMLInputElement;
+    expect(zhInput).not.toBeNull();
+
+    inputText(zhInput, 'default');
+    await flushUi();
+    expect(container.querySelectorAll('[role="option"]').length).toBe(1);
+    expect(container.querySelector('[role="option"]')?.textContent).toContain('默认 · Author');
+
+    inputText(zhInput, '默认');
+    await flushUi();
+    expect(container.querySelectorAll('[role="option"]').length).toBe(1);
+    expect(container.querySelector('[role="option"]')?.textContent).toContain('默认 · Author');
+
+    inputText(zhInput, 'zzz-no-match');
+    await flushUi();
+    expect(container.querySelector('.folio-ss-empty')?.textContent).toBe('未找到匹配项');
+  });
+
+  it('updates panel UI, lastReport/lastError, ActionFeedback, toolbar tooltip, document.lang, and command palette live on locale switch', async () => {
+    const appRoot = document.createElement('div');
+    appRoot.id = 'app';
+    document.body.appendChild(appRoot);
+
+    const visibleHandlers = new Set<(payload: { visible: boolean }) => void>();
+    const unregisterOpenPanelInitial = vi.fn();
+    const unregisterOpenPanelZh = vi.fn();
+    const unregisterOpenPanelEn2 = vi.fn();
+    const unregisterSyncNowInitial = vi.fn();
+    const unregisterSyncNowZh = vi.fn();
+    const unregisterSyncNowEn2 = vi.fn();
+
+    let openPanelCalls = 0;
+    let syncNowCalls = 0;
+
+    const mockSdk = {
+      provideStyle: vi.fn(),
+      provideModel: vi.fn(),
+      setMainUIInlineStyle: vi.fn(),
+      showMainUI: vi.fn(),
+      hideMainUI: vi.fn(),
+      on: vi.fn((event: string, cb: (payload: { visible: boolean }) => void) => {
+        if (event === 'ui:visible:changed') {
+          visibleHandlers.add(cb);
+        }
+      }),
+      off: vi.fn((event: string, cb: (payload: { visible: boolean }) => void) => {
+        if (event === 'ui:visible:changed') {
+          visibleHandlers.delete(cb);
+        }
+      }),
+      UI: {
+        resolveThemeCssPropsVals: vi.fn(async () => ({})),
+      },
+      App: {
+        registerCommandPalette: vi.fn((opts: { key: string }) => {
+          if (opts.key === 'logseq-folio-open-panel') {
+            openPanelCalls += 1;
+            if (openPanelCalls === 1) return unregisterOpenPanelInitial;
+            if (openPanelCalls === 2) return unregisterOpenPanelZh;
+            return unregisterOpenPanelEn2;
+          }
+          if (opts.key === 'logseq-folio-sync-now') {
+            syncNowCalls += 1;
+            if (syncNowCalls === 1) return unregisterSyncNowInitial;
+            if (syncNowCalls === 2) return unregisterSyncNowZh;
+            return unregisterSyncNowEn2;
+          }
+          return false;
+        }),
+        registerUIItem: vi.fn(),
+        getUserConfigs: vi.fn(async () => ({ preferredThemeMode: 'light' })),
+      },
+    } as unknown as ILSPluginUser;
+
+    const savedConfig = createDefaultGraphConfig('2026-12-06T00:00:00.000Z');
+    const failedReport = {
+      runId: 'sync-fail-1',
+      trigger: 'manual' as const,
+      status: 'failed' as const,
+      startedAt: '2026-12-06T12:00:00.000Z',
+      finishedAt: '2026-12-06T12:01:00.000Z',
+      fullRescan: false,
+      fetchedDocCount: 1,
+      admittedDocCount: 1,
+      createdPages: 0,
+      updatedPages: 0,
+      noOpDocs: 0,
+      createdBlocks: 0,
+      updatedBlocks: 0,
+      totalWriteCalls: 0,
+      warnings: [],
+      docErrors: [],
+      fatalError: {
+        code: 'RATE_LIMITED',
+        descriptor: { kind: 'rate_limited' as const },
+        recoverable: true,
+        occurredAt: '2026-12-06T12:01:00.000Z',
+      },
+    };
+
+    const { controller, spies, emit } = createFakeController({
+      locale: 'en',
+      lifecycle: {
+        status: 'enabled',
+        graphKey: 'live-locale-db',
+        nextPollAt: null,
+        lastReport: failedReport,
+      },
+      graphKey: 'live-locale-db',
+      graphConfig: savedConfig,
+      configPageUuid: 'cfg-live',
+      localState: {
+        ...createDefaultGraphLocalState('fresh_init'),
+        enabled: true,
+        readwiseAccessToken: 'rw_live_tok',
+      },
+      schemaCatalog: makeCatalog(),
+      lastReport: failedReport,
+      uiSurface: { kind: 'panel', initialTab: 'sync' },
+    });
+
+    spies.refreshLocale.mockImplementation(async () => {
+      emit({
+        ...spies.getSnapshot(),
+        locale: 'zh-CN',
+      });
+      return 'zh-CN';
+    });
+
+    const disposeUi = mountPluginUI(mockSdk, controller);
+    const disposeSync = registerLocalizedCommandPalette(
+      mockSdk,
+      controller,
+      'logseq-folio-sync-now',
+      (loc) => (loc === 'zh-CN' ? 'Logseq Folio: 立即同步' : 'Logseq Folio: Sync Now'),
+      vi.fn(),
+    );
+    await flushUi();
+
+    expect(document.documentElement.lang).toBe('en');
+    expect(mockSdk.App.registerCommandPalette).toHaveBeenCalledWith(
+      { key: 'logseq-folio-open-panel', label: 'Logseq Folio: Open Panel' },
+      expect.any(Function),
+    );
+    expect(mockSdk.App.registerCommandPalette).toHaveBeenCalledWith(
+      { key: 'logseq-folio-sync-now', label: 'Logseq Folio: Sync Now' },
+      expect.any(Function),
+    );
+    expect(getToolbarBadgeState(spies.getSnapshot().lifecycle, 'en').tooltip).toBe(
+      'Logseq Folio: Last sync failed (click for details)',
+    );
+    expect(appRoot.textContent).toContain('Readwise API rate limit reached');
+
+    const readwiseNav = Array.from(appRoot.querySelectorAll('.folio-nav-item')).find(
+      (el) => el.textContent?.trim() === 'Readwise',
+    ) as HTMLButtonElement;
+    clickElement(readwiseNav);
+    await flushUi();
+
+    const saveBtn = appRoot.querySelector('.folio-footer .folio-btn--primary') as HTMLButtonElement;
+    clickElement(saveBtn);
+    await flushUi();
+    expect(appRoot.textContent).toContain('Settings saved.');
+
+    for (const cb of visibleHandlers) {
+      cb({ visible: true });
+    }
+    await flushUi();
+
+    expect(spies.refreshLocale).toHaveBeenCalledTimes(1);
+    expect(document.documentElement.lang).toBe('zh-CN');
+    expect(appRoot.textContent).toContain('设置已保存。');
+    expect(unregisterOpenPanelInitial).toHaveBeenCalledTimes(1);
+    expect(unregisterSyncNowInitial).toHaveBeenCalledTimes(1);
+    expect(mockSdk.App.registerCommandPalette).toHaveBeenCalledWith(
+      { key: 'logseq-folio-open-panel', label: 'Logseq Folio: 打开面板' },
+      expect.any(Function),
+    );
+    expect(mockSdk.App.registerCommandPalette).toHaveBeenCalledWith(
+      { key: 'logseq-folio-sync-now', label: 'Logseq Folio: 立即同步' },
+      expect.any(Function),
+    );
+    expect(mockSdk.App.registerUIItem).toHaveBeenLastCalledWith(
+      'toolbar',
+      expect.objectContaining({
+        key: 'logseq-folio-toolbar',
+        template: expect.stringContaining('上次同步失败'),
+      }),
+    );
+
+    const syncNav = Array.from(appRoot.querySelectorAll('.folio-nav-item')).find(
+      (el) => el.textContent?.trim() === '同步状态',
+    ) as HTMLButtonElement;
+    clickElement(syncNav);
+    await flushUi();
+    expect(appRoot.textContent).toContain('Readwise API 触发限流，稍后将自动重试');
+
+    emit({
+      ...spies.getSnapshot(),
+      lifecycle: {
+        status: 'disabled',
+        graphKey: 'live-locale-db',
+        reason: 'token_invalidated',
+        lastError: {
+          code: 'AUTH_401',
+          descriptor: { kind: 'token_invalid' },
+          recoverable: true,
+          occurredAt: '2026-12-06T12:02:00.000Z',
+        },
+      },
+      lastReport: null,
+    });
+    await flushUi();
+    expect(appRoot.textContent).toContain('Readwise Access Token 无效或已过期');
+
+    emit({
+      ...spies.getSnapshot(),
+      locale: 'en',
+    });
+    await flushUi();
+    expect(appRoot.textContent).toContain('Readwise Access Token is invalid or expired');
+    expect(unregisterOpenPanelZh).toHaveBeenCalledTimes(1);
+    expect(unregisterSyncNowZh).toHaveBeenCalledTimes(1);
+
+    disposeSync();
+    disposeUi();
+    expect(unregisterOpenPanelEn2).toHaveBeenCalledTimes(1);
+    expect(unregisterSyncNowEn2).toHaveBeenCalledTimes(1);
+  });
+
+  it('applies host font variables and 13px root scale onto rendered buttons, inputs, and mono elements', async () => {
+    const cssPath = resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      '../../src/ui/styles.css',
+    );
+    const cssText = readFileSync(cssPath, 'utf8');
+    const styleEl = document.createElement('style');
+    styleEl.textContent = cssText;
+    document.head.appendChild(styleEl);
+
+    const appRoot = document.createElement('div');
+    appRoot.id = 'app';
+    document.body.appendChild(appRoot);
+
+    const mockSdk = {
+      UI: {
+        resolveThemeCssPropsVals: vi.fn(async () => ({
+          '--ls-font-family': '"LXGW WenKai"',
+          '--ct-code-font-family': '"JetBrains Mono"',
+        })),
+      },
+      App: {
+        getUserConfigs: vi.fn(async () => ({ preferredThemeMode: 'light' })),
+      },
+    } as unknown as ILSPluginUser;
+
+    const { controller, spies } = createFakeController({
+      lifecycle: {
+        status: 'enabled',
+        graphKey: 'font-test-db',
+        nextPollAt: null,
+        lastReport: null,
+      },
+      graphKey: 'font-test-db',
+      graphConfig: createDefaultGraphConfig('2026-12-06T00:00:00.000Z'),
+      configPageUuid: 'cfg-font',
+      localState: {
+        ...createDefaultGraphLocalState('fresh_init'),
+        enabled: true,
+        readwiseAccessToken: 'rw_font_test',
+      },
+      schemaCatalog: makeCatalog({
+        props: [
+          {
+            entityId: 1,
+            uuid: 'p-1',
+            ident: ':user.property/title',
+            title: 'Title',
+            type: 'default',
+            cardinality: 'one',
+            classes: [],
+          },
+        ],
+      }),
+      lastReport: null,
+    });
+
+    const dispose = mountPluginUI(mockSdk, controller);
+    try {
+      await flushUi();
+      spies.openSettingsPanel('readwise');
+      await flushUi();
+
+      const button = appRoot.querySelector('button')!;
+      const input = appRoot.querySelector('input')!;
+      expect(button).not.toBeNull();
+      expect(input).not.toBeNull();
+
+      expect(getComputedStyle(appRoot).fontSize).toBe('14px');
+      expect(getComputedStyle(appRoot).fontFamily).toContain('LXGW WenKai');
+      expect(getComputedStyle(button).fontFamily).toContain('LXGW WenKai');
+      expect(getComputedStyle(input).fontFamily).toContain('LXGW WenKai');
+
+      const schemaTab = Array.from(appRoot.querySelectorAll('.folio-nav-item')).find((el) =>
+        el.textContent?.includes('Schema'),
+      ) as HTMLButtonElement;
+      clickElement(schemaTab);
+      await flushUi();
+
+      const titleTrigger = appRoot.querySelector('#folio-prop-select-title') as HTMLButtonElement;
+      clickElement(titleTrigger);
+      await flushUi();
+
+      const monoEl = appRoot.querySelector('.folio-mono');
+      expect(monoEl).not.toBeNull();
+      expect(getComputedStyle(monoEl!).fontFamily).toContain('JetBrains Mono');
+
+      await spies.openImportPicker();
+      await flushUi();
+      const kbdEl = appRoot.querySelector('.folio-picker-kbd');
+      expect(kbdEl).not.toBeNull();
+      expect(getComputedStyle(kbdEl!).fontFamily).toContain('JetBrains Mono');
+    } finally {
+      dispose();
+      styleEl.remove();
+    }
   });
 });

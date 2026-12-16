@@ -3,18 +3,26 @@ import {
   computeHighlightSpans,
   extractSourceDomain,
   filterAndRankCatalog,
-  formatRelativeTimeZh,
+  formatRelativeTime,
   type CatalogSearchResultItem,
 } from '../catalog/search';
 import type { CatalogFreshnessState } from '../catalog/types';
 import { DEFAULT_TITLE_SANITIZATION } from '../config/graph-config';
 import type { ImportRunPhase, ReferencePageIdentity } from '../domain/types';
+import type { ErrorDescriptor } from '../i18n/descriptors';
+import {
+  formatErrorDescriptor,
+  formatProgress,
+  type I18nDictionary,
+} from '../i18n/dictionary';
+import type { SupportedLocale } from '../i18n/locale';
 import { escapePageTitle } from '../reconcile/title-resolver';
 import type {
   ControllerSnapshot,
   PluginController,
   SettingsTabId,
 } from '../runtime/controller';
+import { I18nProvider, useI18n } from './i18n';
 import './styles.css';
 
 export type PickerSessionState =
@@ -30,7 +38,8 @@ export type PickerSessionState =
       readonly remoteDocId: string;
       readonly title: string;
       readonly kindCode: string;
-      readonly message: string;
+      readonly descriptor: ErrorDescriptor;
+      readonly rawDetail?: string;
     };
 
 export interface ImportPickerProps {
@@ -41,13 +50,6 @@ export interface ImportPickerProps {
 }
 
 const MAX_PICKER_RESULTS = 100;
-
-const IMPORT_PHASE_LABELS: Readonly<Record<ImportRunPhase, string>> = {
-  preempting_sync: '正在安全暂停后台同步...',
-  fetching_doc: '正在拉取最新元数据与高亮...',
-  writing_graph: '正在写入图谱...',
-  inserting_ref: '正在插入页面引用...',
-};
 
 function HighlightedText(props: { readonly text: string; readonly query: string }) {
   const spans = computeHighlightSpans(props.text, props.query);
@@ -200,42 +202,84 @@ function CategoryIcon(props: { readonly category: string | null }) {
   }
 }
 
-function getFreshnessStatusText(freshness: CatalogFreshnessState): string | null {
+function getFreshnessStatusText(
+  freshness: CatalogFreshnessState,
+  locale: SupportedLocale,
+  copy: I18nDictionary['importPicker']['freshness'],
+): string | null {
   switch (freshness.kind) {
     case 'cold_phase1_library':
-      return `${freshness.detail || '正在拉取 Readwise 目录'}（已加载 ${freshness.loadedCount} 篇）`;
+      return copy.fetchingWithCount(
+        formatProgress(locale, freshness.detail) || copy.fetchingLibrary,
+        freshness.loadedCount,
+      );
     case 'cold_full_all':
-      return `${freshness.detail || '正在拉取 Readwise 全部目录'}（已加载 ${freshness.loadedCount} 篇）`;
+      return copy.fetchingWithCount(
+        formatProgress(locale, freshness.detail) || copy.fetchingAll,
+        freshness.loadedCount,
+      );
     case 'cold_phase2_annotations':
-      return '正在后台补全带批注的 Feed 文档…';
+      return copy.hydratingAnnotations;
     case 'expanding_feed':
-      return '正在后台补全纯 Feed 文档…';
+      return copy.expandingFeed;
     case 'rebuilding':
-      return `正在后台重建目录缓存（已加载 ${freshness.loadedCount} 篇）…`;
+      return copy.rebuilding(freshness.loadedCount);
     case 'refreshing_incremental':
-      return '正在后台增量更新目录…';
+      return copy.refreshing;
     case 'empty':
     case 'ready':
       return null;
   }
 }
 
-function getEmptyMessage(freshness: CatalogFreshnessState, query: string): string {
+function getEmptyMessage(
+  freshness: CatalogFreshnessState,
+  query: string,
+  copy: I18nDictionary['importPicker']['empty'],
+): string {
   if (query.trim().length > 0) {
-    return '未找到匹配的 Readwise 文档';
+    return copy.noMatches;
   }
   if (freshness.kind === 'cold_phase1_library' || freshness.kind === 'cold_full_all') {
-    return `正在拉取 Readwise 目录（已加载 ${freshness.loadedCount} 篇）…`;
+    return copy.fetching(freshness.loadedCount);
   }
   if (freshness.kind === 'empty') {
-    return '正在准备 Readwise 目录…';
+    return copy.preparing;
   }
-  return '暂无可导入的 Readwise 文档';
+  return copy.noneAvailable;
 }
 
 export function ImportPicker(props: ImportPickerProps) {
   const { controller, onOpenSettings, focusToken = 0, now = () => Date.now() } = props;
   const [snapshot, setSnapshot] = useState<ControllerSnapshot>(() => controller.getSnapshot());
+
+  useEffect(() => {
+    setSnapshot(controller.getSnapshot());
+    return controller.subscribe(setSnapshot);
+  }, [controller]);
+
+  return (
+    <I18nProvider locale={snapshot.locale}>
+      <ImportPickerContent
+        controller={controller}
+        snapshot={snapshot}
+        onOpenSettings={onOpenSettings}
+        focusToken={focusToken}
+        now={now}
+      />
+    </I18nProvider>
+  );
+}
+
+function ImportPickerContent(props: {
+  readonly controller: PluginController;
+  readonly snapshot: ControllerSnapshot;
+  readonly onOpenSettings: (tab: SettingsTabId) => void;
+  readonly focusToken: number;
+  readonly now: () => number;
+}) {
+  const { controller, snapshot, onOpenSettings, focusToken, now } = props;
+  const { locale, t } = useI18n();
   const [localPagesByDocId, setLocalPagesByDocId] = useState<
     ReadonlyMap<string, ReferencePageIdentity>
   >(() => new Map());
@@ -262,13 +306,10 @@ export function ImportPicker(props: ImportPickerProps) {
 
   useEffect(() => {
     mountedRef.current = true;
-    setSnapshot(controller.getSnapshot());
-    const unsubscribe = controller.subscribe(setSnapshot);
     return () => {
       mountedRef.current = false;
-      unsubscribe();
     };
-  }, [controller]);
+  }, []);
 
   useLayoutEffect(() => {
     let cancelled = false;
@@ -356,7 +397,8 @@ export function ImportPicker(props: ImportPickerProps) {
       remoteDocId,
       title,
       kindCode: result.kind,
-      message: result.message,
+      descriptor: result.descriptor,
+      ...(result.rawDetail !== undefined ? { rawDetail: result.rawDetail } : {}),
     });
   };
 
@@ -462,21 +504,31 @@ export function ImportPicker(props: ImportPickerProps) {
   const liveImportDetail: string | null =
     session.kind === 'importing' &&
     snapshot.lifecycle.status === 'importing' &&
-    snapshot.lifecycle.activeImport.detail &&
-    snapshot.lifecycle.activeImport.detail.trim().length > 0
-      ? snapshot.lifecycle.activeImport.detail
+    snapshot.lifecycle.activeImport.detail
+      ? formatProgress(locale, snapshot.lifecycle.activeImport.detail)
       : null;
 
-  const statusText = getFreshnessStatusText(snapshot.catalog.freshness);
+  const statusText = getFreshnessStatusText(
+    snapshot.catalog.freshness,
+    locale,
+    t.importPicker.freshness,
+  );
   const nowMs = now();
   const hasQuery = query.trim().length > 0;
   const totalCount = hasQuery ? allMatchedItems.length : snapshot.catalog.entries.length;
   const countText =
     totalCount > MAX_PICKER_RESULTS
-      ? `显示前 ${MAX_PICKER_RESULTS} / 共 ${totalCount} 篇`
+      ? t.importPicker.count.showingOf(MAX_PICKER_RESULTS, totalCount)
       : hasQuery
-        ? `匹配 ${totalCount} 篇`
-        : `共 ${totalCount} 篇`;
+        ? t.importPicker.count.matched(totalCount)
+        : t.importPicker.count.total(totalCount);
+
+  const importErrorMessage =
+    session.kind === 'import_error'
+      ? formatErrorDescriptor(locale, session.descriptor) ||
+        session.rawDetail ||
+        session.kindCode
+      : '';
 
   return (
     <div
@@ -491,7 +543,7 @@ export function ImportPicker(props: ImportPickerProps) {
         class="folio-picker"
         role="dialog"
         aria-modal="true"
-        aria-label="从 Readwise Reader 导入"
+        aria-label={t.importPicker.dialogAriaLabel}
       >
         <div class="folio-picker-header">
           <svg
@@ -513,8 +565,8 @@ export function ImportPicker(props: ImportPickerProps) {
             ref={inputRef}
             type="text"
             class="folio-picker-input"
-            aria-label="搜索 Readwise Reader 文档"
-            placeholder="搜索标题、本地页名、作者、来源、标签或链接..."
+            aria-label={t.importPicker.searchAriaLabel}
+            placeholder={t.importPicker.searchPlaceholder}
             value={query}
             disabled={isImporting}
             onInput={(e) => {
@@ -529,7 +581,7 @@ export function ImportPicker(props: ImportPickerProps) {
             <button
               type="button"
               class="folio-picker-clear"
-              aria-label="清空搜索"
+              aria-label={t.importPicker.clearSearchAriaLabel}
               onClick={() => {
                 setQuery('');
                 if (session.kind === 'import_error') {
@@ -547,7 +599,10 @@ export function ImportPicker(props: ImportPickerProps) {
           <div class="folio-picker-importing" role="status" aria-live="polite">
             <span class="folio-dot folio-dot--run" />
             <span class="folio-picker-importing-text">
-              正在导入《{session.title}》 · {liveImportDetail ?? IMPORT_PHASE_LABELS[liveImportPhase]}
+              {t.importPicker.importingBanner(
+                session.title,
+                liveImportDetail ?? t.importPicker.importPhases[liveImportPhase],
+              )}
             </span>
           </div>
         )}
@@ -555,8 +610,8 @@ export function ImportPicker(props: ImportPickerProps) {
         {session.kind === 'import_error' && (
           <div class="folio-picker-error" role="alert">
             <div class="folio-picker-error-text">
-              <strong>导入《{session.title}》失败：</strong>
-              <span>{session.message}</span>
+              <strong>{t.importPicker.importErrorPrefix(session.title)}</strong>
+              <span>{importErrorMessage}</span>
             </div>
             {session.kindCode === 'token_invalidated' && (
               <button
@@ -564,7 +619,7 @@ export function ImportPicker(props: ImportPickerProps) {
                 class="folio-btn"
                 onClick={() => onOpenSettings('readwise')}
               >
-                前往 Readwise 设置
+                {t.importPicker.openReadwiseSettings}
               </button>
             )}
             {(session.kindCode === 'config_missing' ||
@@ -574,16 +629,16 @@ export function ImportPicker(props: ImportPickerProps) {
                 class="folio-btn"
                 onClick={() => onOpenSettings('sync')}
               >
-                前往设置面板
+                {t.importPicker.openSettings}
               </button>
             )}
           </div>
         )}
 
-        <div class="folio-picker-list" role="listbox" aria-label="Readwise 文档列表">
+        <div class="folio-picker-list" role="listbox" aria-label={t.importPicker.listAriaLabel}>
           {items.length === 0 ? (
             <div class="folio-picker-empty" role="status">
-              {getEmptyMessage(snapshot.catalog.freshness, query)}
+              {getEmptyMessage(snapshot.catalog.freshness, query, t.importPicker.empty)}
             </div>
           ) : (
             items.map((item, index) => {
@@ -593,7 +648,7 @@ export function ImportPicker(props: ImportPickerProps) {
               const authorsText = item.entry.authors.join(', ').trim();
               const sourceText =
                 (item.entry.publication?.trim() || extractSourceDomain(item.entry.sourceUrl)) ?? '';
-              const relativeTime = formatRelativeTimeZh(item.entry.sortTimestampMs, nowMs);
+              const relativeTime = formatRelativeTime(item.entry.sortTimestampMs, nowMs, locale);
               const metaParts: string[] = [];
               if (authorsText.length > 0) {
                 metaParts.push(authorsText);
@@ -640,7 +695,7 @@ export function ImportPicker(props: ImportPickerProps) {
                       <HighlightedText text={item.entry.title} query={query} />
                     </span>
                     {item.localPage !== null && (
-                      <span class="folio-picker-pill">● 已导入</span>
+                      <span class="folio-picker-pill">{t.importPicker.importedPill}</span>
                     )}
                   </div>
                   <div class="folio-picker-row-bottom">
@@ -649,12 +704,15 @@ export function ImportPicker(props: ImportPickerProps) {
                       {showLocalTitle && item.localPage !== null && (
                         <span class="folio-picker-local-title">
                           {metaParts.length > 0 ? ' · ' : ''}
-                          本地: <HighlightedText text={item.localPage.title} query={query} />
+                          {t.importPicker.localTitlePrefix}
+                          <HighlightedText text={item.localPage.title} query={query} />
                         </span>
                       )}
                     </div>
                     <span class="folio-picker-action-hint" aria-hidden="true">
-                      {item.localPage !== null ? '↵ 更新并引用' : '↵ 导入'}
+                      {item.localPage !== null
+                        ? t.importPicker.actionUpdateAndRef
+                        : t.importPicker.actionImport}
                     </span>
                   </div>
                 </button>
@@ -672,13 +730,13 @@ export function ImportPicker(props: ImportPickerProps) {
           ) : (
             <span class="folio-picker-hints">
               <span class="folio-picker-hint">
-                <kbd class="folio-picker-kbd">↑↓</kbd> 选择
+                <kbd class="folio-picker-kbd">↑↓</kbd> {t.importPicker.hintSelect}
               </span>
               <span class="folio-picker-hint">
-                <kbd class="folio-picker-kbd">↵</kbd> 导入
+                <kbd class="folio-picker-kbd">↵</kbd> {t.importPicker.hintImport}
               </span>
               <span class="folio-picker-hint">
-                <kbd class="folio-picker-kbd">Esc</kbd> 关闭
+                <kbd class="folio-picker-kbd">Esc</kbd> {t.importPicker.hintClose}
               </span>
             </span>
           )}

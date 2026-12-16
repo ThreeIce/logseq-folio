@@ -1,4 +1,5 @@
 import type { UserFacingError } from '../domain/types';
+import type { ProgressDescriptor } from '../i18n/descriptors';
 import type { RawReaderItem, ReaderLocationFilter } from '../reader/http-client';
 import type { SyncCatalogCoverage } from '../reader/hydrator';
 import type { CachedHighlightRecord } from '../reader/parser';
@@ -51,22 +52,22 @@ export type CatalogFreshnessState =
       readonly kind: 'cold_phase1_library';
       readonly loadedCount: number;
       readonly currentLocation: ReaderLocationFilter;
-      readonly detail: string;
+      readonly detail: ProgressDescriptor;
     }
   | {
       readonly kind: 'cold_phase2_annotations';
       readonly loadedCount: number;
-      readonly detail: string;
+      readonly detail: ProgressDescriptor;
     }
   | {
       readonly kind: 'cold_full_all';
       readonly loadedCount: number;
-      readonly detail: string;
+      readonly detail: ProgressDescriptor;
     }
   | {
       readonly kind: 'expanding_feed';
       readonly loadedCount: number;
-      readonly detail: string;
+      readonly detail: ProgressDescriptor;
     }
   | {
       readonly kind: 'refreshing_incremental';
@@ -76,7 +77,7 @@ export type CatalogFreshnessState =
       readonly kind: 'rebuilding';
       readonly phase: 'library' | 'annotations' | 'all';
       readonly loadedCount: number;
-      readonly detail: string;
+      readonly detail: ProgressDescriptor;
     }
   | {
       readonly kind: 'ready';

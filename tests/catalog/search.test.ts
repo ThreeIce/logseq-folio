@@ -3,7 +3,7 @@ import {
   computeHighlightSpans,
   extractSourceDomain,
   filterAndRankCatalog,
-  formatRelativeTimeZh,
+  formatRelativeTime,
 } from '../../src/catalog/search';
 import type { CatalogEntry } from '../../src/catalog/types';
 import type { ReferencePageIdentity } from '../../src/domain/types';
@@ -41,21 +41,27 @@ describe('extractSourceDomain', () => {
   });
 });
 
-describe('formatRelativeTimeZh', () => {
+describe('formatRelativeTime', () => {
   const nowMs = Date.parse('2026-12-08T12:00:00.000Z');
 
-  it('formats relative Chinese buckets and falls back to YYYY-MM-DD after 30 days', () => {
-    expect(formatRelativeTimeZh(nowMs - 10_000, nowMs)).toBe('刚刚');
-    expect(formatRelativeTimeZh(nowMs + 30_000, nowMs)).toBe('刚刚');
-    expect(formatRelativeTimeZh(nowMs - 5 * 60_000, nowMs)).toBe('5 分钟前');
-    expect(formatRelativeTimeZh(nowMs - 3 * 3_600_000, nowMs)).toBe('3 小时前');
-    expect(formatRelativeTimeZh(nowMs - 6 * 86_400_000, nowMs)).toBe('6 天前');
-    expect(formatRelativeTimeZh('2026-10-15T08:00:00.000Z', nowMs)).toBe('2026-10-15');
+  it('formats relative Chinese and English buckets and falls back to YYYY-MM-DD after 30 days', () => {
+    expect(formatRelativeTime(nowMs - 10_000, nowMs, 'zh-CN')).toBe('刚刚');
+    expect(formatRelativeTime(nowMs + 30_000, nowMs, 'zh-CN')).toBe('刚刚');
+    expect(formatRelativeTime(nowMs - 5 * 60_000, nowMs, 'zh-CN')).toBe('5 分钟前');
+    expect(formatRelativeTime(nowMs - 3 * 3_600_000, nowMs, 'zh-CN')).toBe('3 小时前');
+    expect(formatRelativeTime(nowMs - 6 * 86_400_000, nowMs, 'zh-CN')).toBe('6 天前');
+    expect(formatRelativeTime('2026-10-15T08:00:00.000Z', nowMs, 'zh-CN')).toBe('2026-10-15');
+
+    expect(formatRelativeTime(nowMs - 10_000, nowMs, 'en')).toBe('just now');
+    expect(formatRelativeTime(nowMs - 5 * 60_000, nowMs, 'en')).toBe('5m ago');
+    expect(formatRelativeTime(nowMs - 3 * 3_600_000, nowMs, 'en')).toBe('3h ago');
+    expect(formatRelativeTime(nowMs - 6 * 86_400_000, nowMs, 'en')).toBe('6d ago');
+    expect(formatRelativeTime('2026-10-15T08:00:00.000Z', nowMs, 'en')).toBe('2026-10-15');
   });
 
   it('returns empty string for invalid timestamps', () => {
-    expect(formatRelativeTimeZh('invalid', nowMs)).toBe('');
-    expect(formatRelativeTimeZh(Number.NaN, nowMs)).toBe('');
+    expect(formatRelativeTime('invalid', nowMs, 'zh-CN')).toBe('');
+    expect(formatRelativeTime(Number.NaN, nowMs, 'en')).toBe('');
   });
 });
 

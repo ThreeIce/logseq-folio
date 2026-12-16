@@ -1,5 +1,6 @@
 import type { ReadwiseAdmissionRules } from '../config/graph-config';
 import type { RemoteDocBundle } from '../domain/types';
+import type { ProgressDescriptor } from '../i18n/descriptors';
 import { evaluateSyncScope } from './admission';
 import type { RawReaderItem, ReaderHttpClient, ReaderListHooks } from './http-client';
 import {
@@ -38,7 +39,7 @@ export interface HydrateReaderBundlesParams {
   readonly signal?: AbortSignal;
   readonly now?: () => number;
   readonly onPhaseChange?: (phase: 'fetching_remote' | 'hydrating_remote') => void;
-  readonly onProgress?: (detail: string) => void;
+  readonly onProgress?: (progress: ProgressDescriptor) => void;
 }
 
 export interface HydrateReaderBundlesResult {
@@ -240,7 +241,7 @@ export async function fetchAndHydrateReaderBundles(
   }
 
   onPhaseChange?.('hydrating_remote');
-  const hydrateHooks = createWaitHooks('补全父实体', onProgress);
+  const hydrateHooks = createWaitHooks({ kind: 'hydrate_parents' }, onProgress);
 
   const normalizedRetryDocIds: string[] = [];
   const retryDocIdSet = new Set<string>();
@@ -256,7 +257,7 @@ export async function fetchAndHydrateReaderBundles(
     if (state.itemsById.has(retryDocId)) {
       continue;
     }
-    onProgress?.(`正在重试拉取文档 ${retryDocId}...`);
+    onProgress?.({ kind: 'retrying_doc', remoteDocId: retryDocId });
     await fetchMissingById(state, client, token, retryDocId, signal, false, hydrateHooks);
   }
 
@@ -274,7 +275,11 @@ export async function fetchAndHydrateReaderBundles(
   let hop1Index = 0;
   for (const parentId of hop1MissingParentIds) {
     hop1Index += 1;
-    onProgress?.(`正在补全孤儿批注父实体（${hop1Index} / ${hop1MissingParentIds.size}）...`);
+    onProgress?.({
+      kind: 'hydrating_annotation_parents',
+      current: hop1Index,
+      total: hop1MissingParentIds.size,
+    });
     await fetchMissingById(state, client, token, parentId, signal, true, hydrateHooks);
   }
 
@@ -292,7 +297,11 @@ export async function fetchAndHydrateReaderBundles(
   let hop2Index = 0;
   for (const docId of hop2MissingDocIds) {
     hop2Index += 1;
-    onProgress?.(`正在补全孤儿高亮父文档（${hop2Index} / ${hop2MissingDocIds.size}）...`);
+    onProgress?.({
+      kind: 'hydrating_highlight_parents',
+      current: hop2Index,
+      total: hop2MissingDocIds.size,
+    });
     await fetchMissingById(state, client, token, docId, signal, true, hydrateHooks);
   }
 

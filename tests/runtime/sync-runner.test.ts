@@ -643,8 +643,8 @@ describe('runtime/sync-runner', () => {
     expect(outcome.report.status).toBe('partial_failure');
     expect(outcome.report.docErrors).toHaveLength(1);
     expect(outcome.report.docErrors[0]?.remoteDocId).toBe('doc-2');
-    expect(outcome.report.docErrors[0]?.message).not.toContain('rw_secret_abc123456789');
-    expect(outcome.report.docErrors[0]?.message).toContain('[REDACTED]');
+    expect(outcome.report.docErrors[0]?.rawMessage).not.toContain('rw_secret_abc123456789');
+    expect(outcome.report.docErrors[0]?.rawMessage).toContain('[REDACTED]');
 
     expect(outcome.nextCursor.pendingRetryDocIds).toEqual(['doc-2']);
     expect(outcome.nextCursor.lastUpdatedAfter).toBe('2026-12-05T10:03:00.000Z');
@@ -746,7 +746,8 @@ describe('runtime/sync-runner', () => {
 
     expect(outcome401.kind).toBe('token_invalidated');
     if (outcome401.kind === 'token_invalidated') {
-      expect(outcome401.error.message).not.toContain('rw_secret_abc123456789');
+      expect(outcome401.error.descriptor).toEqual({ kind: 'token_invalid' });
+      expect(outcome401.error.rawDetail).not.toContain('rw_secret_abc123456789');
     }
     expect(writes401).toHaveLength(0);
 

@@ -1121,7 +1121,6 @@ describe('validateAndResolveConfig', () => {
           code: 'INVALID_TITLE_SANITIZATION',
           slot: 'titleSanitization',
           ident: 'titleSanitization',
-          message: '页面标题替代符不能包含 /、#、[、] 或换行符',
         },
       ]);
     }

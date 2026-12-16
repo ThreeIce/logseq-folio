@@ -360,7 +360,8 @@ describe('logseq/reference-inserter', () => {
       expect(outcome).toEqual({
         ok: false,
         reason: 'insert_failed',
-        message: 'DB write rejected',
+        descriptor: { kind: 'insert_failed' },
+        rawDetail: 'DB write rejected',
       });
     });
   });

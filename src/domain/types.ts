@@ -1,3 +1,10 @@
+import type {
+  ProgressDescriptor,
+  SyncWarning,
+  UnsupportedGraphReason,
+  UserErrorPayload,
+} from '../i18n/descriptors';
+
 export type SourceId = 'readwise-reader';
 
 export type AnchorEntityKind = 'doc' | 'doc-note' | 'highlight' | 'highlight-note';
@@ -314,7 +321,7 @@ export interface DocumentMutationPlan {
   readonly targetPage: PlannedTargetPage;
   readonly isNoOp: boolean;
   readonly ops: readonly MutationOp[];
-  readonly warnings: readonly string[];
+  readonly warnings: readonly SyncWarning[];
 }
 
 export type DisabledReason =
@@ -340,7 +347,7 @@ export interface ActiveSyncRunState {
   readonly runId: string;
   readonly trigger: SyncTrigger;
   readonly phase: SyncRunPhase;
-  readonly detail?: string;
+  readonly detail?: ProgressDescriptor;
   readonly startedAt: string;
   readonly processedDocs: number;
   readonly totalDocs: number;
@@ -352,17 +359,11 @@ export interface DocumentSyncError {
   readonly remoteDocId: string;
   readonly title: string | null;
   readonly code: string;
-  readonly message: string;
+  readonly rawMessage: string;
   readonly occurredAt: string;
 }
 
-export interface UserFacingError {
-  readonly code: string;
-  readonly message: string;
-  readonly detail?: string;
-  readonly recoverable: boolean;
-  readonly occurredAt: string;
-}
+export type UserFacingError = UserErrorPayload;
 
 export interface SyncReport {
   readonly runId: string;
@@ -379,7 +380,7 @@ export interface SyncReport {
   readonly createdBlocks: number;
   readonly updatedBlocks: number;
   readonly totalWriteCalls: number;
-  readonly warnings: readonly string[];
+  readonly warnings: readonly SyncWarning[];
   readonly docErrors: readonly DocumentSyncError[];
   readonly fatalError: UserFacingError | null;
 }
@@ -395,7 +396,7 @@ export interface ActiveImportState {
   readonly remoteDocId: string;
   readonly title: string;
   readonly phase: ImportRunPhase;
-  readonly detail?: string;
+  readonly detail?: ProgressDescriptor;
   readonly startedAt: string;
 }
 
@@ -404,7 +405,7 @@ export type PluginLifecycleState =
   | {
       readonly status: 'unsupported_graph';
       readonly graphKey: string | null;
-      readonly reason: string;
+      readonly reason: UnsupportedGraphReason;
     }
   | {
       readonly status: 'disabled';
