@@ -1,4 +1,5 @@
 import type { BlockEntity, ILSPluginUser, PageEntity } from '@logseq/libs/dist/LSPlugin';
+import * as Effect from 'effect/Effect';
 import { describe, expect, it, vi } from 'vitest';
 import {
   computeAdmissionRuleHash,
@@ -23,13 +24,34 @@ import {
 } from '../../src/domain/schema-specs';
 import type { GraphSnapshot, RemoteDocumentMeta } from '../../src/domain/types';
 import {
-  ReaderAuthError,
-  ReaderTransientError,
-  type RawReaderItem,
-  type ReaderHttpClient,
-  type ReaderListPageResponse,
-  type ReaderListParams,
-} from '../../src/reader/http-client';
+  makeReadwiseAuthError,
+  makeReadwiseTransientError,
+  type SourceError,
+} from '../../src/sources/readwise/errors';
+import type {
+  RawReaderItem,
+  ReaderHttpClient,
+  ReaderListPageResponse,
+  ReaderListParams,
+} from '../../src/sources/readwise/http-client';
+
+function mockListPage(
+  fn: (
+    token: string,
+    params?: ReaderListParams,
+    signal?: AbortSignal,
+  ) => Promise<ReaderListPageResponse> | ReaderListPageResponse,
+) {
+  return vi.fn((token: string, params?: ReaderListParams) =>
+    Effect.tryPromise({
+      try: (signal) => Promise.resolve(fn(token, params, signal)),
+      catch: (error): SourceError =>
+        error && typeof error === 'object' && '_tag' in error
+          ? (error as SourceError)
+          : makeReadwiseTransientError(error instanceof Error ? error.message : String(error)),
+    }),
+  );
+}
 import {
   computeDocFingerprint,
   formatPageFingerprints,
@@ -346,7 +368,7 @@ describe('runtime/sync-runner', () => {
       markFetchStarted = resolve;
     });
 
-    const listPage = vi.fn(
+    const listPage = mockListPage(
       async (
         _token: string,
         _params?: ReaderListParams,
@@ -437,7 +459,7 @@ describe('runtime/sync-runner', () => {
       }),
     ];
 
-    const listPage = vi.fn(
+    const listPage = mockListPage(
       async (_token: string, params?: ReaderListParams): Promise<ReaderListPageResponse> => {
         if (params?.updatedAfter) {
           return { count: docs.length, nextPageCursor: null, results: docs };
@@ -538,7 +560,7 @@ describe('runtime/sync-runner', () => {
       }),
     ];
 
-    const listPage = vi.fn(
+    const listPage = mockListPage(
       async (_token: string, params?: ReaderListParams): Promise<ReaderListPageResponse> => {
         if (params?.updatedAfter) {
           return { count: 1, nextPageCursor: null, results: docs };
@@ -612,7 +634,7 @@ describe('runtime/sync-runner', () => {
       makeRawDoc({ id: 'doc-3', title: 'Doc Three', author: 'Shared Author', updated_at: '2026-12-05T10:03:00.000Z' }),
     ];
 
-    const listPage = vi.fn(async (_token: string, params?: ReaderListParams): Promise<ReaderListPageResponse> => {
+    const listPage = mockListPage(async (_token: string, params?: ReaderListParams): Promise<ReaderListPageResponse> => {
       if (params?.updatedAfter) {
         return { count: docs.length, nextPageCursor: null, results: docs };
       }
@@ -677,7 +699,7 @@ describe('runtime/sync-runner', () => {
     });
 
     const receivedParams: ReaderListParams[] = [];
-    const listPage = vi.fn(async (_token: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
+    const listPage = mockListPage(async (_token: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
       receivedParams.push(params);
       return { count: 0, nextPageCursor: null, results: [] };
     });
@@ -732,8 +754,8 @@ describe('runtime/sync-runner', () => {
     });
 
     const client401: Pick<ReaderHttpClient, 'listPage'> = {
-      listPage: vi.fn(async () => {
-        throw new ReaderAuthError('Rejected Token rw_secret_abc123456789 (HTTP 401)');
+      listPage: mockListPage(async () => {
+        throw makeReadwiseAuthError('Rejected Token rw_secret_abc123456789 (HTTP 401)');
       }),
     };
 
@@ -765,8 +787,8 @@ describe('runtime/sync-runner', () => {
     });
 
     const client403: Pick<ReaderHttpClient, 'listPage'> = {
-      listPage: vi.fn(async () => {
-        throw new ReaderTransientError('Forbidden (HTTP 403)', { status: 403, code: 'READER_HTTP_403' });
+      listPage: mockListPage(async () => {
+        throw makeReadwiseTransientError('Forbidden (HTTP 403)', { status: 403, code: 'READER_HTTP_403' });
       }),
     };
 
@@ -873,7 +895,7 @@ describe('runtime/sync-runner', () => {
       notes: '',
     });
 
-    const listPage = vi.fn(async (): Promise<ReaderListPageResponse> => ({
+    const listPage = mockListPage(async (): Promise<ReaderListPageResponse> => ({
       count: 1,
       nextPageCursor: null,
       results: [rawNoopDoc],
@@ -936,7 +958,7 @@ describe('runtime/sync-runner', () => {
       updated_at: `2026-12-05T10:00:${String(idx).padStart(2, '0')}.000Z`,
     }));
 
-    const listPage = vi.fn(
+    const listPage = mockListPage(
       async (_token: string, params?: ReaderListParams): Promise<ReaderListPageResponse> => {
         if (params?.updatedAfter) {
           return {
@@ -1015,7 +1037,7 @@ describe('runtime/sync-runner', () => {
       pageTagPairs: [],
     });
 
-    const listPage = vi.fn(
+    const listPage = mockListPage(
       async (_token: string, params?: ReaderListParams): Promise<ReaderListPageResponse> => {
         if (params?.updatedAfter) {
           return { count: 0, nextPageCursor: null, results: [] };
@@ -1079,7 +1101,7 @@ describe('runtime/sync-runner', () => {
       failOnPageTitle: 'Author One',
     });
 
-    const listPage = vi.fn(
+    const listPage = mockListPage(
       async (_token: string, params?: ReaderListParams): Promise<ReaderListPageResponse> => {
         if (params?.updatedAfter) {
           return {
@@ -1274,7 +1296,7 @@ describe('runtime/sync-runner', () => {
       pageTagPairs: [],
     });
 
-    const listPage = vi.fn(async (_token: string, params?: ReaderListParams): Promise<ReaderListPageResponse> => {
+    const listPage = mockListPage(async (_token: string, params?: ReaderListParams): Promise<ReaderListPageResponse> => {
       if (params?.location === 'later') {
         return {
           count: 2,

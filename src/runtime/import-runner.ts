@@ -20,18 +20,17 @@ import {
 import { LogseqSdk } from '../logseq/logseq-sdk';
 import { executeDocumentMutationPlan } from '../logseq/mutation-executor';
 import {
-  ReaderAbortError,
-  ReaderAuthError,
-  ReaderTransientError,
-  type RawReaderItem,
-  type ReaderHttpClient,
-} from '../reader/http-client';
+  SourceAuthError,
+  SourceRateLimitError,
+  SourceTransientError,
+} from '../sources/readwise/errors';
+import type { RawReaderItem, ReaderHttpClient } from '../sources/readwise/http-client';
 import {
   createWaitHooks,
   fetchAllListPages,
   fetchItemById,
   subtractSeconds,
-} from '../reader/list-pager';
+} from '../sources/readwise/list-pager';
 import {
   READWISE_READER_SOURCE_ID,
   classifyRawItem,
@@ -39,7 +38,7 @@ import {
   parseRemoteDocumentMeta,
   readNonEmptyString,
   type CachedHighlightRecord,
-} from '../reader/parser';
+} from '../sources/readwise/parser';
 import { reconcileDocument } from '../reconcile/reconcile-doc';
 import {
   buildMutationExecutionContext,
@@ -98,10 +97,30 @@ function isAbortLikeError(error: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) {
     return true;
   }
-  if (error instanceof ReaderAbortError) {
-    return true;
-  }
   return error instanceof Error && error.name === 'AbortError';
+}
+
+function createAbortError(message = 'Import aborted'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+async function runSourceEffect<A, E>(
+  effect: Effect.Effect<A, E>,
+  signal?: AbortSignal,
+): Promise<A> {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+  const exit = await Effect.runPromiseExit(effect, signal ? { signal } : undefined);
+  if (Exit.isSuccess(exit)) {
+    return exit.value;
+  }
+  if (Exit.hasInterrupts(exit) || signal?.aborted) {
+    throw createAbortError();
+  }
+  throw Cause.squash(exit.cause);
 }
 
 function pickFetchedDoc(
@@ -180,7 +199,7 @@ function mapReaderError(
   nowMs: number,
   secrets: readonly string[],
 ): ImportExecutionOutcome {
-  if (error instanceof ReaderAuthError) {
+  if (error instanceof SourceAuthError) {
     return {
       kind: 'token_invalidated',
       error: createRedactedUserError(
@@ -196,7 +215,20 @@ function mapReaderError(
   if (isAbortLikeError(error, signal)) {
     return { kind: 'cancelled' };
   }
-  if (error instanceof ReaderTransientError) {
+  if (error instanceof SourceRateLimitError) {
+    return {
+      kind: 'transient_error',
+      error: createRedactedUserError(
+        error.code,
+        { kind: 'rate_limited' },
+        true,
+        nowMs,
+        secrets,
+        error.message,
+      ),
+    };
+  }
+  if (error instanceof SourceTransientError) {
     const detail = redactText(error.message, secrets);
     return {
       kind: 'transient_error',
@@ -293,13 +325,15 @@ export async function executeImportRun(
     const remoteFetchPromise: Promise<RemoteImportFetchResult> = (async (): Promise<RemoteImportFetchResult> => {
       let fetchedItems: readonly RawReaderItem[];
       try {
-        fetchedItems = await fetchItemById({
-          client: params.readerClient,
-          token: params.token,
-          id: params.remoteDocId,
-          signal: fetchSignal,
-          hooks: createWaitHooks({ kind: 'fetch_doc' }, emitFetchProgress),
-        });
+        fetchedItems = await runSourceEffect(
+          fetchItemById({
+            client: params.readerClient,
+            token: params.token,
+            id: params.remoteDocId,
+            hooks: createWaitHooks({ kind: 'fetch_doc' }, emitFetchProgress),
+          }),
+          fetchSignal,
+        );
       } catch (error) {
         return {
           kind: 'error',
@@ -330,26 +364,30 @@ export async function executeImportRun(
       let deltaHighlights: readonly RawReaderItem[];
       let deltaNotes: readonly RawReaderItem[];
       try {
-        const hlPage = await fetchAllListPages({
-          client: params.readerClient,
-          token: params.token,
-          baseParams:
-            effectiveUpdatedAfter !== undefined
-              ? { category: 'highlight', updatedAfter: effectiveUpdatedAfter }
-              : { category: 'highlight' },
-          signal: fetchSignal,
-          onProgress: emitFetchProgress,
-        });
+        const hlPage = await runSourceEffect(
+          fetchAllListPages({
+            client: params.readerClient,
+            token: params.token,
+            baseParams:
+              effectiveUpdatedAfter !== undefined
+                ? { category: 'highlight', updatedAfter: effectiveUpdatedAfter }
+                : { category: 'highlight' },
+            onProgress: emitFetchProgress,
+          }),
+          fetchSignal,
+        );
         deltaHighlights = hlPage.items;
 
         if (effectiveUpdatedAfter !== undefined) {
-          const notePage = await fetchAllListPages({
-            client: params.readerClient,
-            token: params.token,
-            baseParams: { category: 'note', updatedAfter: effectiveUpdatedAfter },
-            signal: fetchSignal,
-            onProgress: emitFetchProgress,
-          });
+          const notePage = await runSourceEffect(
+            fetchAllListPages({
+              client: params.readerClient,
+              token: params.token,
+              baseParams: { category: 'note', updatedAfter: effectiveUpdatedAfter },
+              onProgress: emitFetchProgress,
+            }),
+            fetchSignal,
+          );
           deltaNotes = notePage.items;
         } else {
           deltaNotes = [];

@@ -1,8 +1,8 @@
 import type { UserFacingError } from '../domain/types';
 import type { ProgressDescriptor } from '../i18n/descriptors';
-import type { RawReaderItem, ReaderLocationFilter } from '../reader/http-client';
-import type { SyncCatalogCoverage } from '../reader/hydrator';
-import type { CachedHighlightRecord } from '../reader/parser';
+import type { RawReaderItem, ReaderLocationFilter } from '../sources/readwise/http-client';
+import type { SyncCatalogCoverage } from '../sources/readwise/hydrator';
+import type { CachedHighlightRecord } from '../sources/readwise/parser';
 
 export type { CachedHighlightRecord };
 

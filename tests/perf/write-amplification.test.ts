@@ -32,13 +32,13 @@ import type {
 } from '../../src/domain/types';
 import { LogseqSdk } from '../../src/logseq/logseq-sdk';
 import { loadGraphSnapshot } from '../../src/logseq/snapshot-loader';
-import {
-  ReaderAuthError,
-  type RawReaderItem,
-  type ReaderHttpClient,
-  type ReaderListPageResponse,
-  type ReaderListParams,
-} from '../../src/reader/http-client';
+import { makeReadwiseAuthError, type SourceError } from '../../src/sources/readwise/errors';
+import type {
+  RawReaderItem,
+  ReaderHttpClient,
+  ReaderListPageResponse,
+  ReaderListParams,
+} from '../../src/sources/readwise/http-client';
 import {
   computeDocFingerprint,
   computeHighlightFingerprint,
@@ -651,41 +651,50 @@ class BenchReaderServer implements Pick<ReaderHttpClient, 'verifyAuth' | 'listPa
     this.itemsById.set(String(item.id), item);
   }
 
-  async verifyAuth(token: string): Promise<boolean> {
+  verifyAuth(token: string): Effect.Effect<boolean, SourceError> {
     if (token.trim() !== 'rw_bench_token') {
-      throw new ReaderAuthError('Unauthorized');
+      return Effect.fail(makeReadwiseAuthError('Unauthorized'));
     }
-    return true;
+    return Effect.succeed(true);
   }
 
-  async listPage(token: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> {
-    if (token.trim() !== 'rw_bench_token') {
-      throw new ReaderAuthError('Unauthorized');
-    }
-    if (params.id) {
-      const found = this.itemsById.get(params.id);
-      return { count: found ? 1 : 0, nextPageCursor: null, results: found ? [found] : [] };
-    }
-    let filtered = Array.from(this.itemsById.values());
-    if (params.location) {
-      filtered = filtered.filter(
-        (item) =>
-          item.category !== 'highlight' &&
-          item.category !== 'note' &&
-          item.location === params.location,
-      );
-    }
-    if (params.category) {
-      filtered = filtered.filter((item) => item.category === params.category);
-    }
-    if (params.updatedAfter) {
-      const threshold = Date.parse(params.updatedAfter);
-      filtered = filtered.filter((item) => {
-        const rawTs = item.updated_at ?? item.saved_at ?? item.created_at;
-        return typeof rawTs === 'string' && Date.parse(rawTs) >= threshold;
-      });
-    }
-    return { count: filtered.length, nextPageCursor: null, results: filtered };
+  listPage(
+    token: string,
+    params: ReaderListParams = {},
+  ): Effect.Effect<ReaderListPageResponse, SourceError> {
+    return Effect.suspend(() => {
+      if (token.trim() !== 'rw_bench_token') {
+        return Effect.fail(makeReadwiseAuthError('Unauthorized'));
+      }
+      if (params.id) {
+        const found = this.itemsById.get(params.id);
+        return Effect.succeed({
+          count: found ? 1 : 0,
+          nextPageCursor: null,
+          results: found ? [found] : [],
+        });
+      }
+      let filtered = Array.from(this.itemsById.values());
+      if (params.location) {
+        filtered = filtered.filter(
+          (item) =>
+            item.category !== 'highlight' &&
+            item.category !== 'note' &&
+            item.location === params.location,
+        );
+      }
+      if (params.category) {
+        filtered = filtered.filter((item) => item.category === params.category);
+      }
+      if (params.updatedAfter) {
+        const threshold = Date.parse(params.updatedAfter);
+        filtered = filtered.filter((item) => {
+          const rawTs = item.updated_at ?? item.saved_at ?? item.created_at;
+          return typeof rawTs === 'string' && Date.parse(rawTs) >= threshold;
+        });
+      }
+      return Effect.succeed({ count: filtered.length, nextPageCursor: null, results: filtered });
+    });
   }
 }
 

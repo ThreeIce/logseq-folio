@@ -24,7 +24,12 @@ import { loadSharedConfig } from '../logseq/config-page-repo';
 import { checkDbGraph, LogseqSdk } from '../logseq/logseq-sdk';
 import type { MutationExecutionContext, ResolvedTempRef } from '../logseq/mutation-executor';
 import { loadGraphSnapshot } from '../logseq/snapshot-loader';
-import { ReaderAbortError } from '../reader/http-client';
+
+function createAbortError(message = 'Operation aborted'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
 
 export type GraphJobTerminalFailure =
   | {
@@ -263,7 +268,7 @@ export async function prepareGraphWriteSession(
   params.onConfigLoaded?.(sharedConfig);
 
   if (params.signal?.aborted) {
-    throw new ReaderAbortError();
+    throw createAbortError();
   }
 
   const activeBoundPropIdents = collectActiveBoundPropIdents(sharedConfig);

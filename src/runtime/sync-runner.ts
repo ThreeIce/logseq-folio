@@ -25,13 +25,13 @@ import {
   MutationStepError,
 } from '../logseq/mutation-executor';
 import {
-  ReaderAbortError,
-  ReaderAuthError,
-  ReaderTransientError,
-  type ReaderHttpClient,
-} from '../reader/http-client';
-import { fetchAndHydrateReaderBundles } from '../reader/hydrator';
-import { subtractSeconds } from '../reader/list-pager';
+  SourceAuthError,
+  SourceRateLimitError,
+  SourceTransientError,
+} from '../sources/readwise/errors';
+import type { ReaderHttpClient } from '../sources/readwise/http-client';
+import { fetchAndHydrateReaderBundles } from '../sources/readwise/hydrator';
+import { subtractSeconds } from '../sources/readwise/list-pager';
 import { reconcileBatch } from '../reconcile/reconcile-batch';
 import type { SyncRunControl } from './task-coordinator';
 import {
@@ -245,9 +245,8 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
 
     const { anchoredDocIds, anchoredHighlightDocIds } = extractLocalSyncEvidence(snapshot);
 
-    let hydrated;
-    try {
-      hydrated = await fetchAndHydrateReaderBundles({
+    const hydrateExit = await Effect.runPromiseExit(
+      fetchAndHydrateReaderBundles({
         client: params.readerClient,
         token: params.localState.readwiseAccessToken,
         updatedAfter,
@@ -255,7 +254,6 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
         anchoredDocIds,
         anchoredHighlightDocIds,
         pendingRetryDocIds: prevCursor.pendingRetryDocIds,
-        signal: control.networkSignal,
         now: nowFn,
         onPhaseChange: (phase) => {
           params.onProgress?.({ phase, cancellable: true });
@@ -263,22 +261,12 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
         onProgress: (detail) => {
           params.onProgress?.({ detail: redactDescriptor(detail, secrets), cancellable: true });
         },
-      });
-    } catch (error) {
-      if (error instanceof ReaderAuthError) {
-        return {
-          kind: 'token_invalidated',
-          error: createRedactedUserError(
-            error.code,
-            { kind: 'token_invalid' },
-            true,
-            nowFn(),
-            secrets,
-            error.message,
-          ),
-        };
-      }
-      if (error instanceof ReaderAbortError || isNetworkCancelled()) {
+      }),
+      { signal: control.networkSignal },
+    );
+
+    if (Exit.isFailure(hydrateExit)) {
+      if (Exit.hasInterrupts(hydrateExit) || isNetworkCancelled()) {
         return {
           kind: 'completed',
           report: buildTerminalReport({
@@ -294,7 +282,45 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
           preempted: isPreempted(),
         };
       }
-      if (error instanceof ReaderTransientError) {
+      const error = Cause.squash(hydrateExit.cause);
+      if (error instanceof SourceAuthError) {
+        return {
+          kind: 'token_invalidated',
+          error: createRedactedUserError(
+            error.code,
+            { kind: 'token_invalid' },
+            true,
+            nowFn(),
+            secrets,
+            error.message,
+          ),
+        };
+      }
+      if (error instanceof SourceRateLimitError) {
+        return {
+          kind: 'completed',
+          report: buildTerminalReport({
+            runId,
+            trigger: params.trigger,
+            startedAt,
+            finishedAt: new Date(nowFn()).toISOString(),
+            status: 'failed',
+            fullRescan,
+            warnings,
+            fatalError: createRedactedUserError(
+              error.code,
+              { kind: 'rate_limited' },
+              true,
+              nowFn(),
+              secrets,
+              error.message,
+            ),
+          }),
+          nextCursor: prevCursor,
+          preempted: false,
+        };
+      }
+      if (error instanceof SourceTransientError) {
         const detail = redactText(error.message, secrets);
         return {
           kind: 'completed',
@@ -345,6 +371,8 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
         preempted: false,
       };
     }
+
+    const hydrated = hydrateExit.value;
 
     const updatedAfterUsed =
       updatedAfter === null || updatedAfter.trim().length === 0
@@ -607,7 +635,7 @@ export async function executeSyncRun(params: ExecuteSyncRunParams): Promise<Sync
     };
   } catch (error) {
     if (
-      error instanceof ReaderAbortError ||
+      (error instanceof Error && error.name === 'AbortError') ||
       control.networkSignal.aborted ||
       control.hardAbortSignal.aborted ||
       control.shouldStopBeforeNextDoc()

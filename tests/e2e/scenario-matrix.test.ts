@@ -14,15 +14,19 @@ import {
   PROP_SPECS,
   TAG_SPECS,
 } from '../../src/domain/schema-specs';
+import * as Effect from 'effect/Effect';
 import { initializePlugin } from '../../src/index';
 import {
-  ReaderAbortError,
-  ReaderAuthError,
-  type RawReaderItem,
-  type ReaderHttpClient,
-  type ReaderListPageResponse,
-  type ReaderListParams,
-} from '../../src/reader/http-client';
+  makeReadwiseAuthError,
+  makeReadwiseTransientError,
+  type SourceError,
+} from '../../src/sources/readwise/errors';
+import type {
+  RawReaderItem,
+  ReaderHttpClient,
+  ReaderListPageResponse,
+  ReaderListParams,
+} from '../../src/sources/readwise/http-client';
 import { PluginController, type LocalSettingsAdapter } from '../../src/runtime/controller';
 import { SyncScheduler, type SchedulerTimerApi } from '../../src/runtime/scheduler';
 
@@ -980,67 +984,68 @@ class MockReaderServer implements Pick<ReaderHttpClient, 'verifyAuth' | 'listPag
     this.itemsById.set(id, item);
   }
 
-  async verifyAuth(token: string): Promise<boolean> {
+  verifyAuth(token: string): Effect.Effect<boolean, SourceError> {
     if (!this.validTokens.has(token.trim())) {
-      throw new ReaderAuthError('Unauthorized (HTTP 401)');
+      return Effect.fail(makeReadwiseAuthError('Unauthorized (HTTP 401)'));
     }
-    return true;
+    return Effect.succeed(true);
   }
 
-  async listPage(
+  listPage(
     token: string,
     params: ReaderListParams = {},
-    signal?: AbortSignal,
-  ): Promise<ReaderListPageResponse> {
-    if (signal?.aborted) {
-      throw new ReaderAbortError();
-    }
-    if (!this.validTokens.has(token.trim())) {
-      throw new ReaderAuthError('Unauthorized (HTTP 401)');
-    }
-    if (this.onListPage) {
-      await this.onListPage(params, signal);
-    }
-    if (signal?.aborted) {
-      throw new ReaderAbortError();
-    }
-    this.calls.push(params);
-    const all = Array.from(this.itemsById.values());
+  ): Effect.Effect<ReaderListPageResponse, SourceError> {
+    return Effect.tryPromise({
+      try: async (signal) => {
+        if (!this.validTokens.has(token.trim())) {
+          throw makeReadwiseAuthError('Unauthorized (HTTP 401)');
+        }
+        if (this.onListPage) {
+          await this.onListPage(params, signal);
+        }
+        this.calls.push(params);
+        const all = Array.from(this.itemsById.values());
 
-    if (params.id) {
-      const found = this.itemsById.get(params.id);
-      return {
-        count: found ? 1 : 0,
-        nextPageCursor: null,
-        results: found ? [found] : [],
-      };
-    }
+        if (params.id) {
+          const found = this.itemsById.get(params.id);
+          return {
+            count: found ? 1 : 0,
+            nextPageCursor: null,
+            results: found ? [found] : [],
+          };
+        }
 
-    let filtered = all;
-    if (params.location) {
-      filtered = filtered.filter(
-        (item) =>
-          item.category !== 'highlight' &&
-          item.category !== 'note' &&
-          item.location === params.location,
-      );
-    }
-    if (params.category) {
-      filtered = filtered.filter((item) => item.category === params.category);
-    }
-    if (params.updatedAfter) {
-      const threshold = Date.parse(params.updatedAfter);
-      filtered = filtered.filter((item) => {
-        const rawTs = item.updated_at ?? item.saved_at ?? item.created_at;
-        return typeof rawTs === 'string' && Date.parse(rawTs) >= threshold;
-      });
-    }
+        let filtered = all;
+        if (params.location) {
+          filtered = filtered.filter(
+            (item) =>
+              item.category !== 'highlight' &&
+              item.category !== 'note' &&
+              item.location === params.location,
+          );
+        }
+        if (params.category) {
+          filtered = filtered.filter((item) => item.category === params.category);
+        }
+        if (params.updatedAfter) {
+          const threshold = Date.parse(params.updatedAfter);
+          filtered = filtered.filter((item) => {
+            const rawTs = item.updated_at ?? item.saved_at ?? item.created_at;
+            return typeof rawTs === 'string' && Date.parse(rawTs) >= threshold;
+          });
+        }
 
-    return {
-      count: filtered.length,
-      nextPageCursor: null,
-      results: filtered,
-    };
+        return {
+          count: filtered.length,
+          nextPageCursor: null,
+          results: filtered,
+        };
+      },
+      catch: (error): SourceError =>
+        error && typeof error === 'object' && '_tag' in error
+          ? (error as SourceError)
+          : makeReadwiseTransientError(error instanceof Error ? error.message : String(error)),
+    });
   }
 }
 
@@ -2087,13 +2092,14 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
 
     const incrementalResponses: Array<readonly RawReaderItem[]> = [];
     const origListPage = reader.listPage.bind(reader);
-    reader.listPage = async (token, params, signal) => {
-      const res = await origListPage(token, params, signal);
-      if (params?.updatedAfter) {
-        incrementalResponses.push(res.results);
-      }
-      return res;
-    };
+    reader.listPage = (token, params) =>
+      Effect.tap(origListPage(token, params), (res) =>
+        Effect.sync(() => {
+          if (params?.updatedAfter) {
+            incrementalResponses.push(res.results);
+          }
+        }),
+      );
 
     const second = await harness.controller.triggerSync('manual');
     expect(second?.kind).toBe('completed');
@@ -2152,13 +2158,18 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
         pauseFirstSyncFetch = false;
         markSyncEntered();
         await new Promise<void>((_resolve, reject) => {
+          const makeAbort = () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            return err;
+          };
           if (signal?.aborted) {
-            reject(new ReaderAbortError());
+            reject(makeAbort());
             return;
           }
           signal?.addEventListener(
             'abort',
-            () => reject(new ReaderAbortError()),
+            () => reject(makeAbort()),
             { once: true },
           );
         });

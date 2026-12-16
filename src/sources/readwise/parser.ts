@@ -4,7 +4,7 @@ import type {
   RemoteDocumentNote,
   RemoteHighlight,
   SourceId,
-} from '../domain/types';
+} from '../../domain/types';
 import type { RawReaderItem } from './http-client';
 
 export const READWISE_READER_SOURCE_ID: SourceId = 'readwise-reader';

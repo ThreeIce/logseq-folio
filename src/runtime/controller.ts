@@ -1,5 +1,7 @@
 import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
+import * as Cause from 'effect/Cause';
 import * as Effect from 'effect/Effect';
+import * as Exit from 'effect/Exit';
 import { CatalogManager } from '../catalog/catalog-manager';
 import { createLogseqFileStorageAdapter } from '../catalog/storage';
 import type {
@@ -47,7 +49,8 @@ import {
 } from '../logseq/reference-inserter';
 import { provisionSchemaAndMounts } from '../logseq/schema-manager';
 import { loadAnchoredReferenceIndex, loadSchemaCatalog } from '../logseq/snapshot-loader';
-import { ReaderAbortError, ReaderAuthError, ReaderHttpClient } from '../reader/http-client';
+import { SourceAuthError } from '../sources/readwise/errors';
+import { ReaderHttpClient } from '../sources/readwise/http-client';
 import { createInitialLifecycleState, reduceLifecycleState, type LifecycleEvent } from './fsm';
 import { executeImportRun } from './import-runner';
 import { SyncScheduler, type ScheduledSyncTrigger } from './scheduler';
@@ -470,13 +473,13 @@ export class PluginController {
     }
   }
 
-  private createCatalogAuthErrorHandler(epoch: number): (error: ReaderAuthError) => void {
+  private createCatalogAuthErrorHandler(epoch: number): (error: SourceAuthError) => void {
     const configPageUuid = this.configPageUuid;
     const localStateAtStart = this.localState;
     const secrets = localStateAtStart
       ? buildTokenSecrets(localStateAtStart.readwiseAccessToken)
       : [];
-    return (error: ReaderAuthError) => {
+    return (error: SourceAuthError) => {
       if (epoch !== this.bootEpoch) {
         return;
       }
@@ -773,15 +776,14 @@ export class PluginController {
 
   async testToken(token: string): Promise<TokenTestResult> {
     const secrets = buildTokenSecrets(token);
-    try {
-      await this.readerClient.verifyAuth(token);
+    const exit = await Effect.runPromiseExit(this.readerClient.verifyAuth(token));
+    if (Exit.isSuccess(exit)) {
       return { ok: true };
-    } catch (error) {
-      return {
-        ok: false,
-        message: redactError(error, secrets),
-      };
     }
+    return {
+      ok: false,
+      message: redactError(Cause.squash(exit.cause), secrets),
+    };
   }
 
   async initializeAndEnable(
@@ -810,9 +812,11 @@ export class PluginController {
 
     this.dispatch({ type: 'INIT_START', graphKey });
 
-    try {
-      await this.readerClient.verifyAuth(localPrefs.readwiseAccessToken);
-    } catch (error) {
+    const authExit = await Effect.runPromiseExit(
+      this.readerClient.verifyAuth(localPrefs.readwiseAccessToken),
+    );
+    if (Exit.isFailure(authExit)) {
+      const error = Cause.squash(authExit.cause);
       if (epoch !== this.bootEpoch) {
         return {
           ok: false,
@@ -823,7 +827,7 @@ export class PluginController {
           ),
         };
       }
-      const isAuthFailure = error instanceof ReaderAuthError;
+      const isAuthFailure = error instanceof SourceAuthError;
       const failReason = isAuthFailure
         ? localPrefs.readwiseAccessToken.trim().length === 0
           ? 'token_missing'
@@ -1033,10 +1037,10 @@ export class PluginController {
     const secrets = buildTokenSecrets(nextToken);
 
     if (localPrefs?.readwiseAccessToken !== undefined && nextToken !== prevToken) {
-      try {
-        await this.readerClient.verifyAuth(nextToken);
-      } catch (error) {
-        const isAuthFailure = error instanceof ReaderAuthError;
+      const authExit = await Effect.runPromiseExit(this.readerClient.verifyAuth(nextToken));
+      if (Exit.isFailure(authExit)) {
+        const error = Cause.squash(authExit.cause);
+        const isAuthFailure = error instanceof SourceAuthError;
         const detail = redactError(error, secrets);
         return {
           ok: false,
@@ -1565,7 +1569,7 @@ export class PluginController {
       if (error instanceof ImportAlreadyActiveError) {
         return this.confirmImportError('unavailable', { kind: 'import_unavailable_busy' });
       }
-      if (error instanceof ReaderAbortError) {
+      if (error instanceof Error && error.name === 'AbortError') {
         return this.confirmImportError('cancelled', { kind: 'import_cancelled_graph_changed' });
       }
       const secrets = buildTokenSecrets(token);

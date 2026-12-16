@@ -1,4 +1,5 @@
 import type { BlockEntity, ILSPluginUser, PageEntity } from '@logseq/libs/dist/LSPlugin';
+import * as Effect from 'effect/Effect';
 import { describe, expect, it, vi } from 'vitest';
 import { formatUserError } from '../../src/i18n/dictionary';
 import { CatalogCacheStorage, computeTokenFingerprint } from '../../src/catalog/storage';
@@ -24,13 +25,46 @@ import {
   getUniqueDefaultPropSpecs,
 } from '../../src/domain/schema-specs';
 import {
-  ReaderAuthError,
-  ReaderTransientError,
-  type RawReaderItem,
-  type ReaderHttpClient,
-  type ReaderListPageResponse,
-  type ReaderListParams,
-} from '../../src/reader/http-client';
+  makeReadwiseAuthError,
+  makeReadwiseTransientError,
+  type SourceError,
+} from '../../src/sources/readwise/errors';
+import type {
+  RawReaderItem,
+  ReaderHttpClient,
+  ReaderListPageResponse,
+  ReaderListParams,
+} from '../../src/sources/readwise/http-client';
+
+function mockVerifyAuth(fn: (token: string) => Promise<boolean> | boolean) {
+  return vi.fn((token: string) =>
+    Effect.tryPromise({
+      try: () => Promise.resolve(fn(token)),
+      catch: (error): SourceError =>
+        error && typeof error === 'object' && '_tag' in error
+          ? (error as SourceError)
+          : makeReadwiseTransientError(error instanceof Error ? error.message : String(error)),
+    }),
+  );
+}
+
+function mockListPage(
+  fn: (
+    token: string,
+    params?: ReaderListParams,
+    signal?: AbortSignal,
+  ) => Promise<ReaderListPageResponse> | ReaderListPageResponse,
+) {
+  return vi.fn((token: string, params?: ReaderListParams) =>
+    Effect.tryPromise({
+      try: (signal) => Promise.resolve(fn(token, params, signal)),
+      catch: (error): SourceError =>
+        error && typeof error === 'object' && '_tag' in error
+          ? (error as SourceError)
+          : makeReadwiseTransientError(error instanceof Error ? error.message : String(error)),
+    }),
+  );
+}
 import { PluginController, type LocalSettingsAdapter } from '../../src/runtime/controller';
 import { SyncScheduler, type SchedulerTimerApi } from '../../src/runtime/scheduler';
 
@@ -477,8 +511,8 @@ describe('runtime/controller', () => {
     const badToken = 'rw_invalid_secret_999999';
 
     const readerClient: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'> = {
-      verifyAuth: vi.fn(async () => {
-        throw new ReaderAuthError(`Invalid token ${badToken}`);
+      verifyAuth: mockVerifyAuth(async () => {
+        throw makeReadwiseAuthError(`Invalid token ${badToken}`);
       }),
       listPage: vi.fn(),
     };
@@ -516,13 +550,13 @@ describe('runtime/controller', () => {
     const graph = createEmptyGraphFixture('graph-init-manual');
     const env = createMockControllerEnv(graph);
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
-    const listPage = vi.fn(async (): Promise<ReaderListPageResponse> => ({
+    const listPage = mockListPage(async (): Promise<ReaderListPageResponse> => ({
       count: 0,
       nextPageCursor: null,
       results: [],
     }));
     const readerClient: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'> = {
-      verifyAuth: vi.fn(async () => true),
+      verifyAuth: mockVerifyAuth(async () => true),
       listPage,
     };
     const scheduler = new SyncScheduler(clock.api);
@@ -565,13 +599,13 @@ describe('runtime/controller', () => {
     const graph = createEmptyGraphFixture('graph-auto-toggle');
     const env = createMockControllerEnv(graph);
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
-    const listPage = vi.fn(async (): Promise<ReaderListPageResponse> => ({
+    const listPage = mockListPage(async (): Promise<ReaderListPageResponse> => ({
       count: 0,
       nextPageCursor: null,
       results: [],
     }));
     const readerClient: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'> = {
-      verifyAuth: vi.fn(async () => true),
+      verifyAuth: mockVerifyAuth(async () => true),
       listPage,
     };
     const scheduler = new SyncScheduler(clock.api);
@@ -662,7 +696,7 @@ describe('runtime/controller', () => {
       markStarted = resolve;
     });
 
-    const listPage = vi.fn(async (): Promise<ReaderListPageResponse> => {
+    const listPage = mockListPage(async (): Promise<ReaderListPageResponse> => {
       markStarted();
       await listGate;
       return { count: 0, nextPageCursor: null, results: [] };
@@ -670,7 +704,7 @@ describe('runtime/controller', () => {
 
     const controller = new PluginController({
       sdk: env.sdk,
-      readerClient: { verifyAuth: vi.fn(async () => true), listPage },
+      readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
       scheduler,
       now: clock.api.now,
@@ -700,13 +734,13 @@ describe('runtime/controller', () => {
     const graph = createEmptyGraphFixture('graph-init');
     const env = createMockControllerEnv(graph);
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
-    const listPage = vi.fn(async (): Promise<ReaderListPageResponse> => ({
+    const listPage = mockListPage(async (): Promise<ReaderListPageResponse> => ({
       count: 0,
       nextPageCursor: null,
       results: [],
     }));
     const readerClient: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'> = {
-      verifyAuth: vi.fn(async () => true),
+      verifyAuth: mockVerifyAuth(async () => true),
       listPage,
     };
 
@@ -793,7 +827,7 @@ describe('runtime/controller', () => {
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
     const controller = new PluginController({
       sdk: env.sdk,
-      readerClient: { verifyAuth: vi.fn(async () => true), listPage: vi.fn() },
+      readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage: vi.fn() },
       settingsAdapter: env.settingsAdapter,
       scheduler: new SyncScheduler(clock.api),
       now: clock.api.now,
@@ -830,14 +864,14 @@ describe('runtime/controller', () => {
     const originalGraph = createEmptyGraphFixture('folio test');
     const env = createMockControllerEnv(originalGraph);
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
-    const listPage = vi.fn(async (): Promise<ReaderListPageResponse> => ({
+    const listPage = mockListPage(async (): Promise<ReaderListPageResponse> => ({
       count: 0,
       nextPageCursor: null,
       results: [],
     }));
     const controller = new PluginController({
       sdk: env.sdk,
-      readerClient: { verifyAuth: vi.fn(async () => true), listPage },
+      readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
       scheduler: new SyncScheduler(clock.api),
       now: clock.api.now,
@@ -1002,12 +1036,12 @@ describe('runtime/controller', () => {
 
     let mode: '403' | '401' = '403';
     const readerClient: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'> = {
-      verifyAuth: vi.fn(async () => true),
-      listPage: vi.fn(async () => {
+      verifyAuth: mockVerifyAuth(async () => true),
+      listPage: mockListPage(async () => {
         if (mode === '403') {
-          throw new ReaderTransientError('Forbidden (HTTP 403)', { status: 403, code: 'READER_HTTP_403' });
+          throw makeReadwiseTransientError('Forbidden (HTTP 403)', { status: 403, code: 'READER_HTTP_403' });
         }
-        throw new ReaderAuthError('Unauthorized (HTTP 401)');
+        throw makeReadwiseAuthError('Unauthorized (HTTP 401)');
       }),
     };
 
@@ -1071,8 +1105,8 @@ describe('runtime/controller', () => {
     });
 
     const readerClient: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'> = {
-      verifyAuth: vi.fn(async () => true),
-      listPage: vi.fn(
+      verifyAuth: mockVerifyAuth(async () => true),
+      listPage: mockListPage(
         async (_token, _params, signal): Promise<ReaderListPageResponse> => {
           capturedSignal = signal;
           releaseList();
@@ -1131,8 +1165,8 @@ describe('runtime/controller', () => {
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
     const scheduler = new SyncScheduler(clock.api);
     const readerClient: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'> = {
-      verifyAuth: vi.fn(async () => true),
-      listPage: vi.fn(async (): Promise<ReaderListPageResponse> => ({
+      verifyAuth: mockVerifyAuth(async () => true),
+      listPage: mockListPage(async (): Promise<ReaderListPageResponse> => ({
         count: 0,
         nextPageCursor: null,
         results: [],
@@ -1196,7 +1230,7 @@ describe('runtime/controller', () => {
 
     const controller = new PluginController({
       sdk: env.sdk,
-      readerClient: { verifyAuth: vi.fn(async () => true), listPage },
+      readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
       scheduler,
       now: clock.api.now,
@@ -1246,7 +1280,7 @@ describe('runtime/controller', () => {
     try {
       const controller = new PluginController({
         sdk: env.sdk,
-        readerClient: { verifyAuth: vi.fn(async () => true), listPage: vi.fn() },
+        readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage: vi.fn() },
         settingsAdapter: env.settingsAdapter,
       });
 
@@ -1307,7 +1341,7 @@ describe('runtime/controller', () => {
       markGraphAStarted = resolve;
     });
 
-    const listPage = vi.fn(
+    const listPage = mockListPage(
       async (token: string): Promise<ReaderListPageResponse> => {
         if (token === 'rw_token_a_12345') {
           markGraphAStarted();
@@ -1320,7 +1354,7 @@ describe('runtime/controller', () => {
 
     const controller = new PluginController({
       sdk: env.sdk,
-      readerClient: { verifyAuth: vi.fn(async () => true), listPage },
+      readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
       scheduler,
       now: clock.api.now,
@@ -1373,8 +1407,8 @@ describe('runtime/controller', () => {
       const controller = new PluginController({
         sdk: env.sdk,
         readerClient: {
-          verifyAuth: vi.fn(async () => true),
-          listPage: vi.fn(async () => ({ count: 0, nextPageCursor: null, results: [] })),
+          verifyAuth: mockVerifyAuth(async () => true),
+          listPage: mockListPage(async () => ({ count: 0, nextPageCursor: null, results: [] })),
         },
         settingsAdapter: failingAdapter,
       });
@@ -1414,11 +1448,11 @@ describe('runtime/controller', () => {
     const controller = new PluginController({
       sdk: env.sdk,
       readerClient: {
-        verifyAuth: vi.fn(async () => {
+        verifyAuth: mockVerifyAuth(async () => {
           await verifyGate;
           return true;
         }),
-        listPage: vi.fn(async () => ({ count: 0, nextPageCursor: null, results: [] })),
+        listPage: mockListPage(async () => ({ count: 0, nextPageCursor: null, results: [] })),
       },
       settingsAdapter: env.settingsAdapter,
       scheduler,
@@ -1521,14 +1555,14 @@ describe('runtime/controller', () => {
     const bgRefreshGate = new Promise<void>((resolve) => {
       releaseBgRefresh = resolve;
     });
-    const listPage = vi.fn(async (): Promise<ReaderListPageResponse> => {
+    const listPage = mockListPage(async (): Promise<ReaderListPageResponse> => {
       await bgRefreshGate;
       return { count: 0, nextPageCursor: null, results: [] };
     });
 
     const controller = new PluginController({
       sdk: env.sdk,
-      readerClient: { verifyAuth: vi.fn(async () => true), listPage },
+      readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
       catalogStorage,
       settleInsert: async () => undefined,
@@ -1641,7 +1675,7 @@ describe('runtime/controller', () => {
       },
     ];
 
-    const listPage = vi.fn(
+    const listPage = mockListPage(
       async (_tok: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
         if (params.id === 'import-doc-99') {
           timeline.push('import:fetch_doc');
@@ -1680,7 +1714,7 @@ describe('runtime/controller', () => {
 
     const controller = new PluginController({
       sdk: env.sdk,
-      readerClient: { verifyAuth: vi.fn(async () => true), listPage },
+      readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
       catalogStorage,
       settleInsert: async () => undefined,
@@ -1771,7 +1805,7 @@ describe('runtime/controller', () => {
     }) as typeof env.sdk.Editor.createPage;
 
     let syncFetchCount = 0;
-    const listPage = vi.fn(
+    const listPage = mockListPage(
       async (_tok: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
         if (params.id === 'import-doc-after-final') {
           return {
@@ -1818,7 +1852,7 @@ describe('runtime/controller', () => {
 
     const controller = new PluginController({
       sdk: env.sdk,
-      readerClient: { verifyAuth: vi.fn(async () => true), listPage },
+      readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
       catalogStorage,
       settleInsert: async () => undefined,
@@ -1894,7 +1928,7 @@ describe('runtime/controller', () => {
       events.push(`insert:${text}`);
     });
 
-    const listPage = vi.fn(
+    const listPage = mockListPage(
       async (_tok: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
         if (params.id === 'doc-during-poll') {
           markImportInFlight();
@@ -1928,7 +1962,7 @@ describe('runtime/controller', () => {
 
     const controller = new PluginController({
       sdk: env.sdk,
-      readerClient: { verifyAuth: vi.fn(async () => true), listPage },
+      readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
       scheduler,
       catalogStorage,
@@ -2034,7 +2068,7 @@ describe('runtime/controller', () => {
     });
 
     const requestedParams: ReaderListParams[] = [];
-    const listPage = vi.fn(
+    const listPage = mockListPage(
       async (_tok: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
         requestedParams.push(params);
         if (params.location === 'feed') {
@@ -2078,7 +2112,7 @@ describe('runtime/controller', () => {
 
     const controller = new PluginController({
       sdk: env.sdk,
-      readerClient: { verifyAuth: vi.fn(async () => true), listPage },
+      readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
       catalogStorage,
     });
@@ -2155,9 +2189,9 @@ describe('runtime/controller', () => {
     const controller = new PluginController({
       sdk: env.sdk,
       readerClient: {
-        verifyAuth: vi.fn(async () => true),
-        listPage: vi.fn(async () => {
-          throw new ReaderAuthError(`Expired token ${token}`);
+        verifyAuth: mockVerifyAuth(async () => true),
+        listPage: mockListPage(async () => {
+          throw makeReadwiseAuthError(`Expired token ${token}`);
         }),
       },
       settingsAdapter: env.settingsAdapter,
@@ -2204,8 +2238,8 @@ describe('runtime/controller', () => {
     const controllerSwitch = new PluginController({
       sdk: envSwitch.sdk,
       readerClient: {
-        verifyAuth: vi.fn(async () => true),
-        listPage: vi.fn(async (_tok, _params, signal): Promise<ReaderListPageResponse> => {
+        verifyAuth: mockVerifyAuth(async () => true),
+        listPage: mockListPage(async (_tok, _params, signal): Promise<ReaderListPageResponse> => {
           capturedAbortSignal = signal;
           markImportStarted();
           return await new Promise<ReaderListPageResponse>((_resolve, reject) => {
@@ -2271,15 +2305,15 @@ describe('runtime/controller', () => {
     const controller = new PluginController({
       sdk: env.sdk,
       readerClient: {
-        verifyAuth: vi.fn(async () => true),
-        listPage: vi.fn(async (_tok, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
+        verifyAuth: mockVerifyAuth(async () => true),
+        listPage: mockListPage(async (_tok, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
           if (params.id === 'doc-busy') {
             markImportRunning();
             await importGate;
             return { count: 0, nextPageCursor: null, results: [] };
           }
           if (authFailOnCatalog) {
-            throw new ReaderAuthError(`Catalog 401 for ${token}`);
+            throw makeReadwiseAuthError(`Catalog 401 for ${token}`);
           }
           return { count: 0, nextPageCursor: null, results: [] };
         }),
@@ -2357,8 +2391,8 @@ describe('runtime/controller', () => {
     const controller = new PluginController({
       sdk: env.sdk,
       readerClient: {
-        verifyAuth: vi.fn(async () => true),
-        listPage: vi.fn(async () => ({ count: 0, nextPageCursor: null, results: [] })),
+        verifyAuth: mockVerifyAuth(async () => true),
+        listPage: mockListPage(async () => ({ count: 0, nextPageCursor: null, results: [] })),
       },
       settingsAdapter: env.settingsAdapter,
       catalogStorage: createMemoryCatalogStorage(),

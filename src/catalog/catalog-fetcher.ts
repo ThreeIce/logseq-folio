@@ -1,16 +1,19 @@
+import * as Cause from 'effect/Cause';
+import * as Effect from 'effect/Effect';
+import * as Exit from 'effect/Exit';
 import type { ProgressDescriptor } from '../i18n/descriptors';
 import type {
   RawReaderItem,
   ReaderHttpClient,
   ReaderLocationFilter,
-} from '../reader/http-client';
+} from '../sources/readwise/http-client';
 import {
   FULL_SCAN_NON_FEED_LOCATIONS,
   createWaitHooks,
   fetchAllListPages,
   fetchItemById,
   subtractSeconds,
-} from '../reader/list-pager';
+} from '../sources/readwise/list-pager';
 import {
   type CachedHighlightRecord,
   classifyRawItem,
@@ -20,8 +23,31 @@ import {
   parseCachedHighlightRecord,
   parseRemoteDocumentMeta,
   readNonEmptyString,
-} from '../reader/parser';
+} from '../sources/readwise/parser';
 import type { CatalogEntry } from './types';
+
+function createAbortError(message = 'Catalog fetch aborted'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+async function runSourceEffect<A, E>(
+  effect: Effect.Effect<A, E>,
+  signal?: AbortSignal,
+): Promise<A> {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+  const exit = await Effect.runPromiseExit(effect, signal ? { signal } : undefined);
+  if (Exit.isSuccess(exit)) {
+    return exit.value;
+  }
+  if (Exit.hasInterrupts(exit) || signal?.aborted) {
+    throw createAbortError();
+  }
+  throw Cause.squash(exit.cause);
+}
 
 function compareLex(a: string, b: string): number {
   if (a < b) return -1;
@@ -249,31 +275,33 @@ export async function runPhase1LibraryScan(
 
   for (const location of FULL_SCAN_NON_FEED_LOCATIONS) {
     onLocationStart?.(location);
-    const pageResult = await fetchAllListPages({
-      client,
-      token,
-      baseParams: { location },
-      signal,
-      getTotalFetched: () => collectedById.size,
-      onProgress: onProgress ? (detail) => onProgress(detail, location) : undefined,
-      onPage: async (items) => {
-        maxRemoteUpdatedAt = updateMaxUpdatedAt(items, maxRemoteUpdatedAt);
-        const batch: CatalogEntry[] = [];
-        for (const raw of items) {
-          const id = readNonEmptyString(raw.id);
-          const existing =
-            id !== null ? (collectedById.get(id) ?? existingEntries?.get(id)) : undefined;
-          const entry = rawDocToCatalogEntry(raw, existing);
-          if (entry !== null) {
-            collectedById.set(entry.remoteDocId, entry);
-            batch.push(entry);
+    const pageResult = await runSourceEffect(
+      fetchAllListPages({
+        client,
+        token,
+        baseParams: { location },
+        getTotalFetched: () => collectedById.size,
+        onProgress: onProgress ? (detail) => onProgress(detail, location) : undefined,
+        onPage: async (items) => {
+          maxRemoteUpdatedAt = updateMaxUpdatedAt(items, maxRemoteUpdatedAt);
+          const batch: CatalogEntry[] = [];
+          for (const raw of items) {
+            const id = readNonEmptyString(raw.id);
+            const existing =
+              id !== null ? (collectedById.get(id) ?? existingEntries?.get(id)) : undefined;
+            const entry = rawDocToCatalogEntry(raw, existing);
+            if (entry !== null) {
+              collectedById.set(entry.remoteDocId, entry);
+              batch.push(entry);
+            }
           }
-        }
-        if (batch.length > 0) {
-          await onBatch?.(batch, location);
-        }
-      },
-    });
+          if (batch.length > 0) {
+            await onBatch?.(batch, location);
+          }
+        },
+      }),
+      signal,
+    );
     requestCount += pageResult.pageCount;
   }
 
@@ -323,13 +351,15 @@ export async function runPhase2AnnotationScan(
   let maxRemoteUpdatedAt: string | null = null;
   let requestCount = 0;
 
-  const highlightPage = await fetchAllListPages({
-    client,
-    token,
-    baseParams: { category: 'highlight' },
+  const highlightPage = await runSourceEffect(
+    fetchAllListPages({
+      client,
+      token,
+      baseParams: { category: 'highlight' },
+      onProgress,
+    }),
     signal,
-    onProgress,
-  });
+  );
   requestCount += highlightPage.pageCount;
   maxRemoteUpdatedAt = updateMaxUpdatedAt(highlightPage.items, maxRemoteUpdatedAt);
 
@@ -339,13 +369,15 @@ export async function runPhase2AnnotationScan(
   );
   await onHighlightsReady?.(initialHighlightsByDocId);
 
-  const notePage = await fetchAllListPages({
-    client,
-    token,
-    baseParams: { category: 'note' },
+  const notePage = await runSourceEffect(
+    fetchAllListPages({
+      client,
+      token,
+      baseParams: { category: 'note' },
+      onProgress,
+    }),
     signal,
-    onProgress,
-  });
+  );
   requestCount += notePage.pageCount;
   maxRemoteUpdatedAt = updateMaxUpdatedAt(notePage.items, maxRemoteUpdatedAt);
 
@@ -407,13 +439,15 @@ export async function runPhase2AnnotationScan(
       current: hydratedIndex,
       total: missingDocIds.size,
     });
-    const results = await fetchItemById({
-      client,
-      token,
-      id: docId,
+    const results = await runSourceEffect(
+      fetchItemById({
+        client,
+        token,
+        id: docId,
+        hooks: hydrateHooks,
+      }),
       signal,
-      hooks: hydrateHooks,
-    });
+    );
     requestCount += 1;
     maxRemoteUpdatedAt = updateMaxUpdatedAt(results, maxRemoteUpdatedAt);
 
@@ -461,35 +495,37 @@ export async function runFullAllScan(params: FullAllScanParams): Promise<FullAll
   const annotationItems: RawReaderItem[] = [];
   let maxRemoteUpdatedAt: string | null = null;
 
-  const pageResult = await fetchAllListPages({
-    client,
-    token,
-    baseParams: {},
-    signal,
-    getTotalFetched: () => docsById.size,
-    onProgress,
-    onPage: async (items) => {
-      maxRemoteUpdatedAt = updateMaxUpdatedAt(items, maxRemoteUpdatedAt);
-      const batch: CatalogEntry[] = [];
-      for (const raw of items) {
-        const kind = classifyRawItem(raw);
-        if (kind === 'doc') {
-          const id = readNonEmptyString(raw.id);
-          const existing = id !== null ? docsById.get(id) : undefined;
-          const entry = rawDocToCatalogEntry(raw, existing);
-          if (entry !== null) {
-            docsById.set(entry.remoteDocId, entry);
-            batch.push(entry);
+  const pageResult = await runSourceEffect(
+    fetchAllListPages({
+      client,
+      token,
+      baseParams: {},
+      getTotalFetched: () => docsById.size,
+      onProgress,
+      onPage: async (items) => {
+        maxRemoteUpdatedAt = updateMaxUpdatedAt(items, maxRemoteUpdatedAt);
+        const batch: CatalogEntry[] = [];
+        for (const raw of items) {
+          const kind = classifyRawItem(raw);
+          if (kind === 'doc') {
+            const id = readNonEmptyString(raw.id);
+            const existing = id !== null ? docsById.get(id) : undefined;
+            const entry = rawDocToCatalogEntry(raw, existing);
+            if (entry !== null) {
+              docsById.set(entry.remoteDocId, entry);
+              batch.push(entry);
+            }
+          } else if (kind === 'highlight' || kind === 'note') {
+            annotationItems.push(raw);
           }
-        } else if (kind === 'highlight' || kind === 'note') {
-          annotationItems.push(raw);
         }
-      }
-      if (batch.length > 0) {
-        await onBatch?.(batch);
-      }
-    },
-  });
+        if (batch.length > 0) {
+          await onBatch?.(batch);
+        }
+      },
+    }),
+    signal,
+  );
 
   const highlightsByDocId = mergeHighlightsAndNotes({}, annotationItems);
   const highlightIds = new Set<string>();
@@ -549,31 +585,33 @@ export async function runFeedOnlyScan(params: FeedOnlyScanParams): Promise<FeedO
   const collectedById = new Map<string, CatalogEntry>();
   let maxRemoteUpdatedAt: string | null = null;
 
-  const pageResult = await fetchAllListPages({
-    client,
-    token,
-    baseParams: { location: 'feed' },
-    signal,
-    getTotalFetched: () => collectedById.size,
-    onProgress,
-    onPage: async (items) => {
-      maxRemoteUpdatedAt = updateMaxUpdatedAt(items, maxRemoteUpdatedAt);
-      const batch: CatalogEntry[] = [];
-      for (const raw of items) {
-        const id = readNonEmptyString(raw.id);
-        const existing =
-          id !== null ? (collectedById.get(id) ?? existingEntries?.get(id)) : undefined;
-        const entry = rawDocToCatalogEntry(raw, existing);
-        if (entry !== null) {
-          collectedById.set(entry.remoteDocId, entry);
-          batch.push(entry);
+  const pageResult = await runSourceEffect(
+    fetchAllListPages({
+      client,
+      token,
+      baseParams: { location: 'feed' },
+      getTotalFetched: () => collectedById.size,
+      onProgress,
+      onPage: async (items) => {
+        maxRemoteUpdatedAt = updateMaxUpdatedAt(items, maxRemoteUpdatedAt);
+        const batch: CatalogEntry[] = [];
+        for (const raw of items) {
+          const id = readNonEmptyString(raw.id);
+          const existing =
+            id !== null ? (collectedById.get(id) ?? existingEntries?.get(id)) : undefined;
+          const entry = rawDocToCatalogEntry(raw, existing);
+          if (entry !== null) {
+            collectedById.set(entry.remoteDocId, entry);
+            batch.push(entry);
+          }
         }
-      }
-      if (batch.length > 0) {
-        await onBatch?.(batch);
-      }
-    },
-  });
+        if (batch.length > 0) {
+          await onBatch?.(batch);
+        }
+      },
+    }),
+    signal,
+  );
 
   return {
     entries: Array.from(collectedById.values()),
@@ -640,14 +678,16 @@ export async function runIncrementalDeltaScan(
     }
   };
 
-  const pageResult = await fetchAllListPages({
-    client,
-    token,
-    baseParams: { updatedAfter: updatedAfterUsed },
+  const pageResult = await runSourceEffect(
+    fetchAllListPages({
+      client,
+      token,
+      baseParams: { updatedAfter: updatedAfterUsed },
+      onProgress,
+      onPage: (items) => ingest(items),
+    }),
     signal,
-    onProgress,
-    onPage: (items) => ingest(items),
-  });
+  );
   requestCount += pageResult.pageCount;
 
   const hydrateHooks = createWaitHooks({ kind: 'hydrate_incremental_parents' }, onProgress);
@@ -657,13 +697,15 @@ export async function runIncrementalDeltaScan(
       return;
     }
     fetchedById.add(id);
-    const results = await fetchItemById({
-      client,
-      token,
-      id,
+    const results = await runSourceEffect(
+      fetchItemById({
+        client,
+        token,
+        id,
+        hooks: hydrateHooks,
+      }),
       signal,
-      hooks: hydrateHooks,
-    });
+    );
     requestCount += 1;
     ingest(results);
   };

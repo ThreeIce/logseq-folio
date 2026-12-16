@@ -1,4 +1,5 @@
 import type { BlockEntity, ILSPluginUser, PageEntity } from '@logseq/libs/dist/LSPlugin';
+import * as Effect from 'effect/Effect';
 import { describe, expect, it, vi } from 'vitest';
 import { CatalogManager } from '../../src/catalog/catalog-manager';
 import type { ProgressDescriptor } from '../../src/i18n/descriptors';
@@ -30,13 +31,35 @@ import {
 } from '../../src/domain/schema-specs';
 import type { RemoteDocumentMeta } from '../../src/domain/types';
 import {
-  ReaderAuthError,
-  ReaderTransientError,
-  type RawReaderItem,
-  type ReaderListHooks,
-  type ReaderListPageResponse,
-  type ReaderListParams,
-} from '../../src/reader/http-client';
+  makeReadwiseAuthError,
+  makeReadwiseTransientError,
+  type SourceError,
+} from '../../src/sources/readwise/errors';
+import type {
+  RawReaderItem,
+  ReaderListHooks,
+  ReaderListPageResponse,
+  ReaderListParams,
+} from '../../src/sources/readwise/http-client';
+
+function mockListPage(
+  fn: (
+    token: string,
+    params?: ReaderListParams,
+    signal?: AbortSignal,
+    hooks?: ReaderListHooks,
+  ) => Promise<ReaderListPageResponse> | ReaderListPageResponse,
+) {
+  return vi.fn((token: string, params?: ReaderListParams, hooks?: ReaderListHooks) =>
+    Effect.tryPromise({
+      try: (signal) => Promise.resolve(fn(token, params, signal, hooks)),
+      catch: (error): SourceError =>
+        error && typeof error === 'object' && '_tag' in error
+          ? (error as SourceError)
+          : makeReadwiseTransientError(error instanceof Error ? error.message : String(error)),
+    }),
+  );
+}
 import {
   computeDocFingerprint,
   computeHighlightFingerprint,
@@ -327,7 +350,7 @@ describe('runtime/import-runner', () => {
     await storage.writeHighlights(CONFIG_PAGE_UUID, warmHighlights);
 
     const requestedParams: ReaderListParams[] = [];
-    const listPage = vi.fn(
+    const listPage = mockListPage(
       async (_token: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
         requestedParams.push(params);
         if (params.id === 'doc-warm') {
@@ -455,7 +478,7 @@ describe('runtime/import-runner', () => {
     const storage = new CatalogCacheStorage(port);
     const requestedParams: ReaderListParams[] = [];
 
-    const listPage = vi.fn(
+    const listPage = mockListPage(
       async (_token: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
         requestedParams.push(params);
         if (params.id === 'doc-cold-1') {
@@ -567,7 +590,7 @@ describe('runtime/import-runner', () => {
     });
 
     const { port } = createMemoryStoragePort();
-    const listPage = vi.fn(
+    const listPage = mockListPage(
       async (_token: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
         if (params.id === 'doc-pure-feed') {
           return {
@@ -678,7 +701,7 @@ describe('runtime/import-runner', () => {
       },
     });
 
-    const listPage = vi.fn(async (): Promise<ReaderListPageResponse> => ({
+    const listPage = mockListPage(async (): Promise<ReaderListPageResponse> => ({
       count: 0,
       nextPageCursor: null,
       results: [],
@@ -782,7 +805,7 @@ describe('runtime/import-runner', () => {
     });
 
     const { port } = createMemoryStoragePort();
-    const listPage = vi.fn(
+    const listPage = mockListPage(
       async (_token: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
         if (params.id === 'doc-existing') {
           return {
@@ -951,7 +974,7 @@ describe('runtime/import-runner', () => {
       },
     });
 
-    const listPage = vi.fn(
+    const listPage = mockListPage(
       async (_token: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
         if (params.id === 'doc-hl-clear') {
           return {
@@ -1056,7 +1079,7 @@ describe('runtime/import-runner', () => {
     });
 
     const { port } = createMemoryStoragePort();
-    const listPage = vi.fn(
+    const listPage = mockListPage(
       async (_token: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
         if (params.id === 'doc-dup-xyz123') {
           return {
@@ -1109,8 +1132,8 @@ describe('runtime/import-runner', () => {
 
     const { port } = createMemoryStoragePort();
     const client401 = {
-      listPage: vi.fn(async () => {
-        throw new ReaderAuthError(`Rejected Token ${TEST_TOKEN}`);
+      listPage: mockListPage(async () => {
+        throw makeReadwiseAuthError(`Rejected Token ${TEST_TOKEN}`);
       }),
     };
     const cm401 = new CatalogManager({ readerClient: client401, storage: port });
@@ -1130,8 +1153,8 @@ describe('runtime/import-runner', () => {
     }
 
     const client503 = {
-      listPage: vi.fn(async () => {
-        throw new ReaderTransientError(`Upstream 503 with ${TEST_TOKEN}`, {
+      listPage: mockListPage(async () => {
+        throw makeReadwiseTransientError(`Upstream 503 with ${TEST_TOKEN}`, {
           status: 503,
           code: 'READER_HTTP_503',
         });
@@ -1183,7 +1206,7 @@ describe('runtime/import-runner', () => {
 
     let fetchStarted = false;
     const details: ProgressDescriptor[] = [];
-    const listPage = vi.fn(
+    const listPage = mockListPage(
       async (
         _token: string,
         params: ReaderListParams = {},
@@ -1245,7 +1268,7 @@ describe('runtime/import-runner', () => {
 
     let capturedSignal: AbortSignal | undefined;
     const slowRejectingClient = {
-      listPage: vi.fn(
+      listPage: mockListPage(
         async (
           _token: string,
           _params?: ReaderListParams,
@@ -1312,7 +1335,7 @@ describe('runtime/import-runner', () => {
     });
 
     const { port } = createMemoryStoragePort();
-    const listPage = vi.fn(
+    const listPage = mockListPage(
       async (_token: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
         if (params.id === 'doc-import-disabled') {
           return {

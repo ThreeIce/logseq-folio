@@ -15,15 +15,25 @@ import type {
   CatalogFreshnessState,
   CatalogStoragePort,
 } from '../../src/catalog/types';
+import * as Effect from 'effect/Effect';
 import {
-  type RawReaderItem,
-  ReaderAbortError,
-  ReaderAuthError,
-  type ReaderHttpClient,
-  type ReaderListPageResponse,
-  type ReaderListParams,
-  ReaderTransientError,
-} from '../../src/reader/http-client';
+  makeReadwiseAuthError,
+  makeReadwiseRateLimitError,
+  makeReadwiseTransientError,
+  type SourceError,
+} from '../../src/sources/readwise/errors';
+import type {
+  RawReaderItem,
+  ReaderHttpClient,
+  ReaderListPageResponse,
+  ReaderListParams,
+} from '../../src/sources/readwise/http-client';
+
+function createAbortError(): Error {
+  const err = new Error('aborted');
+  err.name = 'AbortError';
+  return err;
+}
 
 class MemoryStoragePort implements CatalogStoragePort {
   readonly files = new Map<string, string>();
@@ -120,13 +130,21 @@ function createFakeReaderClient(
 } {
   const calls: RecordedCall[] = [];
   const client: Pick<ReaderHttpClient, 'listPage'> = {
-    async listPage(token, params = {}, signal) {
-      if (signal?.aborted) {
-        throw new ReaderAbortError();
-      }
-      const index = calls.length;
-      calls.push({ token, params });
-      return await handler(params, signal, index);
+    listPage(token, params = {}) {
+      return Effect.tryPromise({
+        try: async (signal) => {
+          if (signal.aborted) {
+            throw createAbortError();
+          }
+          const index = calls.length;
+          calls.push({ token, params });
+          return await handler(params, signal, index);
+        },
+        catch: (error): SourceError =>
+          error && typeof error === 'object' && '_tag' in error
+            ? (error as SourceError)
+            : makeReadwiseTransientError(error instanceof Error ? error.message : String(error)),
+      });
     },
   };
   return { client, calls };
@@ -348,7 +366,7 @@ describe('CatalogManager', () => {
           cancelTriggered = true;
           managerRef?.cancelActiveScan();
           if (signal?.aborted) {
-            throw new ReaderAbortError();
+            throw createAbortError();
           }
         }
         return {
@@ -452,10 +470,10 @@ describe('CatalogManager', () => {
     let mode: 'ok' | 'rate_limit' | 'auth_fail' = 'ok';
     const { client, calls } = createFakeReaderClient((params) => {
       if (mode === 'rate_limit') {
-        throw new ReaderTransientError(`HTTP 429 for ${token}`, { status: 429, code: 'READER_RATE_LIMITED' });
+        throw makeReadwiseRateLimitError(`HTTP 429 for ${token}`, null);
       }
       if (mode === 'auth_fail') {
-        throw new ReaderAuthError(`HTTP 401 rejected ${token}`);
+        throw makeReadwiseAuthError(`HTTP 401 rejected ${token}`);
       }
       expect(params.updatedAfter).toBe('2026-12-08T09:49:00.000Z');
       return {
@@ -765,7 +783,7 @@ describe('CatalogManager', () => {
         }
         managerRef?.cancelActiveScan();
         if (signal?.aborted) {
-          throw new ReaderAbortError();
+          throw createAbortError();
         }
       }
       return {
@@ -1096,7 +1114,7 @@ describe('CatalogManager', () => {
       if (params.category === 'note') {
         managerRef?.cancelActiveScan();
         if (signal?.aborted) {
-          throw new ReaderAbortError();
+          throw createAbortError();
         }
         return { count: 0, nextPageCursor: null, results: [] };
       }

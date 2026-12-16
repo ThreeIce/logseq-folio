@@ -1,15 +1,24 @@
 import { performance } from 'node:perf_hooks';
+import * as Effect from 'effect/Effect';
 import { describe, expect, it } from 'vitest';
-import type { ReadwiseAdmissionRules } from '../../src/config/graph-config';
-import type { ProgressDescriptor } from '../../src/i18n/descriptors';
+import type { ReadwiseAdmissionRules } from '../../../src/config/graph-config';
+import type { ProgressDescriptor } from '../../../src/i18n/descriptors';
 import type {
   RawReaderItem,
   ReaderHttpClient,
   ReaderListPageResponse,
   ReaderListParams,
-} from '../../src/reader/http-client';
-import { fetchAndHydrateReaderBundles, subtractSeconds } from '../../src/reader/hydrator';
-import { formatProgress } from '../../src/i18n/dictionary';
+} from '../../../src/sources/readwise/http-client';
+import {
+  fetchAndHydrateReaderBundles,
+  subtractSeconds,
+  type HydrateReaderBundlesParams,
+} from '../../../src/sources/readwise/hydrator';
+import { formatProgress } from '../../../src/i18n/dictionary';
+import { runEffect } from '../../helpers/effect-test';
+
+const runHydrate = (params: HydrateReaderBundlesParams) =>
+  runEffect(fetchAndHydrateReaderBundles(params));
 
 const DEFAULT_RULES: ReadwiseAdmissionRules = {
   excludePureFeed: true,
@@ -28,9 +37,11 @@ function createFakeClient(
   return {
     calls,
     client: {
-      async listPage(_token: string, params: ReaderListParams = {}) {
-        calls.push(params);
-        return handler(params);
+      listPage(_token: string, params: ReaderListParams = {}) {
+        return Effect.sync(() => {
+          calls.push(params);
+          return handler(params);
+        });
       },
     },
   };
@@ -97,11 +108,13 @@ describe('fetchAndHydrateReaderBundles', () => {
     });
 
     let clockMs = Date.parse('2026-12-05T10:10:00.000Z');
-    const result = await fetchAndHydrateReaderBundles({
+    const result = await runHydrate({
       client: {
-        async listPage(token, params, signal, hooks) {
-          clockMs += 5000;
-          return client.listPage(token, params, signal, hooks);
+        listPage(token, params, hooks) {
+          return Effect.suspend(() => {
+            clockMs += 5000;
+            return client.listPage(token, params, hooks);
+          });
         },
       },
       token: 'rw_token',
@@ -177,7 +190,7 @@ describe('fetchAndHydrateReaderBundles', () => {
       return { count: 0, nextPageCursor: null, results: [] };
     });
 
-    const result = await fetchAndHydrateReaderBundles({
+    const result = await runHydrate({
       client,
       token: 'rw_token',
       updatedAfter: null,
@@ -239,7 +252,7 @@ describe('fetchAndHydrateReaderBundles', () => {
       return { count: 0, nextPageCursor: null, results: [] };
     });
 
-    const result = await fetchAndHydrateReaderBundles({
+    const result = await runHydrate({
       client,
       token: 'rw_token',
       updatedAfter: null,
@@ -365,7 +378,7 @@ describe('fetchAndHydrateReaderBundles', () => {
       return { count: 0, nextPageCursor: null, results: [] };
     });
 
-    const result = await fetchAndHydrateReaderBundles({
+    const result = await runHydrate({
       client,
       token: 'rw_token',
       updatedAfter,
@@ -453,7 +466,7 @@ describe('fetchAndHydrateReaderBundles', () => {
       return { count: 0, nextPageCursor: null, results: [] };
     });
 
-    const result = await fetchAndHydrateReaderBundles({
+    const result = await runHydrate({
       client,
       token: 'rw_token',
       updatedAfter: '2026-12-05T12:00:00.000Z',
@@ -537,7 +550,7 @@ describe('fetchAndHydrateReaderBundles', () => {
     });
 
     const start = performance.now();
-    const result = await fetchAndHydrateReaderBundles({
+    const result = await runHydrate({
       client,
       token: 'rw_token',
       updatedAfter: '2026-12-05T09:00:00.000Z',
@@ -561,22 +574,24 @@ describe('fetchAndHydrateReaderBundles', () => {
     let callCount = 0;
 
     const client: Pick<ReaderHttpClient, 'listPage'> = {
-      async listPage(_token, params = {}, _signal, hooks) {
-        callCount += 1;
-        if (callCount === 1) {
-          hooks?.onWait?.({ reason: 'retry', waitMs: 2000, detail: 'HTTP 502' });
-          hooks?.onWait?.({ reason: 'retry', waitMs: 4000, detail: longDetail });
-          hooks?.onWait?.({ reason: 'retry', waitMs: 1000 });
-          hooks?.onWait?.({ reason: 'rate_limit', waitMs: 5000, detail: 'HTTP 429' });
-        }
-        if (params.updatedAfter) {
+      listPage(_token, params = {}, hooks) {
+        return Effect.sync(() => {
+          callCount += 1;
+          if (callCount === 1) {
+            hooks?.onWait?.({ reason: 'retry', waitMs: 2000, detail: 'HTTP 502' });
+            hooks?.onWait?.({ reason: 'retry', waitMs: 4000, detail: longDetail });
+            hooks?.onWait?.({ reason: 'retry', waitMs: 1000 });
+            hooks?.onWait?.({ reason: 'rate_limit', waitMs: 5000, detail: 'HTTP 429' });
+          }
+          if (params.updatedAfter) {
+            return { count: 0, nextPageCursor: null, results: [] };
+          }
           return { count: 0, nextPageCursor: null, results: [] };
-        }
-        return { count: 0, nextPageCursor: null, results: [] };
+        });
       },
     };
 
-    await fetchAndHydrateReaderBundles({
+    await runHydrate({
       client,
       token: 'rw_token',
       updatedAfter: '2026-12-05T12:00:00.000Z',
@@ -657,7 +672,7 @@ describe('fetchAndHydrateReaderBundles', () => {
       return { count: 0, nextPageCursor: null, results: [] };
     });
 
-    const result = await fetchAndHydrateReaderBundles({
+    const result = await runHydrate({
       client,
       token: 'rw_token',
       updatedAfter: '2026-12-05T12:00:00.000Z',
@@ -709,7 +724,7 @@ describe('fetchAndHydrateReaderBundles', () => {
       return { count: 0, nextPageCursor: null, results: [] };
     });
 
-    const result = await fetchAndHydrateReaderBundles({
+    const result = await runHydrate({
       client,
       token: 'rw_token',
       updatedAfter: null,
@@ -752,7 +767,7 @@ describe('fetchAndHydrateReaderBundles', () => {
       return { count: 0, nextPageCursor: null, results: [] };
     });
 
-    const result = await fetchAndHydrateReaderBundles({
+    const result = await runHydrate({
       client,
       token: 'rw_token',
       updatedAfter: '2026-12-06T12:00:00.000Z',
@@ -802,7 +817,7 @@ describe('fetchAndHydrateReaderBundles', () => {
       return { count: 0, nextPageCursor: null, results: [] };
     });
 
-    const result = await fetchAndHydrateReaderBundles({
+    const result = await runHydrate({
       client,
       token: 'rw_token',
       updatedAfter: '2026-12-06T12:00:00.000Z',

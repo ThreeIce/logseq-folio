@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import sampleFixture from './fixtures/reader-v3-sample.json';
-import { evaluateSyncScope } from '../../src/reader/admission';
+import { evaluateSyncScope } from '../../../src/sources/readwise/admission';
 import {
   assembleDocumentBundles,
   classifyRawItem,
@@ -16,8 +16,8 @@ import {
   parseRemoteDocumentMeta,
   readNonEmptyString,
   readString,
-} from '../../src/reader/parser';
-import type { RawReaderItem } from '../../src/reader/http-client';
+} from '../../../src/sources/readwise/parser';
+import type { RawReaderItem } from '../../../src/sources/readwise/http-client';
 
 describe('Reader v3 parser', () => {
   describe('normalizeTags', () => {

@@ -2,19 +2,18 @@ import { redactError, redactText } from '../dev/redact';
 import type { UserFacingError } from '../domain/types';
 import { redactDescriptor, type ErrorDescriptor } from '../i18n/descriptors';
 import {
-  type RawReaderItem,
-  ReaderAbortError,
-  ReaderAuthError,
-  type ReaderHttpClient,
-  ReaderTransientError,
-} from '../reader/http-client';
+  SourceAuthError,
+  SourceRateLimitError,
+  SourceTransientError,
+} from '../sources/readwise/errors';
+import type { RawReaderItem, ReaderHttpClient } from '../sources/readwise/http-client';
 import {
   type CachedHighlightRecord,
   classifyRawItem,
   normalizeMultilineText,
   normalizeTimestamp,
   readNonEmptyString,
-} from '../reader/parser';
+} from '../sources/readwise/parser';
 import {
   maxIsoTimestamp,
   mergeHighlightsAndNotes,
@@ -54,19 +53,19 @@ export interface BindGraphParams {
 export interface EnsureFreshForPickerParams {
   readonly token: string;
   readonly includePureFeed: boolean;
-  readonly onAuthError?: (error: ReaderAuthError) => void;
+  readonly onAuthError?: (error: SourceAuthError) => void;
 }
 
 export interface AlignIncludePureFeedParams {
   readonly token: string;
   readonly nextIncludePureFeed: boolean;
-  readonly onAuthError?: (error: ReaderAuthError) => void;
+  readonly onAuthError?: (error: SourceAuthError) => void;
 }
 
 export interface RebuildFullParams {
   readonly token: string;
   readonly includePureFeed: boolean;
-  readonly onAuthError?: (error: ReaderAuthError) => void;
+  readonly onAuthError?: (error: SourceAuthError) => void;
 }
 
 export interface MergeImportDeltaParams {
@@ -99,9 +98,6 @@ function compareEntriesDesc(a: CatalogEntry, b: CatalogEntry): number {
 
 function isAbortError(error: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) {
-    return true;
-  }
-  if (error instanceof ReaderAbortError) {
     return true;
   }
   return error instanceof Error && error.name === 'AbortError';
@@ -152,7 +148,7 @@ function buildTokenSecrets(token: string): readonly string[] {
 
 function toUserFacingError(error: unknown, token: string, nowIso: string): UserFacingError {
   const secrets = buildTokenSecrets(token);
-  if (error instanceof ReaderAuthError) {
+  if (error instanceof SourceAuthError) {
     return {
       code: error.code,
       descriptor: { kind: 'token_invalid' },
@@ -161,7 +157,16 @@ function toUserFacingError(error: unknown, token: string, nowIso: string): UserF
       occurredAt: nowIso,
     };
   }
-  if (error instanceof ReaderTransientError) {
+  if (error instanceof SourceRateLimitError) {
+    return {
+      code: error.code,
+      descriptor: { kind: 'rate_limited' },
+      rawDetail: redactText(error.message, secrets),
+      recoverable: true,
+      occurredAt: nowIso,
+    };
+  }
+  if (error instanceof SourceTransientError) {
     const descriptor: ErrorDescriptor =
       error.status === 429 ? { kind: 'rate_limited' } : { kind: 'catalog_refresh_failed' };
     return {
@@ -508,7 +513,7 @@ export class CatalogManager {
     token: string,
     fp: string,
     includePureFeed: boolean,
-    onAuthError?: (error: ReaderAuthError) => void,
+    onAuthError?: (error: SourceAuthError) => void,
   ): Promise<void> {
     return this.runTrackedScan('cold', async (signal, epoch, scanId) => {
       const scanStartedAt = new Date(this.now()).toISOString();
@@ -596,7 +601,7 @@ export class CatalogManager {
           this.emit();
         } catch (error) {
           if (!this.isCurrentScan(epoch, scanId)) return;
-          if (error instanceof ReaderAuthError) {
+          if (error instanceof SourceAuthError) {
             onAuthError?.(error);
           }
           this.docsById.clear();
@@ -661,7 +666,7 @@ export class CatalogManager {
         });
       } catch (error) {
         if (!this.isCurrentScan(epoch, scanId)) return;
-        if (error instanceof ReaderAuthError) {
+        if (error instanceof SourceAuthError) {
           onAuthError?.(error);
         }
         this.docsById.clear();
@@ -719,7 +724,7 @@ export class CatalogManager {
     token: string,
     fp: string,
     includePureFeed: boolean,
-    onAuthError?: (error: ReaderAuthError) => void,
+    onAuthError?: (error: SourceAuthError) => void,
   ): Promise<void> {
     return this.runTrackedScan('resume_phase2', async (signal, epoch, scanId) => {
       const scanStartedAt = new Date(this.now()).toISOString();
@@ -754,7 +759,7 @@ export class CatalogManager {
     signal: AbortSignal,
     epoch: number,
     scanId: number,
-    onAuthError?: (error: ReaderAuthError) => void,
+    onAuthError?: (error: SourceAuthError) => void,
   ): Promise<boolean> {
     const secrets = buildTokenSecrets(token);
     this.freshness = {
@@ -852,7 +857,7 @@ export class CatalogManager {
     } catch (error) {
       if (!this.isCurrentScan(epoch, scanId)) return false;
       const aborted = isAbortError(error, signal);
-      if (error instanceof ReaderAuthError) {
+      if (error instanceof SourceAuthError) {
         onAuthError?.(error);
       }
       this.freshness = {
@@ -870,7 +875,7 @@ export class CatalogManager {
   private runIncrementalRefresh(
     token: string,
     fp: string,
-    onAuthError?: (error: ReaderAuthError) => void,
+    onAuthError?: (error: SourceAuthError) => void,
   ): Promise<void> {
     return this.runTrackedScan('incremental', async (signal, epoch, scanId) => {
       const scanStartedAt = new Date(this.now()).toISOString();
@@ -985,7 +990,7 @@ export class CatalogManager {
       } catch (error) {
         if (!this.isCurrentScan(epoch, scanId)) return;
         const aborted = isAbortError(error, signal);
-        if (error instanceof ReaderAuthError) {
+        if (error instanceof SourceAuthError) {
           onAuthError?.(error);
         }
         this.freshness = {
@@ -1160,7 +1165,7 @@ export class CatalogManager {
     signal: AbortSignal,
     epoch: number,
     scanId: number,
-    onAuthError?: (error: ReaderAuthError) => void,
+    onAuthError?: (error: SourceAuthError) => void,
   ): Promise<void> {
     const secrets = buildTokenSecrets(token);
     this.freshness = {
@@ -1234,7 +1239,7 @@ export class CatalogManager {
     } catch (error) {
       if (!this.isCurrentScan(epoch, scanId)) return;
       const aborted = isAbortError(error, signal);
-      if (error instanceof ReaderAuthError) {
+      if (error instanceof SourceAuthError) {
         onAuthError?.(error);
       }
       this.prunePureFeedEntriesInMemory();
@@ -1437,7 +1442,7 @@ export class CatalogManager {
       } catch (error) {
         if (!this.isCurrentScan(epoch, scanId)) return;
         const aborted = isAbortError(error, signal);
-        if (error instanceof ReaderAuthError) {
+        if (error instanceof SourceAuthError) {
           params.onAuthError?.(error);
         }
         const userError = aborted

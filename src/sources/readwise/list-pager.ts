@@ -1,4 +1,6 @@
-import type { ProgressDescriptor, ReaderListScope } from '../i18n/descriptors';
+import * as Effect from 'effect/Effect';
+import type { ProgressDescriptor, ReaderListScope } from '../../i18n/descriptors';
+import type { SourceError } from './errors';
 import type {
   RawReaderItem,
   ReaderHttpClient,
@@ -20,8 +22,10 @@ export interface FetchAllListPagesParams {
   readonly client: Pick<ReaderHttpClient, 'listPage'>;
   readonly token: string;
   readonly baseParams: ReaderListParams;
-  readonly signal?: AbortSignal;
-  readonly onPage?: (items: readonly RawReaderItem[], pageCount: number) => void | Promise<void>;
+  readonly onPage?: (
+    items: readonly RawReaderItem[],
+    pageCount: number,
+  ) => void | Promise<void> | Effect.Effect<void>;
   readonly onProgress?: (progress: ProgressDescriptor) => void;
   readonly getTotalFetched?: () => number;
 }
@@ -35,7 +39,6 @@ export interface FetchItemByIdParams {
   readonly client: Pick<ReaderHttpClient, 'listPage'>;
   readonly token: string;
   readonly id: string;
-  readonly signal?: AbortSignal;
   readonly hooks?: ReaderListHooks;
 }
 
@@ -87,62 +90,70 @@ export function createWaitHooks(
   };
 }
 
-export async function fetchAllListPages(
+export function fetchAllListPages(
   params: FetchAllListPagesParams,
-): Promise<FetchAllListPagesResult> {
-  const { client, token, baseParams, signal, onPage, onProgress, getTotalFetched } = params;
-  let cursor: string | undefined = baseParams.pageCursor;
-  const seenCursors = new Set<string>();
-  const scope = describeListScope(baseParams);
-  const hooks = createWaitHooks(scope, onProgress);
-  const collected: RawReaderItem[] = [];
-  let pageCount = 0;
+): Effect.Effect<FetchAllListPagesResult, SourceError> {
+  return Effect.gen(function* () {
+    const { client, token, baseParams, onPage, onProgress, getTotalFetched } = params;
+    let cursor: string | undefined = baseParams.pageCursor;
+    const seenCursors = new Set<string>();
+    const scope = describeListScope(baseParams);
+    const hooks = createWaitHooks(scope, onProgress);
+    const collected: RawReaderItem[] = [];
+    let pageCount = 0;
 
-  while (true) {
-    pageCount += 1;
-    onProgress?.({
-      kind: 'fetching_page',
-      scope,
-      pageCount,
-      totalFetched: getTotalFetched?.() ?? collected.length,
-    });
-    const page = await client.listPage(
-      token,
-      cursor ? { ...baseParams, pageCursor: cursor } : baseParams,
-      signal,
-      hooks,
-    );
-    collected.push(...page.results);
-    await onPage?.(page.results, pageCount);
-    onProgress?.({
-      kind: 'fetched_page',
-      scope,
-      pageCount,
-      pageSize: page.results.length,
-      totalFetched: getTotalFetched?.() ?? collected.length,
-    });
+    while (true) {
+      pageCount += 1;
+      onProgress?.({
+        kind: 'fetching_page',
+        scope,
+        pageCount,
+        totalFetched: getTotalFetched?.() ?? collected.length,
+      });
+      const page = yield* client.listPage(
+        token,
+        cursor ? { ...baseParams, pageCursor: cursor } : baseParams,
+        hooks,
+      );
+      collected.push(...page.results);
+      if (onPage) {
+        const pageOutcome = onPage(page.results, pageCount);
+        if (Effect.isEffect(pageOutcome)) {
+          yield* pageOutcome;
+        } else if (
+          pageOutcome !== undefined &&
+          typeof (pageOutcome as PromiseLike<void>).then === 'function'
+        ) {
+          yield* Effect.promise(() => pageOutcome);
+        }
+      }
+      onProgress?.({
+        kind: 'fetched_page',
+        scope,
+        pageCount,
+        pageSize: page.results.length,
+        totalFetched: getTotalFetched?.() ?? collected.length,
+      });
 
-    if (!page.nextPageCursor || seenCursors.has(page.nextPageCursor)) {
-      break;
+      if (!page.nextPageCursor || seenCursors.has(page.nextPageCursor)) {
+        break;
+      }
+      seenCursors.add(page.nextPageCursor);
+      cursor = page.nextPageCursor;
     }
-    seenCursors.add(page.nextPageCursor);
-    cursor = page.nextPageCursor;
-  }
 
-  return {
-    items: collected,
-    pageCount,
-  };
+    return {
+      items: collected,
+      pageCount,
+    };
+  });
 }
 
-export async function fetchItemById(
+export function fetchItemById(
   params: FetchItemByIdParams,
-): Promise<readonly RawReaderItem[]> {
-  const page = await params.client.listPage(
-    params.token,
-    { id: params.id },
-    params.signal,
-    params.hooks,
+): Effect.Effect<readonly RawReaderItem[], SourceError> {
+  return Effect.map(
+    params.client.listPage(params.token, { id: params.id }, params.hooks),
+    (page) => page.results,
   );
-  return page.results;
 }

@@ -1,5 +1,5 @@
-import type { ReadwiseAdmissionRules } from '../config/graph-config';
-import type { RemoteDocBundle } from '../domain/types';
+import type { ReadwiseAdmissionRules } from '../../config/graph-config';
+import type { RemoteDocBundle } from '../../domain/types';
 
 export interface SyncScopeContext {
   readonly localHasHighlights: boolean;

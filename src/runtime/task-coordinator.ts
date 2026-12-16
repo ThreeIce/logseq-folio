@@ -1,5 +1,10 @@
 import type { SyncTrigger } from '../domain/types';
-import { ReaderAbortError } from '../reader/http-client';
+
+function createAbortError(message: string): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
 
 export type SyncAbortReason = 'user' | 'preempted_by_import' | 'graph_changed' | 'dispose';
 export type SyncSettlement = 'completed' | 'preempted' | 'cancelled' | 'failed';
@@ -246,7 +251,7 @@ export class GraphTaskCoordinator {
         if (this.state.kind === 'preempting_sync' && this.state.pendingImportId === params.importId) {
           this.state = { kind: 'idle' };
         }
-        throw new ReaderAbortError('Import aborted during sync preemption');
+        throw createAbortError('Import aborted during sync preemption');
       }
 
       const preemptedResume = syncOutcome === 'preempted' ? interruptedTrigger : null;
@@ -254,7 +259,7 @@ export class GraphTaskCoordinator {
     }
 
     if (this.epoch !== startEpoch) {
-      throw new ReaderAbortError('Import aborted before start');
+      throw createAbortError('Import aborted before start');
     }
 
     const abortController = new AbortController();

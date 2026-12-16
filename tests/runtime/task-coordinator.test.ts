@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { SyncTrigger } from '../../src/domain/types';
-import { ReaderAbortError } from '../../src/reader/http-client';
 import {
   GraphTaskCoordinator,
   ImportAlreadyActiveError,
@@ -372,7 +371,7 @@ describe('runtime/task-coordinator', () => {
 
     syncGate.resolve();
     await expect(syncPromise).resolves.toBe('preempted');
-    await expect(importPromise).rejects.toBeInstanceOf(ReaderAbortError);
+    await expect(importPromise).rejects.toMatchObject({ name: 'AbortError' });
     await flushMicrotasks();
 
     expect(importTask).not.toHaveBeenCalled();

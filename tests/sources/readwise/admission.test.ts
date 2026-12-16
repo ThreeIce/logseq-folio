@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import type { ReadwiseAdmissionRules } from '../../src/config/graph-config';
-import type { RemoteDocBundle } from '../../src/domain/types';
+import type { ReadwiseAdmissionRules } from '../../../src/config/graph-config';
+import type { RemoteDocBundle } from '../../../src/domain/types';
 import {
   evaluateSyncScope,
   hasCaseInsensitiveTagMatch,
-} from '../../src/reader/admission';
+} from '../../../src/sources/readwise/admission';
 
 function makeBundle(overrides: {
   location?: string | null;
