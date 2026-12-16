@@ -1,7 +1,9 @@
 import type { BlockEntity, ILSPluginUser, PageEntity } from '@logseq/libs/dist/LSPlugin';
+import * as Clock from 'effect/Clock';
 import * as Effect from 'effect/Effect';
 import * as Scope from 'effect/Scope';
 import { describe, expect, it, vi } from 'vitest';
+import { LogseqSdk } from '../../src/logseq/logseq-sdk';
 import { makeCatalogCoordinator } from '../../src/catalog/catalog-coordinator';
 import type { ProgressDescriptor } from '../../src/i18n/descriptors';
 import { formatProgress } from '../../src/i18n/dictionary';
@@ -115,7 +117,42 @@ import {
   computeTextBlockFingerprint,
   formatPageFingerprints,
 } from '../../src/reconcile/fingerprint';
-import { executeImportRun } from '../../src/runtime/import-runner';
+import {
+  executeImportRun as executeImportRunEffect,
+  type ExecuteImportRunParams,
+  type ImportExecutionOutcome,
+} from '../../src/runtime/import-runner';
+
+function makeClockFromNow(nowFn: () => number): Clock.Clock {
+  const live = Effect.runSync(Clock.clockWith(Effect.succeed));
+  return {
+    currentTimeMillisUnsafe: () => nowFn(),
+    currentTimeMillis: Effect.sync(() => nowFn()),
+    monotonicTimeNanosUnsafe: () => BigInt(Math.floor(nowFn())) * 1_000_000n,
+    monotonicTimeNanos: Effect.sync(() => BigInt(Math.floor(nowFn())) * 1_000_000n),
+    currentTimeNanosUnsafe: () => BigInt(Math.floor(nowFn())) * 1_000_000n,
+    currentTimeNanos: Effect.sync(() => BigInt(Math.floor(nowFn())) * 1_000_000n),
+    sleep: (duration) => live.sleep(duration),
+  };
+}
+
+function executeImportRun(
+  params: ExecuteImportRunParams & {
+    readonly sdk: ILSPluginUser;
+    readonly now?: () => number;
+  },
+): Promise<ImportExecutionOutcome> {
+  const baseEffect = executeImportRunEffect({
+    sourceAdapter: params.sourceAdapter,
+    token: params.token,
+    remoteDocId: params.remoteDocId,
+    onPhase: params.onPhase,
+  }).pipe(Effect.provide(LogseqSdk.layer(params.sdk)));
+  const provided = params.now
+    ? Effect.provideService(baseEffect, Clock.Clock, makeClockFromNow(params.now))
+    : baseEffect;
+  return Effect.runPromise(provided);
+}
 
 const TEST_TOKEN = 'rw_import_secret_token_987654';
 const CONFIG_PAGE_UUID = 'cfg-import-page-uuid';

@@ -1,4 +1,4 @@
-import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
+import * as Clock from 'effect/Clock';
 import * as Effect from 'effect/Effect';
 import { extractPropEnablement, type GraphSharedConfigV2 } from '../config/graph-config';
 import { validateAndResolveConfig } from '../config/validator';
@@ -21,15 +21,9 @@ import {
 } from '../i18n/descriptors';
 import { JournalDateResolver } from '../logseq/codecs';
 import { loadSharedConfig } from '../logseq/config-page-repo';
-import { checkDbGraph, LogseqSdk } from '../logseq/logseq-sdk';
+import { checkDbGraph, type LogseqSdk, type LogseqSdkError } from '../logseq/logseq-sdk';
 import type { MutationExecutionContext, ResolvedTempRef } from '../logseq/mutation-executor';
 import { loadGraphSnapshot } from '../logseq/snapshot-loader';
-
-function createAbortError(message = 'Operation aborted'): Error {
-  const err = new Error(message);
-  err.name = 'AbortError';
-  return err;
-}
 
 export type GraphJobTerminalFailure =
   | {
@@ -59,10 +53,7 @@ export interface PreparedGraphWriteSession {
 }
 
 export interface PrepareGraphWriteSessionParams {
-  readonly sdk: ILSPluginUser;
   readonly token: string;
-  readonly signal?: AbortSignal;
-  readonly now?: () => number;
   readonly onConfigLoaded?: (config: GraphSharedConfigV2) => void;
 }
 
@@ -209,118 +200,116 @@ export function buildMutationExecutionContext(
   };
 }
 
-export async function prepareGraphWriteSession(
+export function prepareGraphWriteSession(
   params: PrepareGraphWriteSessionParams,
-): Promise<PrepareGraphWriteSessionResult> {
-  const nowFn = params.now ?? (() => Date.now());
-  const secrets = buildTokenSecrets(params.token);
-  const sdkLayer = LogseqSdk.layer(params.sdk);
+): Effect.Effect<PrepareGraphWriteSessionResult, LogseqSdkError, LogseqSdk> {
+  return Effect.gen(function* () {
+    const secrets = buildTokenSecrets(params.token);
 
-  const isDb = await Effect.runPromise(checkDbGraph().pipe(Effect.provide(sdkLayer)));
-  if (!isDb) {
+    const isDb = yield* checkDbGraph();
+    if (!isDb) {
+      return {
+        ok: false as const,
+        failure: {
+          kind: 'unsupported_graph' as const,
+          reason: 'not_db_graph' as const,
+        },
+      };
+    }
+
+    const loadedConfig = yield* loadSharedConfig();
+    if (loadedConfig === null) {
+      const nowMs = yield* Clock.currentTimeMillis;
+      return {
+        ok: false as const,
+        failure: {
+          kind: 'config_missing' as const,
+          error: createRedactedUserError(
+            'CONFIG_PAGE_MISSING',
+            { kind: 'config_missing' },
+            true,
+            nowMs,
+            secrets,
+          ),
+        },
+      };
+    }
+    if (loadedConfig.error !== undefined || !loadedConfig.config) {
+      const nowMs = yield* Clock.currentTimeMillis;
+      return {
+        ok: false as const,
+        failure: {
+          kind: 'invalid_config' as const,
+          error: createRedactedUserError(
+            'INVALID_GRAPH_CONFIG',
+            {
+              kind: 'config_malformed',
+              ...(loadedConfig.errorKind !== undefined ? { errorKind: loadedConfig.errorKind } : {}),
+              ...(loadedConfig.error !== undefined ? { detail: loadedConfig.error } : {}),
+            },
+            true,
+            nowMs,
+            secrets,
+            loadedConfig.error,
+          ),
+        },
+      };
+    }
+
+    const sharedConfig = loadedConfig.config;
+    params.onConfigLoaded?.(sharedConfig);
+
+    const activeBoundPropIdents = collectActiveBoundPropIdents(sharedConfig);
+    const snapshot = yield* loadGraphSnapshot(activeBoundPropIdents);
+
+    const validation = validateAndResolveConfig(sharedConfig, snapshot.schema, {
+      allowPendingDefaults: false,
+      allowMultiClassFallback: true,
+    });
+    if (!validation.ok) {
+      const nowMs = yield* Clock.currentTimeMillis;
+      return {
+        ok: false as const,
+        failure: {
+          kind: 'invalid_config' as const,
+          error: createRedactedUserError(
+            'INVALID_CONFIG_BINDINGS',
+            { kind: 'config_bindings_invalid', issues: validation.issues },
+            true,
+            nowMs,
+            secrets,
+          ),
+        },
+      };
+    }
+
+    if (params.token.trim().length === 0) {
+      const nowMs = yield* Clock.currentTimeMillis;
+      return {
+        ok: false as const,
+        failure: {
+          kind: 'token_invalidated' as const,
+          error: createRedactedUserError(
+            'READER_AUTH_INVALID',
+            { kind: 'token_missing' },
+            true,
+            nowMs,
+            secrets,
+          ),
+        },
+      };
+    }
+
     return {
-      ok: false,
-      failure: {
-        kind: 'unsupported_graph',
-        reason: 'not_db_graph',
+      ok: true as const,
+      session: {
+        sharedConfig,
+        snapshot,
+        bindings: validation.resolved,
+        warnings: validation.warnings.map((warning) => redactWarning(warning, secrets)),
+        secrets,
+        token: params.token,
       },
     };
-  }
-
-  const loadedConfig = await Effect.runPromise(loadSharedConfig().pipe(Effect.provide(sdkLayer)));
-  if (loadedConfig === null) {
-    return {
-      ok: false,
-      failure: {
-        kind: 'config_missing',
-        error: createRedactedUserError(
-          'CONFIG_PAGE_MISSING',
-          { kind: 'config_missing' },
-          true,
-          nowFn(),
-          secrets,
-        ),
-      },
-    };
-  }
-  if (loadedConfig.error !== undefined || !loadedConfig.config) {
-    return {
-      ok: false,
-      failure: {
-        kind: 'invalid_config',
-        error: createRedactedUserError(
-          'INVALID_GRAPH_CONFIG',
-          {
-            kind: 'config_malformed',
-            ...(loadedConfig.errorKind !== undefined ? { errorKind: loadedConfig.errorKind } : {}),
-            ...(loadedConfig.error !== undefined ? { detail: loadedConfig.error } : {}),
-          },
-          true,
-          nowFn(),
-          secrets,
-          loadedConfig.error,
-        ),
-      },
-    };
-  }
-
-  const sharedConfig = loadedConfig.config;
-  params.onConfigLoaded?.(sharedConfig);
-
-  if (params.signal?.aborted) {
-    throw createAbortError();
-  }
-
-  const activeBoundPropIdents = collectActiveBoundPropIdents(sharedConfig);
-  const snapshot = await Effect.runPromise(
-    loadGraphSnapshot(activeBoundPropIdents).pipe(Effect.provide(sdkLayer)),
-  );
-
-  const validation = validateAndResolveConfig(sharedConfig, snapshot.schema, {
-    allowPendingDefaults: false,
-    allowMultiClassFallback: true,
   });
-  if (!validation.ok) {
-    return {
-      ok: false,
-      failure: {
-        kind: 'invalid_config',
-        error: createRedactedUserError(
-          'INVALID_CONFIG_BINDINGS',
-          { kind: 'config_bindings_invalid', issues: validation.issues },
-          true,
-          nowFn(),
-          secrets,
-        ),
-      },
-    };
-  }
-
-  if (params.token.trim().length === 0) {
-    return {
-      ok: false,
-      failure: {
-        kind: 'token_invalidated',
-        error: createRedactedUserError(
-          'READER_AUTH_INVALID',
-          { kind: 'token_missing' },
-          true,
-          nowFn(),
-          secrets,
-        ),
-      },
-    };
-  }
-
-  return {
-    ok: true,
-    session: {
-      sharedConfig,
-      snapshot,
-      bindings: validation.resolved,
-      warnings: validation.warnings.map((warning) => redactWarning(warning, secrets)),
-      secrets,
-      token: params.token,
-    },
-  };
 }

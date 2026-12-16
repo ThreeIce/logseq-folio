@@ -1,8 +1,9 @@
-import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
 import * as Cause from 'effect/Cause';
 import * as Clock from 'effect/Clock';
+import * as Deferred from 'effect/Deferred';
 import * as Effect from 'effect/Effect';
 import * as Exit from 'effect/Exit';
+import * as Fiber from 'effect/Fiber';
 import { redactError, redactText } from '../dev/redact';
 import type { ReferencePageIdentity, RemoteDocBundle, UserFacingError } from '../domain/types';
 import {
@@ -11,7 +12,7 @@ import {
   type ProgressDescriptor,
   type SyncWarning,
 } from '../i18n/descriptors';
-import { LogseqSdk } from '../logseq/logseq-sdk';
+import type { LogseqSdk } from '../logseq/logseq-sdk';
 import { executeDocumentMutationPlan } from '../logseq/mutation-executor';
 import { reconcileDocument } from '../reconcile/reconcile-doc';
 import {
@@ -31,12 +32,9 @@ import {
 } from './write-session';
 
 export interface ExecuteImportRunParams {
-  readonly sdk: ILSPluginUser;
   readonly sourceAdapter: Pick<SourceAdapter, 'fetchSingleDoc'>;
   readonly token: string;
   readonly remoteDocId: string;
-  readonly signal?: AbortSignal;
-  readonly now?: () => number;
   readonly onPhase?: (phase: 'fetching_doc' | 'writing_graph', detail?: ProgressDescriptor) => void;
 }
 
@@ -53,54 +51,8 @@ export type ImportExecutionOutcome =
   | { readonly kind: 'transient_error'; readonly error: UserFacingError }
   | GraphJobTerminalFailure;
 
-function isAbortLikeError(error: unknown, signal?: AbortSignal): boolean {
-  if (signal?.aborted) {
-    return true;
-  }
-  return error instanceof Error && error.name === 'AbortError';
-}
-
-function createAbortError(message = 'Import aborted'): Error {
-  const err = new Error(message);
-  err.name = 'AbortError';
-  return err;
-}
-
-function makeClockFromNow(nowFn: () => number): Clock.Clock {
-  const live = Effect.runSync(Clock.clockWith(Effect.succeed));
-  return {
-    currentTimeMillisUnsafe: () => nowFn(),
-    currentTimeMillis: Effect.sync(() => nowFn()),
-    monotonicTimeNanosUnsafe: () => BigInt(Math.floor(nowFn())) * 1_000_000n,
-    monotonicTimeNanos: Effect.sync(() => BigInt(Math.floor(nowFn())) * 1_000_000n),
-    currentTimeNanosUnsafe: () => BigInt(Math.floor(nowFn())) * 1_000_000n,
-    currentTimeNanos: Effect.sync(() => BigInt(Math.floor(nowFn())) * 1_000_000n),
-    sleep: (duration) => live.sleep(duration),
-  };
-}
-
-async function runSourceEffect<A, E>(
-  effect: Effect.Effect<A, E>,
-  signal?: AbortSignal,
-  now?: () => number,
-): Promise<A> {
-  if (signal?.aborted) {
-    throw createAbortError();
-  }
-  const provided = now ? Effect.provideService(effect, Clock.Clock, makeClockFromNow(now)) : effect;
-  const exit = await Effect.runPromiseExit(provided, signal ? { signal } : undefined);
-  if (Exit.isSuccess(exit)) {
-    return exit.value;
-  }
-  if (Exit.hasInterrupts(exit) || signal?.aborted) {
-    throw createAbortError();
-  }
-  throw Cause.squash(exit.cause);
-}
-
 function mapSourceError(
   error: unknown,
-  signal: AbortSignal | undefined,
   nowMs: number,
   secrets: readonly string[],
 ): ImportExecutionOutcome {
@@ -116,9 +68,6 @@ function mapSourceError(
         error.message,
       ),
     };
-  }
-  if (isAbortLikeError(error, signal)) {
-    return { kind: 'cancelled' };
   }
   if (error instanceof SourceRateLimitError) {
     return {
@@ -161,39 +110,48 @@ function mapSourceError(
   };
 }
 
-type RemoteImportFetchResult =
-  | { readonly kind: 'ok'; readonly bundle: RemoteDocBundle }
-  | { readonly kind: 'not_found' }
-  | { readonly kind: 'error'; readonly outcome: ImportExecutionOutcome };
-
-export async function executeImportRun(
+export function executeImportRun(
   params: ExecuteImportRunParams,
-): Promise<ImportExecutionOutcome> {
-  const nowFn = params.now ?? (() => Date.now());
-  const secrets = buildTokenSecrets(params.token);
+): Effect.Effect<ImportExecutionOutcome, never, LogseqSdk> {
+  return Effect.gen(function* () {
+    const secrets = buildTokenSecrets(params.token);
 
-  try {
-    if (params.signal?.aborted) {
-      return { kind: 'cancelled' };
-    }
+    const unexpectedFailure = (error: unknown): Effect.Effect<ImportExecutionOutcome> =>
+      Effect.gen(function* () {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const detail = redactError(error, secrets);
+        return {
+          kind: 'transient_error' as const,
+          error: createRedactedUserError(
+            'IMPORT_UNEXPECTED_ERROR',
+            { kind: 'raw', detail },
+            true,
+            nowMs,
+            secrets,
+            detail,
+          ),
+        };
+      });
 
     if (params.token.trim().length === 0) {
-      const sessionResult = await prepareGraphWriteSession({
-        sdk: params.sdk,
-        token: params.token,
-        signal: params.signal,
-        now: nowFn,
-      });
-      if (!sessionResult.ok) {
-        return sessionResult.failure;
+      const sessionExit = yield* Effect.exit(prepareGraphWriteSession({ token: params.token }));
+      if (Exit.isFailure(sessionExit)) {
+        if (Exit.hasInterrupts(sessionExit)) {
+          return yield* Effect.interrupt;
+        }
+        return yield* unexpectedFailure(Cause.squash(sessionExit.cause));
       }
+      if (!sessionExit.value.ok) {
+        return sessionExit.value.failure;
+      }
+      const nowMs = yield* Clock.currentTimeMillis;
       return {
-        kind: 'token_invalidated',
+        kind: 'token_invalidated' as const,
         error: createRedactedUserError(
           'READER_AUTH_INVALID',
           { kind: 'token_missing' },
           true,
-          nowFn(),
+          nowMs,
           secrets,
         ),
       };
@@ -201,136 +159,125 @@ export async function executeImportRun(
 
     params.onPhase?.('fetching_doc');
 
-    const fetchAbortController = new AbortController();
-    const fetchSignal = fetchAbortController.signal;
-    const onParentAbort = () => {
-      fetchAbortController.abort();
-    };
-    params.signal?.addEventListener('abort', onParentAbort, { once: true });
-
-    const emitFetchProgress = (detail: ProgressDescriptor) => {
-      if (!fetchSignal.aborted) {
+    let fetchActive = true;
+    const emitFetchProgress = (detail: ProgressDescriptor): void => {
+      if (fetchActive) {
         params.onPhase?.('fetching_doc', redactDescriptor(detail, secrets));
       }
     };
 
-    let resolveCommitGate!: (gate: SingleDocCommitGate) => void;
-    const commitGatePromise = new Promise<SingleDocCommitGate>((resolve) => {
-      resolveCommitGate = resolve;
+    const commitGate = yield* Deferred.make<SingleDocCommitGate>();
+    const remoteFiber = yield* Effect.forkChild(
+      params.sourceAdapter
+        .fetchSingleDoc({
+          credentials: { token: params.token },
+          remoteDocId: params.remoteDocId,
+          beforeCommit: Deferred.await(commitGate),
+          onProgress: emitFetchProgress,
+        })
+        .pipe(Effect.exit),
+      { startImmediately: true },
+    );
+
+    const cleanupSpeculativeFetch = Effect.gen(function* () {
+      fetchActive = false;
+      yield* Deferred.succeed(commitGate, { commit: false });
+      yield* Fiber.interrupt(remoteFiber);
     });
 
-    const sessionPromise = prepareGraphWriteSession({
-      sdk: params.sdk,
-      token: params.token,
-      signal: params.signal,
-      now: nowFn,
-    });
-
-    const remoteFetchPromise: Promise<RemoteImportFetchResult> = runSourceEffect(
-      params.sourceAdapter.fetchSingleDoc({
-        credentials: { token: params.token },
-        remoteDocId: params.remoteDocId,
-        beforeCommit: Effect.promise(() => commitGatePromise),
-        onProgress: emitFetchProgress,
-      }),
-      fetchSignal,
-      params.now,
-    )
-      .then((bundle): RemoteImportFetchResult => ({ kind: 'ok', bundle }))
-      .catch((error: unknown): RemoteImportFetchResult => {
-        if (error instanceof SourceNotFoundError) {
-          return { kind: 'not_found' };
+    const parallelResult = yield* Effect.gen(function* () {
+      const sessionExit = yield* Effect.exit(prepareGraphWriteSession({ token: params.token }));
+      if (Exit.isFailure(sessionExit)) {
+        if (Exit.hasInterrupts(sessionExit)) {
+          return yield* Effect.interrupt;
         }
         return {
-          kind: 'error',
-          outcome: mapSourceError(error, fetchSignal, nowFn(), secrets),
+          kind: 'done' as const,
+          outcome: yield* unexpectedFailure(Cause.squash(sessionExit.cause)),
         };
-      });
+      }
 
-    let sessionResult;
-    let remoteResult: RemoteImportFetchResult;
-    try {
-      sessionResult = await sessionPromise;
+      const sessionResult = sessionExit.value;
       if (!sessionResult.ok) {
-        resolveCommitGate({ commit: false });
-        fetchAbortController.abort();
-        return sessionResult.failure;
+        return { kind: 'done' as const, outcome: sessionResult.failure };
       }
 
-      if (params.signal?.aborted) {
-        resolveCommitGate({ commit: false });
-        fetchAbortController.abort();
-        return { kind: 'cancelled' };
-      }
-
-      resolveCommitGate({
+      yield* Deferred.succeed(commitGate, {
         commit: true,
         includePureFeed:
           sessionResult.session.sharedConfig.sources.readwiseReader.importRules.includePureFeed,
       });
 
-      remoteResult = await remoteFetchPromise;
-    } finally {
-      resolveCommitGate({ commit: false });
-      fetchAbortController.abort();
-      params.signal?.removeEventListener('abort', onParentAbort);
+      const remoteExit: Exit.Exit<RemoteDocBundle, unknown> = yield* Fiber.join(remoteFiber);
+      if (Exit.isFailure(remoteExit)) {
+        if (Exit.hasInterrupts(remoteExit)) {
+          return { kind: 'done' as const, outcome: { kind: 'cancelled' as const } };
+        }
+        const error = Cause.squash(remoteExit.cause);
+        if (error instanceof SourceNotFoundError) {
+          return {
+            kind: 'done' as const,
+            outcome: { kind: 'not_found' as const, remoteDocId: params.remoteDocId },
+          };
+        }
+        const nowMs = yield* Clock.currentTimeMillis;
+        return { kind: 'done' as const, outcome: mapSourceError(error, nowMs, secrets) };
+      }
+
+      return {
+        kind: 'ready' as const,
+        session: sessionResult.session,
+        bundle: remoteExit.value,
+      };
+    }).pipe(Effect.ensuring(cleanupSpeculativeFetch));
+
+    if (parallelResult.kind === 'done') {
+      return parallelResult.outcome;
     }
 
-    if (params.signal?.aborted) {
-      return { kind: 'cancelled' };
-    }
-
-    if (remoteResult.kind === 'error') {
-      return remoteResult.outcome;
-    }
-
-    if (remoteResult.kind === 'not_found') {
-      return { kind: 'not_found', remoteDocId: params.remoteDocId };
-    }
-
-    const { sharedConfig, snapshot, bindings } = sessionResult.session;
-    const warnings: SyncWarning[] = [...sessionResult.session.warnings];
-    const { bundle } = remoteResult;
-
-    if (params.signal?.aborted) {
-      return { kind: 'cancelled' };
-    }
+    const { sharedConfig, snapshot, bindings } = parallelResult.session;
+    const warnings: SyncWarning[] = [...parallelResult.session.warnings];
+    const { bundle } = parallelResult;
 
     params.onPhase?.('writing_graph');
 
-    const plan = await reconcileDocument(bundle, {
-      snapshot,
-      bindings,
-      titleSanitization: sharedConfig.titleSanitization,
-    });
+    const reconcileExit = yield* Effect.exit(
+      Effect.promise(() =>
+        reconcileDocument(bundle, {
+          snapshot,
+          bindings,
+          titleSanitization: sharedConfig.titleSanitization,
+        }),
+      ),
+    );
+    if (Exit.isFailure(reconcileExit)) {
+      if (Exit.hasInterrupts(reconcileExit)) {
+        return yield* Effect.interrupt;
+      }
+      return yield* unexpectedFailure(Cause.squash(reconcileExit.cause));
+    }
 
+    const plan = reconcileExit.value;
     for (const warning of plan.warnings) {
       warnings.push(redactWarning(warning, secrets));
     }
 
-    if (params.signal?.aborted) {
-      return { kind: 'cancelled' };
-    }
-
     const execCtx = buildMutationExecutionContext(snapshot, bindings);
-
-    const execExit = await Effect.runPromiseExit(
-      executeDocumentMutationPlan(plan, execCtx).pipe(Effect.provide(LogseqSdk.layer(params.sdk))),
-      params.signal ? { signal: params.signal } : undefined,
-    );
+    const execExit = yield* Effect.exit(executeDocumentMutationPlan(plan, execCtx));
     if (Exit.isFailure(execExit)) {
-      if (Exit.hasInterrupts(execExit) || params.signal?.aborted) {
-        return { kind: 'cancelled' };
+      if (Exit.hasInterrupts(execExit)) {
+        return yield* Effect.interrupt;
       }
       const error = Cause.squash(execExit.cause);
       const detail = redactError(error, secrets);
+      const nowMs = yield* Clock.currentTimeMillis;
       return {
-        kind: 'transient_error',
+        kind: 'transient_error' as const,
         error: createRedactedUserError(
           'IMPORT_WRITE_FAILED',
           { kind: 'raw', detail },
           true,
-          nowFn(),
+          nowMs,
           secrets,
           detail,
         ),
@@ -348,13 +295,14 @@ export async function executeImportRun(
     } else {
       const resolved = execResult.resolvedTempRefs.get(plan.targetPage.tempId);
       if (!resolved) {
+        const nowMs = yield* Clock.currentTimeMillis;
         return {
-          kind: 'transient_error',
+          kind: 'transient_error' as const,
           error: createRedactedUserError(
             'IMPORT_PAGE_UNRESOLVED',
             { kind: 'import_page_unresolved', tempId: plan.targetPage.tempId },
             true,
-            nowFn(),
+            nowMs,
             secrets,
           ),
         };
@@ -373,27 +321,11 @@ export async function executeImportRun(
         : 'updated';
 
     return {
-      kind: 'imported',
+      kind: 'imported' as const,
       remoteDocId: params.remoteDocId,
       page,
       action,
       warnings,
     };
-  } catch (error) {
-    if (isAbortLikeError(error, params.signal)) {
-      return { kind: 'cancelled' };
-    }
-    const detail = redactError(error, secrets);
-    return {
-      kind: 'transient_error',
-      error: createRedactedUserError(
-        'IMPORT_UNEXPECTED_ERROR',
-        { kind: 'raw', detail },
-        true,
-        nowFn(),
-        secrets,
-        detail,
-      ),
-    };
-  }
+  });
 }

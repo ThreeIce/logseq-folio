@@ -66,13 +66,18 @@ import { SourceAuthError } from '../sources/readwise/errors';
 import { ReaderHttpClient } from '../sources/readwise/http-client';
 import { createInitialLifecycleState, reduceLifecycleState, type LifecycleEvent } from './fsm';
 import { executeImportRun } from './import-runner';
-import { SyncScheduler, type ScheduledSyncTrigger } from './scheduler';
+import {
+  makeSyncScheduler,
+  type ScheduledSyncTrigger,
+  type SyncSchedulerShape,
+} from './sync-scheduler';
 import { executeSyncRun, type SyncExecutionOutcome } from './sync-runner';
 import {
-  GraphTaskCoordinator,
   ImportAlreadyActiveError,
+  makeWriteLane,
   type SyncSettlement,
-} from './task-coordinator';
+  type WriteLaneShape,
+} from './write-lane';
 import { buildTokenSecrets, type GraphJobTerminalFailure } from './write-session';
 
 export type SettingsTabId = 'sync' | 'readwise' | 'schema';
@@ -210,7 +215,7 @@ export interface PluginControllerOptions {
   readonly sdk: ILSPluginUser;
   readonly readerClient?: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'>;
   readonly settingsAdapter?: LocalSettingsAdapter;
-  readonly scheduler?: SyncScheduler;
+  readonly clock?: Clock.Clock;
   readonly catalogStorage?: CatalogStoragePort;
   readonly settleInsert?: () => Promise<void>;
   readonly now?: () => number;
@@ -237,8 +242,8 @@ export class PluginController {
   private readonly sdkLayer: ReturnType<typeof LogseqSdk.layer>;
   private readonly readerClient: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'>;
   private readonly settingsAdapter: LocalSettingsAdapter;
-  private readonly scheduler: SyncScheduler;
-  private readonly catalogScope: Scope.Closeable;
+  private readonly runtimeScope: Scope.Closeable;
+  private readonly scheduler: SyncSchedulerShape;
   private readonly catalogCoordinator: CatalogCoordinator;
   private readonly sourceAdapter: ReadwiseSourceAdapter;
   private readonly customClock?: Clock.Clock;
@@ -247,7 +252,8 @@ export class PluginController {
   private readonly now: () => number;
   private readonly listeners = new Set<ControllerListener>();
 
-  private coordinator: GraphTaskCoordinator = new GraphTaskCoordinator();
+  private laneScope: Scope.Closeable;
+  private writeLane: WriteLaneShape;
   private lifecycle: PluginLifecycleState = createInitialLifecycleState();
   private locale: SupportedLocale = DEFAULT_LOCALE;
   private localeSyncSeq = 0;
@@ -266,11 +272,14 @@ export class PluginController {
     this.sdkLayer = LogseqSdk.layer(options.sdk);
     this.readerClient = options.readerClient ?? new ReaderHttpClient();
     this.settingsAdapter = options.settingsAdapter ?? createLogseqSettingsAdapter(options.sdk);
-    this.scheduler = options.scheduler ?? new SyncScheduler();
     this.settleInsert = options.settleInsert;
-    this.now = options.now ?? (() => Date.now());
-    if (options.now) {
+    if (options.clock) {
+      this.customClock = options.clock;
+      const clock = options.clock;
+      this.now = options.now ?? (() => clock.currentTimeMillisUnsafe());
+    } else if (options.now) {
       const nowFn = options.now;
+      this.now = nowFn;
       const liveClock = Effect.runSync(Clock.clockWith(Effect.succeed));
       this.customClock = {
         currentTimeMillisUnsafe: () => nowFn(),
@@ -281,6 +290,8 @@ export class PluginController {
         currentTimeNanos: Effect.sync(() => BigInt(Math.floor(nowFn())) * 1_000_000n),
         sleep: (duration) => liveClock.sleep(duration),
       };
+    } else {
+      this.now = () => Date.now();
     }
 
     const storageShape = options.catalogStorage
@@ -289,13 +300,22 @@ export class PluginController {
         ? makeCatalogStorageFromLogseqFileStorage(options.sdk)
         : makeCatalogStorageFromPort(createInMemoryCatalogStoragePort());
 
-    this.catalogScope = Scope.makeUnsafe();
+    this.runtimeScope = Scope.makeUnsafe();
+    this.scheduler = Effect.runSync(
+      this.withClock(makeSyncScheduler().pipe(Scope.provide(this.runtimeScope))),
+    );
+    this.laneScope = Scope.makeUnsafe();
+    this.writeLane = Effect.runSync(
+      this.withClock(makeWriteLane().pipe(Scope.provide(this.laneScope))),
+    );
     const catalogDriver = createReadwiseCatalogDriver(this.readerClient, storageShape);
     this.catalogCoordinator = Effect.runSync(
-      makeCatalogCoordinator({
-        driver: catalogDriver,
-        storage: storageShape,
-      }).pipe(Scope.provide(this.catalogScope)),
+      this.withClock(
+        makeCatalogCoordinator({
+          driver: catalogDriver,
+          storage: storageShape,
+        }).pipe(Scope.provide(this.runtimeScope)),
+      ),
     );
     this.sourceAdapter = createReadwiseSourceAdapter(this.readerClient, {
       catalog: catalogDriver,
@@ -306,22 +326,45 @@ export class PluginController {
     });
   }
 
-  private runCatalog<A, E>(effect: Effect.Effect<A, E>): Promise<A> {
-    const provided = this.customClock
+  private withClock<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
+    return this.customClock
       ? Effect.provideService(effect, Clock.Clock, this.customClock)
       : effect;
-    return Effect.runPromise(provided);
+  }
+
+  private runClock<A, E>(effect: Effect.Effect<A, E>): Promise<A> {
+    return Effect.runPromise(this.withClock(effect));
+  }
+
+  private runClockBg(effect: Effect.Effect<void>): void {
+    void Effect.runPromiseExit(this.withClock(effect));
+  }
+
+  private runCatalog<A, E>(effect: Effect.Effect<A, E>): Promise<A> {
+    return this.runClock(effect);
   }
 
   private runCatalogBg(effect: Effect.Effect<void>): void {
-    const provided = this.customClock
-      ? Effect.provideService(effect, Clock.Clock, this.customClock)
-      : effect;
-    void Effect.runPromiseExit(provided);
+    this.runClockBg(effect);
   }
 
   private runSdk<A, E>(effect: Effect.Effect<A, E, LogseqSdk>): Promise<A> {
-    return Effect.runPromise(effect.pipe(Effect.provide(this.sdkLayer)));
+    return Effect.runPromise(this.withClock(effect.pipe(Effect.provide(this.sdkLayer))));
+  }
+
+  private resetWriteLane(reason: 'graph_changed' | 'dispose'): void {
+    const prevLane = this.writeLane;
+    const prevScope = this.laneScope;
+    this.laneScope = Scope.makeUnsafe();
+    this.writeLane = Effect.runSync(
+      this.withClock(makeWriteLane().pipe(Scope.provide(this.laneScope))),
+    );
+    this.runClockBg(
+      Effect.gen(function* () {
+        yield* prevLane.abortAll(reason);
+        yield* Scope.close(prevScope, Exit.void);
+      }),
+    );
   }
 
   getSnapshot(): ControllerSnapshot {
@@ -561,7 +604,7 @@ export class PluginController {
       return;
     }
 
-    this.scheduler.clear();
+    await this.runClock(this.scheduler.clear());
     const graphKey = this.graphKey;
 
     switch (failure.kind) {
@@ -634,13 +677,17 @@ export class PluginController {
     }
   }
 
+  private handleScheduledTriggerEffect(trigger: ScheduledSyncTrigger): Effect.Effect<void> {
+    return Effect.promise(() => this.handleScheduledTrigger(trigger));
+  }
+
   private async handleScheduledTrigger(trigger: ScheduledSyncTrigger): Promise<void> {
     if (
       this.lifecycle.status !== 'enabled' &&
       this.lifecycle.status !== 'importing' &&
       this.lifecycle.status !== 'syncing'
     ) {
-      this.scheduler.clear();
+      await this.runClock(this.scheduler.clear());
       return;
     }
     await this.triggerSync(trigger);
@@ -649,10 +696,9 @@ export class PluginController {
   async boot(): Promise<ControllerSnapshot> {
     this.bootEpoch += 1;
     const epoch = this.bootEpoch;
-    this.coordinator.abortAll('graph_changed');
-    this.coordinator = new GraphTaskCoordinator();
+    this.resetWriteLane('graph_changed');
     this.runCatalogBg(this.catalogCoordinator.unbindGraph());
-    this.scheduler.clear();
+    await this.runClock(this.scheduler.clear());
     this.activeSyncPromise = null;
     this.graphKey = null;
     this.graphConfig = null;
@@ -787,10 +833,12 @@ export class PluginController {
 
       let nextPollAt: string | null = null;
       if (existingLocal.autoSyncEnabled) {
-        nextPollAt = this.scheduler.scheduleAfterBootEnabled(
-          existingLocal.startupDelaySeconds,
-          existingLocal.pollIntervalMinutes,
-          (trigger) => this.handleScheduledTrigger(trigger),
+        nextPollAt = await this.runClock(
+          this.scheduler.scheduleAfterBootEnabled(
+            existingLocal.startupDelaySeconds,
+            existingLocal.pollIntervalMinutes,
+            (trigger) => this.handleScheduledTriggerEffect(trigger),
+          ),
         );
       }
 
@@ -1015,12 +1063,13 @@ export class PluginController {
 
       let nextPollAt: string | null = null;
       if (nextLocalState.autoSyncEnabled) {
-        nextPollAt = this.scheduler.scheduleAfterInit(
-          nextLocalState.pollIntervalMinutes,
-          (trigger) => this.handleScheduledTrigger(trigger),
+        nextPollAt = await this.runClock(
+          this.scheduler.scheduleAfterInit(nextLocalState.pollIntervalMinutes, (trigger) =>
+            this.handleScheduledTriggerEffect(trigger),
+          ),
         );
       } else {
-        this.scheduler.clear();
+        await this.runClock(this.scheduler.clear());
       }
 
       this.dispatch({
@@ -1227,12 +1276,13 @@ export class PluginController {
       if (this.lifecycle.status === 'enabled') {
         let nextPollAt: string | null = null;
         if (nextLocalState.autoSyncEnabled) {
-          nextPollAt = this.scheduler.scheduleNextPoll(
-            nextLocalState.pollIntervalMinutes,
-            (trigger) => this.handleScheduledTrigger(trigger),
+          nextPollAt = await this.runClock(
+            this.scheduler.scheduleNextPoll(nextLocalState.pollIntervalMinutes, (trigger) =>
+              this.handleScheduledTriggerEffect(trigger),
+            ),
           );
         } else {
-          this.scheduler.clear();
+          await this.runClock(this.scheduler.clear());
         }
 
         this.dispatch({
@@ -1306,7 +1356,7 @@ export class PluginController {
 
     const configPageUuid = this.configPageUuid;
     const epoch = this.bootEpoch;
-    this.scheduler.clear();
+    await this.runClock(this.scheduler.clear());
 
     const nextLocalState: PerGraphLocalState = {
       ...this.localState,
@@ -1327,9 +1377,9 @@ export class PluginController {
   }
 
   async disableForCurrentGraph(): Promise<void> {
-    this.coordinator.cancelActiveSync('user');
+    await this.runClock(this.writeLane.cancelActiveSync('user'));
     this.runCatalogBg(this.catalogCoordinator.cancelActiveScan());
-    this.scheduler.clear();
+    await this.runClock(this.scheduler.clear());
     this.activeSyncPromise = null;
     this.uiSurface = { kind: 'closed' };
 
@@ -1463,84 +1513,62 @@ export class PluginController {
     const importId = `import-${this.now().toString(36)}-${controllerRunSequence.toString(36)}`;
 
     this.runCatalogBg(this.catalogCoordinator.cancelActiveScan());
-    const coordinator = this.coordinator;
+    const writeLane = this.writeLane;
 
-    try {
-      return await coordinator.runImport<ConfirmImportResult>({
-        importId,
-        remoteDocId,
-        task: async (signal) => {
-          if (epoch !== this.bootEpoch) {
-            return this.confirmImportError('cancelled', {
-              kind: 'import_cancelled_graph_changed',
-            });
-          }
-          if (this.lifecycle.status !== 'enabled') {
-            if (this.lifecycle.status === 'disabled' && this.lifecycle.reason === 'token_invalidated') {
-              const descriptor: ErrorDescriptor =
-                this.lifecycle.lastError?.descriptor ?? { kind: 'token_invalid' };
-              return this.confirmImportError('token_invalidated', descriptor, {
-                ...(this.lifecycle.lastError ? { error: this.lifecycle.lastError } : {}),
-              });
-            }
-            return this.confirmImportError('unavailable', {
-              kind: 'import_unavailable_state_changed',
-            });
-          }
-
-          this.dispatch({
-            type: 'IMPORT_STARTED',
-            activeImport: {
-              importId,
-              remoteDocId,
-              title: resolvedTitleHint,
-              phase: 'fetching_doc',
-              startedAt: new Date(this.now()).toISOString(),
-            },
-          });
-
-          const outcome = await executeImportRun({
-            sdk: this.sdk,
-            sourceAdapter: this.sourceAdapter,
-            token,
+    const importExit = await Effect.runPromiseExit(
+      this.withClock(
+        writeLane
+          .runImport<ConfirmImportResult, never, LogseqSdk>({
+            importId,
             remoteDocId,
-            signal,
-            now: this.now,
-            onPhase: (phase, detail) => {
+            task: Effect.gen({ self: this }, function* () {
               if (epoch !== this.bootEpoch) {
-                return;
+                return this.confirmImportError('cancelled', {
+                  kind: 'import_cancelled_graph_changed',
+                });
               }
+              if (this.lifecycle.status !== 'enabled') {
+                if (
+                  this.lifecycle.status === 'disabled' &&
+                  this.lifecycle.reason === 'token_invalidated'
+                ) {
+                  const descriptor: ErrorDescriptor =
+                    this.lifecycle.lastError?.descriptor ?? { kind: 'token_invalid' };
+                  return this.confirmImportError('token_invalidated', descriptor, {
+                    ...(this.lifecycle.lastError ? { error: this.lifecycle.lastError } : {}),
+                  });
+                }
+                return this.confirmImportError('unavailable', {
+                  kind: 'import_unavailable_state_changed',
+                });
+              }
+
               this.dispatch({
-                type: 'IMPORT_PROGRESS',
-                phase,
-                ...(detail !== undefined ? { detail } : {}),
+                type: 'IMPORT_STARTED',
+                activeImport: {
+                  importId,
+                  remoteDocId,
+                  title: resolvedTitleHint,
+                  phase: 'fetching_doc',
+                  startedAt: new Date(this.now()).toISOString(),
+                },
               });
-            },
-          });
 
-          if (epoch !== this.bootEpoch) {
-            return this.confirmImportError('cancelled', {
-              kind: 'import_cancelled_graph_changed',
-            });
-          }
-
-          switch (outcome.kind) {
-            case 'imported': {
-              this.dispatch({
-                type: 'IMPORT_PROGRESS',
-                phase: 'inserting_ref',
-                title: outcome.page.title,
+              const outcome = yield* executeImportRun({
+                sourceAdapter: this.sourceAdapter,
+                token,
+                remoteDocId,
+                onPhase: (phase, detail) => {
+                  if (epoch !== this.bootEpoch) {
+                    return;
+                  }
+                  this.dispatch({
+                    type: 'IMPORT_PROGRESS',
+                    phase,
+                    ...(detail !== undefined ? { detail } : {}),
+                  });
+                },
               });
-              this.uiSurface = { kind: 'closed' };
-              this.notify();
-
-              const insertOutcome = await this.runSdk(
-                insertReferenceAtCapturedEditor(
-                  outcome.page,
-                  editorContext,
-                  this.settleInsert ? { settle: this.settleInsert } : undefined,
-                ),
-              );
 
               if (epoch !== this.bootEpoch) {
                 return this.confirmImportError('cancelled', {
@@ -1548,104 +1576,142 @@ export class PluginController {
                 });
               }
 
-              if (!insertOutcome.ok && typeof this.sdk.UI?.showMsg === 'function') {
-                const insertMessage = formatErrorDescriptor(this.locale, insertOutcome.descriptor);
-                await Promise.resolve(this.sdk.UI.showMsg(insertMessage, 'warning')).catch(
-                  () => undefined,
-                );
+              switch (outcome.kind) {
+                case 'imported': {
+                  this.dispatch({
+                    type: 'IMPORT_PROGRESS',
+                    phase: 'inserting_ref',
+                    title: outcome.page.title,
+                  });
+                  this.uiSurface = { kind: 'closed' };
+                  this.notify();
+
+                  const insertOutcome = yield* insertReferenceAtCapturedEditor(
+                    outcome.page,
+                    editorContext,
+                    this.settleInsert ? { settle: this.settleInsert } : undefined,
+                  );
+
+                  if (epoch !== this.bootEpoch) {
+                    return this.confirmImportError('cancelled', {
+                      kind: 'import_cancelled_graph_changed',
+                    });
+                  }
+
+                  if (!insertOutcome.ok && typeof this.sdk.UI?.showMsg === 'function') {
+                    const insertMessage = formatErrorDescriptor(
+                      this.locale,
+                      insertOutcome.descriptor,
+                    );
+                    yield* Effect.promise(() =>
+                      Promise.resolve(this.sdk.UI.showMsg(insertMessage, 'warning')).catch(
+                        () => undefined,
+                      ),
+                    );
+                  }
+
+                  this.dispatch({
+                    type: 'IMPORT_COMPLETED',
+                    nextPollAt: this.scheduler.getNextPollAt(),
+                  });
+
+                  return {
+                    ok: true,
+                    remoteDocId: outcome.remoteDocId,
+                    page: outcome.page,
+                    action: outcome.action,
+                    insertOutcome,
+                    warnings: outcome.warnings,
+                  };
+                }
+
+                case 'token_invalidated':
+                case 'config_missing':
+                case 'invalid_config':
+                case 'unsupported_graph': {
+                  yield* Effect.promise(() =>
+                    this.applyJobTerminalFailure(outcome, epoch, configPageUuid, localStateAtStart),
+                  );
+                  if (outcome.kind === 'unsupported_graph') {
+                    return this.confirmImportError(
+                      outcome.kind,
+                      { kind: 'picker_unsupported_graph' },
+                      { message: formatUnsupportedGraphReason(this.locale, outcome.reason) },
+                    );
+                  }
+                  return this.confirmImportError(outcome.kind, outcome.error.descriptor, {
+                    error: outcome.error,
+                  });
+                }
+
+                case 'not_found': {
+                  this.dispatch({
+                    type: 'IMPORT_COMPLETED',
+                    nextPollAt: this.scheduler.getNextPollAt(),
+                  });
+                  return this.confirmImportError('not_found', { kind: 'import_not_found' });
+                }
+
+                case 'transient_error': {
+                  this.dispatch({
+                    type: 'IMPORT_COMPLETED',
+                    nextPollAt: this.scheduler.getNextPollAt(),
+                  });
+                  return this.confirmImportError('transient_error', outcome.error.descriptor, {
+                    error: outcome.error,
+                  });
+                }
+
+                case 'cancelled': {
+                  this.dispatch({
+                    type: 'IMPORT_COMPLETED',
+                    nextPollAt: this.scheduler.getNextPollAt(),
+                  });
+                  return this.confirmImportError('cancelled', { kind: 'import_cancelled' });
+                }
               }
+            }),
+            onResumeSync: (trigger) =>
+              Effect.sync(() => {
+                if (epoch === this.bootEpoch && this.lifecycle.status === 'enabled') {
+                  void this.triggerSync(trigger);
+                }
+              }),
+          })
+          .pipe(Effect.provide(this.sdkLayer)),
+      ),
+    );
 
-              this.dispatch({
-                type: 'IMPORT_COMPLETED',
-                nextPollAt: this.scheduler.getNextPollAt(),
-              });
+    if (Exit.isSuccess(importExit)) {
+      return importExit.value;
+    }
 
-              return {
-                ok: true,
-                remoteDocId: outcome.remoteDocId,
-                page: outcome.page,
-                action: outcome.action,
-                insertOutcome,
-                warnings: outcome.warnings,
-              };
-            }
+    if (Exit.hasInterrupts(importExit)) {
+      return this.confirmImportError('cancelled', { kind: 'import_cancelled_graph_changed' });
+    }
 
-            case 'token_invalidated':
-            case 'config_missing':
-            case 'invalid_config':
-            case 'unsupported_graph': {
-              await this.applyJobTerminalFailure(outcome, epoch, configPageUuid, localStateAtStart);
-              if (outcome.kind === 'unsupported_graph') {
-                return this.confirmImportError(
-                  outcome.kind,
-                  { kind: 'picker_unsupported_graph' },
-                  { message: formatUnsupportedGraphReason(this.locale, outcome.reason) },
-                );
-              }
-              return this.confirmImportError(outcome.kind, outcome.error.descriptor, {
-                error: outcome.error,
-              });
-            }
-
-            case 'not_found': {
-              this.dispatch({
-                type: 'IMPORT_COMPLETED',
-                nextPollAt: this.scheduler.getNextPollAt(),
-              });
-              return this.confirmImportError('not_found', { kind: 'import_not_found' });
-            }
-
-            case 'transient_error': {
-              this.dispatch({
-                type: 'IMPORT_COMPLETED',
-                nextPollAt: this.scheduler.getNextPollAt(),
-              });
-              return this.confirmImportError('transient_error', outcome.error.descriptor, {
-                error: outcome.error,
-              });
-            }
-
-            case 'cancelled': {
-              this.dispatch({
-                type: 'IMPORT_COMPLETED',
-                nextPollAt: this.scheduler.getNextPollAt(),
-              });
-              return this.confirmImportError('cancelled', { kind: 'import_cancelled' });
-            }
-          }
-        },
-        onResumeSync: (trigger) => {
-          if (epoch === this.bootEpoch && this.lifecycle.status === 'enabled') {
-            void this.triggerSync(trigger);
-          }
-        },
-      });
-    } catch (error) {
-      if (error instanceof ImportAlreadyActiveError) {
-        return this.confirmImportError('unavailable', { kind: 'import_unavailable_busy' });
-      }
-      if (error instanceof Error && error.name === 'AbortError') {
-        return this.confirmImportError('cancelled', { kind: 'import_cancelled_graph_changed' });
-      }
-      const secrets = buildTokenSecrets(token);
-      const detail = redactError(error, secrets);
-      const userError = this.makeError(
-        'IMPORT_UNEXPECTED_ERROR',
-        { kind: 'raw', detail },
-        true,
-        secrets,
-        detail,
-      );
-      if (epoch === this.bootEpoch && this.getSnapshot().lifecycle.status === 'importing') {
-        this.dispatch({
-          type: 'IMPORT_COMPLETED',
-          nextPollAt: this.scheduler.getNextPollAt(),
-        });
-      }
-      return this.confirmImportError('transient_error', userError.descriptor, {
-        error: userError,
+    const error = Cause.squash(importExit.cause);
+    if (error instanceof ImportAlreadyActiveError) {
+      return this.confirmImportError('unavailable', { kind: 'import_unavailable_busy' });
+    }
+    const secrets = buildTokenSecrets(token);
+    const detail = redactError(error, secrets);
+    const userError = this.makeError(
+      'IMPORT_UNEXPECTED_ERROR',
+      { kind: 'raw', detail },
+      true,
+      secrets,
+      detail,
+    );
+    if (epoch === this.bootEpoch && this.getSnapshot().lifecycle.status === 'importing') {
+      this.dispatch({
+        type: 'IMPORT_COMPLETED',
+        nextPollAt: this.scheduler.getNextPollAt(),
       });
     }
+    return this.confirmImportError('transient_error', userError.descriptor, {
+      error: userError,
+    });
   }
 
   async rebuildCatalogCache(): Promise<void> {
@@ -1668,17 +1734,17 @@ export class PluginController {
   }
 
   triggerSync(trigger: SyncTrigger = 'manual'): Promise<SyncExecutionOutcome | null> {
-    const coordState = this.coordinator.getState();
-    if (coordState.kind === 'running_sync' && this.activeSyncPromise !== null) {
+    const laneState = this.writeLane.getState();
+    if (laneState.kind === 'running_sync' && this.activeSyncPromise !== null) {
       return this.activeSyncPromise;
     }
-    if (coordState.kind === 'preempting_sync' || coordState.kind === 'running_import') {
+    if (laneState.kind === 'preempting_sync' || laneState.kind === 'running_import') {
       if (this.graphKey === null || this.localState === null) {
         return Promise.resolve(null);
       }
-      return this.coordinator
-        .runSync('deferred', trigger, async () => 'completed')
-        .then(() => null);
+      return this.runClock(
+        this.writeLane.runSync('deferred', trigger, () => Effect.succeed('completed' as const)),
+      ).then(() => null);
     }
 
     if (
@@ -1686,16 +1752,16 @@ export class PluginController {
       this.graphKey === null ||
       this.localState === null
     ) {
-      this.scheduler.clear();
+      this.runClockBg(this.scheduler.clear());
       return Promise.resolve(null);
     }
 
     const configPageUuid = this.configPageUuid;
     const epoch = this.bootEpoch;
     const localStateAtStart = this.localState;
-    const coordinator = this.coordinator;
+    const writeLane = this.writeLane;
 
-    this.scheduler.clear();
+    this.runClockBg(this.scheduler.clear());
 
     controllerRunSequence += 1;
     const startedAtMs = this.now();
@@ -1703,104 +1769,158 @@ export class PluginController {
 
     let capturedOutcome: SyncExecutionOutcome | null = null;
 
-    const syncPromise = coordinator
-      .runSync(runId, trigger, async (control): Promise<SyncSettlement> => {
-        this.dispatch({
-          type: 'SYNC_STARTED',
-          run: {
-            runId,
-            trigger,
-            phase: 'loading_snapshot',
-            startedAt: new Date(startedAtMs).toISOString(),
-            processedDocs: 0,
-            totalDocs: 0,
-            cancellable: true,
-          },
-        });
+    const syncPromise = Effect.runPromiseExit(
+      this.withClock(
+        writeLane
+          .runSync(runId, trigger, (control) =>
+            Effect.gen({ self: this }, function* (): Generator<
+              Effect.Effect<unknown, never, LogseqSdk>,
+              SyncSettlement,
+              unknown
+            > {
+              this.dispatch({
+                type: 'SYNC_STARTED',
+                run: {
+                  runId,
+                  trigger,
+                  phase: 'loading_snapshot',
+                  startedAt: new Date(startedAtMs).toISOString(),
+                  processedDocs: 0,
+                  totalDocs: 0,
+                  cancellable: true,
+                },
+              });
 
-        const outcome = await executeSyncRun({
-          sdk: this.sdk,
-          readerClient: this.readerClient,
-          localState: localStateAtStart,
-          trigger,
-          runId,
-          control,
-          now: this.now,
-          onProgress: (progress) => {
-            if (epoch !== this.bootEpoch) {
-              return;
-            }
-            this.dispatch({
-              type: 'SYNC_PROGRESS',
-              ...progress,
-            });
-          },
-        });
-        capturedOutcome = outcome;
+              const outcome = (yield* executeSyncRun({
+                sourceAdapter: this.sourceAdapter,
+                localState: localStateAtStart,
+                trigger,
+                runId,
+                control,
+                onProgress: (progress) => {
+                  if (epoch !== this.bootEpoch) {
+                    return;
+                  }
+                  this.dispatch({
+                    type: 'SYNC_PROGRESS',
+                    ...progress,
+                  });
+                },
+              })) as SyncExecutionOutcome;
+              capturedOutcome = outcome;
 
-        if (outcome.kind === 'completed' && outcome.catalogIngest && epoch === this.bootEpoch) {
-          await this.tryIngestCatalogFromSync(
-            outcome.catalogIngest,
-            localStateAtStart.readwiseAccessToken,
-          );
-        }
-
-        if (epoch !== this.bootEpoch || this.lifecycle.status !== 'syncing') {
-          return outcome.kind === 'completed' && outcome.preempted ? 'preempted' : 'cancelled';
-        }
-        if (outcome.kind === 'completed' && outcome.report.runId !== runId) {
-          return 'cancelled';
-        }
-
-        switch (outcome.kind) {
-          case 'token_invalidated':
-          case 'config_missing':
-          case 'invalid_config':
-          case 'unsupported_graph': {
-            await this.applyJobTerminalFailure(outcome, epoch, configPageUuid, localStateAtStart);
-            return 'failed';
-          }
-
-          case 'completed': {
-            const currentLocal = this.localState ?? localStateAtStart;
-            const nextLocalState: PerGraphLocalState = {
-              ...currentLocal,
-              readwiseCursor: outcome.nextCursor,
-            };
-            this.localState = nextLocalState;
-            if (configPageUuid !== null) {
-              await this.tryPersistGraphLocalState(configPageUuid, nextLocalState);
-              if (epoch !== this.bootEpoch) {
-                return outcome.preempted ? 'preempted' : 'cancelled';
+              if (
+                outcome.kind === 'completed' &&
+                outcome.catalogIngest &&
+                epoch === this.bootEpoch
+              ) {
+                yield* Effect.promise(() =>
+                  this.tryIngestCatalogFromSync(
+                    outcome.catalogIngest!,
+                    localStateAtStart.readwiseAccessToken,
+                  ),
+                );
               }
-            }
 
-            if (outcome.preempted) {
-              this.dispatch({ type: 'SYNC_PREEMPTED' });
-              return 'preempted';
-            }
+              if (epoch !== this.bootEpoch || this.lifecycle.status !== 'syncing') {
+                return outcome.kind === 'completed' && outcome.preempted
+                  ? 'preempted'
+                  : 'cancelled';
+              }
+              if (outcome.kind === 'completed' && outcome.report.runId !== runId) {
+                return 'cancelled';
+              }
 
-            this.lastReport = outcome.report;
-            let nextPollAt: string | null = null;
-            if (nextLocalState.autoSyncEnabled) {
-              nextPollAt = this.scheduler.scheduleNextPoll(
-                nextLocalState.pollIntervalMinutes,
-                (nextTrigger) => this.handleScheduledTrigger(nextTrigger),
-              );
-            } else {
-              this.scheduler.clear();
-            }
+              switch (outcome.kind) {
+                case 'token_invalidated':
+                case 'config_missing':
+                case 'invalid_config':
+                case 'unsupported_graph': {
+                  yield* Effect.promise(() =>
+                    this.applyJobTerminalFailure(outcome, epoch, configPageUuid, localStateAtStart),
+                  );
+                  return 'failed';
+                }
 
-            this.dispatch({
-              type: 'SYNC_COMPLETED',
-              report: outcome.report,
-              nextPollAt,
-            });
-            return outcome.report.status === 'cancelled' ? 'cancelled' : 'completed';
-          }
+                case 'completed': {
+                  const currentLocal = this.localState ?? localStateAtStart;
+                  const nextLocalState: PerGraphLocalState = {
+                    ...currentLocal,
+                    readwiseCursor: outcome.nextCursor,
+                  };
+                  this.localState = nextLocalState;
+                  if (configPageUuid !== null) {
+                    yield* Effect.promise(() =>
+                      this.tryPersistGraphLocalState(configPageUuid, nextLocalState),
+                    );
+                    if (epoch !== this.bootEpoch) {
+                      return outcome.preempted ? 'preempted' : 'cancelled';
+                    }
+                  }
+
+                  if (outcome.preempted) {
+                    this.dispatch({ type: 'SYNC_PREEMPTED' });
+                    return 'preempted';
+                  }
+
+                  this.lastReport = outcome.report;
+                  let nextPollAt: string | null = null;
+                  if (nextLocalState.autoSyncEnabled) {
+                    nextPollAt = (yield* this.scheduler.scheduleNextPoll(
+                      nextLocalState.pollIntervalMinutes,
+                      (nextTrigger) => this.handleScheduledTriggerEffect(nextTrigger),
+                    )) as string;
+                  } else {
+                    yield* this.scheduler.clear();
+                  }
+
+                  this.dispatch({
+                    type: 'SYNC_COMPLETED',
+                    report: outcome.report,
+                    nextPollAt,
+                  });
+                  return outcome.report.status === 'cancelled' ? 'cancelled' : 'completed';
+                }
+              }
+            }),
+          )
+          .pipe(Effect.provide(this.sdkLayer)),
+      ),
+    )
+      .then((exit): SyncExecutionOutcome | null => {
+        if (capturedOutcome !== null) {
+          return capturedOutcome;
         }
+        const wasCancelled =
+          Exit.hasInterrupts(exit) || (Exit.isSuccess(exit) && exit.value === 'cancelled');
+        if (wasCancelled) {
+          return {
+            kind: 'completed',
+            report: {
+              runId,
+              trigger,
+              startedAt: new Date(startedAtMs).toISOString(),
+              finishedAt: new Date(this.now()).toISOString(),
+              status: 'cancelled',
+              fullRescan: false,
+              fetchedDocCount: 0,
+              admittedDocCount: 0,
+              createdPages: 0,
+              updatedPages: 0,
+              noOpDocs: 0,
+              createdBlocks: 0,
+              updatedBlocks: 0,
+              totalWriteCalls: 0,
+              warnings: [],
+              docErrors: [],
+              fatalError: null,
+            },
+            nextCursor: localStateAtStart.readwiseCursor,
+            preempted: false,
+          };
+        }
+        return null;
       })
-      .then(() => capturedOutcome)
       .finally(() => {
         if (this.activeSyncPromise === syncPromise) {
           this.activeSyncPromise = null;
@@ -1812,14 +1932,21 @@ export class PluginController {
   }
 
   cancelSync(): boolean {
-    return this.coordinator.cancelActiveSync('user');
+    const state = this.writeLane.getState();
+    if (state.kind !== 'running_sync' && state.kind !== 'preempting_sync') {
+      return false;
+    }
+    this.runClockBg(
+      Effect.asVoid(this.writeLane.cancelActiveSync('user')),
+    );
+    return true;
   }
 
   async handleGraphChanged(): Promise<ControllerSnapshot> {
-    this.coordinator.abortAll('graph_changed');
-    this.coordinator = new GraphTaskCoordinator();
+    this.bootEpoch += 1;
+    this.resetWriteLane('graph_changed');
     await this.runCatalog(this.catalogCoordinator.unbindGraph());
-    this.scheduler.clear();
+    await this.runClock(this.scheduler.clear());
     this.activeSyncPromise = null;
     this.uiSurface = { kind: 'closed' };
     this.dispatch({ type: 'GRAPH_CHANGED', graphKey: null });
@@ -1828,12 +1955,21 @@ export class PluginController {
 
   dispose(): void {
     this.bootEpoch += 1;
-    this.coordinator.abortAll('dispose');
-    this.scheduler.clear();
+    const prevLane = this.writeLane;
+    const prevLaneScope = this.laneScope;
+    const scheduler = this.scheduler;
+    const runtimeScope = this.runtimeScope;
     this.activeSyncPromise = null;
     this.uiSurface = { kind: 'closed' };
     this.unsubscribeCatalog();
-    void Effect.runPromiseExit(Scope.close(this.catalogScope, Exit.void));
+    this.runClockBg(
+      Effect.gen(function* () {
+        yield* prevLane.abortAll('dispose');
+        yield* Scope.close(prevLaneScope, Exit.void);
+        yield* scheduler.clear();
+        yield* Scope.close(runtimeScope, Exit.void);
+      }),
+    );
     this.listeners.clear();
   }
 }

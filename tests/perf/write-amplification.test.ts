@@ -5,6 +5,7 @@ import type {
   ILSPluginUser,
   PageEntity,
 } from '@logseq/libs/dist/LSPlugin';
+import * as Clock from 'effect/Clock';
 import * as Effect from 'effect/Effect';
 import { describe, expect, it } from 'vitest';
 import { createDefaultGraphConfig, type GraphSharedConfigV2 } from '../../src/config/graph-config';
@@ -46,7 +47,6 @@ import {
 } from '../../src/reconcile/fingerprint';
 import { reconcileBatch } from '../../src/reconcile/reconcile-batch';
 import { PluginController, type LocalSettingsAdapter } from '../../src/runtime/controller';
-import { SyncScheduler, type SchedulerTimerApi } from '../../src/runtime/scheduler';
 import { collectActiveBoundPropIdents } from '../../src/runtime/sync-runner';
 
 interface StoredProperty {
@@ -698,11 +698,15 @@ class BenchReaderServer implements Pick<ReaderHttpClient, 'verifyAuth' | 'listPa
   }
 }
 
-function createNoopTimerApi(nowMs: number): SchedulerTimerApi {
+function createNoopClock(nowMs: number): Clock.Clock {
   return {
-    setTimeout: () => 1,
-    clearTimeout: () => undefined,
-    now: () => nowMs,
+    currentTimeMillisUnsafe: () => nowMs,
+    currentTimeMillis: Effect.succeed(nowMs),
+    monotonicTimeNanosUnsafe: () => BigInt(Math.floor(nowMs)) * 1_000_000n,
+    monotonicTimeNanos: Effect.succeed(BigInt(Math.floor(nowMs)) * 1_000_000n),
+    currentTimeNanosUnsafe: () => BigInt(Math.floor(nowMs)) * 1_000_000n,
+    currentTimeNanos: Effect.succeed(BigInt(Math.floor(nowMs)) * 1_000_000n),
+    sleep: () => Effect.never,
   };
 }
 
@@ -762,7 +766,7 @@ async function setupControllerWithDocs(
     sdk: db.createSdk(),
     readerClient: reader,
     settingsAdapter,
-    scheduler: new SyncScheduler(createNoopTimerApi(nowMs)),
+    clock: createNoopClock(nowMs),
     now: () => nowMs,
   });
 

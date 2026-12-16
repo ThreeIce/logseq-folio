@@ -1,6 +1,12 @@
 import type { BlockEntity, ILSPluginUser, PageEntity } from '@logseq/libs/dist/LSPlugin';
+import * as Clock from 'effect/Clock';
 import * as Effect from 'effect/Effect';
+import * as Fiber from 'effect/Fiber';
+import * as Option from 'effect/Option';
 import { describe, expect, it, vi } from 'vitest';
+import { LogseqSdk } from '../../src/logseq/logseq-sdk';
+import { createReadwiseSourceAdapter } from '../../src/sources/readwise/adapter';
+import { runEffectScoped } from '../helpers/effect-test';
 import {
   computeAdmissionRuleHash,
   createDefaultGraphConfig,
@@ -57,9 +63,54 @@ import {
   computeDocFingerprint,
   formatPageFingerprints,
 } from '../../src/reconcile/fingerprint';
-import { executeSyncRun, type SyncExecutionOutcome } from '../../src/runtime/sync-runner';
-import { GraphTaskCoordinator, type SyncRunControl } from '../../src/runtime/task-coordinator';
+import {
+  executeSyncRun as executeSyncRunEffect,
+  type ExecuteSyncRunParams,
+  type SyncExecutionOutcome,
+} from '../../src/runtime/sync-runner';
+import { makeWriteLane, type SyncControl } from '../../src/runtime/write-lane';
 import { extractLocalSyncEvidence } from '../../src/runtime/write-session';
+
+function makeClockFromNow(nowFn: () => number): Clock.Clock {
+  const live = Effect.runSync(Clock.clockWith(Effect.succeed));
+  return {
+    currentTimeMillisUnsafe: () => nowFn(),
+    currentTimeMillis: Effect.sync(() => nowFn()),
+    monotonicTimeNanosUnsafe: () => BigInt(Math.floor(nowFn())) * 1_000_000n,
+    monotonicTimeNanos: Effect.sync(() => BigInt(Math.floor(nowFn())) * 1_000_000n),
+    currentTimeNanosUnsafe: () => BigInt(Math.floor(nowFn())) * 1_000_000n,
+    currentTimeNanos: Effect.sync(() => BigInt(Math.floor(nowFn())) * 1_000_000n),
+    sleep: (duration) => live.sleep(duration),
+  };
+}
+
+function executeSyncRun(params: {
+  readonly sdk: ILSPluginUser;
+  readonly readerClient: Pick<ReaderHttpClient, 'listPage'>;
+  readonly localState: PerGraphLocalState;
+  readonly trigger: ExecuteSyncRunParams['trigger'];
+  readonly runId?: string;
+  readonly control?: SyncControl;
+  readonly now?: () => number;
+  readonly onProgress?: ExecuteSyncRunParams['onProgress'];
+}): Promise<SyncExecutionOutcome> {
+  const sourceAdapter = createReadwiseSourceAdapter({
+    verifyAuth: () => Effect.succeed(true),
+    listPage: params.readerClient.listPage,
+  });
+  const baseEffect = executeSyncRunEffect({
+    sourceAdapter,
+    localState: params.localState,
+    trigger: params.trigger,
+    runId: params.runId,
+    control: params.control,
+    onProgress: params.onProgress,
+  }).pipe(Effect.provide(LogseqSdk.layer(params.sdk)));
+  const provided = params.now
+    ? Effect.provideService(baseEffect, Clock.Clock, makeClockFromNow(params.now))
+    : baseEffect;
+  return Effect.runPromise(provided);
+}
 
 interface MockGraphState {
   isDbGraph: boolean;
@@ -345,7 +396,7 @@ describe('runtime/sync-runner', () => {
     expect(listPage).not.toHaveBeenCalled();
   });
 
-  it('aborts network fetch immediately when control.networkSignal is cancelled via GraphTaskCoordinator', async () => {
+  it('aborts network fetch immediately when cancelled via WriteLane', async () => {
     const config = buildDefaultProvisionedConfig();
     const { sdk } = createMockRuntimeSdk({
       isDbGraph: true,
@@ -386,47 +437,64 @@ describe('runtime/sync-runner', () => {
       },
     );
 
-    const coordinator = new GraphTaskCoordinator();
-    let capturedOutcome: SyncExecutionOutcome | null = null;
-    const syncRun = coordinator.runSync('sync-cancel', 'manual', async (control) => {
-      capturedOutcome = await executeSyncRun({
-        sdk,
-        readerClient: { listPage },
-        localState: makeLocalState({
-          readwiseCursor: {
-            lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
-            lastAdmissionRuleHash: computeAdmissionRuleHash(config),
-            pendingRetryDocIds: [],
-            lastSuccessAt: '2026-12-05T09:00:00.000Z',
-          },
-        }),
-        trigger: 'manual',
-        control,
-      });
-      return capturedOutcome.kind === 'completed' && capturedOutcome.preempted
-        ? 'preempted'
-        : 'cancelled';
+    const sourceAdapter = createReadwiseSourceAdapter({
+      verifyAuth: () => Effect.succeed(true),
+      listPage,
     });
 
-    const coalesced = await coordinator.runSync('sync-dup', 'poll', async () => 'completed');
-    expect(coalesced).toBe('coalesced');
+    await runEffectScoped(
+      Effect.gen(function* () {
+        const lane = yield* makeWriteLane();
+        let capturedOutcome: SyncExecutionOutcome | null = null;
+        const syncFiber = yield* Effect.forkChild(
+          lane
+            .runSync('sync-cancel', 'manual', (control) =>
+              Effect.gen(function* () {
+                capturedOutcome = yield* executeSyncRunEffect({
+                  sourceAdapter,
+                  localState: makeLocalState({
+                    readwiseCursor: {
+                      lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
+                      lastAdmissionRuleHash: computeAdmissionRuleHash(config),
+                      pendingRetryDocIds: [],
+                      lastSuccessAt: '2026-12-05T09:00:00.000Z',
+                    },
+                  }),
+                  trigger: 'manual',
+                  control,
+                });
+                return capturedOutcome.kind === 'completed' && capturedOutcome.preempted
+                  ? ('preempted' as const)
+                  : ('cancelled' as const);
+              }),
+            )
+            .pipe(Effect.provide(LogseqSdk.layer(sdk))),
+        );
 
-    await fetchStarted;
-    expect(coordinator.cancelActiveSync('user')).toBe(true);
-    releaseFetch();
+        yield* Effect.yieldNow;
+        const coalesced = yield* lane.runSync('sync-dup', 'poll', () =>
+          Effect.succeed('completed' as const),
+        );
+        expect(coalesced).toBe('coalesced');
 
-    const settlement = await syncRun;
-    expect(settlement).toBe('cancelled');
-    expect(listPage).toHaveBeenCalledTimes(1);
-    expect(capturedOutcome).not.toBeNull();
-    const outcome = capturedOutcome!;
-    expect(outcome.kind).toBe('completed');
-    if (outcome.kind === 'completed') {
-      expect(outcome.report.status).toBe('cancelled');
-      expect(outcome.preempted).toBe(false);
-      expect(outcome.catalogIngest).toBeUndefined();
-      expect(outcome.nextCursor.lastUpdatedAfter).toBe('2026-12-05T09:00:00.000Z');
-    }
+        yield* Effect.promise(() => fetchStarted);
+        expect(yield* lane.cancelActiveSync('user')).toBe(true);
+        releaseFetch();
+
+        const settlement = yield* Fiber.join(syncFiber);
+        expect(settlement).toBe('cancelled');
+        expect(listPage).toHaveBeenCalledTimes(1);
+        expect(capturedOutcome).not.toBeNull();
+        const outcome = capturedOutcome!;
+        expect(outcome.kind).toBe('completed');
+        if (outcome.kind === 'completed') {
+          expect(outcome.report.status).toBe('cancelled');
+          expect(outcome.preempted).toBe(false);
+          expect(outcome.catalogIngest).toBeUndefined();
+          expect(outcome.nextCursor.lastUpdatedAfter).toBe('2026-12-05T09:00:00.000Z');
+        }
+      }),
+    );
   });
 
   it('preempts at document boundary: finishes active doc atomically through commit-fingerprint, skips next doc, preserves cursor, and returns catalogIngest', async () => {
@@ -469,14 +537,11 @@ describe('runtime/sync-runner', () => {
       },
     );
 
-    const networkController = new AbortController();
-    const hardController = new AbortController();
     let abortReason: 'preempted_by_import' | null = null;
-    const control: SyncRunControl = {
-      networkSignal: networkController.signal,
-      hardAbortSignal: hardController.signal,
-      shouldStopBeforeNextDoc: () => abortReason !== null,
-      getAbortReason: () => abortReason,
+    const control: SyncControl = {
+      runInterruptiblePhase: (effect) => Effect.map(effect, Option.some),
+      shouldStopBeforeNextDoc: Effect.sync(() => abortReason !== null),
+      getAbortReason: Effect.sync(() => abortReason),
     };
 
     const origCreatePage = sdk.Editor.createPage;
@@ -484,7 +549,6 @@ describe('runtime/sync-runner', () => {
       const created = await origCreatePage(title, props as never, opts as never);
       if (title === 'Doc One') {
         abortReason = 'preempted_by_import';
-        networkController.abort('preempted_by_import');
       }
       return created;
     }) as typeof sdk.Editor.createPage;
@@ -571,14 +635,11 @@ describe('runtime/sync-runner', () => {
       },
     );
 
-    const networkController = new AbortController();
-    const hardController = new AbortController();
     let abortReason: 'preempted_by_import' | null = null;
-    const control: SyncRunControl = {
-      networkSignal: networkController.signal,
-      hardAbortSignal: hardController.signal,
-      shouldStopBeforeNextDoc: () => abortReason !== null,
-      getAbortReason: () => abortReason,
+    const control: SyncControl = {
+      runInterruptiblePhase: (effect) => Effect.map(effect, Option.some),
+      shouldStopBeforeNextDoc: Effect.sync(() => abortReason !== null),
+      getAbortReason: Effect.sync(() => abortReason),
     };
 
     const origCreatePage = sdk.Editor.createPage;
@@ -586,7 +647,6 @@ describe('runtime/sync-runner', () => {
       const created = await origCreatePage(title, props as never, opts as never);
       if (title === 'Only Doc') {
         abortReason = 'preempted_by_import';
-        networkController.abort('preempted_by_import');
       }
       return created;
     }) as typeof sdk.Editor.createPage;

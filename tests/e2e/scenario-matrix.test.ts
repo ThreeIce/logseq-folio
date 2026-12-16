@@ -14,6 +14,8 @@ import {
   PROP_SPECS,
   TAG_SPECS,
 } from '../../src/domain/schema-specs';
+import * as Clock from 'effect/Clock';
+import * as Duration from 'effect/Duration';
 import * as Effect from 'effect/Effect';
 import { initializePlugin } from '../../src/index';
 import {
@@ -28,7 +30,6 @@ import type {
   ReaderListParams,
 } from '../../src/sources/readwise/http-client';
 import { PluginController, type LocalSettingsAdapter } from '../../src/runtime/controller';
-import { SyncScheduler, type SchedulerTimerApi } from '../../src/runtime/scheduler';
 
 vi.mock('@logseq/libs', () => ({}));
 
@@ -48,25 +49,36 @@ class DeterministicClock {
     this.currentMs = Date.parse(startIso);
   }
 
-  readonly api: SchedulerTimerApi = {
-    setTimeout: (cb, ms) => {
-      const entry: FakeTimer = {
-        id: this.nextId++,
-        fireAt: this.currentMs + ms,
-        cb,
-        cleared: false,
-      };
-      this.timers.push(entry);
-      return entry.id;
-    },
-    clearTimeout: (handle) => {
-      const entry = this.timers.find((t) => t.id === handle);
-      if (entry) {
-        entry.cleared = true;
-      }
-    },
+  readonly api = {
     now: () => this.currentMs,
   };
+
+  readonly clock: Clock.Clock = {
+    currentTimeMillisUnsafe: () => this.currentMs,
+    currentTimeMillis: Effect.sync(() => this.currentMs),
+    monotonicTimeNanosUnsafe: () => BigInt(Math.floor(this.currentMs)) * 1_000_000n,
+    monotonicTimeNanos: Effect.sync(() => BigInt(Math.floor(this.currentMs)) * 1_000_000n),
+    currentTimeNanosUnsafe: () => BigInt(Math.floor(this.currentMs)) * 1_000_000n,
+    currentTimeNanos: Effect.sync(() => BigInt(Math.floor(this.currentMs)) * 1_000_000n),
+    sleep: (duration) =>
+      Effect.callback<void>((resume) => {
+        const ms = Math.max(0, Duration.toMillis(duration));
+        const entry: FakeTimer = {
+          id: this.nextId++,
+          fireAt: this.currentMs + ms,
+          cb: () => resume(Effect.void),
+          cleared: false,
+        };
+        this.timers.push(entry);
+        return Effect.sync(() => {
+          entry.cleared = true;
+        });
+      }),
+  };
+
+  hasActiveTimer(): boolean {
+    return this.timers.some((t) => !t.cleared);
+  }
 
   async advanceBy(ms: number): Promise<void> {
     const target = this.currentMs + ms;
@@ -1053,7 +1065,6 @@ interface E2eHarness {
   readonly db: InMemoryLogseqDb;
   readonly reader: MockReaderServer;
   readonly clock: DeterministicClock;
-  readonly scheduler: SyncScheduler;
   readonly controller: PluginController;
   readonly getSettings: () => LocalPluginSettings;
   readonly switchDb: (nextDb: InMemoryLogseqDb) => void;
@@ -1068,7 +1079,6 @@ function createE2eHarness(
   let activeDb = initialDb;
   let storedSettings = initialSettings;
   const clock = new DeterministicClock(startIso);
-  const scheduler = new SyncScheduler(clock.api);
 
   const delegatingSdk = new Proxy({} as ILSPluginUser, {
     get(_target, prop) {
@@ -1088,7 +1098,7 @@ function createE2eHarness(
     sdk: delegatingSdk,
     readerClient: reader,
     settingsAdapter,
-    scheduler,
+    clock: clock.clock,
     settleInsert: async () => undefined,
     now: clock.api.now,
   });
@@ -1097,7 +1107,6 @@ function createE2eHarness(
     db: initialDb,
     reader,
     clock,
-    scheduler,
     controller,
     getSettings: () => storedSettings,
     switchDb: (nextDb) => {
@@ -1860,7 +1869,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     });
     expect(initA.ok).toBe(true);
     expect(harness.controller.getSnapshot().localState?.autoSyncEnabled).toBe(false);
-    expect(harness.scheduler.getNextPollAt()).toBeNull();
+    expect(harness.clock.hasActiveTimer()).toBe(false);
     expect(reader.calls).toHaveLength(0);
 
     await harness.clock.advanceBy(60 * 60_000);
@@ -1869,13 +1878,16 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     const autoEnableOutcome = await harness.controller.enableAutoSync();
     expect(autoEnableOutcome?.kind).toBe('completed');
     expect(harness.controller.getSnapshot().localState?.autoSyncEnabled).toBe(true);
-    expect(harness.scheduler.getNextPollAt()).toBe('2026-12-05T11:30:00.000Z');
+    expect(harness.controller.getSnapshot().lifecycle).toMatchObject({
+      status: 'enabled',
+      nextPollAt: '2026-12-05T11:30:00.000Z',
+    });
     expect(dbA.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_iso'))).toHaveLength(1);
     const callsAfterEnable = reader.calls.length;
 
     await harness.controller.disableAutoSync();
     expect(harness.controller.getSnapshot().localState?.autoSyncEnabled).toBe(false);
-    expect(harness.scheduler.getNextPollAt()).toBeNull();
+    expect(harness.clock.hasActiveTimer()).toBe(false);
 
     await harness.clock.advanceBy(60 * 60_000);
     expect(reader.calls.length).toBe(callsAfterEnable);
@@ -1910,7 +1922,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
         read: () => ({ byGraphKey: {} }),
         write: async () => undefined,
       },
-      scheduler: new SyncScheduler(harness.clock.api),
+      clock: harness.clock.clock,
       now: harness.clock.api.now,
     });
     dbA.resetCounters();

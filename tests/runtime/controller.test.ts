@@ -1,4 +1,6 @@
 import type { BlockEntity, ILSPluginUser, PageEntity } from '@logseq/libs/dist/LSPlugin';
+import * as Clock from 'effect/Clock';
+import * as Duration from 'effect/Duration';
 import * as Effect from 'effect/Effect';
 import { describe, expect, it, vi } from 'vitest';
 import { formatUserError } from '../../src/i18n/dictionary';
@@ -70,7 +72,6 @@ function mockListPage(
   );
 }
 import { PluginController, type LocalSettingsAdapter } from '../../src/runtime/controller';
-import { SyncScheduler, type SchedulerTimerApi } from '../../src/runtime/scheduler';
 
 interface FakeTimer {
   id: number;
@@ -88,25 +89,39 @@ class DeterministicClock {
     this.currentMs = Date.parse(startIso);
   }
 
-  readonly api: SchedulerTimerApi = {
-    setTimeout: (cb, ms) => {
-      const entry: FakeTimer = {
-        id: this.nextId++,
-        fireAt: this.currentMs + ms,
-        cb,
-        cleared: false,
-      };
-      this.timers.push(entry);
-      return entry.id;
-    },
-    clearTimeout: (handle) => {
-      const entry = this.timers.find((t) => t.id === handle);
-      if (entry) {
-        entry.cleared = true;
-      }
-    },
+  readonly api = {
     now: () => this.currentMs,
   };
+
+  readonly clock: Clock.Clock = {
+    currentTimeMillisUnsafe: () => this.currentMs,
+    currentTimeMillis: Effect.sync(() => this.currentMs),
+    monotonicTimeNanosUnsafe: () => BigInt(Math.floor(this.currentMs)) * 1_000_000n,
+    monotonicTimeNanos: Effect.sync(() => BigInt(Math.floor(this.currentMs)) * 1_000_000n),
+    currentTimeNanosUnsafe: () => BigInt(Math.floor(this.currentMs)) * 1_000_000n,
+    currentTimeNanos: Effect.sync(() => BigInt(Math.floor(this.currentMs)) * 1_000_000n),
+    sleep: (duration) =>
+      Effect.callback<void>((resume) => {
+        const ms = Math.max(0, Duration.toMillis(duration));
+        const entry: FakeTimer = {
+          id: this.nextId++,
+          fireAt: this.currentMs + ms,
+          cb: () => resume(Effect.void),
+          cleared: false,
+        };
+        this.timers.push(entry);
+        return Effect.sync(() => {
+          entry.cleared = true;
+        });
+      }),
+  };
+
+  getNextFireAtIso(): string | null {
+    const active = this.timers
+      .filter((t) => !t.cleared)
+      .sort((a, b) => a.fireAt - b.fireAt)[0];
+    return active ? new Date(active.fireAt).toISOString() : null;
+  }
 
   async advanceBy(ms: number): Promise<void> {
     const target = this.currentMs + ms;
@@ -502,7 +517,7 @@ describe('runtime/controller', () => {
     const controller = new PluginController({
       sdk: env.sdk,
       settingsAdapter: env.settingsAdapter,
-      scheduler: new SyncScheduler(clock.api),
+      clock: clock.clock,
       now: clock.api.now,
     });
 
@@ -534,7 +549,7 @@ describe('runtime/controller', () => {
       sdk: env.sdk,
       readerClient,
       settingsAdapter: env.settingsAdapter,
-      scheduler: new SyncScheduler(clock.api),
+      clock: clock.clock,
       now: clock.api.now,
     });
 
@@ -572,13 +587,12 @@ describe('runtime/controller', () => {
       verifyAuth: mockVerifyAuth(async () => true),
       listPage,
     };
-    const scheduler = new SyncScheduler(clock.api);
 
     const controller = new PluginController({
       sdk: env.sdk,
       readerClient,
       settingsAdapter: env.settingsAdapter,
-      scheduler,
+      clock: clock.clock,
       now: clock.api.now,
     });
 
@@ -601,7 +615,7 @@ describe('runtime/controller', () => {
     expect(snap.configPageUuid).not.toBeNull();
     expect(env.getStoredSettings().byGraphKey[snap.configPageUuid!]?.autoSyncEnabled).toBe(false);
     expect(env.getStoredSettings().byGraphKey['graph-init-manual']).toBeUndefined();
-    expect(scheduler.getNextPollAt()).toBeNull();
+    expect(clock.getNextFireAtIso()).toBeNull();
     expect(listPage).not.toHaveBeenCalled();
 
     await clock.advanceBy(60 * 60_000);
@@ -621,13 +635,12 @@ describe('runtime/controller', () => {
       verifyAuth: mockVerifyAuth(async () => true),
       listPage,
     };
-    const scheduler = new SyncScheduler(clock.api);
 
     const controller = new PluginController({
       sdk: env.sdk,
       readerClient,
       settingsAdapter: env.settingsAdapter,
-      scheduler,
+      clock: clock.clock,
       now: clock.api.now,
     });
 
@@ -654,7 +667,7 @@ describe('runtime/controller', () => {
       graphKey: 'graph-auto-toggle',
       nextPollAt: '2026-12-05T10:30:00.000Z',
     });
-    expect(scheduler.getNextPollAt()).toBe('2026-12-05T10:30:00.000Z');
+    expect(clock.getNextFireAtIso()).toBe('2026-12-05T10:30:00.000Z');
 
     await controller.disableAutoSync();
     const snapAfterDisable = controller.getSnapshot();
@@ -665,7 +678,7 @@ describe('runtime/controller', () => {
       graphKey: 'graph-auto-toggle',
       nextPollAt: null,
     });
-    expect(scheduler.getNextPollAt()).toBeNull();
+    expect(clock.getNextFireAtIso()).toBeNull();
 
     await clock.advanceBy(60 * 60_000);
     expect(listPage.mock.calls.length).toBe(callsAfterEnable);
@@ -677,7 +690,7 @@ describe('runtime/controller', () => {
       status: 'enabled',
       nextPollAt: null,
     });
-    expect(scheduler.getNextPollAt()).toBeNull();
+    expect(clock.getNextFireAtIso()).toBeNull();
   });
 
   it('enableAutoSync returns activeSyncPromise when syncing and disableAutoSync during syncing suppresses next poll', async () => {
@@ -698,7 +711,6 @@ describe('runtime/controller', () => {
     const configPageUuid = fixture.configPage!.uuid;
     const env = createMockControllerEnv(fixture, { byGraphKey: { [configPageUuid]: local } });
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
-    const scheduler = new SyncScheduler(clock.api);
 
     let releaseList!: () => void;
     const listGate = new Promise<void>((resolve) => {
@@ -719,7 +731,7 @@ describe('runtime/controller', () => {
       sdk: env.sdk,
       readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
-      scheduler,
+      clock: clock.clock,
       now: clock.api.now,
     });
 
@@ -740,7 +752,7 @@ describe('runtime/controller', () => {
       status: 'enabled',
       nextPollAt: null,
     });
-    expect(scheduler.getNextPollAt()).toBeNull();
+    expect(clock.getNextFireAtIso()).toBeNull();
   });
 
   it('initializeAndEnable provisions defaults and schedules pollIntervalMinutes when autoSyncEnabled: true is passed', async () => {
@@ -761,7 +773,7 @@ describe('runtime/controller', () => {
       sdk: env.sdk,
       readerClient,
       settingsAdapter: env.settingsAdapter,
-      scheduler: new SyncScheduler(clock.api),
+      clock: clock.clock,
       now: clock.api.now,
     });
 
@@ -800,7 +812,7 @@ describe('runtime/controller', () => {
     const controller = new PluginController({
       sdk: env.sdk,
       settingsAdapter: env.settingsAdapter,
-      scheduler: new SyncScheduler(clock.api),
+      clock: clock.clock,
       now: clock.api.now,
     });
 
@@ -842,7 +854,7 @@ describe('runtime/controller', () => {
       sdk: env.sdk,
       readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage: vi.fn() },
       settingsAdapter: env.settingsAdapter,
-      scheduler: new SyncScheduler(clock.api),
+      clock: clock.clock,
       now: clock.api.now,
     });
 
@@ -886,7 +898,7 @@ describe('runtime/controller', () => {
       sdk: env.sdk,
       readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
-      scheduler: new SyncScheduler(clock.api),
+      clock: clock.clock,
       now: clock.api.now,
     });
 
@@ -962,7 +974,7 @@ describe('runtime/controller', () => {
     const controller = new PluginController({
       sdk: env.sdk,
       settingsAdapter: env.settingsAdapter,
-      scheduler: new SyncScheduler(clock.api),
+      clock: clock.clock,
       now: clock.api.now,
     });
 
@@ -1009,7 +1021,7 @@ describe('runtime/controller', () => {
     const controller = new PluginController({
       sdk: env.sdk,
       settingsAdapter: env.settingsAdapter,
-      scheduler: new SyncScheduler(clock.api),
+      clock: clock.clock,
       now: clock.api.now,
     });
 
@@ -1045,7 +1057,6 @@ describe('runtime/controller', () => {
       byGraphKey: { [configPageUuid]: local },
     });
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
-    const scheduler = new SyncScheduler(clock.api);
 
     let mode: '403' | '401' = '403';
     const readerClient: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'> = {
@@ -1062,7 +1073,7 @@ describe('runtime/controller', () => {
       sdk: env.sdk,
       readerClient,
       settingsAdapter: env.settingsAdapter,
-      scheduler,
+      clock: clock.clock,
       now: clock.api.now,
     });
 
@@ -1085,7 +1096,7 @@ describe('runtime/controller', () => {
       status: 'disabled',
       reason: 'token_invalidated',
     });
-    expect(scheduler.getNextPollAt()).toBeNull();
+    expect(clock.getNextFireAtIso()).toBeNull();
     expect(env.getStoredSettings().byGraphKey[configPageUuid]?.enabled).toBe(false);
   });
 
@@ -1109,7 +1120,6 @@ describe('runtime/controller', () => {
     const graphAUuid = graphA.configPage!.uuid;
     const env = createMockControllerEnv(graphA, { byGraphKey: { [graphAUuid]: localA } });
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
-    const scheduler = new SyncScheduler(clock.api);
 
     let capturedSignal: AbortSignal | undefined;
     let releaseList!: () => void;
@@ -1138,7 +1148,7 @@ describe('runtime/controller', () => {
       sdk: env.sdk,
       readerClient,
       settingsAdapter: env.settingsAdapter,
-      scheduler,
+      clock: clock.clock,
       now: clock.api.now,
     });
 
@@ -1153,7 +1163,7 @@ describe('runtime/controller', () => {
     await syncPromise;
 
     expect(capturedSignal?.aborted).toBe(true);
-    expect(scheduler.getNextPollAt()).toBeNull();
+    expect(clock.getNextFireAtIso()).toBeNull();
     expect(snapAfterSwitch.lifecycle).toMatchObject({
       status: 'unsupported_graph',
     });
@@ -1176,7 +1186,6 @@ describe('runtime/controller', () => {
     const configPageUuid = fixture.configPage!.uuid;
     const env = createMockControllerEnv(fixture, { byGraphKey: { [configPageUuid]: local } });
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
-    const scheduler = new SyncScheduler(clock.api);
     const readerClient: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'> = {
       verifyAuth: mockVerifyAuth(async () => true),
       listPage: mockListPage(async (): Promise<ReaderListPageResponse> => ({
@@ -1190,7 +1199,7 @@ describe('runtime/controller', () => {
       sdk: env.sdk,
       readerClient,
       settingsAdapter: env.settingsAdapter,
-      scheduler,
+      clock: clock.clock,
       now: clock.api.now,
     });
 
@@ -1217,7 +1226,7 @@ describe('runtime/controller', () => {
     });
 
     await controller.disableForCurrentGraph();
-    expect(scheduler.getNextPollAt()).toBeNull();
+    expect(clock.getNextFireAtIso()).toBeNull();
     expect(controller.getSnapshot().lifecycle).toEqual({
       status: 'disabled',
       graphKey: 'graph-save',
@@ -1238,14 +1247,13 @@ describe('runtime/controller', () => {
     };
     const env = createMockControllerEnv(fixture, { byGraphKey: { [oldConfigUuid]: local } });
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
-    const scheduler = new SyncScheduler(clock.api);
     const listPage = vi.fn();
 
     const controller = new PluginController({
       sdk: env.sdk,
       readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
-      scheduler,
+      clock: clock.clock,
       now: clock.api.now,
     });
 
@@ -1254,7 +1262,7 @@ describe('runtime/controller', () => {
 
     await controller.triggerSync('manual');
     expect(listPage).not.toHaveBeenCalled();
-    expect(scheduler.getNextPollAt()).toBeNull();
+    expect(clock.getNextFireAtIso()).toBeNull();
     const snap = controller.getSnapshot();
     expect(snap.lifecycle).toEqual({
       status: 'disabled',
@@ -1343,7 +1351,6 @@ describe('runtime/controller', () => {
       },
     });
     const clock = new DeterministicClock('2026-12-07T10:00:00.000Z');
-    const scheduler = new SyncScheduler(clock.api);
 
     let releaseGraphAList!: () => void;
     const graphAListGate = new Promise<void>((resolve) => {
@@ -1369,7 +1376,7 @@ describe('runtime/controller', () => {
       sdk: env.sdk,
       readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
-      scheduler,
+      clock: clock.clock,
       now: clock.api.now,
     });
 
@@ -1451,7 +1458,6 @@ describe('runtime/controller', () => {
     };
     const env = createMockControllerEnv(fixture, { byGraphKey: { [cfgUuid]: local } });
     const clock = new DeterministicClock('2026-12-07T10:00:00.000Z');
-    const scheduler = new SyncScheduler(clock.api);
 
     let releaseVerify!: () => void;
     const verifyGate = new Promise<void>((resolve) => {
@@ -1468,7 +1474,7 @@ describe('runtime/controller', () => {
         listPage: mockListPage(async () => ({ count: 0, nextPageCursor: null, results: [] })),
       },
       settingsAdapter: env.settingsAdapter,
-      scheduler,
+      clock: clock.clock,
       now: clock.api.now,
     });
 
@@ -1484,7 +1490,7 @@ describe('runtime/controller', () => {
     await savePromise;
 
     expect(controller.getSnapshot().lifecycle.status).toBe('disabled');
-    expect(scheduler.getNextPollAt()).toBeNull();
+    expect(clock.getNextFireAtIso()).toBeNull();
   });
 
   it('enforces openImportPicker availability guards and opens warm cached picker in 0ms without blocking on background refresh', async () => {
@@ -1912,7 +1918,6 @@ describe('runtime/controller', () => {
     };
     const env = createMockControllerEnv(fixture, { byGraphKey: { [cfgUuid]: local } });
     const clock = new DeterministicClock('2026-12-07T10:00:00.000Z');
-    const scheduler = new SyncScheduler(clock.api);
     const catalogStorage = createMemoryCatalogStorage();
     const cache = createTestCatalogCacheWriter(catalogStorage);
     const fp = await computeTokenFingerprint(token);
@@ -1977,7 +1982,7 @@ describe('runtime/controller', () => {
       sdk: env.sdk,
       readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
-      scheduler,
+      clock: clock.clock,
       catalogStorage,
       settleInsert: async () => undefined,
       now: clock.api.now,
@@ -2197,7 +2202,6 @@ describe('runtime/controller', () => {
     };
     const env = createMockControllerEnv(fixture, { byGraphKey: { [cfgUuid]: local } });
     const clock = new DeterministicClock('2026-12-07T10:00:00.000Z');
-    const scheduler = new SyncScheduler(clock.api);
 
     const controller = new PluginController({
       sdk: env.sdk,
@@ -2208,7 +2212,7 @@ describe('runtime/controller', () => {
         }),
       },
       settingsAdapter: env.settingsAdapter,
-      scheduler,
+      clock: clock.clock,
       catalogStorage: createMemoryCatalogStorage(),
       now: clock.api.now,
     });
@@ -2224,7 +2228,7 @@ describe('runtime/controller', () => {
       status: 'disabled',
       reason: 'token_invalidated',
     });
-    expect(scheduler.getNextPollAt()).toBeNull();
+    expect(clock.getNextFireAtIso()).toBeNull();
     expect(env.getStoredSettings().byGraphKey[cfgUuid]?.enabled).toBe(false);
     controller.dispose();
 
@@ -2303,7 +2307,6 @@ describe('runtime/controller', () => {
       },
     });
     const clock = new DeterministicClock('2026-12-07T10:00:00.000Z');
-    const scheduler = new SyncScheduler(clock.api);
 
     let markImportRunning!: () => void;
     const importRunning = new Promise<void>((resolve) => {
@@ -2332,7 +2335,7 @@ describe('runtime/controller', () => {
         }),
       },
       settingsAdapter: env.settingsAdapter,
-      scheduler,
+      clock: clock.clock,
       catalogStorage: createMemoryCatalogStorage(),
       now: clock.api.now,
     });
@@ -2357,7 +2360,7 @@ describe('runtime/controller', () => {
       status: 'disabled',
       reason: 'token_invalidated',
     });
-    expect(scheduler.getNextPollAt()).toBeNull();
+    expect(clock.getNextFireAtIso()).toBeNull();
     expect(await controller.openImportPicker()).toMatchObject({
       ok: false,
       reason: 'token_invalidated',
