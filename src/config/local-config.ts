@@ -1,6 +1,55 @@
+import * as Option from 'effect/Option';
+import * as Predicate from 'effect/Predicate';
+import * as Schema from 'effect/Schema';
+import * as SchemaGetter from 'effect/SchemaGetter';
+
 export const DEFAULT_POLL_INTERVAL_MINUTES = 30;
 export const MIN_POLL_INTERVAL_MINUTES = 5;
 export const DEFAULT_STARTUP_DELAY_SECONDS = 60;
+
+const NonEmptyTrimmedString = Schema.String.check(
+  Schema.makeFilter((value) => value.trim().length > 0),
+);
+
+const PollIntervalMinutesSchema = Schema.Finite.pipe(
+  Schema.decode({
+    decode: SchemaGetter.transform((value) =>
+      Math.max(MIN_POLL_INTERVAL_MINUTES, Math.floor(value)),
+    ),
+    encode: SchemaGetter.passthrough(),
+  }),
+);
+
+const StartupDelaySecondsSchema = Schema.Finite.pipe(
+  Schema.decode({
+    decode: SchemaGetter.transform((value) => Math.max(0, Math.floor(value))),
+    encode: SchemaGetter.passthrough(),
+  }),
+);
+
+const DedupedNonEmptyStringsSchema = Schema.Array(Schema.Unknown).pipe(
+  Schema.decodeTo(Schema.Array(NonEmptyTrimmedString), {
+    decode: SchemaGetter.transform((items) => {
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const item of items) {
+        if (typeof item === 'string' && item.trim().length > 0 && !seen.has(item)) {
+          seen.add(item);
+          out.push(item);
+        }
+      }
+      return out;
+    }),
+    encode: SchemaGetter.passthrough(),
+  }),
+);
+
+export const ReadwiseCursorStateSchema = Schema.Struct({
+  lastUpdatedAfter: Schema.NullOr(NonEmptyTrimmedString),
+  lastAdmissionRuleHash: Schema.NullOr(NonEmptyTrimmedString),
+  pendingRetryDocIds: Schema.Array(NonEmptyTrimmedString),
+  lastSuccessAt: Schema.NullOr(NonEmptyTrimmedString),
+});
 
 export interface ReadwiseCursorState {
   readonly lastUpdatedAfter: string | null;
@@ -8,6 +57,15 @@ export interface ReadwiseCursorState {
   readonly pendingRetryDocIds: readonly string[];
   readonly lastSuccessAt: string | null;
 }
+
+export const PerGraphLocalStateSchema = Schema.Struct({
+  readwiseAccessToken: Schema.String,
+  enabled: Schema.Boolean,
+  autoSyncEnabled: Schema.Boolean,
+  pollIntervalMinutes: PollIntervalMinutesSchema,
+  startupDelaySeconds: StartupDelaySecondsSchema,
+  readwiseCursor: ReadwiseCursorStateSchema,
+});
 
 export interface PerGraphLocalState {
   readonly readwiseAccessToken: string;
@@ -17,6 +75,10 @@ export interface PerGraphLocalState {
   readonly startupDelaySeconds: number;
   readonly readwiseCursor: ReadwiseCursorState;
 }
+
+export const LocalPluginSettingsSchema = Schema.Struct({
+  byGraphKey: Schema.Record(NonEmptyTrimmedString, PerGraphLocalStateSchema),
+});
 
 export interface LocalPluginSettings {
   readonly byGraphKey: Readonly<Record<string, PerGraphLocalState>>;
@@ -28,12 +90,19 @@ export interface GraphInfoLike {
   readonly name?: string;
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
+const decodeNonEmptyStringOption = Schema.decodeUnknownOption(NonEmptyTrimmedString);
+const decodeStringOption = Schema.decodeUnknownOption(Schema.String);
+const decodeBooleanOption = Schema.decodeUnknownOption(Schema.Boolean);
+const decodePollIntervalOption = Schema.decodeUnknownOption(PollIntervalMinutesSchema);
+const decodeStartupDelayOption = Schema.decodeUnknownOption(StartupDelaySecondsSchema);
+const decodeRetryIdsOption = Schema.decodeUnknownOption(DedupedNonEmptyStringsSchema);
 
-function asNullableNonEmptyString(value: unknown): string | null {
-  return typeof value === 'string' && value.trim().length > 0 ? value : null;
+function decodeOrDefault<T>(
+  decode: (input: unknown) => Option.Option<T>,
+  input: unknown,
+  fallback: T,
+): T {
+  return Option.getOrElse(decode(input), () => fallback);
 }
 
 export function createDefaultGraphLocalState(
@@ -55,58 +124,51 @@ export function createDefaultGraphLocalState(
   };
 }
 
+function parseReadwiseCursorState(raw: unknown): ReadwiseCursorState {
+  if (!Predicate.isObject(raw)) {
+    return createDefaultGraphLocalState('fresh_init').readwiseCursor;
+  }
+  return {
+    lastUpdatedAfter: Option.getOrNull(decodeNonEmptyStringOption(raw.lastUpdatedAfter)),
+    lastAdmissionRuleHash: Option.getOrNull(decodeNonEmptyStringOption(raw.lastAdmissionRuleHash)),
+    pendingRetryDocIds: decodeOrDefault(decodeRetryIdsOption, raw.pendingRetryDocIds, []),
+    lastSuccessAt: Option.getOrNull(decodeNonEmptyStringOption(raw.lastSuccessAt)),
+  };
+}
+
 function parsePerGraphLocalState(raw: unknown): PerGraphLocalState | null {
-  if (!isPlainObject(raw)) {
+  if (!Predicate.isObject(raw)) {
     return null;
   }
-
   const defaults = createDefaultGraphLocalState('fresh_init');
-
-  const pollIntervalMinutes =
-    typeof raw.pollIntervalMinutes === 'number' && Number.isFinite(raw.pollIntervalMinutes)
-      ? Math.max(MIN_POLL_INTERVAL_MINUTES, Math.floor(raw.pollIntervalMinutes))
-      : defaults.pollIntervalMinutes;
-
-  const startupDelaySeconds =
-    typeof raw.startupDelaySeconds === 'number' && Number.isFinite(raw.startupDelaySeconds)
-      ? Math.max(0, Math.floor(raw.startupDelaySeconds))
-      : defaults.startupDelaySeconds;
-
-  const rawCursor = isPlainObject(raw.readwiseCursor) ? raw.readwiseCursor : null;
-  const retryIds: string[] = [];
-  if (rawCursor && Array.isArray(rawCursor.pendingRetryDocIds)) {
-    const seen = new Set<string>();
-    for (const id of rawCursor.pendingRetryDocIds) {
-      if (typeof id === 'string' && id.trim().length > 0 && !seen.has(id)) {
-        seen.add(id);
-        retryIds.push(id);
-      }
-    }
-  }
-
   return {
-    readwiseAccessToken:
-      typeof raw.readwiseAccessToken === 'string'
-        ? raw.readwiseAccessToken
-        : defaults.readwiseAccessToken,
-    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : defaults.enabled,
-    autoSyncEnabled:
-      typeof raw.autoSyncEnabled === 'boolean' ? raw.autoSyncEnabled : defaults.autoSyncEnabled,
-    pollIntervalMinutes,
-    startupDelaySeconds,
-    readwiseCursor: {
-      lastUpdatedAfter: rawCursor ? asNullableNonEmptyString(rawCursor.lastUpdatedAfter) : null,
-      lastAdmissionRuleHash: rawCursor
-        ? asNullableNonEmptyString(rawCursor.lastAdmissionRuleHash)
-        : null,
-      pendingRetryDocIds: retryIds,
-      lastSuccessAt: rawCursor ? asNullableNonEmptyString(rawCursor.lastSuccessAt) : null,
-    },
+    readwiseAccessToken: decodeOrDefault(
+      decodeStringOption,
+      raw.readwiseAccessToken,
+      defaults.readwiseAccessToken,
+    ),
+    enabled: decodeOrDefault(decodeBooleanOption, raw.enabled, defaults.enabled),
+    autoSyncEnabled: decodeOrDefault(
+      decodeBooleanOption,
+      raw.autoSyncEnabled,
+      defaults.autoSyncEnabled,
+    ),
+    pollIntervalMinutes: decodeOrDefault(
+      decodePollIntervalOption,
+      raw.pollIntervalMinutes,
+      defaults.pollIntervalMinutes,
+    ),
+    startupDelaySeconds: decodeOrDefault(
+      decodeStartupDelayOption,
+      raw.startupDelaySeconds,
+      defaults.startupDelaySeconds,
+    ),
+    readwiseCursor: parseReadwiseCursorState(raw.readwiseCursor),
   };
 }
 
 export function parseLocalPluginSettings(raw: unknown): LocalPluginSettings {
-  if (!isPlainObject(raw) || !isPlainObject(raw.byGraphKey)) {
+  if (!Predicate.isObject(raw) || !Predicate.isObject(raw.byGraphKey)) {
     return { byGraphKey: {} };
   }
 

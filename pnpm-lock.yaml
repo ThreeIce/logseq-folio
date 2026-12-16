@@ -11,6 +11,9 @@ importers:
       '@logseq/libs':
         specifier: 0.3.6
         version: 0.3.6
+      effect:
+        specifier: ^4.2.1
+        version: 4.2.1
       preact:
         specifier: ^10.26.4
         version: 10.29.8
@@ -34,10 +37,10 @@ importers:
         specifier: ^4.19.3
         version: 4.23.15
       typescript:
-        specifier: ^5.8.2
+        specifier: ^5.9.3
         version: 5.9.3
       typescript-eslint:
-        specifier: ^8.26.1
+        specifier: ^8.74.0
         version: 8.74.0(eslint@9.39.5)(typescript@5.9.3)
       vite:
         specifier: ^6.2.2
@@ -978,6 +981,9 @@ packages:
 
   domutils@3.2.2:
     resolution: {integrity: sha512-6kZKyUajlDuqlHKVX1w7gyslj9MPIXzIFiz/rGu35uC1wMi+kMhQwGhl4lt9unC9Vb9INnY9Z3/ZA3+FhASLaw==}
+
+  effect@4.2.1:
+    resolution: {integrity: sha512-8iAVVp7ERkoZ/UnvdLryTMv84qJZTdcBHDJgKuPWsfZNrIvcE+otuWtFeEXvobvCmJqoJ++V18Va7ZjNbF2+xw==}
 
   electron-to-chromium@1.5.501:
     resolution: {integrity: sha512-UVcdnFm1UW3UZBBL/Nsi7mLqdxGqUbzW0rO0WsdEqwJr4vnFWrs93MBig2neS0TnQ5MUCwg3y91FhM/+oZE4hg==}
@@ -2374,6 +2380,8 @@ snapshots:
       dom-serializer: 2.0.0
       domelementtype: 2.3.0
       domhandler: 5.0.3
+
+  effect@4.2.1: {}
 
   electron-to-chromium@1.5.501: {}
 

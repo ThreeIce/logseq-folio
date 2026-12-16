@@ -1,3 +1,8 @@
+import * as Effect from 'effect/Effect';
+import * as Predicate from 'effect/Predicate';
+import * as Result from 'effect/Result';
+import * as Schema from 'effect/Schema';
+import * as SchemaGetter from 'effect/SchemaGetter';
 import {
   NODE_PROP_SLOTS,
   PUBLIC_PROP_SLOTS,
@@ -10,14 +15,65 @@ import type {
   PublicTagSlot,
 } from '../domain/types';
 
+const NonEmptyTrimmedString = Schema.String.check(
+  Schema.makeFilter((value) => value.trim().length > 0 || 'Expected a non-empty string'),
+);
+
+const DefaultBindingTargetSchema = Schema.Struct({
+  mode: Schema.Literal('default'),
+  resolvedIdent: Schema.optional(NonEmptyTrimmedString),
+}).pipe(
+  Schema.decode({
+    decode: SchemaGetter.transform((target) =>
+      target.resolvedIdent !== undefined
+        ? { mode: 'default' as const, resolvedIdent: target.resolvedIdent }
+        : { mode: 'default' as const },
+    ),
+    encode: SchemaGetter.passthrough(),
+  }),
+);
+
+const ExistingBindingTargetSchema = Schema.Struct({
+  mode: Schema.Literal('existing'),
+  ident: NonEmptyTrimmedString,
+});
+
+export const BindingTargetSchema = Schema.Union([
+  DefaultBindingTargetSchema,
+  ExistingBindingTargetSchema,
+]);
+
 export type BindingTarget =
   | { readonly mode: 'default'; readonly resolvedIdent?: string }
   | { readonly mode: 'existing'; readonly ident: string };
+
+export const SlotBindingConfigSchema = Schema.Struct({
+  enabled: Schema.Boolean,
+  target: BindingTargetSchema,
+});
 
 export interface SlotBindingConfig {
   readonly enabled: boolean;
   readonly target: BindingTarget;
 }
+
+const SyncTagsSchema = Schema.Array(Schema.String).pipe(
+  Schema.decode({
+    decode: SchemaGetter.transform((tags) =>
+      tags.map((t) => t.trim()).filter((t) => t.length > 0),
+    ),
+    encode: SchemaGetter.transform((tags) =>
+      tags.map((t) => t.trim()).filter((t) => t.length > 0),
+    ),
+  }),
+);
+
+export const ReadwiseAdmissionRulesSchema = Schema.Struct({
+  excludePureFeed: Schema.Boolean,
+  includeWithHighlights: Schema.Boolean,
+  includeWithDocumentNote: Schema.Boolean,
+  syncTags: SyncTagsSchema,
+});
 
 export interface ReadwiseAdmissionRules {
   readonly excludePureFeed: boolean;
@@ -26,18 +82,29 @@ export interface ReadwiseAdmissionRules {
   readonly syncTags: readonly string[];
 }
 
+export const ReadwiseImportRulesSchema = Schema.Struct({
+  includePureFeed: Schema.Boolean,
+});
+
 export interface ReadwiseImportRules {
   readonly includePureFeed: boolean;
-}
-
-export interface ReadwiseSourceConfig {
-  readonly admission: ReadwiseAdmissionRules;
-  readonly importRules: ReadwiseImportRules;
 }
 
 export const DEFAULT_READWISE_IMPORT_RULES: ReadwiseImportRules = {
   includePureFeed: false,
 };
+
+export const ReadwiseSourceConfigSchema = Schema.Struct({
+  admission: ReadwiseAdmissionRulesSchema,
+  importRules: ReadwiseImportRulesSchema.pipe(
+    Schema.withDecodingDefault(Effect.succeed({ ...DEFAULT_READWISE_IMPORT_RULES })),
+  ),
+});
+
+export interface ReadwiseSourceConfig {
+  readonly admission: ReadwiseAdmissionRules;
+  readonly importRules: ReadwiseImportRules;
+}
 
 export interface TitleSanitizationConfig {
   readonly slashReplacement: string;
@@ -52,6 +119,72 @@ export const DEFAULT_TITLE_SANITIZATION: TitleSanitizationConfig = {
 export function isValidTitleReplacement(value: string): boolean {
   return !/[/#[\]\r\n]/.test(value);
 }
+
+const TitleReplacementSchema = Schema.String.check(
+  Schema.makeFilter(
+    (value) =>
+      isValidTitleReplacement(value) ||
+      'titleSanitization replacements cannot contain /, #, [, ], or newlines',
+  ),
+);
+
+export const TitleSanitizationConfigSchema = Schema.Struct({
+  slashReplacement: TitleReplacementSchema,
+  hashReplacement: TitleReplacementSchema,
+});
+
+function buildSlotBindingsFields<const Slots extends readonly string[]>(
+  slots: Slots,
+): Record<Slots[number], typeof SlotBindingConfigSchema> {
+  const fields = {} as Record<Slots[number], typeof SlotBindingConfigSchema>;
+  for (const slot of slots) {
+    fields[slot as Slots[number]] = SlotBindingConfigSchema;
+  }
+  return fields;
+}
+
+const TagBindingsSchema = Schema.Struct(buildSlotBindingsFields(PUBLIC_TAG_SLOTS));
+const PropBindingsSchema = Schema.Struct(buildSlotBindingsFields(PUBLIC_PROP_SLOTS));
+
+const multiClassFields = {} as Record<
+  NodePropSlot,
+  Schema.optional<typeof NonEmptyTrimmedString>
+>;
+for (const slot of NODE_PROP_SLOTS) {
+  multiClassFields[slot] = Schema.optional(NonEmptyTrimmedString);
+}
+
+const MultiClassDefaultTagIdentsSchema = Schema.Struct(multiClassFields).pipe(
+  Schema.decode({
+    decode: SchemaGetter.transform((record) => {
+      const cleaned: Partial<Record<NodePropSlot, string>> = {};
+      for (const slot of NODE_PROP_SLOTS) {
+        const value = record[slot];
+        if (value !== undefined) {
+          cleaned[slot] = value;
+        }
+      }
+      return cleaned;
+    }),
+    encode: SchemaGetter.passthrough(),
+  }),
+);
+
+export const GraphSharedConfigV2Schema = Schema.Struct({
+  schemaVersion: Schema.Literal(2),
+  updatedAt: NonEmptyTrimmedString,
+  titleSanitization: TitleSanitizationConfigSchema,
+  sources: Schema.Struct({
+    readwiseReader: ReadwiseSourceConfigSchema,
+  }),
+  bindings: Schema.Struct({
+    tags: TagBindingsSchema,
+    props: PropBindingsSchema,
+    multiClassDefaultTagIdents: MultiClassDefaultTagIdentsSchema.pipe(
+      Schema.withDecodingDefault(Effect.succeed({})),
+    ),
+  }),
+});
 
 export interface GraphSharedConfigV2 {
   readonly schemaVersion: 2;
@@ -71,35 +204,7 @@ export type ParseGraphConfigResult =
   | { readonly ok: true; readonly value: GraphSharedConfigV2 }
   | { readonly ok: false; readonly error: string };
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.trim().length > 0;
-}
-
-function parseBindingTarget(raw: unknown, label: string): BindingTarget | string {
-  if (!isPlainObject(raw)) {
-    return `Invalid binding target for ${label}`;
-  }
-  if (raw.mode === 'default') {
-    if (raw.resolvedIdent === undefined) {
-      return { mode: 'default' };
-    }
-    if (!isNonEmptyString(raw.resolvedIdent)) {
-      return `Invalid resolvedIdent for ${label}`;
-    }
-    return { mode: 'default', resolvedIdent: raw.resolvedIdent };
-  }
-  if (raw.mode === 'existing') {
-    if (!isNonEmptyString(raw.ident)) {
-      return `Invalid existing ident for ${label}`;
-    }
-    return { mode: 'existing', ident: raw.ident };
-  }
-  return `Unsupported binding mode for ${label}`;
-}
+const decodeGraphSharedConfig = Schema.decodeUnknownResult(GraphSharedConfigV2Schema);
 
 function sanitizeBindingTarget(target: BindingTarget): BindingTarget {
   if (target.mode === 'default') {
@@ -108,23 +213,6 @@ function sanitizeBindingTarget(target: BindingTarget): BindingTarget {
       : { mode: 'default' };
   }
   return { mode: 'existing', ident: target.ident };
-}
-
-function parseSlotBindingConfig(raw: unknown, label: string): SlotBindingConfig | string {
-  if (!isPlainObject(raw)) {
-    return `Invalid slot binding for ${label}`;
-  }
-  if (typeof raw.enabled !== 'boolean') {
-    return `Invalid enabled flag for ${label}`;
-  }
-  const target = parseBindingTarget(raw.target, label);
-  if (typeof target === 'string') {
-    return target;
-  }
-  return {
-    enabled: raw.enabled,
-    target,
-  };
 }
 
 function sanitizeSlotBindingConfig(slotCfg: SlotBindingConfig): SlotBindingConfig {
@@ -186,7 +274,7 @@ export function parseGraphSharedConfig(raw: unknown): ParseGraphConfigResult {
     }
   }
 
-  if (!isPlainObject(decoded)) {
+  if (!Predicate.isObject(decoded)) {
     return { ok: false, error: 'Graph config must be an object' };
   }
 
@@ -194,148 +282,11 @@ export function parseGraphSharedConfig(raw: unknown): ParseGraphConfigResult {
     return { ok: false, error: `Unsupported schemaVersion: ${String(decoded.schemaVersion)}` };
   }
 
-  if (!isNonEmptyString(decoded.updatedAt)) {
-    return { ok: false, error: 'updatedAt must be a non-empty string' };
+  const result = decodeGraphSharedConfig(decoded);
+  if (Result.isSuccess(result)) {
+    return { ok: true, value: result.success };
   }
-
-  if (!isPlainObject(decoded.titleSanitization)) {
-    return { ok: false, error: 'titleSanitization must be an object' };
-  }
-  const { slashReplacement, hashReplacement } = decoded.titleSanitization;
-  if (typeof slashReplacement !== 'string' || typeof hashReplacement !== 'string') {
-    return {
-      ok: false,
-      error: 'titleSanitization.slashReplacement and hashReplacement must be strings',
-    };
-  }
-  if (!isValidTitleReplacement(slashReplacement) || !isValidTitleReplacement(hashReplacement)) {
-    return {
-      ok: false,
-      error: 'titleSanitization replacements cannot contain /, #, [, ], or newlines',
-    };
-  }
-  const titleSanitization: TitleSanitizationConfig = {
-    slashReplacement,
-    hashReplacement,
-  };
-
-  if (
-    !isPlainObject(decoded.sources) ||
-    !isPlainObject(decoded.sources.readwiseReader) ||
-    !isPlainObject(decoded.sources.readwiseReader.admission)
-  ) {
-    return { ok: false, error: 'sources.readwiseReader.admission must be an object' };
-  }
-
-  const rawAdmission = decoded.sources.readwiseReader.admission;
-  if (
-    typeof rawAdmission.excludePureFeed !== 'boolean' ||
-    typeof rawAdmission.includeWithHighlights !== 'boolean' ||
-    typeof rawAdmission.includeWithDocumentNote !== 'boolean' ||
-    !Array.isArray(rawAdmission.syncTags)
-  ) {
-    return { ok: false, error: 'Invalid sources.readwiseReader.admission fields' };
-  }
-
-  const syncTags: string[] = [];
-  for (const tag of rawAdmission.syncTags) {
-    if (typeof tag !== 'string') {
-      return { ok: false, error: 'admission.syncTags entries must be strings' };
-    }
-    const trimmed = tag.trim();
-    if (trimmed.length > 0) {
-      syncTags.push(trimmed);
-    }
-  }
-
-  const rawImportRules = decoded.sources.readwiseReader.importRules;
-  let importRules: ReadwiseImportRules = { ...DEFAULT_READWISE_IMPORT_RULES };
-  if (rawImportRules !== undefined) {
-    if (!isPlainObject(rawImportRules)) {
-      return { ok: false, error: 'sources.readwiseReader.importRules must be an object' };
-    }
-    if (typeof rawImportRules.includePureFeed !== 'boolean') {
-      return {
-        ok: false,
-        error: 'sources.readwiseReader.importRules.includePureFeed must be a boolean',
-      };
-    }
-    importRules = {
-      includePureFeed: rawImportRules.includePureFeed,
-    };
-  }
-
-  if (
-    !isPlainObject(decoded.bindings) ||
-    !isPlainObject(decoded.bindings.tags) ||
-    !isPlainObject(decoded.bindings.props)
-  ) {
-    return { ok: false, error: 'bindings.tags and bindings.props must be objects' };
-  }
-
-  const tags = {} as Record<PublicTagSlot, SlotBindingConfig>;
-  for (const slot of PUBLIC_TAG_SLOTS) {
-    const parsedSlot = parseSlotBindingConfig(decoded.bindings.tags[slot], `bindings.tags.${slot}`);
-    if (typeof parsedSlot === 'string') {
-      return { ok: false, error: parsedSlot };
-    }
-    tags[slot] = parsedSlot;
-  }
-
-  const props = {} as Record<PublicPropSlot, SlotBindingConfig>;
-  for (const slot of PUBLIC_PROP_SLOTS) {
-    const parsedSlot = parseSlotBindingConfig(decoded.bindings.props[slot], `bindings.props.${slot}`);
-    if (typeof parsedSlot === 'string') {
-      return { ok: false, error: parsedSlot };
-    }
-    props[slot] = parsedSlot;
-  }
-
-  const multiClassDefaultTagIdents: Partial<Record<NodePropSlot, string>> = {};
-  const rawMulti = decoded.bindings.multiClassDefaultTagIdents;
-  if (rawMulti !== undefined) {
-    if (!isPlainObject(rawMulti)) {
-      return { ok: false, error: 'bindings.multiClassDefaultTagIdents must be an object' };
-    }
-    for (const slot of NODE_PROP_SLOTS) {
-      const value = rawMulti[slot];
-      if (value === undefined) {
-        continue;
-      }
-      if (!isNonEmptyString(value)) {
-        return {
-          ok: false,
-          error: `bindings.multiClassDefaultTagIdents.${slot} must be a non-empty string`,
-        };
-      }
-      multiClassDefaultTagIdents[slot] = value;
-    }
-  }
-
-  return {
-    ok: true,
-    value: {
-      schemaVersion: 2,
-      updatedAt: decoded.updatedAt,
-      titleSanitization,
-      sources: {
-        readwiseReader: {
-          admission: {
-            excludePureFeed: rawAdmission.excludePureFeed,
-            includeWithHighlights: rawAdmission.includeWithHighlights,
-            includeWithDocumentNote: rawAdmission.includeWithDocumentNote,
-            syncTags,
-          },
-          importRules,
-        },
-      },
-      bindings: {
-        tags,
-        props,
-        multiClassDefaultTagIdents,
-      },
-    },
-  };
+  return { ok: false, error: result.failure.message };
 }
 
 export function serializeGraphSharedConfig(config: GraphSharedConfigV2): string {
