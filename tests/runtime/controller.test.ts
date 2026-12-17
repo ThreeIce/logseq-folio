@@ -1636,7 +1636,7 @@ describe('runtime/controller', () => {
 
     releaseBgRefresh();
     await new Promise((resolve) => setTimeout(resolve, 0));
-    controller.dispose();
+    await controller.dispose();
   });
 
   it('preempts live Sync on confirmImport, inserts [[uuid]] strictly before Sync auto-resumes, and preserves Sync cursor until resumed Sync completes', async () => {
@@ -1803,7 +1803,7 @@ describe('runtime/controller', () => {
     expect(env.getStoredSettings().byGraphKey[cfgUuid]?.readwiseCursor.lastUpdatedAfter).toBe(
       '2026-12-07T09:06:00.000Z',
     );
-    controller.dispose();
+    await controller.dispose();
   });
 
   it('does NOT auto-resume Sync when Sync finishes its final doc before preemption takes effect', async () => {
@@ -1923,7 +1923,7 @@ describe('runtime/controller', () => {
 
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(syncFetchCount).toBe(1);
-    controller.dispose();
+    await controller.dispose();
   });
 
   it('coalesces scheduled poll fired during Import and executes it after Import inserts reference', async () => {
@@ -2031,7 +2031,7 @@ describe('runtime/controller', () => {
     await deferredSyncStarted;
     expect(events[0]).toMatch(/^insert:\[\[/);
     expect(events[1]).toBe('sync:deferred_poll');
-    controller.dispose();
+    await controller.dispose();
   });
 
   it('saveConfig aligns includePureFeed (0-API prune on true->false and location=feed widen on false->true) and supports rebuildCatalogCache & loadLocalAnchoredReferences', async () => {
@@ -2215,7 +2215,7 @@ describe('runtime/controller', () => {
     expect(controller.getSnapshot().catalog.entries.map((e) => e.remoteDocId)).toEqual([
       'doc-rebuilt',
     ]);
-    controller.dispose();
+    await controller.dispose();
   });
 
   it('disables graph with token_invalidated on 401 during confirmImport and fences active import on handleGraphChanged', async () => {
@@ -2258,7 +2258,7 @@ describe('runtime/controller', () => {
     });
     expect(clock.getNextFireAtIso()).toBeNull();
     expect(env.getStoredSettings().byGraphKey[cfgUuid]?.enabled).toBe(false);
-    controller.dispose();
+    await controller.dispose();
 
     const { fixture: graphA } = createProvisionedGraphFixture('graph-import-a');
     const graphB = createEmptyGraphFixture('graph-import-b', true);
@@ -2317,7 +2317,7 @@ describe('runtime/controller', () => {
     });
     expect(snapAfterSwitch.uiSurface).toEqual({ kind: 'closed' });
     expect(snapAfterSwitch.catalog.freshness).toEqual({ kind: 'empty' });
-    controllerSwitch.dispose();
+    await controllerSwitch.dispose();
   });
 
   it('guards openImportPicker on busy_importing, token_invalidated, invalid_config, and disables graph on catalog refresh 401', async () => {
@@ -2393,7 +2393,7 @@ describe('runtime/controller', () => {
       ok: false,
       reason: 'token_invalidated',
     });
-    controller.dispose();
+    await controller.dispose();
 
     const invalidGraph = createEmptyGraphFixture('graph-invalid-cfg', true);
     invalidGraph.configPage = {
@@ -2413,7 +2413,7 @@ describe('runtime/controller', () => {
       ok: false,
       reason: 'invalid_config',
     });
-    invalidController.dispose();
+    await invalidController.dispose();
   });
 
   it('tracks ControllerSnapshot.locale via refreshLocale() across boot, openSettingsPanel, and openImportPicker', async () => {
@@ -2458,7 +2458,7 @@ describe('runtime/controller', () => {
     expect(pickerRes.ok).toBe(true);
     expect(controller.getSnapshot().locale).toBe('zh-CN');
 
-    controller.dispose();
+    await controller.dispose();
 
     const blockedGraph = createEmptyGraphFixture('graph-locale-blocked', true);
     const blockedEnv = createMockControllerEnv(blockedGraph);

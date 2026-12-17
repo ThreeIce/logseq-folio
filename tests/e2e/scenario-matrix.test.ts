@@ -2340,7 +2340,7 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
         'logseq-folio-sync-now=Logseq Folio: 立即同步',
       ]);
     } finally {
-      initEn.controller.dispose();
+      await initEn.controller.dispose();
     }
 
     const dbZh = new InMemoryLogseqDb('graph-v2-slash-uninit-zh');
@@ -2371,7 +2371,7 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
         initialTab: 'readwise',
       });
     } finally {
-      initZh.controller.dispose();
+      await initZh.controller.dispose();
     }
   });
 
