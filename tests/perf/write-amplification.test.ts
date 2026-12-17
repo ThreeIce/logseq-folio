@@ -46,7 +46,14 @@ import {
   formatPageFingerprints,
 } from '../../src/reconcile/fingerprint';
 import { reconcileBatch } from '../../src/reconcile/reconcile-batch';
-import { PluginController, type LocalSettingsAdapter } from '../../src/runtime/controller';
+import { makeCatalogStorageFromPort } from '../../src/catalog/storage';
+import type { CatalogStoragePort } from '../../src/catalog/types';
+import {
+  createPluginController,
+  type LocalSettingsAdapter,
+} from '../../src/runtime/folio-controller';
+import { createReadwiseSourceAdapter } from '../../src/sources/readwise/adapter';
+import { createReadwiseCatalogDriver } from '../../src/sources/readwise/catalog-driver';
 import { collectActiveBoundPropIdents } from '../../src/runtime/sync-runner';
 
 interface StoredProperty {
@@ -762,9 +769,25 @@ async function setupControllerWithDocs(
     },
   };
   const nowMs = Date.parse(baseTs);
-  const controller = new PluginController({
+  const memStore = new Map<string, string>();
+  const port: CatalogStoragePort = {
+    async readText(key: string) {
+      return memStore.get(key) ?? null;
+    },
+    async writeText(key: string, content: string) {
+      memStore.set(key, content);
+    },
+    async remove(key: string) {
+      memStore.delete(key);
+    },
+  };
+  const catalogStorage = makeCatalogStorageFromPort(port);
+  const catalogDriver = createReadwiseCatalogDriver(reader, catalogStorage);
+  const sourceAdapter = createReadwiseSourceAdapter(reader, { catalog: catalogDriver });
+  const controller = createPluginController({
     sdk: db.createSdk(),
-    readerClient: reader,
+    sourceAdapter,
+    catalogStorageShape: catalogStorage,
     settingsAdapter,
     clock: createNoopClock(nowMs),
     now: () => nowMs,

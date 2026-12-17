@@ -35,11 +35,11 @@ import {
   makeReadwiseTransientError,
   type SourceError,
 } from '../../src/sources/readwise/errors';
-import type {
-  RawReaderItem,
+import {
   ReaderHttpClient,
-  ReaderListPageResponse,
-  ReaderListParams,
+  type RawReaderItem,
+  type ReaderListPageResponse,
+  type ReaderListParams,
 } from '../../src/sources/readwise/http-client';
 
 function mockVerifyAuth(fn: (token: string) => Promise<boolean> | boolean) {
@@ -71,7 +71,35 @@ function mockListPage(
     }),
   );
 }
-import { PluginController, type LocalSettingsAdapter } from '../../src/runtime/controller';
+import { makeCatalogStorageFromPort } from '../../src/catalog/storage';
+import {
+  createPluginController,
+  type FolioController,
+  type LocalSettingsAdapter,
+  type PluginControllerOptions,
+} from '../../src/runtime/folio-controller';
+import { createReadwiseSourceAdapter } from '../../src/sources/readwise/adapter';
+import { createReadwiseCatalogDriver } from '../../src/sources/readwise/catalog-driver';
+
+function createTestController(
+  options: Omit<PluginControllerOptions, 'sourceAdapter' | 'sourceRegistry'> & {
+    readonly readerClient?: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'>;
+  },
+): FolioController {
+  const catalogStorage = makeCatalogStorageFromPort(
+    options.catalogStorage ?? createMemoryCatalogStorage(),
+  );
+  const readerClient = options.readerClient ?? new ReaderHttpClient();
+  const catalogDriver = createReadwiseCatalogDriver(readerClient, catalogStorage);
+  const sourceAdapter = createReadwiseSourceAdapter(readerClient, {
+    catalog: catalogDriver,
+  });
+  return createPluginController({
+    ...options,
+    sourceAdapter,
+    catalogStorageShape: catalogStorage,
+  });
+}
 
 interface FakeTimer {
   id: number;
@@ -514,7 +542,7 @@ describe('runtime/controller', () => {
     const graph = createEmptyGraphFixture('graph-fresh');
     const env = createMockControllerEnv(graph);
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       settingsAdapter: env.settingsAdapter,
       clock: clock.clock,
@@ -545,7 +573,7 @@ describe('runtime/controller', () => {
       listPage: vi.fn(),
     };
 
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       readerClient,
       settingsAdapter: env.settingsAdapter,
@@ -588,7 +616,7 @@ describe('runtime/controller', () => {
       listPage,
     };
 
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       readerClient,
       settingsAdapter: env.settingsAdapter,
@@ -636,7 +664,7 @@ describe('runtime/controller', () => {
       listPage,
     };
 
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       readerClient,
       settingsAdapter: env.settingsAdapter,
@@ -727,7 +755,7 @@ describe('runtime/controller', () => {
       return { count: 0, nextPageCursor: null, results: [] };
     });
 
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
@@ -769,7 +797,7 @@ describe('runtime/controller', () => {
       listPage,
     };
 
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       readerClient,
       settingsAdapter: env.settingsAdapter,
@@ -809,7 +837,7 @@ describe('runtime/controller', () => {
     const { fixture, config } = createProvisionedGraphFixture('graph-shared');
     const env = createMockControllerEnv(fixture, { byGraphKey: {} });
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       settingsAdapter: env.settingsAdapter,
       clock: clock.clock,
@@ -850,7 +878,7 @@ describe('runtime/controller', () => {
       },
     });
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage: vi.fn() },
       settingsAdapter: env.settingsAdapter,
@@ -894,7 +922,7 @@ describe('runtime/controller', () => {
       nextPageCursor: null,
       results: [],
     }));
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
@@ -971,7 +999,7 @@ describe('runtime/controller', () => {
       byGraphKey: { [sharedConfigPageUuid]: local },
     });
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       settingsAdapter: env.settingsAdapter,
       clock: clock.clock,
@@ -1018,7 +1046,7 @@ describe('runtime/controller', () => {
       },
     });
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       settingsAdapter: env.settingsAdapter,
       clock: clock.clock,
@@ -1069,7 +1097,7 @@ describe('runtime/controller', () => {
       }),
     };
 
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       readerClient,
       settingsAdapter: env.settingsAdapter,
@@ -1144,7 +1172,7 @@ describe('runtime/controller', () => {
       ),
     };
 
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       readerClient,
       settingsAdapter: env.settingsAdapter,
@@ -1195,7 +1223,7 @@ describe('runtime/controller', () => {
       })),
     };
 
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       readerClient,
       settingsAdapter: env.settingsAdapter,
@@ -1249,7 +1277,7 @@ describe('runtime/controller', () => {
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
     const listPage = vi.fn();
 
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
@@ -1299,7 +1327,7 @@ describe('runtime/controller', () => {
     const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
     try {
-      const controller = new PluginController({
+      const controller = createTestController({
         sdk: env.sdk,
         readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage: vi.fn() },
         settingsAdapter: env.settingsAdapter,
@@ -1372,7 +1400,7 @@ describe('runtime/controller', () => {
       },
     );
 
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
@@ -1424,7 +1452,7 @@ describe('runtime/controller', () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
     try {
-      const controller = new PluginController({
+      const controller = createTestController({
         sdk: env.sdk,
         readerClient: {
           verifyAuth: mockVerifyAuth(async () => true),
@@ -1464,7 +1492,7 @@ describe('runtime/controller', () => {
       releaseVerify = resolve;
     });
 
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       readerClient: {
         verifyAuth: mockVerifyAuth(async () => {
@@ -1496,7 +1524,7 @@ describe('runtime/controller', () => {
   it('enforces openImportPicker availability guards and opens warm cached picker in 0ms without blocking on background refresh', async () => {
     const mdGraph = createEmptyGraphFixture('graph-md', false);
     const mdEnv = createMockControllerEnv(mdGraph);
-    const mdController = new PluginController({
+    const mdController = createTestController({
       sdk: mdEnv.sdk,
       settingsAdapter: mdEnv.settingsAdapter,
       catalogStorage: createMemoryCatalogStorage(),
@@ -1513,7 +1541,7 @@ describe('runtime/controller', () => {
 
     const freshGraph = createEmptyGraphFixture('graph-fresh-picker', true);
     const freshEnv = createMockControllerEnv(freshGraph);
-    const freshController = new PluginController({
+    const freshController = createTestController({
       sdk: freshEnv.sdk,
       settingsAdapter: freshEnv.settingsAdapter,
       catalogStorage: createMemoryCatalogStorage(),
@@ -1579,7 +1607,7 @@ describe('runtime/controller', () => {
       return { count: 0, nextPageCursor: null, results: [] };
     });
 
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
@@ -1731,7 +1759,7 @@ describe('runtime/controller', () => {
       },
     );
 
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
@@ -1869,7 +1897,7 @@ describe('runtime/controller', () => {
       },
     );
 
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
@@ -1978,7 +2006,7 @@ describe('runtime/controller', () => {
       },
     );
 
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
@@ -2128,7 +2156,7 @@ describe('runtime/controller', () => {
       },
     );
 
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
       settingsAdapter: env.settingsAdapter,
@@ -2203,7 +2231,7 @@ describe('runtime/controller', () => {
     const env = createMockControllerEnv(fixture, { byGraphKey: { [cfgUuid]: local } });
     const clock = new DeterministicClock('2026-12-07T10:00:00.000Z');
 
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       readerClient: {
         verifyAuth: mockVerifyAuth(async () => true),
@@ -2252,7 +2280,7 @@ describe('runtime/controller', () => {
     });
     let capturedAbortSignal: AbortSignal | undefined;
 
-    const controllerSwitch = new PluginController({
+    const controllerSwitch = createTestController({
       sdk: envSwitch.sdk,
       readerClient: {
         verifyAuth: mockVerifyAuth(async () => true),
@@ -2318,7 +2346,7 @@ describe('runtime/controller', () => {
     });
     let authFailOnCatalog = false;
 
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       readerClient: {
         verifyAuth: mockVerifyAuth(async () => true),
@@ -2375,7 +2403,7 @@ describe('runtime/controller', () => {
       rawConfig: '{not-valid-json',
     };
     const invalidEnv = createMockControllerEnv(invalidGraph);
-    const invalidController = new PluginController({
+    const invalidController = createTestController({
       sdk: invalidEnv.sdk,
       settingsAdapter: invalidEnv.settingsAdapter,
       catalogStorage: createMemoryCatalogStorage(),
@@ -2404,7 +2432,7 @@ describe('runtime/controller', () => {
     let preferredLanguage: string | undefined = 'zh-CN';
     env.sdk.App.getUserConfigs = vi.fn(async () => ({ preferredLanguage }) as never);
 
-    const controller = new PluginController({
+    const controller = createTestController({
       sdk: env.sdk,
       readerClient: {
         verifyAuth: mockVerifyAuth(async () => true),
@@ -2436,7 +2464,7 @@ describe('runtime/controller', () => {
     const blockedEnv = createMockControllerEnv(blockedGraph);
     let blockedLang = 'en';
     blockedEnv.sdk.App.getUserConfigs = vi.fn(async () => ({ preferredLanguage: blockedLang }) as never);
-    const blockedController = new PluginController({
+    const blockedController = createTestController({
       sdk: blockedEnv.sdk,
       settingsAdapter: blockedEnv.settingsAdapter,
       catalogStorage: createMemoryCatalogStorage(),
@@ -2452,6 +2480,281 @@ describe('runtime/controller', () => {
       expect(blockedPickerRes.message).toContain('初始化');
     }
     expect(blockedController.getSnapshot().locale).toBe('zh-CN');
-    blockedController.dispose();
+    await blockedController.dispose();
+  });
+
+  it('serializes concurrent boot() and handleGraphChanged() without rejecting superseded callers', async () => {
+    const graphA = createEmptyGraphFixture('graph-race-A');
+    const graphB = createEmptyGraphFixture('graph-race-B');
+    const env = createMockControllerEnv(graphA);
+    const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
+
+    const releaseFirstCheckRef: { current: (() => void) | null } = { current: null };
+    let checkCalls = 0;
+    env.sdk.App.checkCurrentIsDbGraph = vi.fn(async () => {
+      checkCalls += 1;
+      if (checkCalls === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirstCheckRef.current = resolve;
+        });
+      }
+      return true;
+    });
+
+    const controller = createTestController({
+      sdk: env.sdk,
+      settingsAdapter: env.settingsAdapter,
+      clock: clock.clock,
+      now: clock.api.now,
+    });
+
+    const firstBootPromise = controller.boot();
+    await Promise.resolve();
+
+    env.switchGraph(graphB);
+    const secondBootPromise = controller.handleGraphChanged();
+    releaseFirstCheckRef.current?.();
+
+    const [firstSnap, secondSnap] = await Promise.all([firstBootPromise, secondBootPromise]);
+    expect(firstSnap).toBeDefined();
+    expect(secondSnap.graphKey).toBe('graph-race-B');
+    expect(secondSnap.lifecycle).toEqual({
+      status: 'disabled',
+      graphKey: 'graph-race-B',
+      reason: 'fresh_install',
+      lastError: null,
+    });
+    expect(controller.getSnapshot().graphKey).toBe('graph-race-B');
+
+    await controller.dispose();
+  });
+
+  it('maps interrupted initializeAndEnable, saveConfig, and confirmImport to structured { ok: false } results', async () => {
+    const graphA = createEmptyGraphFixture('graph-int-A');
+    const graphB = createEmptyGraphFixture('graph-int-B');
+    const env = createMockControllerEnv(graphA);
+    const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
+
+    let holdVerify = false;
+    const releaseVerifyRef: { current: (() => void) | null } = { current: null };
+    let holdListPage = false;
+    const releaseListPageRef: { current: (() => void) | null } = { current: null };
+
+    const readerClient: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'> = {
+      verifyAuth: mockVerifyAuth(async () => {
+        if (holdVerify) {
+          await new Promise<void>((resolve) => {
+            releaseVerifyRef.current = resolve;
+          });
+        }
+        return true;
+      }),
+      listPage: mockListPage(async () => {
+        if (holdListPage) {
+          await new Promise<void>((resolve) => {
+            releaseListPageRef.current = resolve;
+          });
+        }
+        return { count: 0, nextPageCursor: null, results: [] };
+      }),
+    };
+
+    const controller = createTestController({
+      sdk: env.sdk,
+      readerClient,
+      settingsAdapter: env.settingsAdapter,
+      clock: clock.clock,
+      now: clock.api.now,
+    });
+
+    await controller.boot();
+
+    holdVerify = true;
+    const initPromise = controller.initializeAndEnable(createDefaultGraphConfig(), {
+      readwiseAccessToken: 'rw_token_int_1',
+      autoSyncEnabled: false,
+      pollIntervalMinutes: 30,
+    });
+    await Promise.resolve();
+    env.switchGraph(graphB);
+    const switchAfterInit = controller.handleGraphChanged();
+    releaseVerifyRef.current?.();
+    const [initRes] = await Promise.all([initPromise, switchAfterInit]);
+    expect(initRes.ok).toBe(false);
+    if (!initRes.ok) {
+      expect(initRes.error.code).toBe('GRAPH_CHANGED');
+    }
+
+    holdVerify = false;
+    const initOk = await controller.initializeAndEnable(createDefaultGraphConfig(), {
+      readwiseAccessToken: 'rw_token_int_2',
+      autoSyncEnabled: false,
+      pollIntervalMinutes: 30,
+    });
+    expect(initOk.ok).toBe(true);
+
+    holdVerify = true;
+    const savePromise = controller.saveConfig(createDefaultGraphConfig(), {
+      readwiseAccessToken: 'rw_token_int_3',
+    });
+    await Promise.resolve();
+    env.switchGraph(graphA);
+    const switchAfterSave = controller.handleGraphChanged();
+    releaseVerifyRef.current?.();
+    const [saveRes] = await Promise.all([savePromise, switchAfterSave]);
+    expect(saveRes.ok).toBe(false);
+    if (!saveRes.ok) {
+      expect(saveRes.error.code).toBe('GRAPH_CHANGED');
+    }
+
+    holdVerify = false;
+    const initOkA = await controller.initializeAndEnable(createDefaultGraphConfig(), {
+      readwiseAccessToken: 'rw_token_int_4',
+      autoSyncEnabled: false,
+      pollIntervalMinutes: 30,
+    });
+    expect(initOkA.ok).toBe(true);
+
+    holdListPage = true;
+    const importPromise = controller.confirmImport('doc-interrupted', 'Interrupted Doc');
+    await Promise.resolve();
+    env.switchGraph(graphB);
+    const switchAfterImport = controller.handleGraphChanged();
+    releaseListPageRef.current?.();
+    const [importRes] = await Promise.all([importPromise, switchAfterImport]);
+    expect(importRes.ok).toBe(false);
+    if (!importRes.ok) {
+      expect(importRes.kind).toBe('cancelled');
+    }
+
+    await controller.dispose();
+  });
+
+  it('makes dispose() idempotent and guards post-dispose calls safely', async () => {
+    const graph = createEmptyGraphFixture('graph-dispose-idempotent');
+    const env = createMockControllerEnv(graph);
+    const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
+    const controller = createTestController({
+      sdk: env.sdk,
+      settingsAdapter: env.settingsAdapter,
+      clock: clock.clock,
+      now: clock.api.now,
+    });
+
+    await controller.boot();
+
+    const p1 = controller.dispose();
+    const p2 = controller.dispose();
+    await Promise.all([p1, p2]);
+    await controller.dispose();
+
+    const listener = vi.fn();
+    const unsub = controller.subscribe(listener);
+    controller.openSettingsPanel('sync');
+    controller.closeUiSurface();
+    expect(listener).not.toHaveBeenCalled();
+    unsub();
+
+    expect(controller.cancelSync()).toBe(false);
+    expect((await controller.boot()).graphKey).toBe('graph-dispose-idempotent');
+    expect((await controller.handleGraphChanged()).graphKey).toBe('graph-dispose-idempotent');
+    expect(await controller.triggerSync('manual')).toBeNull();
+    expect(await controller.enableAutoSync()).toBeNull();
+    expect((await controller.testToken('rw_any')).ok).toBe(false);
+    expect((await controller.openImportPicker()).ok).toBe(false);
+    expect((await controller.confirmImport('doc-1')).ok).toBe(false);
+    expect((await controller.initializeAndEnable(createDefaultGraphConfig(), {
+      readwiseAccessToken: 'rw_any',
+      pollIntervalMinutes: 30,
+    })).ok).toBe(false);
+    expect((await controller.saveConfig(createDefaultGraphConfig())).ok).toBe(false);
+  });
+
+  it('closes uiSurface quietly on dispose() without firing listeners and blocks late schema refresh writes', async () => {
+    const graph = createEmptyGraphFixture('graph-dispose-quiet');
+    const env = createMockControllerEnv(graph);
+    const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
+    const releasePropsRef: { current: (() => void) | null } = { current: null };
+    const origGetAllProps = env.sdk.Editor.getAllProperties;
+    env.sdk.Editor.getAllProperties = vi.fn(async () => {
+      await new Promise<void>((resolve) => {
+        releasePropsRef.current = resolve;
+      });
+      return await origGetAllProps();
+    });
+
+    const controller = createTestController({
+      sdk: env.sdk,
+      settingsAdapter: env.settingsAdapter,
+      clock: clock.clock,
+      now: clock.api.now,
+    });
+
+    controller.openSettingsPanel('sync');
+    expect(controller.getSnapshot().uiSurface.kind).toBe('panel');
+
+    const listener = vi.fn();
+    controller.subscribe(listener);
+
+    const refreshPromise = controller.refreshSchemaCatalog();
+    await Promise.resolve();
+
+    const disposePromise = controller.dispose();
+    releasePropsRef.current?.();
+    await Promise.all([disposePromise, refreshPromise]);
+
+    expect(listener).not.toHaveBeenCalled();
+    expect(controller.getSnapshot().uiSurface).toEqual({ kind: 'closed' });
+    expect(controller.getSnapshot().schemaCatalog).toBeNull();
+  });
+
+  it('aborts in-flight openImportPicker cleanly during handleGraphChanged without mutating uiSurface', async () => {
+    const { fixture: graphA } = createProvisionedGraphFixture('graph-picker-A');
+    const graphB = createEmptyGraphFixture('graph-picker-B');
+    const cfgUuidA = graphA.configPage!.uuid;
+    const localA = {
+      ...createDefaultGraphLocalState('fresh_init'),
+      readwiseAccessToken: 'rw_token_picker_12345',
+      enabled: true,
+      autoSyncEnabled: false,
+    };
+    const env = createMockControllerEnv(graphA, { byGraphKey: { [cfgUuidA]: localA } });
+    const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
+
+    const releaseCaptureRef: { current: (() => void) | null } = { current: null };
+    const captureEnteredRef: { current: (() => void) | null } = { current: null };
+    const captureEntered = new Promise<void>((resolve) => {
+      captureEnteredRef.current = resolve;
+    });
+    env.sdk.Editor.getCurrentBlock = vi.fn(async () => {
+      captureEnteredRef.current?.();
+      await new Promise<void>((resolve) => {
+        releaseCaptureRef.current = resolve;
+      });
+      return null;
+    });
+
+    const controller = createTestController({
+      sdk: env.sdk,
+      settingsAdapter: env.settingsAdapter,
+      clock: clock.clock,
+      now: clock.api.now,
+    });
+
+    await controller.boot();
+
+    const pickerPromise = controller.openImportPicker();
+    await captureEntered;
+
+    env.switchGraph(graphB);
+    const switchPromise = controller.handleGraphChanged();
+    releaseCaptureRef.current?.();
+
+    const [pickerRes] = await Promise.all([pickerPromise, switchPromise]);
+    expect(pickerRes.ok).toBe(false);
+    expect(controller.getSnapshot().uiSurface).toEqual({ kind: 'closed' });
+    expect(controller.getSnapshot().graphKey).toBe('graph-picker-B');
+
+    await controller.dispose();
   });
 });

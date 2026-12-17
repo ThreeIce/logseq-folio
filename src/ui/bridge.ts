@@ -5,7 +5,7 @@ import { redactError } from '../dev/redact';
 import type { PluginLifecycleState } from '../domain/types';
 import { getMessages } from '../i18n/dictionary';
 import { DEFAULT_LOCALE, type SupportedLocale } from '../i18n/locale';
-import type { PluginController, UiSurfaceState } from '../runtime/controller';
+import type { FolioController, UiSurfaceState } from '../runtime/folio-controller';
 import { App } from './App';
 import { ImportPicker } from './ImportPicker';
 
@@ -254,7 +254,7 @@ function applyResolvedThemeTokens(values: Record<string, string | undefined> | n
 }
 
 function RootSurface(props: {
-  readonly controller: PluginController;
+  readonly controller: FolioController;
   readonly focusToken: number;
 }) {
   const { controller, focusToken } = props;
@@ -293,7 +293,7 @@ function syncDocumentLang(locale: SupportedLocale): void {
 
 export function registerLocalizedCommandPalette(
   sdk: ILSPluginUser,
-  controller: PluginController,
+  controller: FolioController,
   key: string,
   getLabel: (locale: SupportedLocale) => string,
   action: () => void | Promise<void>,
@@ -337,7 +337,7 @@ export function registerLocalizedCommandPalette(
   };
 }
 
-export function mountPluginUI(sdk: ILSPluginUser, controller: PluginController): () => void {
+export function mountPluginUI(sdk: ILSPluginUser, controller: FolioController): () => void {
   let disposed = false;
   let themeSyncSeq = 0;
 

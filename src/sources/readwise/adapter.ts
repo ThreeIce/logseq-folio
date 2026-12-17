@@ -121,7 +121,7 @@ export class ReadwiseSourceAdapter implements SourceAdapter {
   fetchSingleDoc(ctx: SourceSingleDocContext): Effect.Effect<RemoteDocBundle, SourceError> {
     const client = this.client;
     const catalog = this.catalog;
-    const coordinator = this.catalogCoordinator;
+    const coordinator = ctx.catalogCoordinator ?? this.catalogCoordinator;
     const token = ctx.credentials.token;
     const secrets = buildTokenSecrets(token);
 

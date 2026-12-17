@@ -2,20 +2,29 @@ import '@logseq/libs';
 import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
 import { redactError } from './dev/redact';
 import { getMessages } from './i18n/dictionary';
-import { PluginController, type ControllerSnapshot } from './runtime/controller';
+import {
+  createCatalogStorageForSdk,
+  createPluginController,
+  type ControllerSnapshot,
+  type FolioController,
+} from './runtime/folio-controller';
+import { createReadwiseSourceAdapter } from './sources/readwise/adapter';
+import { createReadwiseCatalogDriver } from './sources/readwise/catalog-driver';
+import { ReaderHttpClient } from './sources/readwise/http-client';
+import { createSourceRegistry } from './sources/registry';
 import { mountPluginUI, registerLocalizedCommandPalette } from './ui/bridge';
 
 export interface PluginInitResult {
   readonly isDbGraph: boolean;
   readonly devProbeRegistered: boolean;
-  readonly controller: PluginController;
+  readonly controller: FolioController;
   readonly snapshot: ControllerSnapshot;
 }
 
-let activeController: PluginController | null = null;
+let activeController: FolioController | null = null;
 let activeUiDispose: (() => void) | null = null;
 
-export function getActiveController(): PluginController | null {
+export function getActiveController(): FolioController | null {
   return activeController;
 }
 
@@ -25,10 +34,22 @@ export async function initializePlugin(sdk: ILSPluginUser = logseq): Promise<Plu
     activeUiDispose = null;
   }
   if (activeController) {
-    activeController.dispose();
+    await activeController.dispose();
   }
 
-  const controller = new PluginController({ sdk });
+  const catalogStorage = createCatalogStorageForSdk(sdk);
+  const readerClient = new ReaderHttpClient();
+  const catalogDriver = createReadwiseCatalogDriver(readerClient, catalogStorage);
+  const readwiseAdapter = createReadwiseSourceAdapter(readerClient, {
+    catalog: catalogDriver,
+  });
+  const sourceRegistry = createSourceRegistry([readwiseAdapter]);
+
+  const controller = createPluginController({
+    sdk,
+    sourceRegistry,
+    catalogStorageShape: catalogStorage,
+  });
   activeController = controller;
   const disposeUi = mountPluginUI(sdk, controller);
   const disposeSyncCommand = registerLocalizedCommandPalette(
@@ -105,7 +126,7 @@ export async function initializePlugin(sdk: ILSPluginUser = logseq): Promise<Plu
       if (activeUiDispose === disposeAllUi) {
         activeUiDispose = null;
       }
-      controller.dispose();
+      await controller.dispose();
       if (activeController === controller) {
         activeController = null;
       }

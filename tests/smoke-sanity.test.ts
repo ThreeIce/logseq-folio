@@ -106,7 +106,7 @@ describe('plugin shell', () => {
       status: 'disabled',
       reason: 'fresh_install',
     });
-    mod.getActiveController()?.dispose();
+    await mod.getActiveController()?.dispose();
   });
 });
 

@@ -29,7 +29,16 @@ import type {
   ReaderListPageResponse,
   ReaderListParams,
 } from '../../src/sources/readwise/http-client';
-import { PluginController, type LocalSettingsAdapter } from '../../src/runtime/controller';
+import { makeCatalogStorageFromPort } from '../../src/catalog/storage';
+import type { CatalogStoragePort } from '../../src/catalog/types';
+import {
+  createPluginController,
+  type FolioController,
+  type LocalSettingsAdapter,
+  type PluginControllerOptions,
+} from '../../src/runtime/folio-controller';
+import { createReadwiseSourceAdapter } from '../../src/sources/readwise/adapter';
+import { createReadwiseCatalogDriver } from '../../src/sources/readwise/catalog-driver';
 
 vi.mock('@logseq/libs', () => ({}));
 
@@ -1061,11 +1070,45 @@ class MockReaderServer implements Pick<ReaderHttpClient, 'verifyAuth' | 'listPag
   }
 }
 
+function createInMemoryCatalogStoragePort(): CatalogStoragePort {
+  const store = new Map<string, string>();
+  return {
+    async readText(key: string): Promise<string | null> {
+      return store.get(key) ?? null;
+    },
+    async writeText(key: string, content: string): Promise<void> {
+      store.set(key, content);
+    },
+    async remove(key: string): Promise<void> {
+      store.delete(key);
+    },
+  };
+}
+
+function createReadwiseTestController(
+  options: Omit<PluginControllerOptions, 'sourceAdapter' | 'sourceRegistry'> & {
+    readonly readerClient: Pick<ReaderHttpClient, 'verifyAuth' | 'listPage'>;
+  },
+): FolioController {
+  const catalogStorage = makeCatalogStorageFromPort(
+    options.catalogStorage ?? createInMemoryCatalogStoragePort(),
+  );
+  const catalogDriver = createReadwiseCatalogDriver(options.readerClient, catalogStorage);
+  const sourceAdapter = createReadwiseSourceAdapter(options.readerClient, {
+    catalog: catalogDriver,
+  });
+  return createPluginController({
+    ...options,
+    sourceAdapter,
+    catalogStorageShape: catalogStorage,
+  });
+}
+
 interface E2eHarness {
   readonly db: InMemoryLogseqDb;
   readonly reader: MockReaderServer;
   readonly clock: DeterministicClock;
-  readonly controller: PluginController;
+  readonly controller: FolioController;
   readonly getSettings: () => LocalPluginSettings;
   readonly switchDb: (nextDb: InMemoryLogseqDb) => void;
 }
@@ -1094,7 +1137,7 @@ function createE2eHarness(
     },
   };
 
-  const controller = new PluginController({
+  const controller = createReadwiseTestController({
     sdk: delegatingSdk,
     readerClient: reader,
     settingsAdapter,
@@ -1915,7 +1958,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     expect(harness.getSettings().byGraphKey[configPageUuidA]?.readwiseAccessToken).toBe('rw_token_A');
     expect(harness.getSettings().byGraphKey[configPageUuidA]?.readwiseCursor).toEqual(cursorA);
 
-    const deviceTwoController = new PluginController({
+    const deviceTwoController = createReadwiseTestController({
       sdk: dbA.createSdk(),
       readerClient: reader,
       settingsAdapter: {

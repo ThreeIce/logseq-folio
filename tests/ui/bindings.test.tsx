@@ -25,8 +25,8 @@ import type {
 import type {
   ControllerListener,
   ControllerSnapshot,
-  PluginController,
-} from '../../src/runtime/controller';
+  FolioController,
+} from '../../src/runtime/folio-controller';
 import { App } from '../../src/ui/App';
 import {
   getToolbarBadgeState,
@@ -114,14 +114,14 @@ function createFakeController(initial: PartialControllerSnapshot) {
       return cat;
     }),
     testToken: vi.fn(async () => ({ ok: true as const })),
-    initializeAndEnable: vi.fn<PluginController['initializeAndEnable']>(
+    initializeAndEnable: vi.fn<FolioController['initializeAndEnable']>(
       async (draftConfig) => ({
         ok: true as const,
         config: draftConfig,
         configPageUuid: 'cfg-page-uuid',
       }),
     ),
-    saveConfig: vi.fn<PluginController['saveConfig']>(
+    saveConfig: vi.fn<FolioController['saveConfig']>(
       async (nextConfig) => ({
         ok: true as const,
         config: nextConfig,
@@ -153,7 +153,7 @@ function createFakeController(initial: PartialControllerSnapshot) {
   };
 
   return {
-    controller: controller as unknown as PluginController,
+    controller: controller as unknown as FolioController,
     spies: controller,
     emit,
   };

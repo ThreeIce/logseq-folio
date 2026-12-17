@@ -6,7 +6,6 @@ import * as Exit from 'effect/Exit';
 import * as Fiber from 'effect/Fiber';
 import * as FiberHandle from 'effect/FiberHandle';
 import * as FiberSet from 'effect/FiberSet';
-import * as Layer from 'effect/Layer';
 import * as Option from 'effect/Option';
 import * as Schema from 'effect/Schema';
 import * as Scope from 'effect/Scope';
@@ -73,9 +72,7 @@ export interface WriteLaneShape {
   readonly abortAll: (reason: 'graph_changed' | 'dispose') => Effect.Effect<void>;
 }
 
-export class WriteLane extends Context.Service<WriteLane, WriteLaneShape>()('WriteLane') {
-  static readonly layer: Layer.Layer<WriteLane> = Layer.effect(WriteLane, makeWriteLane());
-}
+export class WriteLane extends Context.Service<WriteLane, WriteLaneShape>()('WriteLane') {}
 
 interface ActiveSyncSlot {
   readonly runId: string;

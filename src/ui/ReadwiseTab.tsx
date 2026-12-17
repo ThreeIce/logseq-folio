@@ -7,7 +7,7 @@ import type {
 import { MIN_POLL_INTERVAL_MINUTES } from '../config/local-config';
 import { formatProgress, formatUserError, type I18nDictionary } from '../i18n/dictionary';
 import type { SupportedLocale } from '../i18n/locale';
-import type { TokenTestResult } from '../runtime/controller';
+import type { TokenTestResult } from '../runtime/folio-controller';
 import { useI18n } from './i18n';
 
 export interface ReadwiseTabProps {

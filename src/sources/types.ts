@@ -1,5 +1,6 @@
 import type * as Effect from 'effect/Effect';
 import * as Schema from 'effect/Schema';
+import type { CatalogCoordinator } from '../catalog/catalog-coordinator';
 import type { CatalogState } from '../catalog/catalog-reducer';
 import type { CatalogFreshnessState, CatalogIngestSyncParams } from '../catalog/types';
 import type { RemoteDocBundle, SourceId, UserFacingError } from '../domain/types';
@@ -94,6 +95,7 @@ export interface SourceSingleDocContext {
   readonly credentials: SourceCredentials;
   readonly remoteDocId: string;
   readonly includePureFeed?: boolean;
+  readonly catalogCoordinator?: CatalogCoordinator;
   readonly beforeCommit?: Effect.Effect<SingleDocCommitGate>;
   readonly onProgress?: (progress: ProgressDescriptor) => void;
 }

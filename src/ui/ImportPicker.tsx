@@ -19,9 +19,9 @@ import type { SupportedLocale } from '../i18n/locale';
 import { escapePageTitle } from '../reconcile/title-resolver';
 import type {
   ControllerSnapshot,
-  PluginController,
+  FolioController,
   SettingsTabId,
-} from '../runtime/controller';
+} from '../runtime/folio-controller';
 import { I18nProvider, useI18n } from './i18n';
 import './styles.css';
 
@@ -43,7 +43,7 @@ export type PickerSessionState =
     };
 
 export interface ImportPickerProps {
-  readonly controller: PluginController;
+  readonly controller: FolioController;
   readonly onOpenSettings: (tab: SettingsTabId) => void;
   readonly focusToken?: number;
   readonly now?: () => number;
@@ -272,7 +272,7 @@ export function ImportPicker(props: ImportPickerProps) {
 }
 
 function ImportPickerContent(props: {
-  readonly controller: PluginController;
+  readonly controller: FolioController;
   readonly snapshot: ControllerSnapshot;
   readonly onOpenSettings: (tab: SettingsTabId) => void;
   readonly focusToken: number;

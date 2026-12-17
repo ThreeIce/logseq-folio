@@ -4,7 +4,6 @@ import * as Effect from 'effect/Effect';
 import * as Fiber from 'effect/Fiber';
 import * as FiberHandle from 'effect/FiberHandle';
 import * as FiberSet from 'effect/FiberSet';
-import * as Layer from 'effect/Layer';
 import * as Scope from 'effect/Scope';
 import { MIN_POLL_INTERVAL_MINUTES } from '../config/local-config';
 
@@ -32,12 +31,7 @@ export interface SyncSchedulerShape {
 
 export class SyncScheduler extends Context.Service<SyncScheduler, SyncSchedulerShape>()(
   'SyncScheduler',
-) {
-  static readonly layer: Layer.Layer<SyncScheduler> = Layer.effect(
-    SyncScheduler,
-    makeSyncScheduler(),
-  );
-}
+) {}
 
 function normalizePollIntervalMinutes(minutes: number): number {
   if (!Number.isFinite(minutes)) {

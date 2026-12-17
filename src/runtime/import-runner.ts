@@ -4,6 +4,7 @@ import * as Deferred from 'effect/Deferred';
 import * as Effect from 'effect/Effect';
 import * as Exit from 'effect/Exit';
 import * as Fiber from 'effect/Fiber';
+import type { CatalogCoordinator } from '../catalog/catalog-coordinator';
 import { redactError, redactText } from '../dev/redact';
 import type { ReferencePageIdentity, RemoteDocBundle, UserFacingError } from '../domain/types';
 import {
@@ -35,6 +36,7 @@ export interface ExecuteImportRunParams {
   readonly sourceAdapter: Pick<SourceAdapter, 'fetchSingleDoc'>;
   readonly token: string;
   readonly remoteDocId: string;
+  readonly catalogCoordinator?: CatalogCoordinator;
   readonly onPhase?: (phase: 'fetching_doc' | 'writing_graph', detail?: ProgressDescriptor) => void;
 }
 
@@ -172,6 +174,9 @@ export function executeImportRun(
         .fetchSingleDoc({
           credentials: { token: params.token },
           remoteDocId: params.remoteDocId,
+          ...(params.catalogCoordinator !== undefined
+            ? { catalogCoordinator: params.catalogCoordinator }
+            : {}),
           beforeCommit: Deferred.await(commitGate),
           onProgress: emitFetchProgress,
         })

@@ -41,9 +41,9 @@ import {
 import type { SupportedLocale } from '../i18n/locale';
 import type {
   ControllerSnapshot,
-  PluginController,
+  FolioController,
   SettingsTabId,
-} from '../runtime/controller';
+} from '../runtime/folio-controller';
 import { I18nProvider, useI18n } from './i18n';
 import { ReadwiseTab } from './ReadwiseTab';
 import { SchemaTab } from './SchemaTab';
@@ -53,7 +53,7 @@ import './styles.css';
 export type AppTab = SettingsTabId;
 
 export interface AppProps {
-  readonly controller: PluginController;
+  readonly controller: FolioController;
   readonly onClose?: () => void;
   readonly initialTab?: AppTab;
 }
@@ -257,7 +257,7 @@ export function App(props: AppProps) {
 }
 
 function AppContent(props: {
-  readonly controller: PluginController;
+  readonly controller: FolioController;
   readonly snapshot: ControllerSnapshot;
   readonly onClose?: () => void;
   readonly initialTab: AppTab;

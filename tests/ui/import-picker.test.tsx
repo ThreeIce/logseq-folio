@@ -13,8 +13,8 @@ import type {
   ConfirmImportResult,
   ControllerListener,
   ControllerSnapshot,
-  PluginController,
-} from '../../src/runtime/controller';
+  FolioController,
+} from '../../src/runtime/folio-controller';
 import { ImportPicker } from '../../src/ui/ImportPicker';
 
 function flushUi(): Promise<void> {
@@ -126,7 +126,7 @@ function createFakePickerController(options: {
   };
 
   return {
-    controller: spies as unknown as PluginController,
+    controller: spies as unknown as FolioController,
     spies,
     emit,
     getSnapshot: () => snapshot,
