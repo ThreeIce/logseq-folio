@@ -162,6 +162,7 @@ export const zhCNMessages = {
       sectionTitle: '连接',
       tokenLabel: 'Readwise Access Token',
       tokenDesc: '仅保存在本机，按图谱独立，绝不写入图谱页面或日志。',
+      getTokenLink: '获取 Token ↗',
       tokenPlaceholder: '粘贴 Readwise Access Token',
       show: '显示',
       hide: '隐藏',

@@ -56,6 +56,7 @@ export interface AppProps {
   readonly controller: FolioController;
   readonly onClose?: () => void;
   readonly initialTab?: AppTab;
+  readonly onOpenExternalLink?: (url: string) => void;
 }
 
 interface LocalPrefsDraft {
@@ -236,7 +237,7 @@ function hasSchemaBindingChanges(
 }
 
 export function App(props: AppProps) {
-  const { controller, onClose, initialTab = 'sync' } = props;
+  const { controller, onClose, initialTab = 'sync', onOpenExternalLink } = props;
   const [snapshot, setSnapshot] = useState<ControllerSnapshot>(() => controller.getSnapshot());
 
   useEffect(() => {
@@ -251,6 +252,7 @@ export function App(props: AppProps) {
         snapshot={snapshot}
         onClose={onClose}
         initialTab={initialTab}
+        onOpenExternalLink={onOpenExternalLink}
       />
     </I18nProvider>
   );
@@ -261,8 +263,9 @@ function AppContent(props: {
   readonly snapshot: ControllerSnapshot;
   readonly onClose?: () => void;
   readonly initialTab: AppTab;
+  readonly onOpenExternalLink?: (url: string) => void;
 }) {
-  const { controller, snapshot, onClose, initialTab } = props;
+  const { controller, snapshot, onClose, initialTab, onOpenExternalLink } = props;
   const { locale, t } = useI18n();
 
   const [activeTab, setActiveTab] = useState<AppTab>(initialTab);
@@ -883,6 +886,7 @@ function AppContent(props: {
                 onAdmissionChange={handleAdmissionChange}
                 onImportRulesChange={handleImportRulesChange}
                 onRebuildCatalogCache={() => controller.rebuildCatalogCache()}
+                onOpenExternalLink={onOpenExternalLink}
               />
             )}
 

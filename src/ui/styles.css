@@ -527,6 +527,19 @@ input[type='checkbox'] {
   margin-top: 2px;
 }
 
+.folio-inline-link {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--folio-accent);
+  text-decoration: none;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.folio-inline-link:hover {
+  text-decoration: underline;
+}
+
 .folio-row-actions {
   display: flex;
   align-items: center;

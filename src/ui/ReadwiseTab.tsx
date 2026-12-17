@@ -10,6 +10,8 @@ import type { SupportedLocale } from '../i18n/locale';
 import type { TokenTestResult } from '../runtime/folio-controller';
 import { useI18n } from './i18n';
 
+const READWISE_ACCESS_TOKEN_URL = 'https://readwise.io/access_token';
+
 export interface ReadwiseTabProps {
   readonly graphKey: string | null;
   readonly token: string;
@@ -25,6 +27,7 @@ export interface ReadwiseTabProps {
   readonly onAdmissionChange: (next: ReadwiseAdmissionRules) => void;
   readonly onImportRulesChange: (next: ReadwiseImportRules) => void;
   readonly onRebuildCatalogCache: () => Promise<void>;
+  readonly onOpenExternalLink?: (url: string) => void;
 }
 
 interface CacheStatusSummary {
@@ -169,6 +172,7 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
     onAdmissionChange,
     onImportRulesChange,
     onRebuildCatalogCache,
+    onOpenExternalLink,
   } = props;
   const { locale, t } = useI18n();
 
@@ -267,11 +271,27 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
         </div>
 
         <div class="folio-item folio-item--stack">
-          <div class="folio-row-text">
-            <label class="folio-row-title" for="folio-readwise-token">
-              {t.readwise.connection.tokenLabel}
-            </label>
-            <div class="folio-row-desc">{t.readwise.connection.tokenDesc}</div>
+          <div class="folio-row-head">
+            <div class="folio-row-text">
+              <label class="folio-row-title" for="folio-readwise-token">
+                {t.readwise.connection.tokenLabel}
+              </label>
+              <div class="folio-row-desc">{t.readwise.connection.tokenDesc}</div>
+            </div>
+            <a
+              href={READWISE_ACCESS_TOKEN_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="folio-inline-link"
+              onClick={(e) => {
+                if (onOpenExternalLink) {
+                  e.preventDefault();
+                  onOpenExternalLink(READWISE_ACCESS_TOKEN_URL);
+                }
+              }}
+            >
+              {t.readwise.connection.getTokenLink}
+            </a>
           </div>
           <div class="folio-input-row">
             <input

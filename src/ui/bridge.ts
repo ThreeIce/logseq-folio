@@ -256,8 +256,9 @@ function applyResolvedThemeTokens(values: Record<string, string | undefined> | n
 function RootSurface(props: {
   readonly controller: FolioController;
   readonly focusToken: number;
+  readonly onOpenExternalLink?: (url: string) => void;
 }) {
-  const { controller, focusToken } = props;
+  const { controller, focusToken, onOpenExternalLink } = props;
   const [surface, setSurface] = useState<UiSurfaceState>(() => controller.getSnapshot().uiSurface);
 
   useEffect(() => {
@@ -275,6 +276,7 @@ function RootSurface(props: {
       controller,
       initialTab: surface.initialTab,
       onClose: () => controller.closeUiSurface(),
+      onOpenExternalLink,
     });
   }
   return h(ImportPicker, {
@@ -429,9 +431,19 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: FolioController): 
   let mountedRoot: HTMLElement | null = null;
   let pickerFocusToken = 0;
 
+  const onOpenExternalLink =
+    typeof sdk.App?.openExternalLink === 'function'
+      ? (url: string) => {
+          void Promise.resolve(sdk.App.openExternalLink(url)).catch(() => undefined);
+        }
+      : undefined;
+
   const renderRoot = () => {
     if (mountedRoot) {
-      render(h(RootSurface, { controller, focusToken: pickerFocusToken }), mountedRoot);
+      render(
+        h(RootSurface, { controller, focusToken: pickerFocusToken, onOpenExternalLink }),
+        mountedRoot,
+      );
     }
   };
 

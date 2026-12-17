@@ -141,6 +141,7 @@ export interface I18nDictionary {
       readonly sectionTitle: string;
       readonly tokenLabel: string;
       readonly tokenDesc: string;
+      readonly getTokenLink: string;
       readonly tokenPlaceholder: string;
       readonly show: string;
       readonly hide: string;

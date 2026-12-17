@@ -170,6 +170,7 @@ export const enMessages = {
       sectionTitle: 'Connection',
       tokenLabel: 'Readwise Access Token',
       tokenDesc: 'Stored locally per graph only; never written to graph pages or logs.',
+      getTokenLink: 'Get token ↗',
       tokenPlaceholder: 'Paste Readwise Access Token',
       show: 'Show',
       hide: 'Hide',
