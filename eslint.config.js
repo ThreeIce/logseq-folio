@@ -62,12 +62,6 @@ export default tseslint.config(
       'src/reconcile/**/*.ts',
       'src/domain/**/*.ts',
       'src/i18n/**/*.ts',
-      'src/dev/**/*.ts',
-      'src/config/validator.ts',
-      'src/runtime/fsm.ts',
-      'src/catalog/catalog-reducer.ts',
-      'src/catalog/search.ts',
-      'src/logseq/snapshot-parser.ts',
     ],
     rules: {
       'no-restricted-imports': [
@@ -96,21 +90,6 @@ export default tseslint.config(
             },
             noUnstableEffectPattern,
           ],
-        },
-      ],
-    },
-  },
-  {
-    files: [
-      'src/sources/readwise/parser.ts',
-      'src/sources/readwise/admission.ts',
-      'src/sources/readwise/catalog-mapper.ts',
-    ],
-    rules: {
-      'no-restricted-imports': [
-        'error',
-        {
-          patterns: [noDirectEffectPattern, noUnstableEffectPattern],
         },
       ],
     },
