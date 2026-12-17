@@ -73,18 +73,20 @@ export function createWaitHooks(
   return {
     onWait: ({ reason, waitMs, detail }) => {
       const waitSeconds = Math.max(1, Math.ceil(waitMs / 1000));
+      const resumeAtMs = Date.now() + waitMs;
       if (reason === 'rate_limit') {
-        onProgress({ kind: 'wait_rate_limit', scope, waitSeconds });
+        onProgress({ kind: 'wait_rate_limit', scope, waitSeconds, resumeAtMs });
       } else if (reason === 'retry') {
         const trimmedDetail = detail?.trim();
         onProgress({
           kind: 'wait_retry',
           scope,
           waitSeconds,
+          resumeAtMs,
           ...(trimmedDetail ? { detail: trimmedDetail } : {}),
         });
       } else {
-        onProgress({ kind: 'wait_throttle', scope, waitSeconds });
+        onProgress({ kind: 'wait_throttle', scope, waitSeconds, resumeAtMs });
       }
     },
   };

@@ -9,6 +9,7 @@ import { formatProgress, formatUserError, type I18nDictionary } from '../i18n/di
 import type { SupportedLocale } from '../i18n/locale';
 import type { TokenTestResult } from '../runtime/folio-controller';
 import { useI18n } from './i18n';
+import { getProgressResumeAtMs, useCountdownNow } from './useCountdownNow';
 
 const READWISE_ACCESS_TOKEN_URL = 'https://readwise.io/access_token';
 
@@ -63,6 +64,7 @@ function summarizeCatalogFreshness(
   entryCount: number,
   locale: SupportedLocale,
   cacheFreshness: I18nDictionary['readwise']['cacheFreshness'],
+  nowMs?: number,
 ): CacheStatusSummary {
   switch (freshness.kind) {
     case 'empty':
@@ -83,7 +85,7 @@ function summarizeCatalogFreshness(
       return {
         dotClass: 'folio-dot--run',
         label: cacheFreshness.fetching,
-        detail: formatProgress(locale, freshness.detail),
+        detail: formatProgress(locale, freshness.detail, nowMs),
         docCount: Math.max(entryCount, freshness.loadedCount),
         isEmpty: false,
         isActiveScan: true,
@@ -105,7 +107,7 @@ function summarizeCatalogFreshness(
       return {
         dotClass: 'folio-dot--run',
         label: cacheFreshness.rebuilding,
-        detail: formatProgress(locale, freshness.detail),
+        detail: formatProgress(locale, freshness.detail, nowMs),
         docCount: freshness.loadedCount,
         isEmpty: false,
         isActiveScan: true,
@@ -246,11 +248,16 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
     }
   };
 
+  const freshnessDetail =
+    'detail' in catalog.freshness ? catalog.freshness.detail : undefined;
+  const countdownNowMs = useCountdownNow(getProgressResumeAtMs(freshnessDetail));
+
   const cacheSummary = summarizeCatalogFreshness(
     catalog.freshness,
     catalog.entries.length,
     locale,
     t.readwise.cacheFreshness,
+    countdownNowMs,
   );
   const isRebuildingNow = cacheSummary.isRebuilding || rebuildState.status === 'running';
   const rebuildButtonDisabled =

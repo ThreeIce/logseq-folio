@@ -412,24 +412,41 @@ export function formatReaderListScope(locale: SupportedLocale, scope: ReaderList
   }
 }
 
-export function formatProgress(locale: SupportedLocale, progress: ProgressDescriptor): string {
+function resolveWaitSeconds(
+  progress: { readonly waitSeconds: number; readonly resumeAtMs?: number },
+  nowMs?: number,
+): number {
+  if (nowMs === undefined || progress.resumeAtMs === undefined) {
+    return progress.waitSeconds;
+  }
+  return Math.min(
+    progress.waitSeconds,
+    Math.max(1, Math.ceil((progress.resumeAtMs - nowMs) / 1000)),
+  );
+}
+
+export function formatProgress(
+  locale: SupportedLocale,
+  progress: ProgressDescriptor,
+  nowMs?: number,
+): string {
   const dict = getMessages(locale).descriptors.progress;
   switch (progress.kind) {
     case 'wait_rate_limit':
       return dict.waitRateLimit(
         formatReaderListScope(locale, progress.scope),
-        progress.waitSeconds,
+        resolveWaitSeconds(progress, nowMs),
       );
     case 'wait_retry':
       return dict.waitRetry(
         formatReaderListScope(locale, progress.scope),
-        progress.waitSeconds,
+        resolveWaitSeconds(progress, nowMs),
         progress.detail,
       );
     case 'wait_throttle':
       return dict.waitThrottle(
         formatReaderListScope(locale, progress.scope),
-        progress.waitSeconds,
+        resolveWaitSeconds(progress, nowMs),
       );
     case 'fetching_page':
       return dict.fetchingPage(

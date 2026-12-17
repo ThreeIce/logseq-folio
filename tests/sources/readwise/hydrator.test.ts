@@ -605,23 +605,27 @@ describe('fetchAndHydrateReaderBundles', () => {
       kind: 'wait_retry',
       scope: { kind: 'incremental' },
       waitSeconds: 2,
+      resumeAtMs: expect.any(Number),
       detail: 'HTTP 502',
     });
     expect(progressDescriptors).toContainEqual({
       kind: 'wait_retry',
       scope: { kind: 'incremental' },
       waitSeconds: 4,
+      resumeAtMs: expect.any(Number),
       detail: longDetail,
     });
     expect(progressDescriptors).toContainEqual({
       kind: 'wait_retry',
       scope: { kind: 'incremental' },
       waitSeconds: 1,
+      resumeAtMs: expect.any(Number),
     });
     expect(progressDescriptors).toContainEqual({
       kind: 'wait_rate_limit',
       scope: { kind: 'incremental' },
       waitSeconds: 5,
+      resumeAtMs: expect.any(Number),
     });
 
     const formattedZh = progressDescriptors.map((p) => formatProgress('zh-CN', p));

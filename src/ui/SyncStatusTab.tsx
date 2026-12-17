@@ -12,6 +12,7 @@ import {
   type I18nDictionary,
 } from '../i18n/dictionary';
 import { useI18n } from './i18n';
+import { getProgressResumeAtMs, useCountdownNow } from './useCountdownNow';
 
 export interface SyncStatusTabProps {
   readonly lifecycle: PluginLifecycleState;
@@ -86,6 +87,9 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
     onCancelSync,
   } = props;
   const { locale, t } = useI18n();
+  const countdownNowMs = useCountdownNow(
+    lifecycle.status === 'syncing' ? getProgressResumeAtMs(lifecycle.run.detail) : null,
+  );
 
   if (lifecycle.status === 'booting') {
     return (
@@ -174,7 +178,7 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
         : 20;
     const phaseLabel = t.syncStatus.syncPhases[run.phase];
     const progressDetail = run.detail
-      ? formatProgress(locale, run.detail)
+      ? formatProgress(locale, run.detail, countdownNowMs)
       : run.totalDocs > 0
         ? t.syncStatus.syncingProgressWithCount(phaseLabel, run.processedDocs, run.totalDocs)
         : phaseLabel;

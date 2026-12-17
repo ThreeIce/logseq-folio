@@ -23,6 +23,7 @@ import type {
   SettingsTabId,
 } from '../runtime/folio-controller';
 import { I18nProvider, useI18n } from './i18n';
+import { getProgressResumeAtMs, useCountdownNow } from './useCountdownNow';
 import './styles.css';
 
 export type PickerSessionState =
@@ -206,16 +207,17 @@ function getFreshnessStatusText(
   freshness: CatalogFreshnessState,
   locale: SupportedLocale,
   copy: I18nDictionary['importPicker']['freshness'],
+  nowMs?: number,
 ): string | null {
   switch (freshness.kind) {
     case 'cold_phase1_library':
       return copy.fetchingWithCount(
-        formatProgress(locale, freshness.detail) || copy.fetchingLibrary,
+        formatProgress(locale, freshness.detail, nowMs) || copy.fetchingLibrary,
         freshness.loadedCount,
       );
     case 'cold_full_all':
       return copy.fetchingWithCount(
-        formatProgress(locale, freshness.detail) || copy.fetchingAll,
+        formatProgress(locale, freshness.detail, nowMs) || copy.fetchingAll,
         freshness.loadedCount,
       );
     case 'cold_phase2_annotations':
@@ -501,17 +503,28 @@ function ImportPickerContent(props: {
           ? 'preempting_sync'
           : session.phase
       : null;
-  const liveImportDetail: string | null =
-    session.kind === 'importing' &&
-    snapshot.lifecycle.status === 'importing' &&
-    snapshot.lifecycle.activeImport.detail
-      ? formatProgress(locale, snapshot.lifecycle.activeImport.detail)
-      : null;
+  const activeImportDetail =
+    session.kind === 'importing' && snapshot.lifecycle.status === 'importing'
+      ? snapshot.lifecycle.activeImport.detail
+      : undefined;
+  const freshnessDetail =
+    snapshot.catalog.freshness.kind === 'cold_phase1_library' ||
+    snapshot.catalog.freshness.kind === 'cold_full_all'
+      ? snapshot.catalog.freshness.detail
+      : undefined;
+  const countdownNowMs = useCountdownNow(
+    getProgressResumeAtMs(activeImportDetail) ?? getProgressResumeAtMs(freshnessDetail),
+  );
+
+  const liveImportDetail: string | null = activeImportDetail
+    ? formatProgress(locale, activeImportDetail, countdownNowMs)
+    : null;
 
   const statusText = getFreshnessStatusText(
     snapshot.catalog.freshness,
     locale,
     t.importPicker.freshness,
+    countdownNowMs,
   );
   const nowMs = now();
   const hasQuery = query.trim().length > 0;

@@ -33,17 +33,20 @@ export type ProgressDescriptor =
       readonly kind: 'wait_rate_limit';
       readonly scope: ReaderListScope;
       readonly waitSeconds: number;
+      readonly resumeAtMs?: number;
     }
   | {
       readonly kind: 'wait_retry';
       readonly scope: ReaderListScope;
       readonly waitSeconds: number;
+      readonly resumeAtMs?: number;
       readonly detail?: string;
     }
   | {
       readonly kind: 'wait_throttle';
       readonly scope: ReaderListScope;
       readonly waitSeconds: number;
+      readonly resumeAtMs?: number;
     }
   | {
       readonly kind: 'fetching_page';
