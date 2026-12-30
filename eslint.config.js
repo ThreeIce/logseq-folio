@@ -18,6 +18,18 @@ const noReadwiseLeakagePattern = {
   message: 'Readwise source details must not leak outside src/sources/readwise/** and src/index.ts.',
 };
 
+const noZoteroLeakagePattern = {
+  group: [
+    '**/sources/zotero',
+    '**/sources/zotero/*',
+    '../sources/zotero',
+    '../sources/zotero/*',
+    './sources/zotero',
+    './sources/zotero/*',
+  ],
+  message: 'Zotero source details must not leak outside src/sources/zotero/** and src/index.ts.',
+};
+
 const noUnstableEffectPattern = {
   group: ['effect/unstable', 'effect/unstable/*'],
   message: 'Do not import effect/unstable/* APIs.',
@@ -25,7 +37,7 @@ const noUnstableEffectPattern = {
 
 export default tseslint.config(
   {
-    ignores: ['dist/**', 'node_modules/**', 'docs/**'],
+    ignores: ['dist/**', 'node_modules/**', 'docs/**', '.cache/**', 'artifacts/**'],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,
@@ -51,7 +63,7 @@ export default tseslint.config(
       'no-restricted-imports': [
         'error',
         {
-          patterns: [noReadwiseLeakagePattern, noUnstableEffectPattern],
+          patterns: [noReadwiseLeakagePattern, noZoteroLeakagePattern, noUnstableEffectPattern],
         },
       ],
     },
@@ -67,7 +79,12 @@ export default tseslint.config(
       'no-restricted-imports': [
         'error',
         {
-          patterns: [noDirectEffectPattern, noReadwiseLeakagePattern, noUnstableEffectPattern],
+          patterns: [
+            noDirectEffectPattern,
+            noReadwiseLeakagePattern,
+            noZoteroLeakagePattern,
+            noUnstableEffectPattern,
+          ],
         },
       ],
     },
@@ -83,6 +100,59 @@ export default tseslint.config(
               group: [
                 './readwise',
                 './readwise/*',
+                '**/sources/readwise',
+                '**/sources/readwise/*',
+              ],
+              message: noReadwiseLeakagePattern.message,
+            },
+            {
+              group: [
+                './zotero',
+                './zotero/*',
+                '**/sources/zotero',
+                '**/sources/zotero/*',
+              ],
+              message: noZoteroLeakagePattern.message,
+            },
+            noUnstableEffectPattern,
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['src/sources/readwise/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: [
+                '../zotero',
+                '../zotero/*',
+                '**/sources/zotero',
+                '**/sources/zotero/*',
+              ],
+              message: noZoteroLeakagePattern.message,
+            },
+            noUnstableEffectPattern,
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['src/sources/zotero/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: [
+                '../readwise',
+                '../readwise/*',
                 '**/sources/readwise',
                 '**/sources/readwise/*',
               ],

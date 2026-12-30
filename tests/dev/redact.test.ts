@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { redactError } from '../../src/dev/redact';
+import { redactError, redactText, redactValue } from '../../src/dev/redact';
 
 describe('redactError', () => {
   it('formats plain SDK error objects with message/msg and code while redacting secrets', () => {
@@ -36,5 +36,46 @@ describe('redactError', () => {
   it('preserves Error formatting and redacts secrets', () => {
     const output = redactError(new TypeError('Boom rw_secret'), ['rw_secret']);
     expect(output).toBe('TypeError: Boom [REDACTED]');
+  });
+});
+
+describe('Zotero-API-Key redaction', () => {
+  it('redacts Zotero-API-Key headers and JSON strings case-insensitively', () => {
+    expect(redactText('Failed with Zotero-API-Key: zot_abc123; retrying')).toBe(
+      'Failed with Zotero-API-Key: [REDACTED]; retrying',
+    );
+    expect(redactText('{"zotero-api-key": "zot_json_456", "ok": true}')).toBe(
+      '{"zotero-api-key": "[REDACTED]", "ok": true}',
+    );
+    expect(redactText('{"ZOTERO-API-KEY":"zot_json_789"}')).toBe(
+      '{"ZOTERO-API-KEY":"[REDACTED]"}',
+    );
+    expect(redactText('{"zoteroApiKey":"zot_json_camel"}')).toBe(
+      '{"zoteroApiKey":"[REDACTED]"}',
+    );
+  });
+
+  it('redacts zotero-api-key and zoteroApiKey object keys in redactValue', () => {
+    const output = redactValue({
+      headers: {
+        'Zotero-API-Key': 'zot_hdr_secret',
+        'zotero-api-key': 'zot_lower_secret',
+      },
+      zoteroApiKey: 'zot_camel_secret',
+      ZoteroApiKey: 'zot_pascal_secret',
+      emptyKey: '',
+      zoteroKey: 'not_a_key_field',
+    });
+
+    expect(output).toEqual({
+      headers: {
+        'Zotero-API-Key': '[REDACTED]',
+        'zotero-api-key': '[REDACTED]',
+      },
+      zoteroApiKey: '[REDACTED]',
+      ZoteroApiKey: '[REDACTED]',
+      emptyKey: '',
+      zoteroKey: 'not_a_key_field',
+    });
   });
 });

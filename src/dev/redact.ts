@@ -8,6 +8,7 @@ export function redactText(input: string, secrets: readonly string[] = []): stri
   let output = input
     .replace(/(Authorization\s*:\s*Token\s+)[^\s"',;]+/gi, `$1${REDACTED}`)
     .replace(/(Authorization\s*:\s*Bearer\s+)[^\s"',;]+/gi, `$1${REDACTED}`)
+    .replace(/(["']?(?:Zotero-API-Key|zoteroApiKey)["']?\s*:\s*["']?)[^\s"',;}]+/gi, `$1${REDACTED}`)
     .replace(/(\bToken\s+)[A-Za-z0-9._~+/-]{8,}=*/g, `$1${REDACTED}`);
 
   for (const secret of secrets) {
@@ -28,8 +29,14 @@ export function redactValue<T>(value: T, secrets: readonly string[] = []): T {
   if (value !== null && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
-      if (k.toLowerCase() === 'authorization' && typeof v === 'string') {
+      const lowerKey = k.toLowerCase();
+      if (lowerKey === 'authorization' && typeof v === 'string') {
         out[k] = redactText(v, secrets);
+      } else if (
+        (lowerKey === 'zotero-api-key' || lowerKey === 'zoteroapikey') &&
+        typeof v === 'string'
+      ) {
+        out[k] = v.length > 0 ? REDACTED : v;
       } else {
         out[k] = redactValue(v, secrets);
       }

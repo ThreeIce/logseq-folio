@@ -634,6 +634,31 @@ describe('ReaderHttpClient', () => {
       ]);
     });
 
+    it('createLogseqNetTransport recognizes 304, 404, and 412 statuses from thrown error messages', async () => {
+      const mockNet: LogseqNetLike = {
+        request: vi
+          .fn()
+          .mockRejectedValueOnce(new Error('Request failed with status code 304'))
+          .mockRejectedValueOnce(new Error('HTTP 404'))
+          .mockRejectedValueOnce(new Error('Request failed with status: 412')),
+      };
+
+      const transport = createLogseqNetTransport(mockNet);
+      const req: ReaderHttpRequest = {
+        url: 'https://api.zotero.org/users/1/items',
+        method: 'GET',
+        headers: {},
+      };
+
+      const res304 = await runEffect(transport.request(req));
+      const res404 = await runEffect(transport.request(req));
+      const res412 = await runEffect(transport.request(req));
+
+      expect(res304.status).toBe(304);
+      expect(res404.status).toBe(404);
+      expect(res412.status).toBe(412);
+    });
+
     it('createLogseqNetTransport does not forward signal, enforces safety timeout via TestClock, and swallows late rejections after fiber interruption', async () => {
       let rejectPending!: (err: unknown) => void;
       const requestMock = vi.fn<LogseqNetLike['request']>(
