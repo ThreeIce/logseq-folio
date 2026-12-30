@@ -1,17 +1,41 @@
+import type { LifecycleStatusName } from './descriptors';
 import type { I18nDictionary } from './dictionary';
+
+const enLifecycleStatuses: Readonly<Record<LifecycleStatusName, string>> = {
+  booting: 'Booting',
+  unsupported_graph: 'Unsupported graph',
+  uninitialized: 'Uninitialized',
+  initializing: 'Initializing',
+  invalid_config: 'Invalid config',
+  ready: 'Ready',
+  disconnected: 'Disconnected',
+  idle: 'Idle',
+  queued: 'Queued',
+  syncing: 'Syncing',
+  importing: 'Importing',
+  disabled: 'Disabled',
+  enabled: 'Enabled',
+};
 
 export const enMessages = {
   commands: {
     syncNow: 'Logseq Folio: Sync Now',
     openPanel: 'Logseq Folio: Open Panel',
+    importFromZotero: 'import from zotero',
   },
   toolbar: {
     unsupportedGraph: 'Logseq Folio: Unsupported graph (Logseq DB only)',
     syncing: (processedDocs, totalDocs) =>
       `Logseq Folio: Syncing (${processedDocs}/${totalDocs})`,
+    syncingSource: (sourceLabel, processedDocs, totalDocs) =>
+      `Logseq Folio: Syncing ${sourceLabel} (${processedDocs}/${totalDocs})`,
     importing: (title) => `Logseq Folio: Importing "${title}"...`,
+    importingSource: (sourceLabel, title) =>
+      `Logseq Folio: Importing "${title}" from ${sourceLabel}...`,
     initializing: 'Logseq Folio: Initializing configuration...',
     booting: 'Logseq Folio: Loading...',
+    uninitialized: 'Logseq Folio: Graph not initialized (click to open settings)',
+    invalidConfig: 'Logseq Folio: Invalid graph config (click to open settings)',
     disabledError: 'Logseq Folio: Sync paused; check configuration or token',
     disabledIdle: 'Logseq Folio: Not enabled (click to open settings)',
     lastSyncFailed: 'Logseq Folio: Last sync failed (click for details)',
@@ -31,7 +55,12 @@ export const enMessages = {
     tabs: {
       sync: 'Sync Status',
       readwise: 'Readwise',
+      zotero: 'Zotero',
       schema: 'Schema',
+    },
+    sources: {
+      'readwise-reader': 'Readwise',
+      zotero: 'Zotero',
     },
     noGraphDetected: 'No graph detected',
     actions: {
@@ -44,6 +73,10 @@ export const enMessages = {
       syncing: 'Syncing...',
       importing: 'Importing...',
       saveSettings: 'Save Settings',
+      initSchema: 'Initialize Schema',
+      saveSchema: 'Save Schema',
+      saveSourceSettings: 'Save Settings',
+      saving: 'Saving...',
     },
     settingsSaved: 'Settings saved.',
     pendingDefaultTags: (count) =>
@@ -70,6 +103,32 @@ export const enMessages = {
     initializingTitle: 'Initializing...',
     initializingDesc:
       'Verifying token, creating default tags/properties if needed, and writing the graph config page.',
+    initializingSchemaDesc:
+      'Creating default tags/properties if needed and writing the graph config page.',
+    uninitializedTitle: 'Graph schema not initialized',
+    uninitializedDesc:
+      'No writes have been made to this graph yet. Initialize the schema in the Schema tab before connecting sources.',
+    invalidConfigTitle: 'Invalid shared graph configuration',
+    invalidConfigDesc:
+      'Shared configuration failed validation or could not be parsed. Review Schema mappings and rules, then save again.',
+    goToSchema: 'Go to Schema',
+    sources: {
+      'readwise-reader': 'Readwise',
+      zotero: 'Zotero',
+    },
+    queued: 'Queued',
+    queuedDesc:
+      'Waiting for another source to finish writing to the graph; sync will start automatically.',
+    disconnected: 'Disconnected',
+    disconnectedNotConfiguredDesc: (sourceLabel) =>
+      `${sourceLabel} credentials are not configured. Configure them in the source tab.`,
+    disconnectedTokenInvalidatedDesc: (sourceLabel) =>
+      `${sourceLabel} credentials are invalid and background polling has stopped. Update your credentials in the source tab.`,
+    configureSource: 'Configure',
+    autoSync: 'Auto sync',
+    cancelSync: 'Cancel',
+    syncingSourceTitle: (sourceLabel) => `Syncing ${sourceLabel}`,
+    importingSourceTitle: (sourceLabel) => `Importing from ${sourceLabel}`,
     configureButton: 'Configure',
     syncingTitle: 'Syncing Readwise Reader',
     cancelButton: 'Cancel',
@@ -133,6 +192,26 @@ export const enMessages = {
       reconciling: 'Computing diff and mutation plan',
       applying_mutations: 'Writing to Logseq DB',
       finalizing: 'Saving local sync cursor',
+    },
+    syncPhasesBySource: {
+      'readwise-reader': {
+        checking_auth: 'Verifying Readwise token',
+        fetching_remote: 'Fetching Readwise Reader documents and highlights',
+        hydrating_remote: 'Hydrating parent documents and historical highlights',
+        loading_snapshot: 'Loading Logseq DB graph snapshot',
+        reconciling: 'Computing diff and mutation plan',
+        applying_mutations: 'Writing to Logseq DB',
+        finalizing: 'Saving local sync cursor',
+      },
+      zotero: {
+        checking_auth: 'Verifying Zotero API Key',
+        fetching_remote: 'Fetching Zotero items and annotations',
+        hydrating_remote: 'Hydrating parent items and child annotations',
+        loading_snapshot: 'Loading Logseq DB graph snapshot',
+        reconciling: 'Computing diff and mutation plan',
+        applying_mutations: 'Writing to Logseq DB',
+        finalizing: 'Saving local sync cursor',
+      },
     },
     importPhases: {
       preempting_sync: 'Pausing background sync safely',
@@ -214,6 +293,75 @@ export const enMessages = {
       cacheError: (message) => `Cache update error: ${message}`,
     },
   },
+  zotero: {
+    cacheFreshness: {
+      empty: 'Not built',
+      fetching: 'Fetching...',
+      refreshing: 'Refreshing...',
+      rebuilding: 'Rebuilding...',
+      readyComplete: 'Ready',
+      readyPartial: 'Partially ready',
+      readyPartialDetail:
+        'Library index fetched. Annotation details will be hydrated automatically the next time you open the picker.',
+    },
+    connection: {
+      sectionTitle: 'Connection',
+      apiKeyLabel: 'API Key',
+      apiKeyDesc: 'Stored locally per graph only; never written to graph pages or logs.',
+      apiKeyPlaceholder: 'Paste Zotero read-only API Key',
+      createKeyLink: 'Create Zotero API Key',
+      show: 'Show',
+      hide: 'Hide',
+      testing: 'Testing...',
+      testConnection: 'Test connection',
+      testOk: 'Connection verified (Zotero API Key is valid)',
+      testError: (message) => `Connection failed: ${message}`,
+      connectedAs: (username, userId) =>
+        username ? `Connected as ${username} (userID: ${userId})` : `Connected (userID: ${userId})`,
+      notesPermissionWarning: 'Notes read permission is not granted; HTML child notes will not be synced',
+      saveAndConnect: 'Verify & connect',
+      saveSettings: 'Save settings',
+      notConnected: 'Not connected',
+    },
+    syncSettings: {
+      sectionTitle: 'Sync Settings',
+      pollIntervalLabel: 'Auto-sync interval (minutes)',
+      pollIntervalDesc: (minMinutes) => `Minimum ${minMinutes} min, default 30 min.`,
+      includeWithHighlights: 'Items with highlights or annotations',
+      includeWithHighlightsDesc:
+        'Sync items with at least one highlight, underline, or commented non-text annotation.',
+      includeWithDocumentNote: 'Items with non-empty document notes',
+      includeWithDocumentNoteDesc:
+        'Sync items with at least one non-empty HTML child note, sticky note, or free-text annotation.',
+      syncTags: 'Sync tags (applied only when set, exact match)',
+      syncTagsDesc:
+        'Also sync items carrying any of these Zotero tags (case-sensitive; includes both manual and automatic tags).',
+      syncTagsPlaceholder: 'Enter a tag name, e.g. to-read',
+      addButton: 'Add',
+      removeTagAriaLabel: (tag) => `Remove sync tag ${tag}`,
+      syncCollections: 'Sync collections (applied only when selected, includes subcollections)',
+      syncCollectionsDesc:
+        'Also sync items in any selected collection or its subcollections.',
+      syncCollectionsPlaceholder: 'Select collections to sync...',
+      refreshCollections: 'Refresh',
+      loadingCollections: 'Loading collections...',
+      noCollections: 'No collections found in your Zotero library',
+      removeCollectionAriaLabel: (name) => `Remove sync collection ${name}`,
+      unknownCollectionLabel: (key) => `Unknown collection (${key})`,
+    },
+    importSettings: {
+      sectionTitle: 'Import Settings',
+      catalogCache: 'Local Catalog Cache',
+      rebuildCache: 'Rebuild local cache',
+      buildCache: 'Build local cache',
+      rebuildingButton: 'Rebuilding...',
+      docCount: (count) => `${count} ${count === 1 ? 'item' : 'items'}`,
+      updatedAt: (time) => `Updated ${time}`,
+      rebuildingFallback: 'Fetching full Zotero catalog cache...',
+      rebuildError: (message) => `Failed to rebuild local cache: ${message}`,
+      cacheError: (message) => `Cache update error: ${message}`,
+    },
+  },
   schema: {
     typeMismatch: (expectedType, actualType) =>
       `Type: need ${expectedType} (got ${actualType})`,
@@ -233,6 +381,49 @@ export const enMessages = {
     hashReplacementLabel: '# Replacement',
     replacementDesc: 'Leave empty to remove',
     replacementPlaceholder: 'Omit',
+    preserveTaxonomyHierarchy: 'Preserve / hierarchy for tags & collections',
+    preserveTaxonomyHierarchyDesc:
+      'When enabled, preserves / in tags and collections as Logseq DB namespaces; when off, replaces all / with the replacement above.',
+    publicTagsTitle: 'Public Tags',
+    tags: {
+      reference: '#Reference',
+      documentNote: '#DocumentNote',
+      highlight: '#Highlight',
+    },
+    sections: {
+      common: 'Common properties',
+      readwise: 'Readwise',
+      'readwise-reader': 'Readwise',
+      zotero: 'Zotero',
+    },
+    props: {
+      title: 'Title',
+      author: 'Author',
+      sourceUrl: 'Source URL',
+      publication: 'Publication',
+      summary: 'Summary',
+      publishedDate: 'Published Date',
+      savedAt: 'Saved At',
+      doi: 'DOI',
+      isbn: 'ISBN',
+      citationKey: 'Citation Key',
+      readwiseTags: 'Readwise Tags',
+      readerUrl: 'Reader URL',
+      zoteroTags: 'Zotero Tags',
+      zoteroCollections: 'Zotero Collections',
+      zoteroUrl: 'Zotero URL',
+    },
+    authorIncludeAllRoles: 'Include all creator roles',
+    zoteroTagsExcludeAuto: 'Exclude automatic tags',
+    defaultSharedTags: '→ Default Tags',
+    defaultSharedCollections: '→ Default Collections',
+    defaultTagsOption: 'Default Tags',
+    defaultCollectionsOption: 'Default Collections',
+    defaultOption: 'Default',
+    initSchema: 'Initialize Schema',
+    saveSchema: 'Save Schema',
+    schemaNotInitializedHint: 'Initialize the graph schema in the Schema tab first',
+    goToSchema: 'Go to Schema',
     referencePageTitle: 'Reference Page',
     documentNoteBlockTitle: 'Document Note Block',
     highlightBlockTitle: 'Highlight Block',
@@ -268,12 +459,36 @@ export const enMessages = {
       expandingFeed: 'Fetching pure Feed documents in background…',
       rebuilding: (loadedCount) => `Rebuilding catalog cache (${loadedCount} loaded)…`,
       refreshing: 'Refreshing catalog in background…',
+      bySource: {
+        'readwise-reader': {
+          fetchingLibrary: 'Fetching Readwise library',
+          fetchingAll: 'Fetching full Readwise catalog',
+        },
+        zotero: {
+          fetchingLibrary: 'Fetching Zotero library',
+          fetchingAll: 'Fetching full Zotero catalog',
+        },
+      },
     },
     empty: {
       noMatches: 'No matching Readwise documents found',
       fetching: (loadedCount) => `Fetching Readwise catalog (${loadedCount} loaded)…`,
       preparing: 'Preparing Readwise catalog…',
       noneAvailable: 'No Readwise documents available to import',
+      bySource: {
+        'readwise-reader': {
+          noMatches: 'No matching Readwise documents found',
+          fetching: (loadedCount) => `Fetching Readwise catalog (${loadedCount} loaded)…`,
+          preparing: 'Preparing Readwise catalog…',
+          noneAvailable: 'No Readwise documents available to import',
+        },
+        zotero: {
+          noMatches: 'No matching Zotero items found',
+          fetching: (loadedCount) => `Fetching Zotero catalog (${loadedCount} loaded)…`,
+          preparing: 'Preparing Zotero catalog…',
+          noneAvailable: 'No Zotero items available to import',
+        },
+      },
     },
     count: {
       showingOf: (max, total) => `Showing ${max} of ${total}`,
@@ -287,6 +502,7 @@ export const enMessages = {
     importingBanner: (title, detail) => `Importing "${title}" · ${detail}`,
     importErrorPrefix: (title) => `Failed to import "${title}": `,
     openReadwiseSettings: 'Open Readwise Settings',
+    goToZotero: 'Open Zotero settings',
     openSettings: 'Open Settings',
     listAriaLabel: 'Readwise document list',
     importedPill: '● Imported',
@@ -296,6 +512,23 @@ export const enMessages = {
     hintSelect: 'Select',
     hintImport: 'Import',
     hintClose: 'Close',
+    bySource: {
+      'readwise-reader': {
+        dialogAriaLabel: 'Import from Readwise Reader',
+        searchAriaLabel: 'Search Readwise Reader documents',
+        searchPlaceholder: 'Search title, local page, author, source, tag, or URL...',
+        listAriaLabel: 'Readwise document list',
+        openSourceSettings: 'Open Readwise Settings',
+      },
+      zotero: {
+        dialogAriaLabel: 'Import from Zotero',
+        searchAriaLabel: 'Search Zotero items',
+        searchPlaceholder:
+          'Search Zotero items (title, author, DOI, ISBN, citation key, collection, tags)...',
+        listAriaLabel: 'Zotero item list',
+        openSourceSettings: 'Open Zotero settings',
+      },
+    },
   },
   descriptors: {
     issueSeparator: '; ',
@@ -304,13 +537,17 @@ export const enMessages = {
         'The current graph is a Markdown (file-based) graph. Switch to a Logseq DB graph to use Logseq Folio.',
       no_active_graph: 'No active Logseq graph was detected. Open a Logseq DB graph to continue.',
     },
+    lifecycleStatuses: enLifecycleStatuses,
     listScopes: {
       location: (location) => `location=${location}`,
       category: (category) => `category=${category}`,
       incremental: 'incremental list',
       full: 'full list',
       fetchDoc: 'document fetch',
+      collections: 'collections list',
+      deleted: 'deleted items',
       hydrateParents: 'parent hydration',
+      hydrateChildren: 'child items hydration',
       hydrateAnnotationParents: 'annotation parent hydration',
       hydrateIncrementalParents: 'incremental parent hydration',
     },
@@ -336,7 +573,7 @@ export const enMessages = {
         `Hydrating orphan highlight parent docs (${current} / ${total})...`,
       hydratingAnnotatedDocs: (current, total) =>
         `Hydrating annotated documents (${current} / ${total})...`,
-      catalogFetchingAll: 'Fetching all Readwise documents...',
+      catalogFetchingAll: 'Fetching all documents...',
       catalogFetchingLibrary: 'Fetching Library catalog...',
       catalogFetchingLocation: (location) => `Fetching location=${location}...`,
       catalogHydratingAnnotations: 'Hydrating highlighted and annotated documents...',
@@ -386,15 +623,21 @@ export const enMessages = {
           ? `Invalid graph shared config: ${detail}`
           : 'Graph shared configuration failed schema validation',
       configBindingsInvalid: (formattedIssues) => formattedIssues,
-      tokenMissing: 'Readwise Access Token is missing',
-      tokenInvalid: 'Readwise Access Token is invalid or expired',
-      rateLimited: 'Readwise API rate limit reached; retrying automatically later',
-      catalogRefreshFailed: 'Failed to refresh Readwise catalog',
-      catalogError: 'Readwise catalog operation failed',
-      invalidLifecycleState: (operation, status) =>
-        operation === 'initialize'
-          ? `Cannot initialize plugin while in "${status}" state`
-          : `Cannot save config while in "${status}" state`,
+      tokenMissing: (sourceId) =>
+        sourceId === 'zotero' ? 'Zotero API Key is missing' : 'Readwise Access Token is missing',
+      tokenInvalid: (sourceId) =>
+        sourceId === 'zotero'
+          ? 'Zotero API Key is invalid or expired'
+          : 'Readwise Access Token is invalid or expired',
+      rateLimited: 'API rate limit reached; retrying automatically later',
+      catalogRefreshFailed: 'Failed to refresh catalog',
+      catalogError: 'Catalog operation failed',
+      invalidLifecycleState: (operation, status) => {
+        const statusLabel = enLifecycleStatuses[status];
+        return operation === 'initialize'
+          ? `Cannot initialize plugin while in "${statusLabel}" state`
+          : `Cannot save config while in "${statusLabel}" state`;
+      },
       graphChangedDuringOperation: (operation) =>
         operation === 'initialize'
           ? 'Active graph changed during initialization'
@@ -410,12 +653,14 @@ export const enMessages = {
         'Current graph is unsupported. Logseq Folio only supports Logseq DB graphs',
       pickerBooting: 'Logseq Folio is still initializing; please try again shortly',
       pickerBusyImporting: 'Another document is currently importing; please wait until it finishes',
-      pickerTokenInvalidated:
-        'Readwise Access Token is invalid; open settings to verify your token',
+      pickerTokenInvalidated: (sourceId) =>
+        sourceId === 'zotero'
+          ? 'Zotero API Key is invalid; open settings to verify your key'
+          : 'Readwise Access Token is invalid; open settings to verify your token',
       pickerInvalidConfig:
         'Graph shared configuration is invalid; open settings to fix it',
       pickerNotInitialized:
-        'Open Logseq Folio settings to initialize and configure your Readwise token first',
+        'Open Logseq Folio settings to initialize the graph schema first',
       pickerGraphStateChanged: 'Graph state changed; please run the command again',
       importUnavailableBusy:
         'Another document is currently importing; please wait until it finishes',
@@ -424,9 +669,25 @@ export const enMessages = {
       importUnavailableStateChanged: 'Plugin state changed; unable to continue import',
       importCancelledGraphChanged: 'Active graph switched; import cancelled',
       importCancelled: 'Import cancelled',
-      importNotFound:
-        'This document no longer exists in Readwise Reader and was removed from the local catalog cache',
+      importNotFound: (sourceId) =>
+        sourceId === 'zotero'
+          ? 'This item no longer exists in Zotero and was removed from the local catalog cache'
+          : 'This document no longer exists in Readwise Reader and was removed from the local catalog cache',
       tokenRequiredBeforeInit: 'Enter your Readwise Access Token before initializing.',
+      schemaNotInitialized:
+        'Graph schema is not initialized yet; initialize it in the Schema tab first.',
+      sourceNotConfigured: (sourceId) => {
+        if (sourceId === 'zotero') {
+          return 'Zotero API Key is not configured; configure it in the Zotero tab first.';
+        }
+        if (sourceId === 'readwise-reader') {
+          return 'Readwise Access Token is not configured; configure it in the Readwise tab first.';
+        }
+        return 'Credentials for this source are not configured.';
+      },
+      zoteroKeyInvalid: 'Zotero API Key is invalid or expired',
+      zoteroPermissionLibraryDenied:
+        'This Zotero API Key does not grant library read permission ("Allow library access")',
     },
   },
 } satisfies I18nDictionary;

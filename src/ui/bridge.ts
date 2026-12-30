@@ -2,7 +2,12 @@ import type { CommandUnregister, ILSPluginUser } from '@logseq/libs/dist/LSPlugi
 import { h, render } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import { redactError } from '../dev/redact';
-import type { PluginLifecycleState } from '../domain/types';
+import {
+  SOURCE_IDS,
+  type GraphLifecycleState,
+  type SourceId,
+  type SourceLifecycleState,
+} from '../domain/types';
 import { getMessages } from '../i18n/dictionary';
 import { DEFAULT_LOCALE, type SupportedLocale } from '../i18n/locale';
 import type { FolioController, UiSurfaceState } from '../runtime/folio-controller';
@@ -119,64 +124,105 @@ const HOST_TOOLBAR_STYLE = `
 `;
 
 export function getToolbarBadgeState(
-  lifecycle: PluginLifecycleState,
+  graph: GraphLifecycleState,
+  sources: Readonly<Record<SourceId, SourceLifecycleState>>,
   locale: SupportedLocale = DEFAULT_LOCALE,
 ): ToolbarBadgeState {
-  const toolbar = getMessages(locale).toolbar;
-  switch (lifecycle.status) {
-    case 'unsupported_graph':
-      return {
-        status: 'unsupported_graph',
-        tooltip: toolbar.unsupportedGraph,
-      };
-    case 'syncing':
-      return {
-        status: 'syncing',
-        tooltip: toolbar.syncing(lifecycle.run.processedDocs, lifecycle.run.totalDocs),
-      };
-    case 'importing':
-      return {
-        status: 'syncing',
-        tooltip: toolbar.importing(lifecycle.activeImport.title),
-      };
-    case 'initializing':
+  const messages = getMessages(locale);
+  const { toolbar } = messages;
+
+  if (graph.status === 'unsupported_graph') {
+    return {
+      status: 'unsupported_graph',
+      tooltip: toolbar.unsupportedGraph,
+    };
+  }
+
+  for (const sourceId of SOURCE_IDS) {
+    const source = sources[sourceId];
+    if (source.status === 'syncing') {
       return {
         status: 'syncing',
-        tooltip: toolbar.initializing,
-      };
-    case 'booting':
-      return {
-        status: 'disabled',
-        tooltip: toolbar.booting,
-      };
-    case 'disabled': {
-      const hasError =
-        lifecycle.lastError !== null ||
-        lifecycle.reason === 'token_invalidated' ||
-        lifecycle.reason === 'invalid_config';
-      if (hasError) {
-        return {
-          status: 'error',
-          tooltip: toolbar.disabledError,
-        };
-      }
-      return {
-        status: 'disabled',
-        tooltip: toolbar.disabledIdle,
+        tooltip: toolbar.syncingSource(
+          messages.app.sources[sourceId],
+          source.run.processedDocs,
+          source.run.totalDocs,
+        ),
       };
     }
-    case 'enabled':
-      if (lifecycle.lastReport?.status === 'failed') {
-        return {
-          status: 'error',
-          tooltip: toolbar.lastSyncFailed,
-        };
-      }
+    if (source.status === 'importing') {
+      return {
+        status: 'syncing',
+        tooltip: toolbar.importingSource(
+          messages.app.sources[sourceId],
+          source.activeImport.title,
+        ),
+      };
+    }
+  }
+
+  if (graph.status === 'initializing') {
+    return {
+      status: 'syncing',
+      tooltip: toolbar.initializing,
+    };
+  }
+
+  if (graph.status === 'invalid_config') {
+    return {
+      status: 'error',
+      tooltip: toolbar.invalidConfig,
+    };
+  }
+
+  for (const sourceId of SOURCE_IDS) {
+    const source = sources[sourceId];
+    if (source.status === 'disconnected' && source.reason === 'token_invalidated') {
+      return {
+        status: 'error',
+        tooltip: toolbar.disabledError,
+      };
+    }
+  }
+
+  for (const sourceId of SOURCE_IDS) {
+    const source = sources[sourceId];
+    if (source.status !== 'disconnected' && source.lastReport?.status === 'failed') {
+      return {
+        status: 'error',
+        tooltip: toolbar.lastSyncFailed,
+      };
+    }
+  }
+
+  if (graph.status === 'booting') {
+    return {
+      status: 'disabled',
+      tooltip: toolbar.booting,
+    };
+  }
+
+  if (graph.status === 'uninitialized') {
+    return {
+      status: 'disabled',
+      tooltip: toolbar.uninitialized,
+    };
+  }
+
+  for (const sourceId of SOURCE_IDS) {
+    const source = sources[sourceId];
+    if (source.status === 'idle' || source.status === 'queued') {
       return {
         status: 'enabled',
         tooltip: toolbar.enabled,
       };
+    }
   }
+
+  return {
+    status: 'disabled',
+    tooltip: toolbar.disabledIdle,
+  };
 }
 
 function escapeHtmlAttr(value: string): string {
@@ -280,7 +326,9 @@ function RootSurface(props: {
     });
   }
   return h(ImportPicker, {
+    key: surface.sourceId,
     controller,
+    sourceId: surface.sourceId,
     focusToken,
     onOpenSettings: (tab) => controller.openSettingsPanel(tab),
   });
@@ -344,7 +392,8 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: FolioController): 
   let themeSyncSeq = 0;
 
   const openPanel = () => {
-    controller.openSettingsPanel('sync');
+    const initialTab = controller.getSnapshot().graph.status === 'uninitialized' ? 'schema' : 'sync';
+    controller.openSettingsPanel(initialTab);
   };
 
   const syncHostThemeTokens = () => {
@@ -368,8 +417,8 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: FolioController): 
       .catch(() => undefined);
   };
 
-  const triggerSchemaRefreshIfReady = (lifecycle: PluginLifecycleState) => {
-    if (lifecycle.status !== 'unsupported_graph' && lifecycle.status !== 'booting') {
+  const triggerSchemaRefreshIfReady = (graph: GraphLifecycleState) => {
+    if (graph.status !== 'unsupported_graph' && graph.status !== 'booting') {
       void controller.refreshSchemaCatalog().catch((error: unknown) => {
         console.error('[logseq-folio] schema refresh failed:', redactError(error));
       });
@@ -410,11 +459,15 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: FolioController): 
   );
 
   let lastBadgeKey = '';
-  const syncToolbar = (lifecycle: PluginLifecycleState, locale: SupportedLocale) => {
+  const syncToolbar = (
+    graph: GraphLifecycleState,
+    sources: Readonly<Record<SourceId, SourceLifecycleState>>,
+    locale: SupportedLocale,
+  ) => {
     if (typeof sdk.App?.registerUIItem !== 'function') {
       return;
     }
-    const badge = getToolbarBadgeState(lifecycle, locale);
+    const badge = getToolbarBadgeState(graph, sources, locale);
     const nextKey = `${locale}|${badge.status}|${badge.tooltip}`;
     if (nextKey === lastBadgeKey) {
       return;
@@ -448,11 +501,11 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: FolioController): 
   };
 
   syncDocumentLang(initialSnapshot.locale);
-  syncToolbar(initialSnapshot.lifecycle, initialSnapshot.locale);
+  syncToolbar(initialSnapshot.graph, initialSnapshot.sources, initialSnapshot.locale);
 
   const unsubscribeController = controller.subscribe((snapshot) => {
     syncDocumentLang(snapshot.locale);
-    syncToolbar(snapshot.lifecycle, snapshot.locale);
+    syncToolbar(snapshot.graph, snapshot.sources, snapshot.locale);
     const nextKind = snapshot.uiSurface.kind;
     if (nextKind === prevSurfaceKind) {
       return;
@@ -465,7 +518,7 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: FolioController): 
         sdk.showMainUI({ autoFocus: true });
       }
       syncHostThemeTokens();
-      triggerSchemaRefreshIfReady(snapshot.lifecycle);
+      triggerSchemaRefreshIfReady(snapshot.graph);
       return;
     }
 
@@ -480,7 +533,7 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: FolioController): 
     }
 
     if (prevKind === 'import_picker' && nextKind === 'panel') {
-      triggerSchemaRefreshIfReady(snapshot.lifecycle);
+      triggerSchemaRefreshIfReady(snapshot.graph);
       return;
     }
 

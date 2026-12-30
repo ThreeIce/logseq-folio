@@ -9,7 +9,7 @@ import * as FiberSet from 'effect/FiberSet';
 import * as Option from 'effect/Option';
 import * as Schema from 'effect/Schema';
 import * as Scope from 'effect/Scope';
-import type { SyncTrigger } from '../domain/types';
+import type { SourceId, SyncTrigger } from '../domain/types';
 
 export type SyncAbortReason = 'user' | 'preempted_by_import' | 'graph_changed' | 'dispose';
 export type SyncSettlement = 'completed' | 'preempted' | 'cancelled' | 'failed';
@@ -35,32 +35,45 @@ export type WriteLaneState =
   | { readonly kind: 'idle' }
   | {
       readonly kind: 'running_sync';
+      readonly sourceId: SourceId;
       readonly runId: string;
       readonly trigger: SyncTrigger;
     }
   | {
       readonly kind: 'preempting_sync';
+      readonly sourceId: SourceId;
       readonly pendingImportId: string;
+      readonly interruptedSourceId: SourceId;
       readonly interruptedTrigger: SyncTrigger;
     }
   | {
       readonly kind: 'running_import';
+      readonly sourceId: SourceId;
       readonly importId: string;
       readonly remoteDocId: string;
-      readonly resumeSyncTrigger: SyncTrigger | null;
     };
 
+export interface MakeWriteLaneOptions {
+  readonly onResumeSync: (
+    sourceId: SourceId,
+    trigger: SyncTrigger,
+  ) => Effect.Effect<void, never, never>;
+  readonly onDeferredChange?: (deferred: ReadonlyMap<SourceId, SyncTrigger>) => void;
+}
+
 export interface RunImportParams<A, E = never, R = never> {
+  readonly sourceId: SourceId;
   readonly importId: string;
   readonly remoteDocId: string;
   readonly onPreemptingSync?: () => void;
   readonly task: Effect.Effect<A, E, R>;
-  readonly onResumeSync: (trigger: SyncTrigger) => Effect.Effect<void, never, never>;
 }
 
 export interface WriteLaneShape {
   readonly getState: () => WriteLaneState;
+  readonly getDeferredSyncs: () => ReadonlyMap<SourceId, SyncTrigger>;
   readonly runSync: <R = never>(
+    sourceId: SourceId,
     runId: string,
     trigger: SyncTrigger,
     task: (control: SyncControl) => Effect.Effect<SyncSettlement, never, R>,
@@ -68,13 +81,18 @@ export interface WriteLaneShape {
   readonly runImport: <A, E = never, R = never>(
     params: RunImportParams<A, E, R>,
   ) => Effect.Effect<A, E | ImportAlreadyActiveError, R>;
-  readonly cancelActiveSync: (reason?: SyncAbortReason) => Effect.Effect<boolean>;
+  readonly cancelActiveSync: (
+    sourceId: SourceId,
+    reason?: SyncAbortReason,
+  ) => Effect.Effect<boolean>;
+  readonly dropDeferredSync: (sourceId: SourceId) => Effect.Effect<boolean>;
   readonly abortAll: (reason: 'graph_changed' | 'dispose') => Effect.Effect<void>;
 }
 
 export class WriteLane extends Context.Service<WriteLane, WriteLaneShape>()('WriteLane') {}
 
 interface ActiveSyncSlot {
+  readonly sourceId: SourceId;
   readonly runId: string;
   readonly trigger: SyncTrigger;
   readonly syncScope: Scope.Closeable;
@@ -85,14 +103,13 @@ interface ActiveSyncSlot {
 
 interface ActivePreemptSlot {
   readonly pendingImportId: string;
-  deferredTrigger: SyncTrigger | null;
   aborted: boolean;
 }
 
 interface ActiveImportSlot {
+  readonly sourceId: SourceId;
   readonly importId: string;
   readonly remoteDocId: string;
-  resumeSyncTrigger: SyncTrigger | null;
   suppressResume: boolean;
 }
 
@@ -100,26 +117,29 @@ function isHardAbortReason(reason: SyncAbortReason): boolean {
   return reason === 'graph_changed' || reason === 'dispose';
 }
 
-function coalesceSyncTrigger(
-  existing: SyncTrigger | null,
-  incoming: SyncTrigger | null,
-): SyncTrigger | null {
-  if (existing === null) {
-    return incoming;
+function triggerPriority(trigger: SyncTrigger): number {
+  if (trigger === 'manual') {
+    return 3;
   }
-  if (incoming === null) {
-    return existing;
+  if (trigger === 'startup_delay') {
+    return 2;
   }
-  if (existing === 'manual' || incoming === 'manual') {
-    return 'manual';
-  }
-  if (existing === 'startup_delay' || incoming === 'startup_delay') {
-    return 'startup_delay';
-  }
-  return 'poll';
+  return 1;
 }
 
-export function makeWriteLane(): Effect.Effect<WriteLaneShape, never, Scope.Scope> {
+function coalesceSyncTrigger(
+  existing: SyncTrigger | undefined,
+  incoming: SyncTrigger,
+): SyncTrigger {
+  if (existing === undefined) {
+    return incoming;
+  }
+  return triggerPriority(existing) >= triggerPriority(incoming) ? existing : incoming;
+}
+
+export function makeWriteLane(
+  options: MakeWriteLaneOptions = { onResumeSync: () => Effect.void },
+): Effect.Effect<WriteLaneShape, never, Scope.Scope> {
   return Effect.gen(function* () {
     const scope = yield* Effect.scope;
     const syncFiberHandle = yield* FiberHandle.make<SyncSettlement, never>();
@@ -131,6 +151,65 @@ export function makeWriteLane(): Effect.Effect<WriteLaneShape, never, Scope.Scop
     let activePreempt: ActivePreemptSlot | null = null;
     let activeImport: ActiveImportSlot | null = null;
     let closed = false;
+    const deferredSyncs = new Map<SourceId, SyncTrigger>();
+
+    const notifyDeferredChange = (): void => {
+      options.onDeferredChange?.(new Map(deferredSyncs));
+    };
+
+    const enqueueDeferred = (sourceId: SourceId, trigger: SyncTrigger): boolean => {
+      const existing = deferredSyncs.get(sourceId);
+      const next = coalesceSyncTrigger(existing, trigger);
+      if (existing === next) {
+        return false;
+      }
+      deferredSyncs.set(sourceId, next);
+      notifyDeferredChange();
+      return true;
+    };
+
+    const popHighestPriorityDeferred = (): {
+      readonly sourceId: SourceId;
+      readonly trigger: SyncTrigger;
+    } | null => {
+      let bestSourceId: SourceId | null = null;
+      let bestTrigger: SyncTrigger | null = null;
+      let bestPriority = -1;
+      for (const [sourceId, trigger] of deferredSyncs.entries()) {
+        const priority = triggerPriority(trigger);
+        if (priority > bestPriority) {
+          bestPriority = priority;
+          bestSourceId = sourceId;
+          bestTrigger = trigger;
+        }
+      }
+      if (bestSourceId === null || bestTrigger === null) {
+        return null;
+      }
+      deferredSyncs.delete(bestSourceId);
+      notifyDeferredChange();
+      return { sourceId: bestSourceId, trigger: bestTrigger };
+    };
+
+    const scheduleNextDeferred = (): Effect.Effect<void> =>
+      Effect.suspend(() => {
+        if (closed || state.kind !== 'idle') {
+          return Effect.void;
+        }
+        const next = popHighestPriorityDeferred();
+        if (next === null) {
+          return Effect.void;
+        }
+        return Effect.asVoid(
+          FiberSet.run(
+            resumeFiberSet,
+            Effect.interruptible(options.onResumeSync(next.sourceId, next.trigger)).pipe(
+              Effect.catchCause(() => Effect.void),
+              Effect.ensuring(scheduleNextDeferred()),
+            ),
+          ),
+        );
+      });
 
     const signalSyncSlot = (slot: ActiveSyncSlot, reason: SyncAbortReason): Effect.Effect<void> =>
       Effect.gen(function* () {
@@ -138,6 +217,8 @@ export function makeWriteLane(): Effect.Effect<WriteLaneShape, never, Scope.Scop
           slot.abortReason = reason;
         } else if (isHardAbortReason(reason) && !isHardAbortReason(slot.abortReason)) {
           slot.abortReason = reason;
+        } else if (reason === 'user' && slot.abortReason === 'preempted_by_import') {
+          slot.abortReason = 'user';
         }
         if (isHardAbortReason(reason)) {
           yield* FiberHandle.clear(syncFiberHandle);
@@ -157,22 +238,17 @@ export function makeWriteLane(): Effect.Effect<WriteLaneShape, never, Scope.Scop
             closed = true;
           }
 
+          if (deferredSyncs.size > 0) {
+            deferredSyncs.clear();
+            notifyDeferredChange();
+          }
+
           if (activePreempt !== null) {
             activePreempt.aborted = true;
-            activePreempt.deferredTrigger = null;
           }
 
           if (activeImport !== null) {
             activeImport.suppressResume = true;
-            activeImport.resumeSyncTrigger = null;
-            if (state.kind === 'running_import' && state.importId === activeImport.importId) {
-              state = {
-                kind: 'running_import',
-                importId: activeImport.importId,
-                remoteDocId: activeImport.remoteDocId,
-                resumeSyncTrigger: null,
-              };
-            }
           }
 
           if (activeSync !== null) {
@@ -188,37 +264,37 @@ export function makeWriteLane(): Effect.Effect<WriteLaneShape, never, Scope.Scop
 
     const getState = (): WriteLaneState => state;
 
+    const getDeferredSyncs = (): ReadonlyMap<SourceId, SyncTrigger> => new Map(deferredSyncs);
+
+    const canEnqueueDeferred = (): boolean =>
+      !closed && !(activePreempt !== null && activePreempt.aborted) && !(activeImport !== null && activeImport.suppressResume);
+
     const runSync = <R = never>(
+      sourceId: SourceId,
       runId: string,
       trigger: SyncTrigger,
       task: (control: SyncControl) => Effect.Effect<SyncSettlement, never, R>,
     ): Effect.Effect<SyncSettlement | 'coalesced' | 'deferred', never, R> =>
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
-          if (state.kind === 'running_sync') {
+          if (state.kind === 'running_sync' && state.sourceId === sourceId) {
             return 'coalesced' as const;
           }
 
-          if (state.kind === 'preempting_sync') {
-            if (activePreempt !== null && !activePreempt.aborted && !closed) {
-              activePreempt.deferredTrigger = coalesceSyncTrigger(
-                activePreempt.deferredTrigger,
-                trigger,
-              );
+          if (deferredSyncs.has(sourceId)) {
+            if (canEnqueueDeferred()) {
+              enqueueDeferred(sourceId, trigger);
             }
-            return 'deferred' as const;
+            return 'coalesced' as const;
           }
 
-          if (state.kind === 'running_import') {
-            if (activeImport !== null && !activeImport.suppressResume && !closed) {
-              const nextTrigger = coalesceSyncTrigger(activeImport.resumeSyncTrigger, trigger);
-              activeImport.resumeSyncTrigger = nextTrigger;
-              state = {
-                kind: 'running_import',
-                importId: activeImport.importId,
-                remoteDocId: activeImport.remoteDocId,
-                resumeSyncTrigger: nextTrigger,
-              };
+          if (
+            state.kind === 'running_sync' ||
+            state.kind === 'preempting_sync' ||
+            state.kind === 'running_import'
+          ) {
+            if (canEnqueueDeferred()) {
+              enqueueDeferred(sourceId, trigger);
             }
             return 'deferred' as const;
           }
@@ -234,6 +310,7 @@ export function makeWriteLane(): Effect.Effect<WriteLaneShape, never, Scope.Scop
           const done = yield* Deferred.make<SyncSettlement>();
 
           const slot: ActiveSyncSlot = {
+            sourceId,
             runId,
             trigger,
             syncScope,
@@ -287,6 +364,7 @@ export function makeWriteLane(): Effect.Effect<WriteLaneShape, never, Scope.Scop
           activeSync = slot;
           state = {
             kind: 'running_sync',
+            sourceId,
             runId,
             trigger,
           };
@@ -301,6 +379,7 @@ export function makeWriteLane(): Effect.Effect<WriteLaneShape, never, Scope.Scop
           }
 
           const cleanup = Effect.gen(function* () {
+            const hardAborted = slot.abortReason !== null && isHardAbortReason(slot.abortReason);
             if (activeSync === slot) {
               activeSync = null;
             }
@@ -309,6 +388,9 @@ export function makeWriteLane(): Effect.Effect<WriteLaneShape, never, Scope.Scop
             }
             yield* Scope.close(syncScope, Exit.void);
             yield* Deferred.succeed(done, settlement);
+            if (!hardAborted) {
+              yield* scheduleNextDeferred();
+            }
           });
 
           const exit = yield* restore(Fiber.await(syncFiber)).pipe(
@@ -359,21 +441,21 @@ export function makeWriteLane(): Effect.Effect<WriteLaneShape, never, Scope.Scop
             return yield* Effect.interrupt;
           }
 
-          let initialResumeTrigger: SyncTrigger | null = null;
-
           if (state.kind === 'running_sync' && activeSync !== null) {
             const syncSlot = activeSync;
+            const interruptedSourceId = syncSlot.sourceId;
             const interruptedTrigger = syncSlot.trigger;
             const preemptSlot: ActivePreemptSlot = {
               pendingImportId: params.importId,
-              deferredTrigger: null,
               aborted: false,
             };
 
             activePreempt = preemptSlot;
             state = {
               kind: 'preempting_sync',
+              sourceId: params.sourceId,
               pendingImportId: params.importId,
+              interruptedSourceId,
               interruptedTrigger,
             };
 
@@ -392,6 +474,7 @@ export function makeWriteLane(): Effect.Effect<WriteLaneShape, never, Scope.Scop
                     activeSync === syncSlot
                       ? {
                           kind: 'running_sync',
+                          sourceId: syncSlot.sourceId,
                           runId: syncSlot.runId,
                           trigger: syncSlot.trigger,
                         }
@@ -417,6 +500,7 @@ export function makeWriteLane(): Effect.Effect<WriteLaneShape, never, Scope.Scop
                       activeSync === syncSlot
                         ? {
                             kind: 'running_sync',
+                            sourceId: syncSlot.sourceId,
                             runId: syncSlot.runId,
                             trigger: syncSlot.trigger,
                           }
@@ -440,11 +524,9 @@ export function makeWriteLane(): Effect.Effect<WriteLaneShape, never, Scope.Scop
               return yield* Effect.interrupt;
             }
 
-            const preemptedResume = syncOutcome === 'preempted' ? interruptedTrigger : null;
-            initialResumeTrigger = coalesceSyncTrigger(
-              preemptedResume,
-              preemptSlot.deferredTrigger,
-            );
+            if (syncOutcome === 'preempted' && syncSlot.abortReason === 'preempted_by_import') {
+              enqueueDeferred(interruptedSourceId, interruptedTrigger);
+            }
           }
 
           if (closed) {
@@ -452,18 +534,18 @@ export function makeWriteLane(): Effect.Effect<WriteLaneShape, never, Scope.Scop
           }
 
           const importSlot: ActiveImportSlot = {
+            sourceId: params.sourceId,
             importId: params.importId,
             remoteDocId: params.remoteDocId,
-            resumeSyncTrigger: initialResumeTrigger,
             suppressResume: false,
           };
 
           activeImport = importSlot;
           state = {
             kind: 'running_import',
+            sourceId: params.sourceId,
             importId: params.importId,
             remoteDocId: params.remoteDocId,
-            resumeSyncTrigger: initialResumeTrigger,
           };
 
           const importFiber = yield* FiberHandle.run(
@@ -475,8 +557,7 @@ export function makeWriteLane(): Effect.Effect<WriteLaneShape, never, Scope.Scop
           }
 
           const cleanupImport = Effect.gen(function* () {
-            const resumeTrigger =
-              importSlot.suppressResume || closed ? null : importSlot.resumeSyncTrigger;
+            const suppressResume = importSlot.suppressResume || closed;
 
             if (activeImport === importSlot) {
               activeImport = null;
@@ -485,11 +566,8 @@ export function makeWriteLane(): Effect.Effect<WriteLaneShape, never, Scope.Scop
               state = { kind: 'idle' };
             }
 
-            if (resumeTrigger !== null) {
-              yield* FiberSet.run(
-                resumeFiberSet,
-                Effect.interruptible(params.onResumeSync(resumeTrigger)),
-              );
+            if (!suppressResume) {
+              yield* scheduleNextDeferred();
             }
           });
 
@@ -505,14 +583,30 @@ export function makeWriteLane(): Effect.Effect<WriteLaneShape, never, Scope.Scop
         }),
       );
 
-    const cancelActiveSync = (reason: SyncAbortReason = 'user'): Effect.Effect<boolean> =>
+    const dropDeferredSync = (sourceId: SourceId): Effect.Effect<boolean> =>
+      Effect.sync(() => {
+        const existed = deferredSyncs.delete(sourceId);
+        if (existed) {
+          notifyDeferredChange();
+        }
+        return existed;
+      });
+
+    const cancelActiveSync = (
+      sourceId: SourceId,
+      reason: SyncAbortReason = 'user',
+    ): Effect.Effect<boolean> =>
       Effect.uninterruptible(
         Effect.gen(function* () {
-          if (activeSync === null) {
-            return false;
+          const removedDeferred = deferredSyncs.delete(sourceId);
+          if (removedDeferred) {
+            notifyDeferredChange();
           }
-          yield* signalSyncSlot(activeSync, reason);
-          return true;
+          if (activeSync !== null && activeSync.sourceId === sourceId) {
+            yield* signalSyncSlot(activeSync, reason);
+            return true;
+          }
+          return removedDeferred;
         }),
       );
 
@@ -521,9 +615,11 @@ export function makeWriteLane(): Effect.Effect<WriteLaneShape, never, Scope.Scop
 
     return {
       getState,
+      getDeferredSyncs,
       runSync,
       runImport,
       cancelActiveSync,
+      dropDeferredSync,
       abortAll,
     };
   });

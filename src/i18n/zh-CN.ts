@@ -1,17 +1,41 @@
+import type { LifecycleStatusName } from './descriptors';
 import type { I18nDictionary } from './dictionary';
+
+const zhCNLifecycleStatuses: Readonly<Record<LifecycleStatusName, string>> = {
+  booting: '正在检测图谱',
+  unsupported_graph: '图谱不受支持',
+  uninitialized: '未初始化',
+  initializing: '正在初始化',
+  invalid_config: '配置无效',
+  ready: '已就绪',
+  disconnected: '未连接',
+  idle: '空闲',
+  queued: '排队中',
+  syncing: '同步中',
+  importing: '导入中',
+  disabled: '已停用',
+  enabled: '已启用',
+};
 
 export const zhCNMessages = {
   commands: {
     syncNow: 'Logseq Folio: 立即同步',
     openPanel: 'Logseq Folio: 打开面板',
+    importFromZotero: 'import from zotero',
   },
   toolbar: {
     unsupportedGraph: 'Logseq Folio: 当前图谱不受支持（仅支持 Logseq DB）',
     syncing: (processedDocs, totalDocs) =>
       `Logseq Folio: 正在同步（${processedDocs}/${totalDocs}）`,
+    syncingSource: (sourceLabel, processedDocs, totalDocs) =>
+      `Logseq Folio: 正在同步 ${sourceLabel}（${processedDocs}/${totalDocs}）`,
     importing: (title) => `Logseq Folio: 正在导入《${title}》...`,
+    importingSource: (sourceLabel, title) =>
+      `Logseq Folio: 正在从 ${sourceLabel} 导入《${title}》...`,
     initializing: 'Logseq Folio: 正在初始化配置...',
     booting: 'Logseq Folio: 正在加载...',
+    uninitialized: 'Logseq Folio: 图谱尚未初始化（点击打开设置面板）',
+    invalidConfig: 'Logseq Folio: 图谱共享配置无效（点击打开设置面板）',
     disabledError: 'Logseq Folio: 同步已暂停，请检查配置或 Token',
     disabledIdle: 'Logseq Folio: 未启用（点击打开设置面板）',
     lastSyncFailed: 'Logseq Folio: 上次同步失败（点击查看详情）',
@@ -31,7 +55,12 @@ export const zhCNMessages = {
     tabs: {
       sync: '同步状态',
       readwise: 'Readwise',
+      zotero: 'Zotero',
       schema: 'Schema',
+    },
+    sources: {
+      'readwise-reader': 'Readwise',
+      zotero: 'Zotero',
     },
     noGraphDetected: '未检测到图谱',
     actions: {
@@ -44,6 +73,10 @@ export const zhCNMessages = {
       syncing: '同步中...',
       importing: '导入中...',
       saveSettings: '保存设置',
+      initSchema: '初始化 Schema',
+      saveSchema: '保存 Schema',
+      saveSourceSettings: '保存设置',
+      saving: '保存中...',
     },
     settingsSaved: '设置已保存。',
     pendingDefaultTags: (count) => `${count} 项待选新建节点默认 Tag`,
@@ -68,6 +101,28 @@ export const zhCNMessages = {
     booting: '正在检测当前图谱...',
     initializingTitle: '正在初始化...',
     initializingDesc: '正在验证 Token、按需创建默认 Tag/属性并写入图谱专属配置页。',
+    initializingSchemaDesc: '正在按需创建默认 Tag/属性并写入图谱专属配置页。',
+    uninitializedTitle: '图谱 Schema 尚未初始化',
+    uninitializedDesc: '当前对图谱零写入。请先前往 Schema 页签完成初始化，再连接各同步来源。',
+    invalidConfigTitle: '图谱共享配置异常',
+    invalidConfigDesc: '共享配置校验未通过或格式损坏。请前往 Schema 页签核对映射与规则后重新保存。',
+    goToSchema: '前往 Schema',
+    sources: {
+      'readwise-reader': 'Readwise',
+      zotero: 'Zotero',
+    },
+    queued: '排队中',
+    queuedDesc: '正在等待另一来源完成图谱写入，随后将自动开始同步。',
+    disconnected: '未连接',
+    disconnectedNotConfiguredDesc: (sourceLabel) =>
+      `尚未配置 ${sourceLabel} 连接凭证。请前往对应页签完成配置。`,
+    disconnectedTokenInvalidatedDesc: (sourceLabel) =>
+      `${sourceLabel} 凭证已失效，后台轮询已停止。请前往对应页签更新凭证。`,
+    configureSource: '前往配置',
+    autoSync: '自动同步',
+    cancelSync: '取消',
+    syncingSourceTitle: (sourceLabel) => `正在同步 ${sourceLabel}`,
+    importingSourceTitle: (sourceLabel) => `正在从 ${sourceLabel} 导入单篇文档`,
     configureButton: '前往配置',
     syncingTitle: '正在同步 Readwise Reader',
     cancelButton: '取消',
@@ -126,6 +181,26 @@ export const zhCNMessages = {
       reconciling: '计算差异与写入计划',
       applying_mutations: '写入 Logseq DB',
       finalizing: '保存本机同步游标',
+    },
+    syncPhasesBySource: {
+      'readwise-reader': {
+        checking_auth: '校验 Readwise Token',
+        fetching_remote: '拉取 Readwise Reader 文档与高亮',
+        hydrating_remote: '补全父文档与历史高亮',
+        loading_snapshot: '读取 Logseq DB 图谱快照',
+        reconciling: '计算差异与写入计划',
+        applying_mutations: '写入 Logseq DB',
+        finalizing: '保存本机同步游标',
+      },
+      zotero: {
+        checking_auth: '校验 Zotero API Key',
+        fetching_remote: '拉取 Zotero 文献与批注',
+        hydrating_remote: '补全父文献与附件批注',
+        loading_snapshot: '读取 Logseq DB 图谱快照',
+        reconciling: '计算差异与写入计划',
+        applying_mutations: '写入 Logseq DB',
+        finalizing: '保存本机同步游标',
+      },
     },
     importPhases: {
       preempting_sync: '正在安全暂停后台同步',
@@ -206,6 +281,71 @@ export const zhCNMessages = {
       cacheError: (message) => `缓存更新异常：${message}`,
     },
   },
+  zotero: {
+    cacheFreshness: {
+      empty: '未建立',
+      fetching: '正在拉取...',
+      refreshing: '正在增量刷新...',
+      rebuilding: '正在重建...',
+      readyComplete: '已就绪',
+      readyPartial: '部分就绪',
+      readyPartialDetail: '已完成主体目录拉取，下次打开选择框时将自动补全批注信息。',
+    },
+    connection: {
+      sectionTitle: '连接',
+      apiKeyLabel: 'API Key',
+      apiKeyDesc: '仅保存在本机，按图谱独立，绝不写入图谱页面或日志。',
+      apiKeyPlaceholder: '粘贴 Zotero 只读 API Key',
+      createKeyLink: '前往 Zotero 生成 API Key',
+      show: '显示',
+      hide: '隐藏',
+      testing: '测试中...',
+      testConnection: '测试连接',
+      testOk: '连接验证通过（Zotero API Key 有效）',
+      testError: (message) => `连接验证失败：${message}`,
+      connectedAs: (username, userId) =>
+        username ? `已连接：${username} (userID: ${userId})` : `已连接（userID: ${userId}）`,
+      notesPermissionWarning: '未授予笔记读取权限，HTML 子笔记将无法同步',
+      saveAndConnect: '验证并连接',
+      saveSettings: '保存设置',
+      notConnected: '未连接',
+    },
+    syncSettings: {
+      sectionTitle: '同步设置',
+      pollIntervalLabel: '自动同步间隔（分钟）',
+      pollIntervalDesc: (minMinutes) => `最小 ${minMinutes} 分钟，默认 30 分钟。`,
+      includeWithHighlights: '包含高亮或批注的文献',
+      includeWithHighlightsDesc: '文献包含至少一条高亮、下划线或带评论的非文本批注时自动同步。',
+      includeWithDocumentNote: '包含非空文档笔记的文献',
+      includeWithDocumentNoteDesc:
+        '文献包含至少一条非空 HTML 子笔记、独立便签或自由文字批注时自动同步。',
+      syncTags: '同步标签（仅填写后生效，字面匹配）',
+      syncTagsDesc: '带有以下任意 Zotero 标签的文献也会同步（区分大小写，不区分手动与自动标签）。',
+      syncTagsPlaceholder: '输入标签名，例如 to-read',
+      addButton: '添加',
+      removeTagAriaLabel: (tag) => `移除同步标签 ${tag}`,
+      syncCollections: '同步 Collection（仅选择后生效，含子目录）',
+      syncCollectionsDesc: '属于以下任意 Collection 及其子目录的文献也会同步。',
+      syncCollectionsPlaceholder: '选择要同步的 Collection...',
+      refreshCollections: '刷新目录',
+      loadingCollections: '正在加载 Collection 列表...',
+      noCollections: '当前 Zotero 个人库暂无 Collection',
+      removeCollectionAriaLabel: (name) => `移除同步 Collection ${name}`,
+      unknownCollectionLabel: (key) => `未知目录 (${key})`,
+    },
+    importSettings: {
+      sectionTitle: '导入设置',
+      catalogCache: '本机 Catalog Cache',
+      rebuildCache: '重建本地缓存',
+      buildCache: '构建本地缓存',
+      rebuildingButton: '重建中...',
+      docCount: (count) => `${count} 篇`,
+      updatedAt: (time) => `${time} 刷新`,
+      rebuildingFallback: '正在全量重获取 Zotero 目录缓存...',
+      rebuildError: (message) => `重建本地缓存失败：${message}`,
+      cacheError: (message) => `缓存更新异常：${message}`,
+    },
+  },
   schema: {
     typeMismatch: (expectedType, actualType) =>
       `类型不兼容：需 ${expectedType}，当前 ${actualType}`,
@@ -225,6 +365,49 @@ export const zhCNMessages = {
     hashReplacementLabel: '# 替代符',
     replacementDesc: '留空则直接移除',
     replacementPlaceholder: '留空',
+    preserveTaxonomyHierarchy: '标签与目录保留 / 层级',
+    preserveTaxonomyHierarchyDesc:
+      '开启时保留标签与目录中的 / 并按 Logseq DB 命名空间嵌套；关闭时全部 / 替换为上方替代符。',
+    publicTagsTitle: '公开 Tag',
+    tags: {
+      reference: '#Reference',
+      documentNote: '#DocumentNote',
+      highlight: '#Highlight',
+    },
+    sections: {
+      common: '通用属性',
+      readwise: 'Readwise',
+      'readwise-reader': 'Readwise',
+      zotero: 'Zotero',
+    },
+    props: {
+      title: 'Title',
+      author: 'Author',
+      sourceUrl: 'Source URL',
+      publication: 'Publication',
+      summary: 'Summary',
+      publishedDate: 'Published Date',
+      savedAt: 'Saved At',
+      doi: 'DOI',
+      isbn: 'ISBN',
+      citationKey: 'Citation Key',
+      readwiseTags: 'Readwise Tags',
+      readerUrl: 'Reader URL',
+      zoteroTags: 'Zotero Tags',
+      zoteroCollections: 'Zotero Collections',
+      zoteroUrl: 'Zotero URL',
+    },
+    authorIncludeAllRoles: '包含所有创作者角色',
+    zoteroTagsExcludeAuto: '排除自动标签',
+    defaultSharedTags: '→ 默认 Tags',
+    defaultSharedCollections: '→ 默认 Collections',
+    defaultTagsOption: '默认 Tags',
+    defaultCollectionsOption: '默认 Collections',
+    defaultOption: '默认',
+    initSchema: '初始化 Schema',
+    saveSchema: '保存 Schema',
+    schemaNotInitializedHint: '请先在 Schema 页签初始化图谱',
+    goToSchema: '前往 Schema',
     referencePageTitle: '文献页面',
     documentNoteBlockTitle: '文档笔记块',
     highlightBlockTitle: '高亮摘录块',
@@ -260,12 +443,36 @@ export const zhCNMessages = {
       expandingFeed: '正在后台补全纯 Feed 文档…',
       rebuilding: (loadedCount) => `正在后台重建目录缓存（已加载 ${loadedCount} 篇）…`,
       refreshing: '正在后台增量更新目录…',
+      bySource: {
+        'readwise-reader': {
+          fetchingLibrary: '正在拉取 Readwise 目录',
+          fetchingAll: '正在拉取 Readwise 全部目录',
+        },
+        zotero: {
+          fetchingLibrary: '正在拉取 Zotero 文献目录',
+          fetchingAll: '正在拉取 Zotero 全部文献目录',
+        },
+      },
     },
     empty: {
       noMatches: '未找到匹配的 Readwise 文档',
       fetching: (loadedCount) => `正在拉取 Readwise 目录（已加载 ${loadedCount} 篇）…`,
       preparing: '正在准备 Readwise 目录…',
       noneAvailable: '暂无可导入的 Readwise 文档',
+      bySource: {
+        'readwise-reader': {
+          noMatches: '未找到匹配的 Readwise 文档',
+          fetching: (loadedCount) => `正在拉取 Readwise 目录（已加载 ${loadedCount} 篇）…`,
+          preparing: '正在准备 Readwise 目录…',
+          noneAvailable: '暂无可导入的 Readwise 文档',
+        },
+        zotero: {
+          noMatches: '未找到匹配的 Zotero 文献',
+          fetching: (loadedCount) => `正在拉取 Zotero 目录（已加载 ${loadedCount} 篇）…`,
+          preparing: '正在准备 Zotero 目录…',
+          noneAvailable: '暂无可导入的 Zotero 文献',
+        },
+      },
     },
     count: {
       showingOf: (max, total) => `显示前 ${max} / 共 ${total} 篇`,
@@ -279,6 +486,7 @@ export const zhCNMessages = {
     importingBanner: (title, detail) => `正在导入《${title}》 · ${detail}`,
     importErrorPrefix: (title) => `导入《${title}》失败：`,
     openReadwiseSettings: '前往 Readwise 设置',
+    goToZotero: '前往 Zotero 设置',
     openSettings: '前往设置面板',
     listAriaLabel: 'Readwise 文档列表',
     importedPill: '● 已导入',
@@ -288,6 +496,23 @@ export const zhCNMessages = {
     hintSelect: '选择',
     hintImport: '导入',
     hintClose: '关闭',
+    bySource: {
+      'readwise-reader': {
+        dialogAriaLabel: '从 Readwise Reader 导入',
+        searchAriaLabel: '搜索 Readwise Reader 文档',
+        searchPlaceholder: '搜索标题、本地页名、作者、来源、标签或链接...',
+        listAriaLabel: 'Readwise 文档列表',
+        openSourceSettings: '前往 Readwise 设置',
+      },
+      zotero: {
+        dialogAriaLabel: '从 Zotero 导入',
+        searchAriaLabel: '搜索 Zotero 文献',
+        searchPlaceholder:
+          '搜索 Zotero 文献（标题、作者、DOI、ISBN、Citation Key、Collection、标签）...',
+        listAriaLabel: 'Zotero 文献列表',
+        openSourceSettings: '前往 Zotero 设置',
+      },
+    },
   },
   descriptors: {
     issueSeparator: '；',
@@ -295,19 +520,23 @@ export const zhCNMessages = {
       not_db_graph: '当前打开的是传统 Markdown 图谱，请切换到 Logseq DB 图谱后再使用。',
       no_active_graph: '当前未检测到活动图谱，请先打开一个 Logseq DB 图谱。',
     },
+    lifecycleStatuses: zhCNLifecycleStatuses,
     listScopes: {
       location: (location) => `location=${location}`,
       category: (category) => `category=${category}`,
       incremental: '增量列表',
       full: '全量列表',
       fetchDoc: '拉取文档',
+      collections: '目录列表',
+      deleted: '已删除列表',
       hydrateParents: '补全父实体',
+      hydrateChildren: '补全子条目',
       hydrateAnnotationParents: '补全批注父文档',
       hydrateIncrementalParents: '补全增量父文档',
     },
     progress: {
       waitRateLimit: (scopeLabel, waitSeconds) =>
-        `${scopeLabel} 触发 Readwise 429 限流，等待 ${waitSeconds} 秒后重试...`,
+        `${scopeLabel} 触发 429 限流，等待 ${waitSeconds} 秒后重试...`,
       waitRetry: (scopeLabel, waitSeconds, detail) => {
         const trimmed = detail?.trim();
         return trimmed
@@ -327,7 +556,7 @@ export const zhCNMessages = {
         `正在补全孤儿高亮父文档（${current} / ${total}）...`,
       hydratingAnnotatedDocs: (current, total) =>
         `正在补全带批注文档（${current} / ${total}）...`,
-      catalogFetchingAll: '正在拉取全部 Readwise 文档...',
+      catalogFetchingAll: '正在拉取全部文档...',
       catalogFetchingLibrary: '正在拉取 Library 目录...',
       catalogFetchingLocation: (location) => `正在拉取 location=${location}...`,
       catalogHydratingAnnotations: '正在补全高亮与批注文档...',
@@ -372,15 +601,21 @@ export const zhCNMessages = {
           ? `图谱共享配置校验失败：${detail}`
           : '图谱共享配置未通过校验',
       configBindingsInvalid: (formattedIssues) => formattedIssues,
-      tokenMissing: '尚未填写 Readwise Access Token',
-      tokenInvalid: 'Readwise Access Token 无效或已过期',
-      rateLimited: 'Readwise API 触发限流，稍后将自动重试',
-      catalogRefreshFailed: 'Readwise 目录刷新失败',
-      catalogError: 'Readwise 目录操作失败',
-      invalidLifecycleState: (operation, status) =>
-        operation === 'initialize'
-          ? `当前处于「${status}」状态，无法执行初始化`
-          : `当前处于「${status}」状态，无法保存配置`,
+      tokenMissing: (sourceId) =>
+        sourceId === 'zotero' ? '尚未填写 Zotero API Key' : '尚未填写 Readwise Access Token',
+      tokenInvalid: (sourceId) =>
+        sourceId === 'zotero'
+          ? 'Zotero API Key 无效或已过期'
+          : 'Readwise Access Token 无效或已过期',
+      rateLimited: 'API 触发限流，稍后将自动重试',
+      catalogRefreshFailed: '目录刷新失败',
+      catalogError: '目录操作失败',
+      invalidLifecycleState: (operation, status) => {
+        const statusLabel = zhCNLifecycleStatuses[status];
+        return operation === 'initialize'
+          ? `当前处于「${statusLabel}」状态，无法执行初始化`
+          : `当前处于「${statusLabel}」状态，无法保存配置`;
+      },
       graphChangedDuringOperation: (operation) =>
         operation === 'initialize'
           ? '初始化过程中检测到当前图谱已切换'
@@ -393,17 +628,36 @@ export const zhCNMessages = {
       pickerUnsupportedGraph: '当前图谱不受支持，Logseq Folio 仅支持 Logseq DB 图谱',
       pickerBooting: 'Logseq Folio 正在初始化中，请稍候重试',
       pickerBusyImporting: '正在导入另一篇文章，请稍候完成',
-      pickerTokenInvalidated: 'Readwise Access Token 已失效，请打开设置面板重新验证 Token',
+      pickerTokenInvalidated: (sourceId) =>
+        sourceId === 'zotero'
+          ? 'Zotero API Key 已失效，请打开设置面板重新验证 Key'
+          : 'Readwise Access Token 已失效，请打开设置面板重新验证 Token',
       pickerInvalidConfig: '图谱共享配置异常，请打开设置面板修复配置',
-      pickerNotInitialized: '请先打开 Logseq Folio 设置面板完成初始化并配置 Readwise Token',
+      pickerNotInitialized: '请先打开 Logseq Folio 设置面板完成图谱 Schema 初始化',
       pickerGraphStateChanged: '图谱状态已变化，请重新触发命令',
       importUnavailableBusy: '正在导入另一篇文章，请稍候完成',
       importUnavailableNotReady: '插件尚未就绪，请先在设置面板完成初始化',
       importUnavailableStateChanged: '插件状态已变化，无法继续导入',
       importCancelledGraphChanged: '图谱已切换，导入已取消',
       importCancelled: '导入已取消',
-      importNotFound: '该文章在 Readwise Reader 中已不存在，已从本地目录缓存移除',
+      importNotFound: (sourceId) =>
+        sourceId === 'zotero'
+          ? '该条目在 Zotero 中已不存在，已从本地目录缓存移除'
+          : '该文章在 Readwise Reader 中已不存在，已从本地目录缓存移除',
       tokenRequiredBeforeInit: '请先填写 Readwise Access Token 后再执行初始化。',
+      schemaNotInitialized: '图谱 Schema 尚未初始化，请先在 Schema 页签完成初始化。',
+      sourceNotConfigured: (sourceId) => {
+        if (sourceId === 'zotero') {
+          return '尚未配置 Zotero API Key，请前往 Zotero 页签完成连接配置。';
+        }
+        if (sourceId === 'readwise-reader') {
+          return '尚未配置 Readwise Access Token，请前往 Readwise 页签完成连接配置。';
+        }
+        return '尚未配置该来源的连接凭证。';
+      },
+      zoteroKeyInvalid: 'Zotero API Key 无效或已过期',
+      zoteroPermissionLibraryDenied:
+        '该 Zotero API Key 未授予个人库读取权限（Allow library access），无法连接',
     },
   },
 } satisfies I18nDictionary;

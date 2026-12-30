@@ -5,58 +5,83 @@ import type {
   PropValueType,
   PublicPropSlot,
   PublicTagSlot,
+  SourceId,
 } from '../domain/types';
 
-export type LifecycleStatusName =
+type GraphLifecycleStatusName =
   | 'booting'
   | 'unsupported_graph'
-  | 'disabled'
+  | 'uninitialized'
   | 'initializing'
-  | 'enabled'
+  | 'invalid_config'
+  | 'ready';
+
+export type SourceLifecycleStatusName =
+  | 'disconnected'
+  | 'idle'
+  | 'queued'
   | 'syncing'
   | 'importing';
 
+export type LifecycleStatusName =
+  | GraphLifecycleStatusName
+  | SourceLifecycleStatusName
+  | 'disabled'
+  | 'enabled';
+
+export const SOURCE_ERROR_CODES = {
+  zoteroKeyInvalid: 'ZOTERO_KEY_INVALID',
+  zoteroPermissionLibraryDenied: 'ZOTERO_PERMISSION_LIBRARY_DENIED',
+  schemaNotInitialized: 'SCHEMA_NOT_INITIALIZED',
+  sourceNotConfigured: 'SOURCE_NOT_CONFIGURED',
+} as const;
+
 export type UnsupportedGraphReason = 'not_db_graph' | 'no_active_graph';
 
-export type ReaderListScope =
+export type SourceFetchScope =
   | { readonly kind: 'location'; readonly location: string }
   | { readonly kind: 'category'; readonly category: string }
   | { readonly kind: 'incremental' }
   | { readonly kind: 'full' }
   | { readonly kind: 'fetch_doc' }
+  | { readonly kind: 'collections' }
+  | { readonly kind: 'deleted' }
   | { readonly kind: 'hydrate_parents' }
+  | { readonly kind: 'hydrate_children' }
   | { readonly kind: 'hydrate_annotation_parents' }
   | { readonly kind: 'hydrate_incremental_parents' };
+
+export type ReaderListScope = SourceFetchScope;
 
 export type ProgressDescriptor =
   | {
       readonly kind: 'wait_rate_limit';
-      readonly scope: ReaderListScope;
+      readonly scope: SourceFetchScope;
       readonly waitSeconds: number;
       readonly resumeAtMs?: number;
     }
   | {
       readonly kind: 'wait_retry';
-      readonly scope: ReaderListScope;
+      readonly scope: SourceFetchScope;
       readonly waitSeconds: number;
       readonly resumeAtMs?: number;
       readonly detail?: string;
     }
   | {
       readonly kind: 'wait_throttle';
-      readonly scope: ReaderListScope;
+      readonly scope: SourceFetchScope;
       readonly waitSeconds: number;
       readonly resumeAtMs?: number;
     }
   | {
       readonly kind: 'fetching_page';
-      readonly scope: ReaderListScope;
+      readonly scope: SourceFetchScope;
       readonly pageCount: number;
       readonly totalFetched: number;
     }
   | {
       readonly kind: 'fetched_page';
-      readonly scope: ReaderListScope;
+      readonly scope: SourceFetchScope;
       readonly pageCount: number;
       readonly pageSize: number;
       readonly totalFetched: number;
@@ -173,8 +198,8 @@ export type ErrorDescriptor =
       readonly kind: 'config_bindings_invalid';
       readonly issues: readonly ValidationIssue[];
     }
-  | { readonly kind: 'token_missing' }
-  | { readonly kind: 'token_invalid' }
+  | { readonly kind: 'token_missing'; readonly sourceId?: SourceId }
+  | { readonly kind: 'token_invalid'; readonly sourceId?: SourceId }
   | { readonly kind: 'rate_limited' }
   | { readonly kind: 'catalog_refresh_failed' }
   | { readonly kind: 'catalog_error' }
@@ -195,7 +220,7 @@ export type ErrorDescriptor =
   | { readonly kind: 'picker_unsupported_graph' }
   | { readonly kind: 'picker_booting' }
   | { readonly kind: 'picker_busy_importing' }
-  | { readonly kind: 'picker_token_invalidated' }
+  | { readonly kind: 'picker_token_invalidated'; readonly sourceId?: SourceId }
   | { readonly kind: 'picker_invalid_config' }
   | { readonly kind: 'picker_not_initialized' }
   | { readonly kind: 'picker_graph_state_changed' }
@@ -204,8 +229,12 @@ export type ErrorDescriptor =
   | { readonly kind: 'import_unavailable_state_changed' }
   | { readonly kind: 'import_cancelled_graph_changed' }
   | { readonly kind: 'import_cancelled' }
-  | { readonly kind: 'import_not_found' }
+  | { readonly kind: 'import_not_found'; readonly sourceId?: SourceId }
   | { readonly kind: 'token_required_before_init' }
+  | { readonly kind: 'zotero_key_invalid' }
+  | { readonly kind: 'zotero_permission_library_denied' }
+  | { readonly kind: 'schema_not_initialized' }
+  | { readonly kind: 'source_not_configured'; readonly sourceId?: SourceId }
   | { readonly kind: 'raw'; readonly detail: string };
 
 export interface UserErrorPayload {
@@ -216,10 +245,10 @@ export interface UserErrorPayload {
   readonly occurredAt: string;
 }
 
-function redactReaderListScope(
-  scope: ReaderListScope,
+function redactSourceFetchScope(
+  scope: SourceFetchScope,
   secrets: readonly string[],
-): ReaderListScope {
+): SourceFetchScope {
   switch (scope.kind) {
     case 'location':
       return {
@@ -234,7 +263,10 @@ function redactReaderListScope(
     case 'incremental':
     case 'full':
     case 'fetch_doc':
+    case 'collections':
+    case 'deleted':
     case 'hydrate_parents':
+    case 'hydrate_children':
     case 'hydrate_annotation_parents':
     case 'hydrate_incremental_parents':
       return scope;
@@ -307,12 +339,12 @@ function redactProgressDescriptor(
     case 'fetched_page':
       return {
         ...descriptor,
-        scope: redactReaderListScope(descriptor.scope, secrets),
+        scope: redactSourceFetchScope(descriptor.scope, secrets),
       };
     case 'wait_retry':
       return {
         ...descriptor,
-        scope: redactReaderListScope(descriptor.scope, secrets),
+        scope: redactSourceFetchScope(descriptor.scope, secrets),
         ...(descriptor.detail !== undefined
           ? { detail: redactText(descriptor.detail, secrets) }
           : {}),
@@ -396,6 +428,10 @@ function redactErrorDescriptor(
     case 'import_cancelled':
     case 'import_not_found':
     case 'token_required_before_init':
+    case 'zotero_key_invalid':
+    case 'zotero_permission_library_denied':
+    case 'schema_not_initialized':
+    case 'source_not_configured':
       return descriptor;
   }
 }

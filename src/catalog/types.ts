@@ -1,14 +1,20 @@
-import type { UserFacingError } from '../domain/types';
+import type { SourceId, UserFacingError } from '../domain/types';
 import type { ProgressDescriptor } from '../i18n/descriptors';
 
 export interface CatalogEntry {
+  readonly sourceId?: SourceId;
   readonly remoteDocId: string;
   readonly title: string;
   readonly authors: readonly string[];
   readonly publication: string | null;
   readonly sourceUrl: string | null;
   readonly readerUrl: string | null;
+  readonly sourceItemUrl?: string | null;
   readonly tags: readonly string[];
+  readonly collections?: readonly string[];
+  readonly doi?: string | null;
+  readonly isbn?: string | null;
+  readonly citationKey?: string | null;
   readonly category: string | null;
   readonly location: string | null;
   readonly hasHighlight: boolean;
@@ -20,12 +26,14 @@ export interface CatalogEntry {
 
 export type CatalogCompleteness = 'phase1_library_only' | 'complete';
 
-export interface CatalogDocsCacheV1 {
-  readonly version: 1;
+export interface CatalogDocsCacheV2 {
+  readonly version: 2;
+  readonly sourceId: SourceId;
   readonly tokenFingerprint: string;
   readonly includesPureFeed: boolean;
   readonly completeness: CatalogCompleteness;
   readonly lastUpdatedAfter: string | null;
+  readonly lastVersion: number | null;
   readonly lastSyncedAt: string | null;
   readonly entries: readonly CatalogEntry[];
 }
@@ -81,9 +89,12 @@ export interface CatalogSnapshotView {
 export interface CatalogIngestSyncParams {
   readonly payload: unknown;
   readonly scanStartedAt: string;
-  readonly maxRemoteUpdatedAt: string | null;
-  readonly updatedAfterUsed: string | null;
-  readonly includePureFeed: boolean;
+  readonly maxRemoteUpdatedAt?: string | null;
+  readonly updatedAfterUsed?: string | null;
+  readonly includePureFeed?: boolean;
+  readonly lastVersion?: number | null;
+  readonly evictedDocIds?: readonly string[];
+  readonly userId?: string | null;
   readonly token: string;
 }
 

@@ -53,7 +53,7 @@ export const Q1_SCHEMA_QUERY = `[:find (pull ?e [
   [?t :db/ident ${BUILTIN_CLASS_IDENTS.tag}])
 [?e :block/tags ?t]]`;
 
-export const Q3_ALL_PAGES_QUERY = `[:find (pull ?p [:db/id :block/uuid :block/title :block/journal-day :logseq.property/alias])
+export const Q3_ALL_PAGES_QUERY = `[:find (pull ?p [:db/id :block/uuid :block/title :block/journal-day :logseq.property/alias :block/parent :logseq.property/built-in?])
 :where
 [?t :db/ident ${BUILTIN_CLASS_IDENTS.page}]
 [?p :block/tags ?t]]`;
@@ -701,18 +701,24 @@ export function parseGraphSnapshot(
   interface RawPageInfo {
     readonly entityId: number;
     readonly uuid: string;
-    readonly title: string;
+    readonly leafTitle: string;
+    readonly parentId: number | undefined;
+    readonly builtIn: boolean;
     readonly rawAlias: unknown;
   }
 
   const rawPages: RawPageInfo[] = [];
+  const rawPageById = new Map<number, RawPageInfo>();
   for (const row of pageRows) {
     const entityId = readEntityId(row);
     if (entityId === null) {
       continue;
     }
     const uuid = readUuid(row);
-    const title = readString(row, ':block/title', 'title') ?? '';
+    const leafTitle = readString(row, ':block/title', 'title') ?? '';
+    const parentId = extractEntityIds(readAttr(row, ':block/parent', 'parent'))[0];
+    const builtIn =
+      readOptionalBoolean(row, ':logseq.property/built-in?', 'built-in?', 'builtIn') === true;
     const journalDay = readOptionalNumber(row, ':block/journal-day', 'journal-day', 'journalDay');
     if (journalDay !== undefined) {
       const isoDate = formatJournalDayToIsoDate(journalDay);
@@ -720,14 +726,43 @@ export function parseGraphSnapshot(
         journalIsoDateByEntityId.set(entityId, isoDate);
       }
     }
-    titleByPageId.set(entityId, title);
     pageEntityIdSet.add(entityId);
-    rawPages.push({
+    const info: RawPageInfo = {
       entityId,
       uuid,
-      title,
+      leafTitle,
+      parentId,
+      builtIn,
       rawAlias: readAttr(row, ':logseq.property/alias', 'alias'),
-    });
+    };
+    rawPages.push(info);
+    rawPageById.set(entityId, info);
+  }
+
+  const resolveCanonicalPageTitle = (page: RawPageInfo): string => {
+    if (page.builtIn || page.parentId === undefined) {
+      return page.leafTitle;
+    }
+    const segments: string[] = [page.leafTitle];
+    const visited = new Set<number>([page.entityId]);
+    let currentParentId: number | undefined = page.parentId;
+    while (currentParentId !== undefined && !visited.has(currentParentId)) {
+      visited.add(currentParentId);
+      const parent = rawPageById.get(currentParentId);
+      if (!parent || parent.builtIn) {
+        break;
+      }
+      if (parent.leafTitle.length > 0) {
+        segments.push(parent.leafTitle);
+      }
+      currentParentId = parent.parentId;
+    }
+    segments.reverse();
+    return segments.join('/');
+  };
+
+  for (const rawPage of rawPages) {
+    titleByPageId.set(rawPage.entityId, resolveCanonicalPageTitle(rawPage));
   }
 
   const pageTagsByEntityId = new Map<number, string[]>();
@@ -759,20 +794,21 @@ export function parseGraphSnapshot(
   const pagesByLowerAlias = new Map<string, SnapshotPageCandidate[]>();
 
   for (const rawPage of rawPages) {
+    const canonicalTitle = titleByPageId.get(rawPage.entityId) ?? rawPage.leafTitle;
     const aliases = extractAliases(rawPage.rawAlias, titleByPageId);
     const tagIdents = pageTagsByEntityId.get(rawPage.entityId) ?? [BUILTIN_CLASS_IDENTS.page];
     const effectiveTagIdents = expandAncestorTags(tagIdents, schema.tagsByIdent);
     const candidate: SnapshotPageCandidate = {
       entityId: rawPage.entityId,
       uuid: rawPage.uuid,
-      title: rawPage.title,
+      title: canonicalTitle,
       aliases,
       tagIdents,
       effectiveTagIdents,
     };
     allPages.push(candidate);
 
-    const lowerTitle = rawPage.title.trim().toLowerCase();
+    const lowerTitle = canonicalTitle.trim().toLowerCase();
     if (lowerTitle.length > 0) {
       let byTitle = pagesByLowerTitle.get(lowerTitle);
       if (!byTitle) {

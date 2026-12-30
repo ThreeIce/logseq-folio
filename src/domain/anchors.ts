@@ -1,4 +1,4 @@
-import type { AnchorEntityKind, AnchorKey, ContainerRole, SourceId } from './types';
+import { SOURCE_IDS, type AnchorEntityKind, type AnchorKey, type ContainerRole, type SourceId } from './types';
 
 export const CONTAINER_ROLES = {
   documentNotes: 'document-notes',
@@ -7,7 +7,7 @@ export const CONTAINER_ROLES = {
 
 export const FOLIO_UUID_NAMESPACE = '9e4c7f2a-6d18-4b5e-a3c1-7f20e8b4d5a9';
 
-const VALID_SOURCES: ReadonlySet<string> = new Set<SourceId>(['readwise-reader']);
+const VALID_SOURCES: ReadonlySet<string> = new Set<SourceId>(SOURCE_IDS);
 
 const VALID_ANCHOR_KINDS: ReadonlySet<string> = new Set<AnchorEntityKind>([
   'doc',

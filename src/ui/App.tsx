@@ -1,33 +1,38 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { CatalogFreshnessState } from '../catalog/types';
 import {
   createDefaultGraphConfig,
-  serializeGraphSharedConfig,
-  type BindingTarget,
-  type GraphSharedConfigV2,
+  type GraphSharedConfigV3,
+  type PropBindingTarget,
   type ReadwiseAdmissionRules,
   type ReadwiseImportRules,
+  type TagBindingTarget,
   type TitleSanitizationConfig,
+  type ZoteroAdmissionRules,
 } from '../config/graph-config';
 import {
   createDefaultGraphLocalState,
   MIN_POLL_INTERVAL_MINUTES,
+  type PerGraphLocalState,
 } from '../config/local-config';
 import { validateAndResolveConfig } from '../config/validator';
 import {
   BUILTIN_CLASS_IDENTS,
+  DEFAULT_PROP_TARGETS,
   NODE_PROP_SLOTS,
-  PROP_SPECS,
   PUBLIC_PROP_SLOTS,
   PUBLIC_TAG_SLOTS,
   TAG_SPECS,
 } from '../domain/schema-specs';
-import type {
-  NodePropSlot,
-  PluginLifecycleState,
-  PublicPropSlot,
-  PublicTagSlot,
-  UserFacingError,
+import {
+  SOURCE_IDS,
+  type NodePropSlot,
+  type PropSlotOptions,
+  type PublicPropSlot,
+  type PublicTagSlot,
+  type SourceId,
+  type SourceLifecycleState,
+  type UserFacingError,
 } from '../domain/types';
 import type { ErrorDescriptor } from '../i18n/descriptors';
 import {
@@ -36,7 +41,6 @@ import {
   formatUserError,
   formatValidationIssue,
   getMessages,
-  type I18nDictionary,
 } from '../i18n/dictionary';
 import type { SupportedLocale } from '../i18n/locale';
 import type {
@@ -48,6 +52,7 @@ import { I18nProvider, useI18n } from './i18n';
 import { ReadwiseTab } from './ReadwiseTab';
 import { SchemaTab } from './SchemaTab';
 import { SyncStatusTab } from './SyncStatusTab';
+import { ZoteroTab } from './ZoteroTab';
 import './styles.css';
 
 export type AppTab = SettingsTabId;
@@ -59,9 +64,22 @@ export interface AppProps {
   readonly onOpenExternalLink?: (url: string) => void;
 }
 
-interface LocalPrefsDraft {
-  readonly readwiseAccessToken: string;
+interface SchemaDraft {
+  readonly titleSanitization: TitleSanitizationConfig;
+  readonly bindings: GraphSharedConfigV3['bindings'];
+}
+
+interface ReadwiseDraft {
+  readonly token: string;
   readonly pollIntervalMinutes: number;
+  readonly admission: ReadwiseAdmissionRules;
+  readonly importRules: ReadwiseImportRules;
+}
+
+interface ZoteroDraft {
+  readonly apiKey: string;
+  readonly pollIntervalMinutes: number;
+  readonly admission: ZoteroAdmissionRules;
 }
 
 type ActionFeedback =
@@ -71,10 +89,7 @@ type ActionFeedback =
 
 function formatActionFeedback(locale: SupportedLocale, feedback: ActionFeedback): string {
   if (feedback.tone === 'success') {
-    switch (feedback.kind) {
-      case 'settings_saved':
-        return getMessages(locale).app.settingsSaved;
-    }
+    return getMessages(locale).app.settingsSaved;
   }
   if ('error' in feedback) {
     return formatUserError(locale, feedback.error);
@@ -96,11 +111,101 @@ function isCatalogActiveScan(kind: CatalogFreshnessState['kind']): boolean {
   );
 }
 
-function areConfigsEqual(a: GraphSharedConfigV2, b: GraphSharedConfigV2): boolean {
-  return (
-    serializeGraphSharedConfig({ ...a, updatedAt: '' }) ===
-    serializeGraphSharedConfig({ ...b, updatedAt: '' })
-  );
+function isSourceBusy(source: SourceLifecycleState): boolean {
+  return source.status === 'syncing' || source.status === 'importing';
+}
+
+function clampPollMinutes(value: number): number {
+  return Math.max(MIN_POLL_INTERVAL_MINUTES, Math.floor(value || MIN_POLL_INTERVAL_MINUTES));
+}
+
+function extractSchemaDraft(
+  config: GraphSharedConfigV3 | null,
+  fallback: GraphSharedConfigV3,
+): SchemaDraft {
+  const base = config ?? fallback;
+  return {
+    titleSanitization: base.titleSanitization,
+    bindings: base.bindings,
+  };
+}
+
+function extractReadwiseDraft(
+  config: GraphSharedConfigV3 | null,
+  localState: PerGraphLocalState | null,
+  fallbackConfig: GraphSharedConfigV3,
+  fallbackLocal: PerGraphLocalState,
+): ReadwiseDraft {
+  const rwCfg = (config ?? fallbackConfig).sources['readwise-reader'];
+  const rwLocal = (localState ?? fallbackLocal).sources['readwise-reader'];
+  return {
+    token: rwLocal.accessToken,
+    pollIntervalMinutes: rwLocal.pollIntervalMinutes,
+    admission: rwCfg.admission,
+    importRules: rwCfg.importRules,
+  };
+}
+
+function extractZoteroDraft(
+  config: GraphSharedConfigV3 | null,
+  localState: PerGraphLocalState | null,
+  fallbackConfig: GraphSharedConfigV3,
+  fallbackLocal: PerGraphLocalState,
+): ZoteroDraft {
+  const zCfg = (config ?? fallbackConfig).sources.zotero;
+  const zLocal = (localState ?? fallbackLocal).sources.zotero;
+  return {
+    apiKey: zLocal.apiKey,
+    pollIntervalMinutes: zLocal.pollIntervalMinutes,
+    admission: zCfg.admission,
+  };
+}
+
+function canonicalTagKey(target: TagBindingTarget, defaultIdent: string): string {
+  if (target.mode === 'existing') {
+    return `existing:${target.ident}`;
+  }
+  return `default:${target.resolvedIdent ?? defaultIdent}`;
+}
+
+function canonicalPropKey(target: PropBindingTarget): string {
+  if (target.mode === 'existing') {
+    return `existing:${target.ident}`;
+  }
+  const defaultIdent = target.resolvedIdent ?? DEFAULT_PROP_TARGETS[target.defaultKey].ident;
+  return `default:${target.defaultKey}:${defaultIdent}`;
+}
+
+function hasSchemaBindingChanges(
+  baseline: GraphSharedConfigV3 | null,
+  draft: SchemaDraft,
+): boolean {
+  if (!baseline) {
+    return false;
+  }
+  for (const slot of PUBLIC_TAG_SLOTS) {
+    const baseSlot = baseline.bindings.tags[slot];
+    const draftSlot = draft.bindings.tags[slot];
+    const defaultIdent = TAG_SPECS[slot].defaultIdent;
+    if (
+      baseSlot.enabled !== draftSlot.enabled ||
+      canonicalTagKey(baseSlot.target, defaultIdent) !==
+        canonicalTagKey(draftSlot.target, defaultIdent)
+    ) {
+      return true;
+    }
+  }
+  for (const slot of PUBLIC_PROP_SLOTS) {
+    const baseSlot = baseline.bindings.props[slot];
+    const draftSlot = draft.bindings.props[slot];
+    if (
+      baseSlot.enabled !== draftSlot.enabled ||
+      canonicalPropKey(baseSlot.target) !== canonicalPropKey(draftSlot.target)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function formatShortGraphName(graphKey: string | null, noGraphDetected: string): string {
@@ -114,130 +219,58 @@ function formatShortGraphName(graphKey: string | null, noGraphDetected: string):
 }
 
 function getSidebarDotClass(snapshot: ControllerSnapshot): string {
-  const { lifecycle, localState, lastReport } = snapshot;
-  switch (lifecycle.status) {
-    case 'booting':
-      return 'folio-dot--idle';
-    case 'unsupported_graph':
-      return 'folio-dot--err';
-    case 'initializing':
-    case 'syncing':
-    case 'importing':
+  const { graph, sources, localState } = snapshot;
+  if (graph.status === 'unsupported_graph' || graph.status === 'invalid_config') {
+    return 'folio-dot--err';
+  }
+  if (graph.status === 'initializing') {
+    return 'folio-dot--run';
+  }
+  for (const sourceId of SOURCE_IDS) {
+    const source = sources[sourceId];
+    if (source.status === 'syncing' || source.status === 'importing' || source.status === 'queued') {
       return 'folio-dot--run';
-    case 'disabled': {
-      const hasError =
-        lifecycle.lastError !== null ||
-        lifecycle.reason === 'token_invalidated' ||
-        lifecycle.reason === 'invalid_config';
-      return hasError ? 'folio-dot--err' : 'folio-dot--idle';
     }
-    case 'enabled': {
-      const hasReportError =
-        lastReport !== null &&
-        (lastReport.status === 'failed' ||
-          lastReport.status === 'partial_failure' ||
-          lastReport.docErrors.length > 0 ||
-          lastReport.fatalError !== null);
-      if (hasReportError) {
+  }
+  for (const sourceId of SOURCE_IDS) {
+    const source = sources[sourceId];
+    if (source.status === 'disconnected' && source.reason === 'token_invalidated') {
+      return 'folio-dot--err';
+    }
+    if (source.status !== 'disconnected' && source.lastReport !== null) {
+      const report = source.lastReport;
+      if (
+        report.status === 'failed' ||
+        report.status === 'partial_failure' ||
+        report.docErrors.length > 0 ||
+        report.fatalError !== null
+      ) {
         return 'folio-dot--err';
       }
-      return localState?.autoSyncEnabled ? 'folio-dot--ok' : 'folio-dot--idle';
     }
   }
-}
-
-function getDisabledPrimaryLabel(
-  reason: Extract<PluginLifecycleState, { readonly status: 'disabled' }>['reason'],
-  actions: I18nDictionary['app']['actions'],
-): string {
-  switch (reason) {
-    case 'fresh_install':
-      return actions.freshInstall;
-    case 'invalid_config':
-      return actions.invalidConfig;
-    case 'device_join':
-    case 'token_missing':
-    case 'token_invalidated':
-    case 'user_disabled':
-      return actions.verifyTokenAndInit;
+  if (graph.status === 'ready') {
+    for (const sourceId of SOURCE_IDS) {
+      if (
+        sources[sourceId].status !== 'disconnected' &&
+        localState?.sources[sourceId].autoSyncEnabled === true
+      ) {
+        return 'folio-dot--ok';
+      }
+    }
   }
+  return 'folio-dot--idle';
 }
 
-function getPrimaryActionLabel(
-  lifecycle: PluginLifecycleState,
-  actions: I18nDictionary['app']['actions'],
-): string {
-  switch (lifecycle.status) {
-    case 'booting':
-      return actions.booting;
-    case 'unsupported_graph':
-      return actions.unsupportedGraph;
-    case 'initializing':
-      return actions.initializing;
-    case 'syncing':
-      return actions.syncing;
-    case 'importing':
-      return actions.importing;
-    case 'enabled':
-      return actions.saveSettings;
-    case 'disabled':
-      return getDisabledPrimaryLabel(lifecycle.reason, actions);
-  }
-}
-
-function extractLocalDraft(
-  localState: ControllerSnapshot['localState'],
-): LocalPrefsDraft {
-  const base = localState ?? createDefaultGraphLocalState('fresh_init');
-  return {
-    readwiseAccessToken: base.readwiseAccessToken,
-    pollIntervalMinutes: base.pollIntervalMinutes,
-  };
-}
-
-function canonicalBindingKey(target: BindingTarget, defaultIdent: string): string {
+function resolvePropTargetIdent(target: PropBindingTarget): string {
   if (target.mode === 'existing') {
-    return `existing:${target.ident}`;
+    return target.ident;
   }
-  return `default:${target.resolvedIdent ?? defaultIdent}`;
-}
-
-function hasSchemaBindingChanges(
-  baseline: GraphSharedConfigV2 | null,
-  draft: GraphSharedConfigV2,
-): boolean {
-  if (!baseline) {
-    return false;
-  }
-  for (const slot of PUBLIC_TAG_SLOTS) {
-    const baseSlot = baseline.bindings.tags[slot];
-    const draftSlot = draft.bindings.tags[slot];
-    const defaultIdent = TAG_SPECS[slot].defaultIdent;
-    if (
-      baseSlot.enabled !== draftSlot.enabled ||
-      canonicalBindingKey(baseSlot.target, defaultIdent) !==
-        canonicalBindingKey(draftSlot.target, defaultIdent)
-    ) {
-      return true;
-    }
-  }
-  for (const slot of PUBLIC_PROP_SLOTS) {
-    const baseSlot = baseline.bindings.props[slot];
-    const draftSlot = draft.bindings.props[slot];
-    const defaultIdent = PROP_SPECS[slot].defaultIdent;
-    if (
-      baseSlot.enabled !== draftSlot.enabled ||
-      canonicalBindingKey(baseSlot.target, defaultIdent) !==
-        canonicalBindingKey(draftSlot.target, defaultIdent)
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return target.resolvedIdent ?? DEFAULT_PROP_TARGETS[target.defaultKey].ident;
 }
 
 export function App(props: AppProps) {
-  const { controller, onClose, initialTab = 'sync', onOpenExternalLink } = props;
+  const { controller, onClose, initialTab, onOpenExternalLink } = props;
   const [snapshot, setSnapshot] = useState<ControllerSnapshot>(() => controller.getSnapshot());
 
   useEffect(() => {
@@ -262,96 +295,169 @@ function AppContent(props: {
   readonly controller: FolioController;
   readonly snapshot: ControllerSnapshot;
   readonly onClose?: () => void;
-  readonly initialTab: AppTab;
+  readonly initialTab?: AppTab;
   readonly onOpenExternalLink?: (url: string) => void;
 }) {
   const { controller, snapshot, onClose, initialTab, onOpenExternalLink } = props;
   const { locale, t } = useI18n();
 
-  const [activeTab, setActiveTab] = useState<AppTab>(initialTab);
-  const [draftConfig, setDraftConfig] = useState<GraphSharedConfigV2>(
-    () => (snapshot.graphConfig as GraphSharedConfigV2 | null) ?? createDefaultGraphConfig(),
+  const defaultConfigRef = useRef<GraphSharedConfigV3 | null>(null);
+  if (defaultConfigRef.current === null) {
+    defaultConfigRef.current = createDefaultGraphConfig();
+  }
+  const defaultLocalRef = useRef<PerGraphLocalState | null>(null);
+  if (defaultLocalRef.current === null) {
+    defaultLocalRef.current = createDefaultGraphLocalState();
+  }
+  const fallbackConfig = defaultConfigRef.current;
+  const fallbackLocal = defaultLocalRef.current;
+
+  const resolvedInitialTab: AppTab =
+    initialTab ?? (snapshot.graph.status === 'uninitialized' ? 'schema' : 'sync');
+
+  const [activeTab, setActiveTab] = useState<AppTab>(resolvedInitialTab);
+  const [schemaDraft, setSchemaDraft] = useState<SchemaDraft>(() =>
+    extractSchemaDraft(snapshot.graphConfig, fallbackConfig),
   );
-  const [draftLocal, setDraftLocal] = useState<LocalPrefsDraft>(() =>
-    extractLocalDraft(snapshot.localState),
+  const [readwiseDraft, setReadwiseDraft] = useState<ReadwiseDraft>(() =>
+    extractReadwiseDraft(snapshot.graphConfig, snapshot.localState, fallbackConfig, fallbackLocal),
   );
-  const [isConfigEdited, setIsConfigEdited] = useState(false);
-  const [isLocalEdited, setIsLocalEdited] = useState(false);
+  const [zoteroDraft, setZoteroDraft] = useState<ZoteroDraft>(() =>
+    extractZoteroDraft(snapshot.graphConfig, snapshot.localState, fallbackConfig, fallbackLocal),
+  );
+  const [isSchemaEdited, setIsSchemaEdited] = useState(false);
+  const [isReadwiseEdited, setIsReadwiseEdited] = useState(false);
+  const [isZoteroEdited, setIsZoteroEdited] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isRefreshingSchema, setIsRefreshingSchema] = useState(false);
   const [saveConfirmOpen, setSaveConfirmOpen] = useState(false);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
 
-  const prevInitialTabRef = useRef<AppTab>(initialTab);
-  const prevGraphKeyRef = useRef<string | null>(snapshot.graphKey);
-  const prevGraphConfigRef = useRef<GraphSharedConfigV2 | null>(
-    snapshot.graphConfig as GraphSharedConfigV2 | null,
-  );
-  const prevLocalStateRef = useRef(snapshot.localState);
+  const prevInitialTabRef = useRef<AppTab | undefined>(initialTab);
+  const currentGraphKeyRef = useRef<string | null>(snapshot.graph.graphKey);
+  currentGraphKeyRef.current = snapshot.graph.graphKey;
+  const prevGraphKeyRef = useRef<string | null>(snapshot.graph.graphKey);
+  const prevGraphConfigRef = useRef<GraphSharedConfigV3 | null>(snapshot.graphConfig);
+  const prevLocalStateRef = useRef<PerGraphLocalState | null>(snapshot.localState);
 
   useLayoutEffect(() => {
     if (prevInitialTabRef.current !== initialTab) {
       prevInitialTabRef.current = initialTab;
-      setActiveTab(initialTab);
-      setSaveConfirmOpen(false);
-      setFeedback(null);
+      if (initialTab !== undefined) {
+        setActiveTab(initialTab);
+        setSaveConfirmOpen(false);
+        setFeedback(null);
+      }
     }
   }, [initialTab]);
 
-  const graphConfigBaseline = snapshot.graphConfig as GraphSharedConfigV2 | null;
-
-  const hasConfigChanges = useMemo(() => {
-    if (graphConfigBaseline === null) {
-      return isConfigEdited;
+  const hasSchemaChanges = useMemo(() => {
+    if (snapshot.graphConfig === null) {
+      return isSchemaEdited;
     }
-    return !areConfigsEqual(graphConfigBaseline, draftConfig);
-  }, [graphConfigBaseline, draftConfig, isConfigEdited]);
+    const base = extractSchemaDraft(snapshot.graphConfig, fallbackConfig);
+    return JSON.stringify(base) !== JSON.stringify(schemaDraft);
+  }, [snapshot.graphConfig, schemaDraft, isSchemaEdited, fallbackConfig]);
 
-  const hasLocalChanges = useMemo(() => {
-    if (snapshot.localState === null) {
-      return isLocalEdited;
+  const hasReadwiseChanges = useMemo(() => {
+    if (snapshot.graphConfig === null && snapshot.localState === null) {
+      return isReadwiseEdited;
     }
-    return (
-      draftLocal.readwiseAccessToken !== snapshot.localState.readwiseAccessToken ||
-      draftLocal.pollIntervalMinutes !== snapshot.localState.pollIntervalMinutes
+    const base = extractReadwiseDraft(
+      snapshot.graphConfig,
+      snapshot.localState,
+      fallbackConfig,
+      fallbackLocal,
     );
-  }, [snapshot.localState, draftLocal, isLocalEdited]);
+    return JSON.stringify(base) !== JSON.stringify(readwiseDraft);
+  }, [snapshot.graphConfig, snapshot.localState, readwiseDraft, isReadwiseEdited, fallbackConfig, fallbackLocal]);
 
-  const hasUnsavedChanges = hasConfigChanges || hasLocalChanges;
+  const hasZoteroChanges = useMemo(() => {
+    if (snapshot.graphConfig === null && snapshot.localState === null) {
+      return isZoteroEdited;
+    }
+    const base = extractZoteroDraft(
+      snapshot.graphConfig,
+      snapshot.localState,
+      fallbackConfig,
+      fallbackLocal,
+    );
+    return JSON.stringify(base) !== JSON.stringify(zoteroDraft);
+  }, [snapshot.graphConfig, snapshot.localState, zoteroDraft, isZoteroEdited, fallbackConfig, fallbackLocal]);
 
-  useEffect(() => {
-    if (prevGraphKeyRef.current !== snapshot.graphKey) {
-      prevGraphKeyRef.current = snapshot.graphKey;
-      prevGraphConfigRef.current = graphConfigBaseline;
+  useLayoutEffect(() => {
+    const graphKey = snapshot.graph.graphKey;
+    if (prevGraphKeyRef.current !== graphKey) {
+      prevGraphKeyRef.current = graphKey;
+      prevGraphConfigRef.current = snapshot.graphConfig;
       prevLocalStateRef.current = snapshot.localState;
-      setDraftConfig(graphConfigBaseline ?? createDefaultGraphConfig());
-      setDraftLocal(extractLocalDraft(snapshot.localState));
-      setIsConfigEdited(false);
-      setIsLocalEdited(false);
+      setSchemaDraft(extractSchemaDraft(snapshot.graphConfig, fallbackConfig));
+      setReadwiseDraft(
+        extractReadwiseDraft(snapshot.graphConfig, snapshot.localState, fallbackConfig, fallbackLocal),
+      );
+      setZoteroDraft(
+        extractZoteroDraft(snapshot.graphConfig, snapshot.localState, fallbackConfig, fallbackLocal),
+      );
+      setIsSchemaEdited(false);
+      setIsReadwiseEdited(false);
+      setIsZoteroEdited(false);
       setSaveConfirmOpen(false);
       setFeedback(null);
       return;
     }
 
-    if (prevGraphConfigRef.current !== graphConfigBaseline) {
-      prevGraphConfigRef.current = graphConfigBaseline;
-      if (!hasConfigChanges && graphConfigBaseline !== null) {
-        setDraftConfig(graphConfigBaseline);
+    const configChanged = prevGraphConfigRef.current !== snapshot.graphConfig;
+    const localChanged = prevLocalStateRef.current !== snapshot.localState;
+    if (!configChanged && !localChanged) {
+      return;
+    }
+    prevGraphConfigRef.current = snapshot.graphConfig;
+    prevLocalStateRef.current = snapshot.localState;
+
+    if (configChanged) {
+      if (snapshot.graphConfig === null) {
+        setSchemaDraft(extractSchemaDraft(null, fallbackConfig));
+        setIsSchemaEdited(false);
+      } else if (!isSchemaEdited) {
+        setSchemaDraft(extractSchemaDraft(snapshot.graphConfig, fallbackConfig));
       }
     }
-
-    if (prevLocalStateRef.current !== snapshot.localState) {
-      prevLocalStateRef.current = snapshot.localState;
-      if (!hasLocalChanges && snapshot.localState !== null) {
-        setDraftLocal(extractLocalDraft(snapshot.localState));
+    if (snapshot.graphConfig === null && snapshot.localState === null) {
+      setReadwiseDraft(extractReadwiseDraft(null, null, fallbackConfig, fallbackLocal));
+      setIsReadwiseEdited(false);
+      setZoteroDraft(extractZoteroDraft(null, null, fallbackConfig, fallbackLocal));
+      setIsZoteroEdited(false);
+    } else {
+      if (!isReadwiseEdited) {
+        setReadwiseDraft(
+          extractReadwiseDraft(
+            snapshot.graphConfig,
+            snapshot.localState,
+            fallbackConfig,
+            fallbackLocal,
+          ),
+        );
+      }
+      if (!isZoteroEdited) {
+        setZoteroDraft(
+          extractZoteroDraft(
+            snapshot.graphConfig,
+            snapshot.localState,
+            fallbackConfig,
+            fallbackLocal,
+          ),
+        );
       }
     }
   }, [
-    snapshot.graphKey,
-    graphConfigBaseline,
+    snapshot.graph.graphKey,
+    snapshot.graphConfig,
     snapshot.localState,
-    hasConfigChanges,
-    hasLocalChanges,
+    isSchemaEdited,
+    isReadwiseEdited,
+    isZoteroEdited,
+    fallbackConfig,
+    fallbackLocal,
   ]);
 
   useEffect(() => {
@@ -387,15 +493,24 @@ function AppContent(props: {
     };
   }, [saveConfirmOpen]);
 
+  const schemaTabConfig = useMemo<GraphSharedConfigV3>(
+    () => ({
+      ...(snapshot.graphConfig ?? fallbackConfig),
+      titleSanitization: schemaDraft.titleSanitization,
+      bindings: schemaDraft.bindings,
+    }),
+    [snapshot.graphConfig, fallbackConfig, schemaDraft],
+  );
+
   const validation = useMemo(() => {
     if (!snapshot.schemaCatalog) {
       return null;
     }
-    return validateAndResolveConfig(draftConfig, snapshot.schemaCatalog, {
+    return validateAndResolveConfig(schemaTabConfig, snapshot.schemaCatalog, {
       allowPendingDefaults: true,
       allowMultiClassFallback: false,
     });
-  }, [draftConfig, snapshot.schemaCatalog]);
+  }, [schemaTabConfig, snapshot.schemaCatalog]);
 
   const pendingMultiClassCount = useMemo(() => {
     if (!snapshot.schemaCatalog) {
@@ -403,15 +518,11 @@ function AppContent(props: {
     }
     let count = 0;
     for (const slot of NODE_PROP_SLOTS) {
-      const slotCfg = draftConfig.bindings.props[slot];
+      const slotCfg = schemaDraft.bindings.props[slot];
       if (!slotCfg.enabled) {
         continue;
       }
-      const target = slotCfg.target;
-      const targetIdent =
-        target.mode === 'existing'
-          ? target.ident
-          : (target.resolvedIdent ?? PROP_SPECS[slot].defaultIdent);
+      const targetIdent = resolvePropTargetIdent(slotCfg.target);
       const schemaProp = snapshot.schemaCatalog.propertiesByIdent.get(targetIdent);
       if (!schemaProp) {
         continue;
@@ -424,33 +535,64 @@ function AppContent(props: {
       if (allowedBusinessTagIdents.length < 2) {
         continue;
       }
-      const selected = draftConfig.bindings.multiClassDefaultTagIdents[slot];
+      const selected = schemaDraft.bindings.multiClassDefaultTagIdents[slot];
       if (!selected || !allowedBusinessTagIdents.includes(selected)) {
         count += 1;
       }
     }
     return count;
-  }, [draftConfig, snapshot.schemaCatalog]);
+  }, [schemaDraft, snapshot.schemaCatalog]);
 
-  const { lifecycle } = snapshot;
-  const isUnsupported = lifecycle.status === 'unsupported_graph';
-  const isBusy =
-    isSubmitting ||
-    lifecycle.status === 'initializing' ||
-    lifecycle.status === 'syncing' ||
-    lifecycle.status === 'importing';
-  const primaryLabel = getPrimaryActionLabel(lifecycle, t.app.actions);
-  const canSubmit =
+  const { graph, sources } = snapshot;
+  const readwiseState = sources['readwise-reader'];
+  const zoteroState = sources.zotero;
+  const isUnsupported = graph.status === 'unsupported_graph';
+  const isGraphReady = graph.status === 'ready';
+  const isGraphBusy = graph.status === 'initializing';
+  const readwiseBusy = isSourceBusy(readwiseState);
+  const zoteroBusy = isSourceBusy(zoteroState);
+  const anySourceBusy = readwiseBusy || zoteroBusy;
+  const anySourceSyncing = readwiseState.status === 'syncing' || zoteroState.status === 'syncing';
+  const anySourceImporting =
+    readwiseState.status === 'importing' || zoteroState.status === 'importing';
+
+  const activeTabDirty =
+    activeTab === 'schema'
+      ? hasSchemaChanges
+      : activeTab === 'readwise'
+        ? hasReadwiseChanges
+        : activeTab === 'zotero'
+          ? hasZoteroChanges
+          : false;
+
+  const canSubmitSchema =
     !isUnsupported &&
-    !isBusy &&
-    lifecycle.status !== 'booting' &&
+    !isSubmitting &&
+    !isGraphBusy &&
+    graph.status !== 'booting' &&
+    !anySourceBusy &&
     (validation === null || validation.ok);
-  const canRebuildCatalog =
-    lifecycle.status === 'enabled' &&
-    !isBusy &&
-    draftLocal.readwiseAccessToken.trim().length > 0 &&
-    (snapshot.localState?.readwiseAccessToken.trim().length ?? 0) > 0 &&
-    !isCatalogActiveScan(snapshot.catalog.freshness.kind);
+
+  const canSubmitReadwise = isGraphReady && !isSubmitting && !readwiseBusy;
+  const canSubmitZotero = isGraphReady && !isSubmitting && !zoteroBusy;
+
+  const canRebuildReadwiseCatalog =
+    isGraphReady &&
+    !isSubmitting &&
+    !readwiseBusy &&
+    readwiseState.status !== 'disconnected' &&
+    readwiseDraft.token.trim().length > 0 &&
+    (snapshot.localState?.sources['readwise-reader'].accessToken.trim().length ?? 0) > 0 &&
+    !isCatalogActiveScan(snapshot.catalogs['readwise-reader'].freshness.kind);
+
+  const canRebuildZoteroCatalog =
+    isGraphReady &&
+    !isSubmitting &&
+    !zoteroBusy &&
+    zoteroState.status !== 'disconnected' &&
+    zoteroDraft.apiKey.trim().length > 0 &&
+    (snapshot.localState?.sources.zotero.apiKey.trim().length ?? 0) > 0 &&
+    !isCatalogActiveScan(snapshot.catalogs.zotero.freshness.kind);
 
   const handleSelectTab = (nextTab: AppTab) => {
     setActiveTab(nextTab);
@@ -475,109 +617,65 @@ function AppContent(props: {
     }
   };
 
-  const handleAdmissionChange = (nextAdmission: ReadwiseAdmissionRules) => {
-    setIsConfigEdited(true);
-    setDraftConfig((prev) => ({
-      ...prev,
-      sources: {
-        ...prev.sources,
-        readwiseReader: {
-          ...prev.sources.readwiseReader,
-          admission: nextAdmission,
-        },
-      },
-    }));
-  };
-
-  const handleImportRulesChange = (nextImportRules: ReadwiseImportRules) => {
-    setIsConfigEdited(true);
-    setDraftConfig((prev) => ({
-      ...prev,
-      sources: {
-        ...prev.sources,
-        readwiseReader: {
-          ...prev.sources.readwiseReader,
-          importRules: nextImportRules,
-        },
-      },
-    }));
-  };
-
   const handleTitleSanitizationChange = (titleSanitization: TitleSanitizationConfig) => {
-    setIsConfigEdited(true);
-    setDraftConfig((prev) => ({
-      ...prev,
-      titleSanitization,
-    }));
+    setIsSchemaEdited(true);
+    setSchemaDraft((prev) => ({ ...prev, titleSanitization }));
   };
 
   const handleTagEnabledChange = (slot: PublicTagSlot, enabled: boolean) => {
-    setIsConfigEdited(true);
-    setDraftConfig((prev) => ({
+    setIsSchemaEdited(true);
+    setSchemaDraft((prev) => ({
       ...prev,
       bindings: {
         ...prev.bindings,
         tags: {
           ...prev.bindings.tags,
-          [slot]: {
-            ...prev.bindings.tags[slot],
-            enabled,
-          },
+          [slot]: { ...prev.bindings.tags[slot], enabled },
         },
       },
     }));
   };
 
   const handlePropEnabledChange = (slot: PublicPropSlot, enabled: boolean) => {
-    setIsConfigEdited(true);
-    setDraftConfig((prev) => ({
+    setIsSchemaEdited(true);
+    setSchemaDraft((prev) => ({
       ...prev,
       bindings: {
         ...prev.bindings,
         props: {
           ...prev.bindings.props,
-          [slot]: {
-            ...prev.bindings.props[slot],
-            enabled,
-          },
+          [slot]: { ...prev.bindings.props[slot], enabled },
         },
       },
     }));
   };
 
-  const handleTagBindingChange = (slot: PublicTagSlot, target: BindingTarget) => {
-    setIsConfigEdited(true);
-    setDraftConfig((prev) => ({
+  const handleTagBindingChange = (slot: PublicTagSlot, target: TagBindingTarget) => {
+    setIsSchemaEdited(true);
+    setSchemaDraft((prev) => ({
       ...prev,
       bindings: {
         ...prev.bindings,
         tags: {
           ...prev.bindings.tags,
-          [slot]: {
-            ...prev.bindings.tags[slot],
-            target,
-          },
+          [slot]: { ...prev.bindings.tags[slot], target },
         },
       },
     }));
   };
 
-  const handlePropBindingChange = (slot: PublicPropSlot, target: BindingTarget) => {
-    setIsConfigEdited(true);
-    setDraftConfig((prev) => {
+  const handlePropBindingChange = (slot: PublicPropSlot, target: PropBindingTarget) => {
+    setIsSchemaEdited(true);
+    setSchemaDraft((prev) => {
       let nextMultiClass = prev.bindings.multiClassDefaultTagIdents;
       if (isNodePropSlot(slot)) {
         const currentDefault = prev.bindings.multiClassDefaultTagIdents[slot];
         if (currentDefault !== undefined) {
-          const targetIdent =
-            target.mode === 'existing'
-              ? target.ident
-              : (target.resolvedIdent ?? PROP_SPECS[slot].defaultIdent);
-          const allowed = targetIdent
-            ? snapshot.schemaCatalog?.propertiesByIdent
-                .get(targetIdent)
-                ?.classes.filter((c) => c !== BUILTIN_CLASS_IDENTS.page) ?? []
-            : [];
+          const targetIdent = resolvePropTargetIdent(target);
+          const allowed =
+            snapshot.schemaCatalog?.propertiesByIdent
+              .get(targetIdent)
+              ?.classes.filter((c) => c !== BUILTIN_CLASS_IDENTS.page) ?? [];
           if (!allowed.includes(currentDefault)) {
             const copy = { ...prev.bindings.multiClassDefaultTagIdents };
             delete copy[slot];
@@ -591,10 +689,7 @@ function AppContent(props: {
           ...prev.bindings,
           props: {
             ...prev.bindings.props,
-            [slot]: {
-              ...prev.bindings.props[slot],
-              target,
-            },
+            [slot]: { ...prev.bindings.props[slot], target },
           },
           multiClassDefaultTagIdents: nextMultiClass,
         },
@@ -603,8 +698,8 @@ function AppContent(props: {
   };
 
   const handleMultiClassDefaultChange = (slot: NodePropSlot, tagIdent: string | null) => {
-    setIsConfigEdited(true);
-    setDraftConfig((prev) => {
+    setIsSchemaEdited(true);
+    setSchemaDraft((prev) => {
       const next = { ...prev.bindings.multiClassDefaultTagIdents };
       if (tagIdent === null) {
         delete next[slot];
@@ -621,72 +716,121 @@ function AppContent(props: {
     });
   };
 
-  const buildLocalPrefsPayload = () => ({
-    readwiseAccessToken: draftLocal.readwiseAccessToken,
-    pollIntervalMinutes: Math.max(
-      MIN_POLL_INTERVAL_MINUTES,
-      Math.floor(draftLocal.pollIntervalMinutes || MIN_POLL_INTERVAL_MINUTES),
-    ),
-  });
+  const handlePropOptionsChange = (propOptions: PropSlotOptions) => {
+    setIsSchemaEdited(true);
+    setSchemaDraft((prev) => ({
+      ...prev,
+      bindings: {
+        ...prev.bindings,
+        propOptions,
+      },
+    }));
+  };
 
-  const executeInitialize = async () => {
-    if (!canSubmit || lifecycle.status !== 'disabled') {
+  const executeInitializeSchema = async () => {
+    if (!canSubmitSchema || graph.status !== 'uninitialized') {
       return;
     }
-    if (
-      lifecycle.reason === 'fresh_install' &&
-      draftLocal.readwiseAccessToken.trim().length === 0
-    ) {
-      setActiveTab('readwise');
-      setFeedback({
-        tone: 'error',
-        descriptor: { kind: 'token_required_before_init' },
-      });
-      return;
-    }
-
+    const submittedGraphKey = currentGraphKeyRef.current;
     setIsSubmitting(true);
     setFeedback(null);
     try {
-      const result = await controller.initializeAndEnable(draftConfig, buildLocalPrefsPayload());
+      const result = await controller.initializeSchema(schemaTabConfig);
+      if (currentGraphKeyRef.current !== submittedGraphKey) {
+        return;
+      }
       if (result.ok) {
-        setDraftConfig(result.config);
-        setIsConfigEdited(false);
-        setIsLocalEdited(false);
-        setActiveTab('sync');
+        setSchemaDraft(extractSchemaDraft(result.config, fallbackConfig));
+        setIsSchemaEdited(false);
+        setFeedback({ tone: 'success', kind: 'settings_saved' });
       } else {
-        setFeedback({
-          tone: 'error',
-          error: result.error,
-        });
+        setFeedback({ tone: 'error', error: result.error });
       }
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const executeSave = async () => {
-    if (!canSubmit || lifecycle.status !== 'enabled') {
+  const executeSaveSchema = async () => {
+    if (!canSubmitSchema || (graph.status !== 'ready' && graph.status !== 'invalid_config')) {
       return;
     }
+    const submittedGraphKey = currentGraphKeyRef.current;
     setIsSubmitting(true);
     setSaveConfirmOpen(false);
     setFeedback(null);
     try {
-      const result = await controller.saveConfig(draftConfig, buildLocalPrefsPayload());
+      const result = await controller.saveSchemaConfig(schemaTabConfig);
+      if (currentGraphKeyRef.current !== submittedGraphKey) {
+        return;
+      }
       if (result.ok) {
-        setDraftConfig(result.config);
-        setIsConfigEdited(false);
-        setIsLocalEdited(false);
-        setFeedback({
-          tone: 'success',
-          kind: 'settings_saved',
-        });
+        setSchemaDraft(extractSchemaDraft(result.config, fallbackConfig));
+        setIsSchemaEdited(false);
+        setFeedback({ tone: 'success', kind: 'settings_saved' });
       } else {
-        setFeedback({
-          tone: 'error',
-          error: result.error,
-        });
+        setFeedback({ tone: 'error', error: result.error });
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const executeSaveReadwise = async () => {
+    if (!canSubmitReadwise) {
+      return;
+    }
+    const submittedGraphKey = currentGraphKeyRef.current;
+    setIsSubmitting(true);
+    setFeedback(null);
+    try {
+      const result = await controller.saveSourceSettings('readwise-reader', {
+        token: readwiseDraft.token,
+        pollIntervalMinutes: clampPollMinutes(readwiseDraft.pollIntervalMinutes),
+        admission: readwiseDraft.admission,
+        importRules: readwiseDraft.importRules,
+      });
+      if (currentGraphKeyRef.current !== submittedGraphKey) {
+        return;
+      }
+      if (result.ok) {
+        setReadwiseDraft(
+          extractReadwiseDraft(result.config, result.localState, fallbackConfig, fallbackLocal),
+        );
+        setIsReadwiseEdited(false);
+        setFeedback({ tone: 'success', kind: 'settings_saved' });
+      } else {
+        setFeedback({ tone: 'error', error: result.error });
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const executeSaveZotero = async () => {
+    if (!canSubmitZotero) {
+      return;
+    }
+    const submittedGraphKey = currentGraphKeyRef.current;
+    setIsSubmitting(true);
+    setFeedback(null);
+    try {
+      const result = await controller.saveSourceSettings('zotero', {
+        token: zoteroDraft.apiKey,
+        pollIntervalMinutes: clampPollMinutes(zoteroDraft.pollIntervalMinutes),
+        admission: zoteroDraft.admission,
+      });
+      if (currentGraphKeyRef.current !== submittedGraphKey) {
+        return;
+      }
+      if (result.ok) {
+        setZoteroDraft(
+          extractZoteroDraft(result.config, result.localState, fallbackConfig, fallbackLocal),
+        );
+        setIsZoteroEdited(false);
+        setFeedback({ tone: 'success', kind: 'settings_saved' });
+      } else {
+        setFeedback({ tone: 'error', error: result.error });
       }
     } finally {
       setIsSubmitting(false);
@@ -694,27 +838,35 @@ function AppContent(props: {
   };
 
   const handlePrimarySubmit = async () => {
-    if (!canSubmit) {
-      return;
-    }
-    if (lifecycle.status === 'disabled') {
-      await executeInitialize();
-      return;
-    }
-    if (lifecycle.status === 'enabled') {
-      if (hasSchemaBindingChanges(graphConfigBaseline, draftConfig)) {
+    if (activeTab === 'schema') {
+      if (!canSubmitSchema) {
+        return;
+      }
+      if (graph.status === 'uninitialized') {
+        await executeInitializeSchema();
+        return;
+      }
+      if (hasSchemaBindingChanges(snapshot.graphConfig, schemaDraft)) {
         setSaveConfirmOpen(true);
         return;
       }
-      await executeSave();
+      await executeSaveSchema();
+      return;
+    }
+    if (activeTab === 'readwise') {
+      await executeSaveReadwise();
+      return;
+    }
+    if (activeTab === 'zotero') {
+      await executeSaveZotero();
     }
   };
 
-  const handleEnableAutoSync = async () => {
+  const handleEnableAutoSync = async (sourceId: SourceId) => {
     setIsSubmitting(true);
     setFeedback(null);
     try {
-      await controller.enableAutoSync();
+      await controller.enableAutoSync(sourceId);
     } catch (error) {
       setFeedback({
         tone: 'error',
@@ -728,11 +880,11 @@ function AppContent(props: {
     }
   };
 
-  const handleDisableAutoSync = async () => {
+  const handleDisableAutoSync = async (sourceId: SourceId) => {
     setIsSubmitting(true);
     setFeedback(null);
     try {
-      await controller.disableAutoSync();
+      await controller.disableAutoSync(sourceId);
     } catch (error) {
       setFeedback({
         tone: 'error',
@@ -746,23 +898,95 @@ function AppContent(props: {
     }
   };
 
-  const handleTriggerSync = async () => {
+  const handleTriggerSync = async (sourceId: SourceId) => {
     setFeedback(null);
-    await controller.triggerSync('manual');
+    await controller.triggerSync(sourceId, 'manual');
+  };
+
+  const handleLoadZoteroCollections = useCallback(
+    () => controller.loadSourceCollections('zotero'),
+    [controller],
+  );
+
+  const getFooterAction = (): { readonly label: string; readonly disabled: boolean } => {
+    if (activeTab === 'schema') {
+      if (graph.status === 'initializing' || (isSubmitting && graph.status === 'uninitialized')) {
+        return { label: t.app.actions.initializing, disabled: true };
+      }
+      if (isSubmitting) {
+        return { label: t.app.actions.saving, disabled: true };
+      }
+      if (graph.status === 'booting') {
+        return { label: t.app.actions.booting, disabled: true };
+      }
+      if (anySourceSyncing) {
+        return { label: t.app.actions.syncing, disabled: true };
+      }
+      if (anySourceImporting) {
+        return { label: t.app.actions.importing, disabled: true };
+      }
+      return {
+        label:
+          graph.status === 'uninitialized'
+            ? t.app.actions.initSchema
+            : t.app.actions.saveSchema,
+        disabled: !canSubmitSchema,
+      };
+    }
+
+    if (activeTab === 'readwise') {
+      if (isSubmitting) {
+        return { label: t.app.actions.saving, disabled: true };
+      }
+      if (readwiseState.status === 'syncing') {
+        return { label: t.app.actions.syncing, disabled: true };
+      }
+      if (readwiseState.status === 'importing') {
+        return { label: t.app.actions.importing, disabled: true };
+      }
+      return {
+        label:
+          readwiseState.status === 'disconnected'
+            ? t.zotero.connection.saveAndConnect
+            : t.app.actions.saveSourceSettings,
+        disabled: !canSubmitReadwise,
+      };
+    }
+
+    if (isSubmitting) {
+      return { label: t.app.actions.saving, disabled: true };
+    }
+    if (zoteroState.status === 'syncing') {
+      return { label: t.app.actions.syncing, disabled: true };
+    }
+    if (zoteroState.status === 'importing') {
+      return { label: t.app.actions.importing, disabled: true };
+    }
+    return {
+      label:
+        zoteroState.status === 'disconnected'
+          ? t.zotero.connection.saveAndConnect
+          : t.zotero.connection.saveSettings,
+      disabled: !canSubmitZotero,
+    };
   };
 
   const showFooter = activeTab !== 'sync' && !isUnsupported;
-  const hasValidationErrors = !isUnsupported && validation !== null && !validation.ok;
-  const shortGraphName = formatShortGraphName(snapshot.graphKey, t.app.noGraphDetected);
+  const footerAction = getFooterAction();
+  const hasValidationErrors =
+    activeTab === 'schema' && !isUnsupported && validation !== null && !validation.ok;
+  const shortGraphName = formatShortGraphName(graph.graphKey, t.app.noGraphDetected);
   const sidebarDotClass = getSidebarDotClass(snapshot);
   const footerMetaParts: string[] = [];
   if (activeTab === 'schema' && pendingMultiClassCount > 0) {
     footerMetaParts.push(t.app.pendingDefaultTags(pendingMultiClassCount));
   }
-  if (lifecycle.status === 'enabled' && hasUnsavedChanges) {
+  if (isGraphReady && activeTabDirty) {
     footerMetaParts.push(t.app.unsavedChanges);
   }
   const footerMetaText = footerMetaParts.join(t.app.footerMetaSeparator);
+
+  const zoteroLocalState = (snapshot.localState ?? fallbackLocal).sources.zotero;
 
   return (
     <div
@@ -797,6 +1021,14 @@ function AppContent(props: {
               <button
                 type="button"
                 class="folio-nav-item"
+                aria-current={activeTab === 'zotero' ? 'page' : undefined}
+                onClick={() => handleSelectTab('zotero')}
+              >
+                {t.app.tabs.zotero}
+              </button>
+              <button
+                type="button"
+                class="folio-nav-item"
                 aria-current={activeTab === 'schema' ? 'page' : undefined}
                 onClick={() => handleSelectTab('schema')}
               >
@@ -804,7 +1036,7 @@ function AppContent(props: {
               </button>
             </nav>
           </div>
-          <div class="folio-sidebar-graph" title={snapshot.graphKey ?? shortGraphName}>
+          <div class="folio-sidebar-graph" title={graph.graphKey ?? shortGraphName}>
             <span class={`folio-dot ${sidebarDotClass}`} />
             <span class="folio-sidebar-graph-name">{shortGraphName}</span>
           </div>
@@ -818,7 +1050,7 @@ function AppContent(props: {
                 <button
                   type="button"
                   class="folio-btn folio-btn--sm"
-                  disabled={isUnsupported || isBusy || isRefreshingSchema}
+                  disabled={isUnsupported || isSubmitting || isGraphBusy || anySourceBusy || isRefreshingSchema}
                   onClick={() => void handleRefreshSchema()}
                 >
                   {isRefreshingSchema ? t.app.refreshingSchema : t.app.refreshSchema}
@@ -839,68 +1071,108 @@ function AppContent(props: {
             {isUnsupported && activeTab !== 'sync' && (
               <div class="folio-notice" role="alert">
                 <div class="folio-notice-title">{t.app.unsupportedGraphTitle}</div>
-                <div>{formatUnsupportedGraphReason(locale, lifecycle.reason)}</div>
+                <div>{formatUnsupportedGraphReason(locale, graph.reason)}</div>
               </div>
             )}
 
             {activeTab === 'sync' && (
               <SyncStatusTab
-                lifecycle={lifecycle}
+                graph={graph}
+                sources={sources}
                 localState={snapshot.localState}
-                lastReport={snapshot.lastReport}
-                pollIntervalMinutes={draftLocal.pollIntervalMinutes}
-                isBusy={isBusy}
-                canInitialize={canSubmit}
-                initActionLabel={primaryLabel}
-                onGoToReadwise={() => handleSelectTab('readwise')}
+                isBusy={isSubmitting || isGraphBusy}
+                onGoToSource={(sourceId) =>
+                  handleSelectTab(sourceId === 'zotero' ? 'zotero' : 'readwise')
+                }
                 onGoToSchema={() => handleSelectTab('schema')}
-                onInitialize={executeInitialize}
                 onTriggerSync={handleTriggerSync}
                 onEnableAutoSync={handleEnableAutoSync}
                 onDisableAutoSync={handleDisableAutoSync}
-                onCancelSync={() => {
-                  controller.cancelSync();
+                onCancelSync={(sourceId) => {
+                  controller.cancelSync(sourceId);
                 }}
               />
             )}
 
             {activeTab === 'readwise' && (
               <ReadwiseTab
-                graphKey={snapshot.graphKey}
-                token={draftLocal.readwiseAccessToken}
-                pollIntervalMinutes={draftLocal.pollIntervalMinutes}
-                admission={draftConfig.sources.readwiseReader.admission}
-                importRules={draftConfig.sources.readwiseReader.importRules}
-                catalog={snapshot.catalog}
-                disabled={isUnsupported || isBusy}
-                canRebuildCatalog={canRebuildCatalog}
+                graphKey={graph.graphKey}
+                graphStatus={graph.status}
+                token={readwiseDraft.token}
+                pollIntervalMinutes={readwiseDraft.pollIntervalMinutes}
+                admission={readwiseDraft.admission}
+                importRules={readwiseDraft.importRules}
+                sourceState={readwiseState}
+                catalog={snapshot.catalogs['readwise-reader']}
+                disabled={isUnsupported || isSubmitting || isGraphBusy || readwiseBusy}
+                canRebuildCatalog={canRebuildReadwiseCatalog}
                 onTokenChange={(next) => {
-                  setIsLocalEdited(true);
-                  setDraftLocal((prev) => ({ ...prev, readwiseAccessToken: next }));
+                  setIsReadwiseEdited(true);
+                  setReadwiseDraft((prev) => ({ ...prev, token: next }));
                 }}
                 onPollIntervalChange={(next) => {
-                  setIsLocalEdited(true);
-                  setDraftLocal((prev) => ({ ...prev, pollIntervalMinutes: next }));
+                  setIsReadwiseEdited(true);
+                  setReadwiseDraft((prev) => ({ ...prev, pollIntervalMinutes: next }));
                 }}
-                onTestToken={(token) => controller.testToken(token)}
-                onAdmissionChange={handleAdmissionChange}
-                onImportRulesChange={handleImportRulesChange}
-                onRebuildCatalogCache={() => controller.rebuildCatalogCache()}
+                onTestToken={(token) => controller.testSourceCredentials('readwise-reader', token)}
+                onAdmissionChange={(admission) => {
+                  setIsReadwiseEdited(true);
+                  setReadwiseDraft((prev) => ({ ...prev, admission }));
+                }}
+                onImportRulesChange={(importRules) => {
+                  setIsReadwiseEdited(true);
+                  setReadwiseDraft((prev) => ({ ...prev, importRules }));
+                }}
+                onRebuildCatalogCache={() => controller.rebuildCatalogCache('readwise-reader')}
+                onGoToSchema={() => handleSelectTab('schema')}
+                onOpenExternalLink={onOpenExternalLink}
+              />
+            )}
+
+            {activeTab === 'zotero' && (
+              <ZoteroTab
+                graphKey={graph.graphKey}
+                graphStatus={graph.status}
+                apiKey={zoteroDraft.apiKey}
+                localState={zoteroLocalState}
+                pollIntervalMinutes={zoteroDraft.pollIntervalMinutes}
+                admission={zoteroDraft.admission}
+                sourceState={zoteroState}
+                catalog={snapshot.catalogs.zotero}
+                disabled={isUnsupported || isSubmitting || isGraphBusy || zoteroBusy}
+                canRebuildCatalog={canRebuildZoteroCatalog}
+                onApiKeyChange={(next) => {
+                  setIsZoteroEdited(true);
+                  setZoteroDraft((prev) => ({ ...prev, apiKey: next }));
+                }}
+                onPollIntervalChange={(next) => {
+                  setIsZoteroEdited(true);
+                  setZoteroDraft((prev) => ({ ...prev, pollIntervalMinutes: next }));
+                }}
+                onTestCredentials={(apiKey) => controller.testSourceCredentials('zotero', apiKey)}
+                onAdmissionChange={(admission) => {
+                  setIsZoteroEdited(true);
+                  setZoteroDraft((prev) => ({ ...prev, admission }));
+                }}
+                onLoadCollections={handleLoadZoteroCollections}
+                onRebuildCatalogCache={() => controller.rebuildCatalogCache('zotero')}
+                onGoToSchema={() => handleSelectTab('schema')}
                 onOpenExternalLink={onOpenExternalLink}
               />
             )}
 
             {activeTab === 'schema' && (
               <SchemaTab
-                draftConfig={draftConfig}
+                draftConfig={schemaTabConfig}
                 schemaCatalog={snapshot.schemaCatalog}
-                disabled={isUnsupported || isBusy}
+                disabled={isUnsupported || isSubmitting || isGraphBusy || anySourceBusy}
                 onTitleSanitizationChange={handleTitleSanitizationChange}
                 onTagEnabledChange={handleTagEnabledChange}
                 onPropEnabledChange={handlePropEnabledChange}
                 onTagBindingChange={handleTagBindingChange}
                 onPropBindingChange={handlePropBindingChange}
                 onMultiClassDefaultChange={handleMultiClassDefaultChange}
+                onPropOptionsChange={handlePropOptionsChange}
               />
             )}
           </main>
@@ -934,17 +1206,17 @@ function AppContent(props: {
           )}
 
           {showFooter && (
-            <footer class="folio-footer" data-dirty={hasUnsavedChanges ? 'true' : 'false'}>
+            <footer class="folio-footer" data-dirty={activeTabDirty ? 'true' : 'false'}>
               <span class="folio-footer-meta" role="status">
                 {footerMetaText}
               </span>
               <button
                 type="button"
                 class="folio-btn folio-btn--primary"
-                disabled={!canSubmit}
+                disabled={footerAction.disabled}
                 onClick={() => void handlePrimarySubmit()}
               >
-                {primaryLabel}
+                {footerAction.label}
               </button>
             </footer>
           )}
@@ -978,7 +1250,7 @@ function AppContent(props: {
                     type="button"
                     class="folio-btn folio-btn--primary"
                     disabled={isSubmitting}
-                    onClick={() => void executeSave()}
+                    onClick={() => void executeSaveSchema()}
                   >
                     {t.app.saveConfirm.confirm}
                   </button>

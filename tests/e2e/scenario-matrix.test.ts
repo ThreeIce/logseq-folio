@@ -5,13 +5,13 @@ import type {
   PageEntity,
 } from '@logseq/libs/dist/LSPlugin';
 import { describe, expect, it, vi } from 'vitest';
-import { createDefaultGraphConfig, type GraphSharedConfigV2 } from '../../src/config/graph-config';
-import type { LocalPluginSettings } from '../../src/config/local-config';
+import { createDefaultGraphConfig, type GraphSharedConfigV3 } from '../../src/config/graph-config';
+import type { LocalPluginSettingsV2 } from '../../src/config/local-config';
 import { makeAnchorKey } from '../../src/domain/anchors';
 import {
   BUILTIN_CLASS_IDENTS,
+  DEFAULT_PROP_TARGETS,
   INTERNAL_PROPS,
-  PROP_SPECS,
   TAG_SPECS,
 } from '../../src/domain/schema-specs';
 import * as Clock from 'effect/Clock';
@@ -1109,14 +1109,14 @@ interface E2eHarness {
   readonly reader: MockReaderServer;
   readonly clock: DeterministicClock;
   readonly controller: FolioController;
-  readonly getSettings: () => LocalPluginSettings;
+  readonly getSettings: () => LocalPluginSettingsV2;
   readonly switchDb: (nextDb: InMemoryLogseqDb) => void;
 }
 
 function createE2eHarness(
   initialDb: InMemoryLogseqDb,
   reader = new MockReaderServer(),
-  initialSettings: LocalPluginSettings = { byGraphKey: {} },
+  initialSettings: LocalPluginSettingsV2 = { version: 2, byConfigPageUuid: {} },
   startIso = '2026-12-05T10:00:00.000Z',
 ): E2eHarness {
   let activeDb = initialDb;
@@ -1160,16 +1160,18 @@ function createE2eHarness(
 
 async function bootAndInitDefault(
   harness: E2eHarness,
-  configOverride?: (base: GraphSharedConfigV2) => GraphSharedConfigV2,
+  configOverride?: (base: GraphSharedConfigV3) => GraphSharedConfigV3,
 ): Promise<void> {
   await harness.controller.boot();
   const base = createDefaultGraphConfig('2026-12-05T10:00:00.000Z');
   const config = configOverride ? configOverride(base) : base;
-  const res = await harness.controller.initializeAndEnable(config, {
-    readwiseAccessToken: 'rw_valid_token',
+  const initRes = await harness.controller.initializeSchema(config);
+  expect(initRes.ok).toBe(true);
+  const saveRes = await harness.controller.saveSourceSettings('readwise-reader', {
+    token: 'rw_valid_token',
     pollIntervalMinutes: 30,
   });
-  expect(res.ok).toBe(true);
+  expect(saveRes.ok).toBe(true);
 }
 
 describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle/isolation)', () => {
@@ -1207,7 +1209,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     const harness = createE2eHarness(db, reader);
     await bootAndInitDefault(harness);
 
-    const first = await harness.controller.triggerSync('manual');
+    const first = await harness.controller.triggerSync('readwise-reader', 'manual');
     expect(first?.kind).toBe('completed');
     if (first?.kind === 'completed') {
       expect(first.report.status).toBe('success');
@@ -1220,9 +1222,9 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     const refPage = refPages[0]!;
     expect(refPage.title).toBe('Distributed Systems Notes');
     expect(refPage.tagIdents.has(TAG_SPECS.reference.defaultIdent)).toBe(true);
-    expect(refPage.props.get(PROP_SPECS.title.defaultIdent)).toBe('Distributed Systems Notes');
-    expect(refPage.props.get(PROP_SPECS.publication.defaultIdent)).toBe('O Reilly');
-    expect(refPage.props.get(PROP_SPECS.docReaderUrl.defaultIdent)).toBe(
+    expect(refPage.props.get(DEFAULT_PROP_TARGETS.title.ident)).toBe('Distributed Systems Notes');
+    expect(refPage.props.get(DEFAULT_PROP_TARGETS.publication.ident)).toBe('O Reilly');
+    expect(refPage.props.get(DEFAULT_PROP_TARGETS['reader-url'].ident)).toBe(
       'https://read.readwise.io/read/doc_1',
     );
 
@@ -1243,7 +1245,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     expect(hl.parentId).toBe(hlContainers[0]!.id);
     expect(hl.title).toBe('Highlight line 1\nHighlight line 2');
     expect(hl.tagIdents.has(TAG_SPECS.highlight.defaultIdent)).toBe(true);
-    expect(hl.props.get(PROP_SPECS.highlightReaderUrl.defaultIdent)).toBe(
+    expect(hl.props.get(DEFAULT_PROP_TARGETS['reader-url'].ident)).toBe(
       'https://read.readwise.io/read/hl_1',
     );
 
@@ -1257,7 +1259,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     expect(hlNote.tagIdents.size).toBe(0);
 
     db.resetCounters();
-    const second = await harness.controller.triggerSync('manual');
+    const second = await harness.controller.triggerSync('readwise-reader', 'manual');
     expect(second?.kind).toBe('completed');
     if (second?.kind === 'completed') {
       expect(second.report.status).toBe('success');
@@ -1291,7 +1293,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
 
     const harness = createE2eHarness(db, reader);
     await bootAndInitDefault(harness);
-    await harness.controller.triggerSync('manual');
+    await harness.controller.triggerSync('readwise-reader', 'manual');
 
     const hl = db.findByAnchor(makeAnchorKey('readwise-reader', 'highlight', 'hl_3'))[0]!;
     const localBlock = db.addLocalBlock(hl.uuid, 'My personal thought on this claim');
@@ -1306,7 +1308,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
       updated_at: '2026-12-05T10:05:00.000Z',
     });
 
-    await harness.controller.triggerSync('manual');
+    await harness.controller.triggerSync('readwise-reader', 'manual');
 
     const children = db.getChildren(hl.uuid);
     expect(children).toHaveLength(2);
@@ -1340,7 +1342,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
 
     const harness = createE2eHarness(db, reader);
     await bootAndInitDefault(harness);
-    await harness.controller.triggerSync('manual');
+    await harness.controller.triggerSync('readwise-reader', 'manual');
 
     const docNote = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc-note', 'doc_4'))[0]!;
     const hl = db.findByAnchor(makeAnchorKey('readwise-reader', 'highlight', 'hl_4'))[0]!;
@@ -1371,7 +1373,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
       updated_at: '2026-12-05T10:05:00.000Z',
     });
 
-    await harness.controller.triggerSync('manual');
+    await harness.controller.triggerSync('readwise-reader', 'manual');
 
     expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc-note', 'doc_4'))).toHaveLength(1);
     expect(docNote.title).toBe('Updated doc note\nSecond line');
@@ -1400,7 +1402,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
       updated_at: '2026-12-05T10:10:00.000Z',
     });
 
-    await harness.controller.triggerSync('manual');
+    await harness.controller.triggerSync('readwise-reader', 'manual');
 
     expect(db.entitiesByUuid.has(docNote.uuid)).toBe(true);
     expect(docNote.title).toBe('');
@@ -1430,7 +1432,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
 
     const harness = createE2eHarness(db, reader);
     await bootAndInitDefault(harness);
-    await harness.controller.triggerSync('manual');
+    await harness.controller.triggerSync('readwise-reader', 'manual');
 
     const refPage = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_6'))[0]!;
     db.renameEntity(refPage.uuid, 'My Custom Local Page Title');
@@ -1445,11 +1447,11 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
       updated_at: '2026-12-05T10:05:00.000Z',
     });
 
-    await harness.controller.triggerSync('manual');
+    await harness.controller.triggerSync('readwise-reader', 'manual');
 
     expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_6'))).toHaveLength(1);
     expect(refPage.title).toBe('My Custom Local Page Title');
-    expect(refPage.props.get(PROP_SPECS.title.defaultIdent)).toBe('Revised Remote Title');
+    expect(refPage.props.get(DEFAULT_PROP_TARGETS.title.ident)).toBe('Revised Remote Title');
   });
 
   it('Row 7: matches Container Block by container-role after rename and in-page move', async () => {
@@ -1474,7 +1476,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
 
     const harness = createE2eHarness(db, reader);
     await bootAndInitDefault(harness);
-    await harness.controller.triggerSync('manual');
+    await harness.controller.triggerSync('readwise-reader', 'manual');
 
     const refPage = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_7'))[0]!;
     const container = db.findContainersOnPage(refPage.id, 'highlights')[0]!;
@@ -1491,7 +1493,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
       updated_at: '2026-12-05T10:05:00.000Z',
     });
 
-    await harness.controller.triggerSync('manual');
+    await harness.controller.triggerSync('readwise-reader', 'manual');
 
     expect(db.findContainersOnPage(refPage.id, 'highlights')).toHaveLength(1);
     expect(container.title).toBe('My Renamed Quotes');
@@ -1527,7 +1529,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
 
     const harness = createE2eHarness(db, reader);
     await bootAndInitDefault(harness);
-    await harness.controller.triggerSync('manual');
+    await harness.controller.triggerSync('readwise-reader', 'manual');
 
     const refPage = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_8'))[0]!;
     const docNote = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc-note', 'doc_8'))[0]!;
@@ -1564,7 +1566,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
       updated_at: '2026-12-05T10:05:00.000Z',
     });
 
-    await harness.controller.triggerSync('manual');
+    await harness.controller.triggerSync('readwise-reader', 'manual');
 
     expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc-note', 'doc_8'))).toHaveLength(1);
     expect(docNote.pageId).toBe(scratchpad.id);
@@ -1617,7 +1619,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
 
     const harness = createE2eHarness(db, reader);
     await bootAndInitDefault(harness);
-    await harness.controller.triggerSync('manual');
+    await harness.controller.triggerSync('readwise-reader', 'manual');
 
     const refPage = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_9'))[0]!;
     const originalContainer = db.findContainersOnPage(refPage.id, 'highlights')[0]!;
@@ -1645,7 +1647,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
       updated_at: '2026-12-05T10:05:00.000Z',
     });
 
-    await harness.controller.triggerSync('manual');
+    await harness.controller.triggerSync('readwise-reader', 'manual');
 
     const recreatedContainers = db.findContainersOnPage(refPage.id, 'highlights');
     expect(recreatedContainers).toHaveLength(1);
@@ -1674,7 +1676,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
       updated_at: '2026-12-05T10:10:00.000Z',
     });
 
-    await harness.controller.triggerSync('manual');
+    await harness.controller.triggerSync('readwise-reader', 'manual');
 
     const containersOnRefAfterMove = db.findContainersOnPage(refPage.id, 'highlights');
     expect(containersOnRefAfterMove).toHaveLength(1);
@@ -1717,7 +1719,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
 
     const harness = createE2eHarness(db, reader);
     await bootAndInitDefault(harness);
-    await harness.controller.triggerSync('manual');
+    await harness.controller.triggerSync('readwise-reader', 'manual');
 
     const untouchedPage = db.findByAnchor(
       makeAnchorKey('readwise-reader', 'doc', 'doc_untouched'),
@@ -1726,7 +1728,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     const originalFingerprint = touchedPage.props.get(INTERNAL_PROPS.syncFingerprint.ident);
 
     const currentConfig = harness.controller.getSnapshot().graphConfig!;
-    const reboundConfig: GraphSharedConfigV2 = {
+    const reboundConfig: GraphSharedConfigV3 = {
       ...currentConfig,
       bindings: {
         ...currentConfig.bindings,
@@ -1740,7 +1742,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
       },
     };
 
-    const saveRes = await harness.controller.saveConfig(reboundConfig);
+    const saveRes = await harness.controller.saveSchemaConfig(reboundConfig);
     expect(saveRes.ok).toBe(true);
     expect(untouchedPage.props.has(':user.property/custom-publication')).toBe(false);
     expect(touchedPage.props.has(':user.property/custom-publication')).toBe(false);
@@ -1757,7 +1759,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     });
 
     db.resetCounters();
-    const syncOutcome = await harness.controller.triggerSync('manual');
+    const syncOutcome = await harness.controller.triggerSync('readwise-reader', 'manual');
     expect(syncOutcome?.kind).toBe('completed');
     if (syncOutcome?.kind === 'completed') {
       expect(syncOutcome.report.fullRescan).toBe(false);
@@ -1766,11 +1768,11 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
 
     expect(db.counters.total).toBe(1);
     expect(touchedPage.props.get(':user.property/custom-publication')).toBe('Target Magazine');
-    expect(touchedPage.props.get(PROP_SPECS.publication.defaultIdent)).toBe('Target Magazine');
+    expect(touchedPage.props.get(DEFAULT_PROP_TARGETS.publication.ident)).toBe('Target Magazine');
     expect(touchedPage.props.get(INTERNAL_PROPS.syncFingerprint.ident)).toBe(originalFingerprint);
 
     expect(untouchedPage.props.has(':user.property/custom-publication')).toBe(false);
-    expect(untouchedPage.props.get(PROP_SPECS.publication.defaultIdent)).toBe('Old Journal');
+    expect(untouchedPage.props.get(DEFAULT_PROP_TARGETS.publication.ident)).toBe('Old Journal');
   });
 
   it('Pure-feed admission: excludePureFeed blocks untagged and tagged pure feed while admitting highlighted/noted feed, and false admits tagged pure feed on full rescan', async () => {
@@ -1824,10 +1826,11 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     await bootAndInitDefault(harness, (base) => ({
       ...base,
       sources: {
-        readwiseReader: {
-          ...base.sources.readwiseReader,
+        ...base.sources,
+        'readwise-reader': {
+          ...base.sources['readwise-reader'],
           admission: {
-            ...base.sources.readwiseReader.admission,
+            ...base.sources['readwise-reader'].admission,
             excludePureFeed: true,
             syncTags: ['sync-me'],
           },
@@ -1835,7 +1838,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
       },
     }));
 
-    const first = await harness.controller.triggerSync('manual');
+    const first = await harness.controller.triggerSync('readwise-reader', 'manual');
     expect(first?.kind).toBe('completed');
     expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'feed_plain'))).toHaveLength(0);
     expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'feed_tagged'))).toHaveLength(0);
@@ -1854,7 +1857,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
       updated_at: '2026-12-05T10:05:00.000Z',
     });
 
-    const incremental = await harness.controller.triggerSync('manual');
+    const incremental = await harness.controller.triggerSync('readwise-reader', 'manual');
     expect(incremental?.kind).toBe('completed');
     expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'feed_with_note'))).toHaveLength(
       1,
@@ -1862,22 +1865,23 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'feed_tagged'))).toHaveLength(0);
 
     const cfg = harness.controller.getSnapshot().graphConfig!;
-    const allowFeedConfig: GraphSharedConfigV2 = {
+    const allowFeedConfig: GraphSharedConfigV3 = {
       ...cfg,
       sources: {
-        readwiseReader: {
-          ...cfg.sources.readwiseReader,
+        ...cfg.sources,
+        'readwise-reader': {
+          ...cfg.sources['readwise-reader'],
           admission: {
-            ...cfg.sources.readwiseReader.admission,
+            ...cfg.sources['readwise-reader'].admission,
             excludePureFeed: false,
           },
         },
       },
     };
-    const saveRes = await harness.controller.saveConfig(allowFeedConfig);
+    const saveRes = await harness.controller.saveSchemaConfig(allowFeedConfig);
     expect(saveRes.ok).toBe(true);
 
-    const second = await harness.controller.triggerSync('manual');
+    const second = await harness.controller.triggerSync('readwise-reader', 'manual');
     expect(second?.kind).toBe('completed');
     if (second?.kind === 'completed') {
       expect(second.report.fullRescan).toBe(true);
@@ -1906,63 +1910,81 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
 
     const harness = createE2eHarness(dbA, reader);
     await harness.controller.boot();
-    const initA = await harness.controller.initializeAndEnable(createDefaultGraphConfig(), {
-      readwiseAccessToken: 'rw_token_A',
+    const initA = await harness.controller.initializeSchema(createDefaultGraphConfig());
+    expect(initA.ok).toBe(true);
+    const saveA = await harness.controller.saveSourceSettings('readwise-reader', {
+      token: 'rw_token_A',
       pollIntervalMinutes: 30,
     });
-    expect(initA.ok).toBe(true);
-    expect(harness.controller.getSnapshot().localState?.autoSyncEnabled).toBe(false);
+    expect(saveA.ok).toBe(true);
+    expect(
+      harness.controller.getSnapshot().localState?.sources['readwise-reader'].autoSyncEnabled,
+    ).toBe(false);
     expect(harness.clock.hasActiveTimer()).toBe(false);
     expect(reader.calls).toHaveLength(0);
 
     await harness.clock.advanceBy(60 * 60_000);
     expect(reader.calls).toHaveLength(0);
 
-    const autoEnableOutcome = await harness.controller.enableAutoSync();
+    const autoEnableOutcome = await harness.controller.enableAutoSync('readwise-reader');
     expect(autoEnableOutcome?.kind).toBe('completed');
-    expect(harness.controller.getSnapshot().localState?.autoSyncEnabled).toBe(true);
-    expect(harness.controller.getSnapshot().lifecycle).toMatchObject({
-      status: 'enabled',
+    expect(
+      harness.controller.getSnapshot().localState?.sources['readwise-reader'].autoSyncEnabled,
+    ).toBe(true);
+    expect(harness.controller.getSnapshot().graph.status).toBe('ready');
+    expect(harness.controller.getSnapshot().sources['readwise-reader']).toMatchObject({
+      status: 'idle',
       nextPollAt: '2026-12-05T11:30:00.000Z',
     });
     expect(dbA.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_iso'))).toHaveLength(1);
     const callsAfterEnable = reader.calls.length;
 
-    await harness.controller.disableAutoSync();
-    expect(harness.controller.getSnapshot().localState?.autoSyncEnabled).toBe(false);
+    await harness.controller.disableAutoSync('readwise-reader');
+    expect(
+      harness.controller.getSnapshot().localState?.sources['readwise-reader'].autoSyncEnabled,
+    ).toBe(false);
     expect(harness.clock.hasActiveTimer()).toBe(false);
 
     await harness.clock.advanceBy(60 * 60_000);
     expect(reader.calls.length).toBe(callsAfterEnable);
 
-    const manualAfterDisable = await harness.controller.triggerSync('manual');
+    const manualAfterDisable = await harness.controller.triggerSync('readwise-reader', 'manual');
     expect(manualAfterDisable?.kind).toBe('completed');
     expect(reader.calls.length).toBeGreaterThan(callsAfterEnable);
 
     const configPageUuidA = initA.ok ? initA.configPageUuid : '';
-    const cursorA = harness.getSettings().byGraphKey[configPageUuidA]?.readwiseCursor;
+    const cursorA =
+      harness.getSettings().byConfigPageUuid[configPageUuidA]?.sources['readwise-reader'].cursor;
     expect(cursorA?.lastUpdatedAfter).toBe('2026-12-05T10:00:00.000Z');
-    expect(harness.getSettings().byGraphKey['graph-A']).toBeUndefined();
+    expect(harness.getSettings().byConfigPageUuid['graph-A']).toBeUndefined();
 
     harness.switchDb(dbB);
     const snapB = await harness.controller.boot();
-    expect(snapB.lifecycle).toEqual({
-      status: 'disabled',
+    expect(snapB.graph).toEqual({
+      status: 'uninitialized',
       graphKey: 'graph-B',
-      reason: 'fresh_install',
+      lastError: null,
+    });
+    expect(snapB.sources['readwise-reader']).toEqual({
+      status: 'disconnected',
+      reason: 'not_configured',
       lastError: null,
     });
     expect(dbB.counters.total).toBe(0);
-    expect(harness.getSettings().byGraphKey['graph-B']).toBeUndefined();
-    expect(Object.keys(harness.getSettings().byGraphKey)).toEqual([configPageUuidA]);
-    expect(harness.getSettings().byGraphKey[configPageUuidA]?.readwiseAccessToken).toBe('rw_token_A');
-    expect(harness.getSettings().byGraphKey[configPageUuidA]?.readwiseCursor).toEqual(cursorA);
+    expect(harness.getSettings().byConfigPageUuid['graph-B']).toBeUndefined();
+    expect(Object.keys(harness.getSettings().byConfigPageUuid)).toEqual([configPageUuidA]);
+    expect(
+      harness.getSettings().byConfigPageUuid[configPageUuidA]?.sources['readwise-reader'].accessToken,
+    ).toBe('rw_token_A');
+    expect(
+      harness.getSettings().byConfigPageUuid[configPageUuidA]?.sources['readwise-reader'].cursor,
+    ).toEqual(cursorA);
 
     const deviceTwoController = createReadwiseTestController({
       sdk: dbA.createSdk(),
       readerClient: reader,
       settingsAdapter: {
-        read: () => ({ byGraphKey: {} }),
+        read: () => ({ version: 2, byConfigPageUuid: {} }),
         write: async () => undefined,
       },
       clock: harness.clock.clock,
@@ -1970,15 +1992,19 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     });
     dbA.resetCounters();
     const deviceTwoSnap = await deviceTwoController.boot();
-    expect(deviceTwoSnap.lifecycle).toEqual({
-      status: 'disabled',
+    expect(deviceTwoSnap.graph).toEqual({
+      status: 'ready',
       graphKey: 'graph-A',
-      reason: 'device_join',
+      configPageUuid: configPageUuidA,
+    });
+    expect(deviceTwoSnap.sources['readwise-reader']).toEqual({
+      status: 'disconnected',
+      reason: 'not_configured',
       lastError: null,
     });
     expect(deviceTwoSnap.graphConfig).not.toBeNull();
-    expect(deviceTwoSnap.localState?.readwiseAccessToken).toBe('');
-    expect(deviceTwoSnap.localState?.autoSyncEnabled).toBe(false);
+    expect(deviceTwoSnap.localState?.sources['readwise-reader'].accessToken).toBe('');
+    expect(deviceTwoSnap.localState?.sources['readwise-reader'].autoSyncEnabled).toBe(false);
     expect(dbA.counters.total).toBe(0);
   });
 });
@@ -2006,15 +2032,19 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
     const harness = createE2eHarness(db, reader);
     await bootAndInitDefault(harness);
 
-    const openRes = await harness.controller.openImportPicker(editBlock.uuid);
+    const openRes = await harness.controller.openImportPicker('readwise-reader', editBlock.uuid);
     expect(openRes.ok).toBe(true);
-    const importRes = await harness.controller.confirmImport('doc_plain', 'Out Of Scope Article v1');
+    const importRes = await harness.controller.confirmImport(
+      'readwise-reader',
+      'doc_plain',
+      'Out Of Scope Article v1',
+    );
     expect(importRes.ok).toBe(true);
 
     const importedPages = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_plain'));
     expect(importedPages).toHaveLength(1);
     const refPage = importedPages[0]!;
-    expect(refPage.props.get(PROP_SPECS.title.defaultIdent)).toBe('Out Of Scope Article v1');
+    expect(refPage.props.get(DEFAULT_PROP_TARGETS.title.ident)).toBe('Out Of Scope Article v1');
     expect(editBlock.title).toBe(`Reading [[${refPage.uuid}]]`);
 
     reader.upsert({
@@ -2029,13 +2059,13 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
     });
 
     db.resetCounters();
-    const skippedSync = await harness.controller.triggerSync('manual');
+    const skippedSync = await harness.controller.triggerSync('readwise-reader', 'manual');
     expect(skippedSync?.kind).toBe('completed');
     if (skippedSync?.kind === 'completed') {
       expect(skippedSync.report.admittedDocCount).toBe(0);
     }
     expect(db.counters.total).toBe(0);
-    expect(refPage.props.get(PROP_SPECS.title.defaultIdent)).toBe('Out Of Scope Article v1');
+    expect(refPage.props.get(DEFAULT_PROP_TARGETS.title.ident)).toBe('Out Of Scope Article v1');
 
     reader.upsert({
       id: 'hl_plain_1',
@@ -2056,12 +2086,12 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
       updated_at: '2026-12-05T10:20:00.000Z',
     });
 
-    const admittedSync = await harness.controller.triggerSync('manual');
+    const admittedSync = await harness.controller.triggerSync('readwise-reader', 'manual');
     expect(admittedSync?.kind).toBe('completed');
     if (admittedSync?.kind === 'completed') {
       expect(admittedSync.report.admittedDocCount).toBe(1);
     }
-    expect(refPage.props.get(PROP_SPECS.title.defaultIdent)).toBe('Out Of Scope Article v3');
+    expect(refPage.props.get(DEFAULT_PROP_TARGETS.title.ident)).toBe('Out Of Scope Article v3');
     expect(
       db.findByAnchor(makeAnchorKey('readwise-reader', 'highlight', 'hl_plain_1')),
     ).toHaveLength(1);
@@ -2083,10 +2113,10 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
     const harness = createE2eHarness(db, reader);
     await bootAndInitDefault(harness);
 
-    const first = await harness.controller.triggerSync('manual');
+    const first = await harness.controller.triggerSync('readwise-reader', 'manual');
     expect(first?.kind).toBe('completed');
     const refPage = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_note_only'))[0]!;
-    expect(refPage.props.get(PROP_SPECS.title.defaultIdent)).toBe('Note Only Article v1');
+    expect(refPage.props.get(DEFAULT_PROP_TARGETS.title.ident)).toBe('Note Only Article v1');
 
     reader.upsert({
       id: 'doc_note_only',
@@ -2099,13 +2129,13 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
     });
 
     db.resetCounters();
-    const second = await harness.controller.triggerSync('manual');
+    const second = await harness.controller.triggerSync('readwise-reader', 'manual');
     expect(second?.kind).toBe('completed');
     if (second?.kind === 'completed') {
       expect(second.report.admittedDocCount).toBe(0);
     }
     expect(db.counters.total).toBe(0);
-    expect(refPage.props.get(PROP_SPECS.title.defaultIdent)).toBe('Note Only Article v1');
+    expect(refPage.props.get(DEFAULT_PROP_TARGETS.title.ident)).toBe('Note Only Article v1');
   });
 
   it('3. Incremental title-only update on locally highlighted doc -> Sync admits & updates it via local highlight evidence', async () => {
@@ -2131,10 +2161,10 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
     const harness = createE2eHarness(db, reader);
     await bootAndInitDefault(harness);
 
-    const first = await harness.controller.triggerSync('manual');
+    const first = await harness.controller.triggerSync('readwise-reader', 'manual');
     expect(first?.kind).toBe('completed');
     const refPage = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_hl_ev'))[0]!;
-    expect(refPage.props.get(PROP_SPECS.title.defaultIdent)).toBe('Original Highlighted Title');
+    expect(refPage.props.get(DEFAULT_PROP_TARGETS.title.ident)).toBe('Original Highlighted Title');
 
     reader.upsert({
       id: 'doc_hl_ev',
@@ -2156,7 +2186,7 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
         }),
       );
 
-    const second = await harness.controller.triggerSync('manual');
+    const second = await harness.controller.triggerSync('readwise-reader', 'manual');
     expect(second?.kind).toBe('completed');
     if (second?.kind === 'completed') {
       expect(second.report.fullRescan).toBe(false);
@@ -2166,7 +2196,7 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
     expect(
       incrementalResponses.flat().some((item) => item.category === 'highlight'),
     ).toBe(false);
-    expect(refPage.props.get(PROP_SPECS.title.defaultIdent)).toBe(
+    expect(refPage.props.get(DEFAULT_PROP_TARGETS.title.ident)).toBe(
       'Renamed Title Without New Highlights',
     );
   });
@@ -2209,7 +2239,10 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
     let pauseFirstSyncFetch = true;
 
     reader.onListPage = async (_params, signal) => {
-      if (pauseFirstSyncFetch && harness.controller.getSnapshot().lifecycle.status === 'syncing') {
+      if (
+        pauseFirstSyncFetch &&
+        harness.controller.getSnapshot().sources['readwise-reader'].status === 'syncing'
+      ) {
         pauseFirstSyncFetch = false;
         markSyncEntered();
         await new Promise<void>((_resolve, reject) => {
@@ -2235,14 +2268,15 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
     let sawImportStart = false;
     let sawSyncResumed = false;
     harness.controller.subscribe((snap) => {
-      if (snap.lifecycle.status === 'importing') {
+      const rwStatus = snap.sources['readwise-reader'].status;
+      if (rwStatus === 'importing') {
         sawImportStart = true;
         if (!sawPickerClose && snap.uiSurface.kind === 'closed') {
           sawPickerClose = true;
           timeline.push('picker_closed');
         }
       }
-      if (sawImportStart && !sawSyncResumed && snap.lifecycle.status === 'syncing') {
+      if (sawImportStart && !sawSyncResumed && rwStatus === 'syncing') {
         sawSyncResumed = true;
         timeline.push('sync_resumed');
       }
@@ -2252,14 +2286,18 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
       timeline.push(`ref_inserted:${text}`);
     };
 
-    const firstSyncPromise = harness.controller.triggerSync('manual');
+    const firstSyncPromise = harness.controller.triggerSync('readwise-reader', 'manual');
     await syncEntered;
-    expect(harness.controller.getSnapshot().lifecycle.status).toBe('syncing');
+    expect(harness.controller.getSnapshot().sources['readwise-reader'].status).toBe('syncing');
 
-    const openRes = await harness.controller.openImportPicker(editBlock.uuid);
+    const openRes = await harness.controller.openImportPicker('readwise-reader', editBlock.uuid);
     expect(openRes.ok).toBe(true);
 
-    const importRes = await harness.controller.confirmImport('doc_urgent_import', 'Urgent Paper');
+    const importRes = await harness.controller.confirmImport(
+      'readwise-reader',
+      'doc_urgent_import',
+      'Urgent Paper',
+    );
     expect(importRes.ok).toBe(true);
 
     await firstSyncPromise;
@@ -2267,7 +2305,7 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
     for (let i = 0; i < 40; i += 1) {
       if (
         db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_sync_bg')).length === 1 &&
-        harness.controller.getSnapshot().lifecycle.status === 'enabled'
+        harness.controller.getSnapshot().sources['readwise-reader'].status === 'idle'
       ) {
         break;
       }
@@ -2284,9 +2322,10 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
     expect(syncBgPages).toHaveLength(1);
 
     const configPageUuid = harness.controller.getSnapshot().configPageUuid!;
-    expect(harness.getSettings().byGraphKey[configPageUuid]?.readwiseCursor?.lastUpdatedAfter).toBe(
-      '2026-12-05T10:06:00.000Z',
-    );
+    expect(
+      harness.getSettings().byConfigPageUuid[configPageUuid]?.sources['readwise-reader'].cursor
+        ?.lastUpdatedAfter,
+    ).toBe('2026-12-05T10:06:00.000Z');
 
     const pickerClosedIdx = timeline.indexOf('picker_closed');
     const refInsertedIdx = timeline.indexOf(`ref_inserted:[[${urgentPage.uuid}]]`);
@@ -2296,17 +2335,21 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
     expect(syncResumedIdx).toBeGreaterThan(refInsertedIdx);
   });
 
-  it('5. /import from readwise slash command on uninitialized graph shows guidance and opens readwise settings tab', async () => {
+  it('5. /import from readwise slash command on uninitialized graph shows guidance and opens schema settings tab', async () => {
     const dbEn = new InMemoryLogseqDb('graph-v2-slash-uninit-en');
     const sdkEn = dbEn.createSdk();
 
     const initEn = await initializePlugin(sdkEn);
     try {
       expect(initEn.snapshot.locale).toBe('en');
-      expect(initEn.snapshot.lifecycle).toEqual({
-        status: 'disabled',
+      expect(initEn.snapshot.graph).toEqual({
+        status: 'uninitialized',
         graphKey: 'graph-v2-slash-uninit-en',
-        reason: 'fresh_install',
+        lastError: null,
+      });
+      expect(initEn.snapshot.sources['readwise-reader']).toEqual({
+        status: 'disconnected',
+        reason: 'not_configured',
         lastError: null,
       });
       expect(dbEn.commandPaletteCalls.map((c) => `${c.key}=${c.label}`)).toEqual([
@@ -2314,6 +2357,7 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
         'logseq-folio-sync-now=Logseq Folio: Sync Now',
         'logseq-folio-dev-smoke-probe=Logseq Folio [Dev]: Run Phase-0 Smoke Probe',
         'logseq-folio-dev-v2-probe=Logseq Folio [Dev]: Run v2 Import Contract Probe',
+        'logseq-folio-dev-v4-namespace-probe=Logseq Folio [Dev]: Run v4 Namespace Probe',
       ]);
 
       const handler = dbEn.slashCommands.get('import from readwise');
@@ -2326,7 +2370,7 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
       expect(dbEn.uiMessages[0]?.content).toContain('initialize');
       expect(initEn.controller.getSnapshot().uiSurface).toEqual({
         kind: 'panel',
-        initialTab: 'readwise',
+        initialTab: 'schema',
       });
 
       sdkEn.App.getUserConfigs = async () => ({ preferredLanguage: 'zh-CN' }) as never;
@@ -2335,7 +2379,7 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
       expect(dbEn.uiMessages[1]?.content).toContain('初始化');
       expect(dbEn.commandPaletteCalls[0]?.unregisterSpy).toHaveBeenCalledTimes(1);
       expect(dbEn.commandPaletteCalls[1]?.unregisterSpy).toHaveBeenCalledTimes(1);
-      expect(dbEn.commandPaletteCalls.slice(4).map((c) => `${c.key}=${c.label}`)).toEqual([
+      expect(dbEn.commandPaletteCalls.slice(5).map((c) => `${c.key}=${c.label}`)).toEqual([
         'logseq-folio-open-panel=Logseq Folio: 打开面板',
         'logseq-folio-sync-now=Logseq Folio: 立即同步',
       ]);
@@ -2355,6 +2399,7 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
         'logseq-folio-sync-now=Logseq Folio: Sync Now',
         'logseq-folio-dev-smoke-probe=Logseq Folio [Dev]: Run Phase-0 Smoke Probe',
         'logseq-folio-dev-v2-probe=Logseq Folio [Dev]: Run v2 Import Contract Probe',
+        'logseq-folio-dev-v4-namespace-probe=Logseq Folio [Dev]: Run v4 Namespace Probe',
         'logseq-folio-open-panel=Logseq Folio: 打开面板',
         'logseq-folio-sync-now=Logseq Folio: 立即同步',
       ]);
@@ -2368,7 +2413,7 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
       expect(dbZh.uiMessages[0]?.content).toContain('初始化');
       expect(initZh.controller.getSnapshot().uiSurface).toEqual({
         kind: 'panel',
-        initialTab: 'readwise',
+        initialTab: 'schema',
       });
     } finally {
       await initZh.controller.dispose();
@@ -2420,8 +2465,8 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
         },
         props: {
           ...base.bindings.props,
-          summary: { enabled: false, target: { mode: 'default' } },
-          highlightReaderUrl: { enabled: false, target: { mode: 'default' } },
+          summary: { enabled: false, target: { mode: 'default', defaultKey: 'summary' } },
+          readerUrl: { enabled: false, target: { mode: 'default', defaultKey: 'reader-url' } },
         },
       },
     }));
@@ -2429,23 +2474,24 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
     expect(db.tagsByIdent.has(TAG_SPECS.reference.defaultIdent)).toBe(false);
     expect(db.tagsByIdent.has(TAG_SPECS.highlight.defaultIdent)).toBe(false);
     expect(db.tagsByIdent.has(TAG_SPECS.documentNote.defaultIdent)).toBe(true);
-    expect(db.propsByIdent.has(PROP_SPECS.summary.defaultIdent)).toBe(false);
+    expect(db.propsByIdent.has(DEFAULT_PROP_TARGETS.summary.ident)).toBe(false);
+    expect(db.propsByIdent.has(DEFAULT_PROP_TARGETS['reader-url'].ident)).toBe(false);
 
-    await harness.controller.triggerSync('manual');
+    await harness.controller.triggerSync('readwise-reader', 'manual');
     const syncRefPage = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_sync_toggle'))[0]!;
     const syncHl = db.findByAnchor(makeAnchorKey('readwise-reader', 'highlight', 'hl_sync_toggle'))[0]!;
     expect(syncRefPage.tagIdents.has(TAG_SPECS.reference.defaultIdent)).toBe(false);
-    expect(syncRefPage.props.get(PROP_SPECS.title.defaultIdent)).toBe('Sync Toggle Article');
-    expect(syncRefPage.props.has(PROP_SPECS.summary.defaultIdent)).toBe(false);
+    expect(syncRefPage.props.get(DEFAULT_PROP_TARGETS.title.ident)).toBe('Sync Toggle Article');
+    expect(syncRefPage.props.has(DEFAULT_PROP_TARGETS.summary.ident)).toBe(false);
     expect(syncHl.tagIdents.has(TAG_SPECS.highlight.defaultIdent)).toBe(false);
-    expect(syncHl.props.has(PROP_SPECS.highlightReaderUrl.defaultIdent)).toBe(false);
+    expect(syncHl.props.has(DEFAULT_PROP_TARGETS['reader-url'].ident)).toBe(false);
 
-    const importRes = await harness.controller.confirmImport('doc_import_toggle');
+    const importRes = await harness.controller.confirmImport('readwise-reader', 'doc_import_toggle');
     expect(importRes.ok).toBe(true);
     const importRefPage = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_import_toggle'))[0]!;
     expect(importRefPage.tagIdents.has(TAG_SPECS.reference.defaultIdent)).toBe(false);
-    expect(importRefPage.props.get(PROP_SPECS.title.defaultIdent)).toBe('Import Toggle Article');
-    expect(importRefPage.props.has(PROP_SPECS.summary.defaultIdent)).toBe(false);
+    expect(importRefPage.props.get(DEFAULT_PROP_TARGETS.title.ident)).toBe('Import Toggle Article');
+    expect(importRefPage.props.has(DEFAULT_PROP_TARGETS.summary.ident)).toBe(false);
 
     reader.upsert({
       id: 'doc_sync_toggle',
@@ -2458,7 +2504,7 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
       updated_at: '2026-12-05T10:05:00.000Z',
     });
     db.resetCounters();
-    const noopSync = await harness.controller.triggerSync('manual');
+    const noopSync = await harness.controller.triggerSync('readwise-reader', 'manual');
     expect(noopSync?.kind).toBe('completed');
     if (noopSync?.kind === 'completed') {
       expect(noopSync.report.noOpDocs).toBe(1);
@@ -2467,7 +2513,7 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
     expect(db.counters.total).toBe(0);
 
     const currentCfg = harness.controller.getSnapshot().graphConfig!;
-    const reenabledRes = await harness.controller.saveConfig({
+    const reenabledRes = await harness.controller.saveSchemaConfig({
       ...currentCfg,
       bindings: {
         ...currentCfg.bindings,
@@ -2478,15 +2524,16 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
         },
         props: {
           ...currentCfg.bindings.props,
-          summary: { enabled: true, target: { mode: 'default' } },
-          highlightReaderUrl: { enabled: true, target: { mode: 'default' } },
+          summary: { enabled: true, target: { mode: 'default', defaultKey: 'summary' } },
+          readerUrl: { enabled: true, target: { mode: 'default', defaultKey: 'reader-url' } },
         },
       },
     });
     expect(reenabledRes.ok).toBe(true);
     expect(db.tagsByIdent.has(TAG_SPECS.reference.defaultIdent)).toBe(true);
     expect(db.tagsByIdent.has(TAG_SPECS.highlight.defaultIdent)).toBe(true);
-    expect(db.propsByIdent.has(PROP_SPECS.summary.defaultIdent)).toBe(true);
+    expect(db.propsByIdent.has(DEFAULT_PROP_TARGETS.summary.ident)).toBe(true);
+    expect(db.propsByIdent.has(DEFAULT_PROP_TARGETS['reader-url'].ident)).toBe(true);
 
     reader.upsert({
       id: 'doc_sync_toggle',
@@ -2509,17 +2556,17 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
       updated_at: '2026-12-05T10:10:00.000Z',
     });
 
-    const backfillSync = await harness.controller.triggerSync('manual');
+    const backfillSync = await harness.controller.triggerSync('readwise-reader', 'manual');
     expect(backfillSync?.kind).toBe('completed');
     if (backfillSync?.kind === 'completed') {
       expect(backfillSync.report.fullRescan).toBe(false);
     }
     expect(syncRefPage.tagIdents.has(TAG_SPECS.reference.defaultIdent)).toBe(true);
-    expect(syncRefPage.props.get(PROP_SPECS.summary.defaultIdent)).toBe(
+    expect(syncRefPage.props.get(DEFAULT_PROP_TARGETS.summary.ident)).toBe(
       'Changed disabled summary on remote',
     );
     expect(syncHl.tagIdents.has(TAG_SPECS.highlight.defaultIdent)).toBe(true);
-    expect(syncHl.props.get(PROP_SPECS.highlightReaderUrl.defaultIdent)).toBe(
+    expect(syncHl.props.get(DEFAULT_PROP_TARGETS['reader-url'].ident)).toBe(
       'https://read.readwise.io/read/hl_sync_toggle',
     );
   });

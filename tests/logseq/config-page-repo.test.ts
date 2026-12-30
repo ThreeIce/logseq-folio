@@ -1,7 +1,7 @@
 import type { ILSPluginUser, PageEntity } from '@logseq/libs/dist/LSPlugin';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  type GraphSharedConfigV2,
+  type GraphSharedConfigV3,
   createDefaultGraphConfig,
   serializeGraphSharedConfig,
 } from '../../src/config/graph-config';
@@ -19,7 +19,7 @@ import { runEffect } from '../helpers/effect-test';
 describe('config-page-repo', () => {
   it('finds renamed config page via hidden property and deterministically picks earliest on duplicates', async () => {
     const base = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
-    const config: GraphSharedConfigV2 = {
+    const config: GraphSharedConfigV3 = {
       ...base,
       bindings: {
         ...base.bindings,
@@ -34,7 +34,7 @@ describe('config-page-repo', () => {
           ...base.bindings.props,
           summary: {
             enabled: false,
-            target: { mode: 'default' },
+            target: { mode: 'default', defaultKey: 'summary' },
           },
         },
       },
@@ -74,14 +74,14 @@ describe('config-page-repo', () => {
     expect(loaded).not.toBeNull();
     expect(loaded?.error).toBeUndefined();
     expect(loaded?.config).toEqual(config);
-    expect(loaded?.config?.schemaVersion).toBe(2);
+    expect(loaded?.config?.schemaVersion).toBe(3);
     expect(loaded?.config?.bindings.tags.highlight).toEqual({
       enabled: false,
       target: { mode: 'existing', ident: ':user.class/CustomHighlight' },
     });
     expect(loaded?.config?.bindings.props.summary).toEqual({
       enabled: false,
-      target: { mode: 'default' },
+      target: { mode: 'default', defaultKey: 'summary' },
     });
   });
 

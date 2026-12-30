@@ -2,9 +2,10 @@ import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
 import { describe, expect, it, vi } from 'vitest';
 import {
   createDefaultGraphConfig,
-  type GraphSharedConfigV2,
+  type GraphSharedConfigV3,
 } from '../../src/config/graph-config';
 import {
+  DEFAULT_PROP_TARGETS,
   INTERNAL_PROPS,
   PROP_SPECS,
   PUBLIC_PROP_SLOTS,
@@ -52,7 +53,7 @@ describe('schema-manager', () => {
       },
     } as unknown as ILSPluginUser;
 
-    const config: GraphSharedConfigV2 = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
+    const config: GraphSharedConfigV3 = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
 
     const result = await runEffect(
       provisionSchemaAndMounts(config, emptyCatalog()),
@@ -66,11 +67,13 @@ describe('schema-manager', () => {
     expect(upsertedKeys).toContain('sync-fingerprint');
 
     expect(upsertedKeys.filter((k) => k === 'tags')).toHaveLength(1);
+    expect(upsertedKeys.filter((k) => k === 'collections')).toHaveLength(1);
     expect(upsertedKeys.filter((k) => k === 'reader-url')).toHaveLength(1);
-    expect(upsertedKeys).toHaveLength(4 + 9);
+    expect(upsertedKeys.filter((k) => k === 'zotero-url')).toHaveLength(1);
+    expect(upsertedKeys).toHaveLength(4 + 14);
 
-    expect(updateBlock).toHaveBeenCalledTimes(9);
-    expect(upsertBlockProperty).toHaveBeenCalledTimes(9);
+    expect(updateBlock).toHaveBeenCalledTimes(14);
+    expect(upsertBlockProperty).toHaveBeenCalledTimes(14);
     for (const call of upsertBlockProperty.mock.calls) {
       expect(call[1]).toBe(':logseq.property/hide-empty-value');
       expect(call[2]).toBe(true);
@@ -83,26 +86,95 @@ describe('schema-manager', () => {
     for (const internalSpec of Object.values(INTERNAL_PROPS)) {
       expect(mountedIdents).not.toContain(internalSpec.ident);
     }
-    expect(addTagProperty).toHaveBeenCalledWith(
-      expect.any(Number),
-      PROP_SPECS.highlightReaderUrl.defaultIdent,
-    );
-    expect(result.updatedConfig.bindings.props.docTags).toEqual({
+    expect(
+      addTagProperty.mock.calls.filter((c) => c[1] === DEFAULT_PROP_TARGETS['zotero-url'].ident),
+    ).toHaveLength(3);
+    expect(
+      addTagProperty.mock.calls.filter((c) => c[1] === DEFAULT_PROP_TARGETS['reader-url'].ident),
+    ).toHaveLength(2);
+    expect(
+      addTagProperty.mock.calls.filter((c) => c[1] === DEFAULT_PROP_TARGETS.tags.ident),
+    ).toHaveLength(2);
+    expect(result.updatedConfig.bindings.props.readwiseTags).toEqual({
       enabled: true,
       target: {
         mode: 'default',
-        resolvedIdent: PROP_SPECS.docTags.defaultIdent,
+        defaultKey: 'tags',
+        resolvedIdent: DEFAULT_PROP_TARGETS.tags.ident,
       },
     });
-    expect(result.updatedConfig.bindings.props.highlightTags).toEqual({
+    expect(result.updatedConfig.bindings.props.zoteroTags).toEqual({
       enabled: true,
       target: {
         mode: 'default',
-        resolvedIdent: PROP_SPECS.highlightTags.defaultIdent,
+        defaultKey: 'tags',
+        resolvedIdent: DEFAULT_PROP_TARGETS.tags.ident,
       },
     });
-    expect(result.createdCount).toBe(4 + 9 + 3);
+    expect(result.createdCount).toBe(4 + 14 + 3);
     expect(result.writeCalls).toBeGreaterThan(0);
+  });
+
+  it('deduplicates by target.defaultKey so unused collections is not created when zoteroCollections targets tags', async () => {
+    let nextId = 300;
+    const upsertProperty = vi.fn(async (key: string) => {
+      nextId += 1;
+      return { id: nextId, ident: `:plugin.property.logseq-folio/${key}`, uuid: `uuid-${key}` };
+    });
+    const updateBlock = vi.fn(async () => undefined);
+    const upsertBlockProperty = vi.fn(async () => undefined);
+    const createTag = vi.fn(async (name: string) => {
+      nextId += 1;
+      return { id: nextId, uuid: `tag-uuid-${name}`, ident: `:plugin.class.logseq-folio/${name}`, title: name };
+    });
+    const addTagProperty = vi.fn<(tag: string | number, prop: string | number) => Promise<void>>(
+      async () => undefined,
+    );
+    const sdk = {
+      Editor: {
+        getProperty: vi.fn(async () => null),
+        upsertProperty,
+        updateBlock,
+        upsertBlockProperty,
+        getTag: vi.fn(async () => null),
+        createTag,
+        addTagProperty,
+      },
+    } as unknown as ILSPluginUser;
+
+    const base = createDefaultGraphConfig('2026-12-18T00:00:00.000Z');
+    const config: GraphSharedConfigV3 = {
+      ...base,
+      bindings: {
+        ...base.bindings,
+        props: {
+          ...base.bindings.props,
+          zoteroCollections: {
+            enabled: true,
+            target: { mode: 'default', defaultKey: 'tags' },
+          },
+        },
+      },
+    };
+
+    const result = await runEffect(
+      provisionSchemaAndMounts(config, emptyCatalog()),
+      LogseqSdk.layer(sdk),
+    );
+    const upsertedKeys = upsertProperty.mock.calls.map((c) => c[0]);
+    expect(upsertedKeys).not.toContain('collections');
+    expect(upsertedKeys.filter((k) => k === 'tags')).toHaveLength(1);
+    expect(result.updatedConfig.bindings.props.zoteroCollections).toEqual({
+      enabled: true,
+      target: {
+        mode: 'default',
+        defaultKey: 'tags',
+        resolvedIdent: DEFAULT_PROP_TARGETS.tags.ident,
+      },
+    });
+    expect(
+      addTagProperty.mock.calls.filter((c) => c[1] === DEFAULT_PROP_TARGETS.tags.ident),
+    ).toHaveLength(2);
   });
 
   it('A1: never calls upsertProperty, updateBlock, or hide-empty-value on existing or user-bound properties, and never removes existing tag properties', async () => {
@@ -111,7 +183,9 @@ describe('schema-manager', () => {
     const upsertBlockProperty = vi.fn(async () => undefined);
     const createTag = vi.fn(async () => null);
     const addTagExtends = vi.fn(async () => undefined);
-    const addTagProperty = vi.fn(async () => undefined);
+    const addTagProperty = vi.fn<(tag: string | number, prop: string | number) => Promise<void>>(
+      async () => undefined,
+    );
 
     const propertiesByIdent = new Map();
     let id = 1;
@@ -128,18 +202,15 @@ describe('schema-manager', () => {
         classes: [],
       });
     }
-    for (const spec of Object.values(PROP_SPECS)) {
-      if (propertiesByIdent.has(spec.defaultIdent)) {
-        continue;
-      }
+    for (const target of Object.values(DEFAULT_PROP_TARGETS)) {
       id += 1;
-      propertiesByIdent.set(spec.defaultIdent, {
+      propertiesByIdent.set(target.ident, {
         entityId: id,
-        uuid: `u-${spec.defaultKey}`,
-        ident: spec.defaultIdent,
-        title: `User Renamed ${spec.defaultDisplayName}`,
-        type: spec.type,
-        cardinality: spec.cardinality,
+        uuid: `u-${target.key}`,
+        ident: target.ident,
+        title: `User Renamed ${target.displayName}`,
+        type: target.type,
+        cardinality: target.cardinality,
         hide: false,
         classes: [],
       });
@@ -177,14 +248,19 @@ describe('schema-manager', () => {
           extendsIdents: [],
           propertyIdents: [
             ':user.property/user-extra',
-            PROP_SPECS.title.defaultIdent,
+            DEFAULT_PROP_TARGETS.title.ident,
             ':user.property/custom-author',
-            PROP_SPECS.sourceUrl.defaultIdent,
-            PROP_SPECS.publication.defaultIdent,
-            PROP_SPECS.summary.defaultIdent,
-            PROP_SPECS.publishedDate.defaultIdent,
-            PROP_SPECS.savedAt.defaultIdent,
-            PROP_SPECS.docTags.defaultIdent,
+            DEFAULT_PROP_TARGETS['source-url'].ident,
+            DEFAULT_PROP_TARGETS.publication.ident,
+            DEFAULT_PROP_TARGETS.summary.ident,
+            DEFAULT_PROP_TARGETS['published-date'].ident,
+            DEFAULT_PROP_TARGETS['saved-at'].ident,
+            DEFAULT_PROP_TARGETS.doi.ident,
+            DEFAULT_PROP_TARGETS.isbn.ident,
+            DEFAULT_PROP_TARGETS['citation-key'].ident,
+            DEFAULT_PROP_TARGETS.tags.ident,
+            DEFAULT_PROP_TARGETS.collections.ident,
+            DEFAULT_PROP_TARGETS['zotero-url'].ident,
           ],
         },
       ],
@@ -196,7 +272,7 @@ describe('schema-manager', () => {
           ident: TAG_SPECS.documentNote.defaultIdent,
           title: 'DocumentNote',
           extendsIdents: [],
-          propertyIdents: [],
+          propertyIdents: [DEFAULT_PROP_TARGETS['zotero-url'].ident],
         },
       ],
       [
@@ -208,15 +284,16 @@ describe('schema-manager', () => {
           title: 'Highlight',
           extendsIdents: [],
           propertyIdents: [
-            PROP_SPECS.highlightTags.defaultIdent,
-            PROP_SPECS.highlightReaderUrl.defaultIdent,
+            DEFAULT_PROP_TARGETS.tags.ident,
+            DEFAULT_PROP_TARGETS['reader-url'].ident,
+            DEFAULT_PROP_TARGETS['zotero-url'].ident,
           ],
         },
       ],
     ]);
 
     const baseConfig = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
-    const config: GraphSharedConfigV2 = {
+    const config: GraphSharedConfigV3 = {
       ...baseConfig,
       bindings: {
         ...baseConfig.bindings,
@@ -255,7 +332,7 @@ describe('schema-manager', () => {
     expect(addTagExtends).not.toHaveBeenCalled();
 
     expect(addTagProperty).toHaveBeenCalledTimes(1);
-    expect(addTagProperty).toHaveBeenCalledWith(601, PROP_SPECS.docReaderUrl.defaultIdent);
+    expect(addTagProperty).toHaveBeenCalledWith(601, DEFAULT_PROP_TARGETS['reader-url'].ident);
     expect(result.createdCount).toBe(0);
     expect(result.writeCalls).toBe(1);
   });
@@ -275,14 +352,14 @@ describe('schema-manager', () => {
     const res = await runEffect(
       attachPropertyToTag(
         { id: 601, ident: TAG_SPECS.reference.defaultIdent, existingPropIds: [11, 22] },
-        { id: 33, ident: PROP_SPECS.title.defaultIdent },
+        { id: 33, ident: DEFAULT_PROP_TARGETS.title.ident },
       ),
       LogseqSdk.layer(sdk),
     );
 
     expect(res.usedFallback).toBe(true);
     expect(res.writeCalls).toBe(1);
-    expect(addTagProperty).toHaveBeenCalledWith(601, PROP_SPECS.title.defaultIdent);
+    expect(addTagProperty).toHaveBeenCalledWith(601, DEFAULT_PROP_TARGETS.title.ident);
     expect(upsertBlockProperty).toHaveBeenCalledWith(
       601,
       ':logseq.property.class/properties',
@@ -316,7 +393,9 @@ describe('schema-manager', () => {
       return record;
     });
     const getTag = vi.fn(async (ident: string) => createdTags.get(ident) ?? null);
-    const addTagProperty = vi.fn(async () => undefined);
+    const addTagProperty = vi.fn<(tag: string | number, prop: string | number) => Promise<void>>(
+      async () => undefined,
+    );
 
     const sdk = {
       Editor: {
@@ -337,10 +416,13 @@ describe('schema-manager', () => {
     }
     const zeroEnabledProps = { ...base.bindings.props };
     for (const slot of PUBLIC_PROP_SLOTS) {
-      zeroEnabledProps[slot] = { enabled: false, target: { mode: 'default' } };
+      zeroEnabledProps[slot] = {
+        enabled: false,
+        target: { mode: 'default', defaultKey: PROP_SPECS[slot].defaultKey },
+      };
     }
 
-    const zeroConfig: GraphSharedConfigV2 = {
+    const zeroConfig: GraphSharedConfigV3 = {
       ...base,
       bindings: { ...base.bindings, tags: zeroEnabledTags, props: zeroEnabledProps },
     };
@@ -363,7 +445,7 @@ describe('schema-manager', () => {
     createTag.mockClear();
     addTagProperty.mockClear();
 
-    const partialConfig: GraphSharedConfigV2 = {
+    const partialConfig: GraphSharedConfigV3 = {
       ...zeroConfig,
       bindings: {
         ...zeroConfig.bindings,
@@ -373,8 +455,8 @@ describe('schema-manager', () => {
         },
         props: {
           ...zeroConfig.bindings.props,
-          title: { enabled: true, target: { mode: 'default' } },
-          highlightTags: { enabled: true, target: { mode: 'default' } },
+          title: { enabled: true, target: { mode: 'default', defaultKey: 'title' } },
+          readwiseTags: { enabled: true, target: { mode: 'default', defaultKey: 'tags' } },
         },
       },
     };
@@ -389,22 +471,22 @@ describe('schema-manager', () => {
     expect(addTagProperty).toHaveBeenCalledTimes(1);
     expect(addTagProperty).toHaveBeenCalledWith(
       expect.any(Number),
-      PROP_SPECS.highlightTags.defaultIdent,
+      DEFAULT_PROP_TARGETS.tags.ident,
     );
-    expect(partialResult.updatedConfig.bindings.props.docTags).toEqual({
+    expect(partialResult.updatedConfig.bindings.props.zoteroTags).toEqual({
       enabled: false,
-      target: { mode: 'default' },
+      target: { mode: 'default', defaultKey: 'tags' },
     });
-    expect(partialResult.updatedConfig.bindings.props.highlightTags).toEqual({
+    expect(partialResult.updatedConfig.bindings.props.readwiseTags).toEqual({
       enabled: true,
-      target: { mode: 'default', resolvedIdent: PROP_SPECS.highlightTags.defaultIdent },
+      target: { mode: 'default', defaultKey: 'tags', resolvedIdent: DEFAULT_PROP_TARGETS.tags.ident },
     });
 
     upsertProperty.mockClear();
     createTag.mockClear();
     addTagProperty.mockClear();
 
-    const reenabledConfig: GraphSharedConfigV2 = {
+    const reenabledConfig: GraphSharedConfigV3 = {
       ...partialResult.updatedConfig,
       bindings: {
         ...partialResult.updatedConfig.bindings,
@@ -414,7 +496,7 @@ describe('schema-manager', () => {
         },
         props: {
           ...partialResult.updatedConfig.bindings.props,
-          docTags: { enabled: true, target: { mode: 'default' } },
+          zoteroTags: { enabled: true, target: { mode: 'default', defaultKey: 'tags' } },
         },
       },
     };
@@ -425,11 +507,11 @@ describe('schema-manager', () => {
     );
     expect(upsertProperty).not.toHaveBeenCalled();
     expect(createTag.mock.calls.map((c) => c[0])).toEqual(['Reference']);
-    expect(addTagProperty).toHaveBeenCalledWith(expect.any(Number), PROP_SPECS.title.defaultIdent);
-    expect(addTagProperty).toHaveBeenCalledWith(expect.any(Number), PROP_SPECS.docTags.defaultIdent);
-    expect(reenabledResult.updatedConfig.bindings.props.docTags).toEqual({
+    expect(addTagProperty).toHaveBeenCalledWith(expect.any(Number), DEFAULT_PROP_TARGETS.title.ident);
+    expect(addTagProperty).toHaveBeenCalledWith(expect.any(Number), DEFAULT_PROP_TARGETS.tags.ident);
+    expect(reenabledResult.updatedConfig.bindings.props.zoteroTags).toEqual({
       enabled: true,
-      target: { mode: 'default', resolvedIdent: PROP_SPECS.docTags.defaultIdent },
+      target: { mode: 'default', defaultKey: 'tags', resolvedIdent: DEFAULT_PROP_TARGETS.tags.ident },
     });
   });
 });

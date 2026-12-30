@@ -3,20 +3,21 @@ import * as Effect from 'effect/Effect';
 import * as Schema from 'effect/Schema';
 import {
   extractPropEnablement,
-  type GraphSharedConfigV2,
-  type SlotBindingConfig,
+  type GraphSharedConfigV3,
+  type PropSlotBindingConfig,
+  type TagSlotBindingConfig,
 } from '../config/graph-config';
 import {
+  DEFAULT_PROP_TARGETS,
   INTERNAL_PROPS,
-  PROP_SPECS,
+  PUBLIC_PROP_SLOTS,
   PUBLIC_TAG_SLOTS,
   TAG_SPECS,
-  getEnabledPropSpecs,
   getMountedPropSlotsForTag,
-  getUniqueDefaultPropSpecs,
   type InternalPropSpec,
 } from '../domain/schema-specs';
 import type {
+  DefaultPropKey,
   GraphSchemaCatalog,
   PublicPropSlot,
   PublicTagSlot,
@@ -45,7 +46,7 @@ export interface PropAttachTarget {
 }
 
 export interface ProvisionSchemaResult {
-  readonly updatedConfig: GraphSharedConfigV2;
+  readonly updatedConfig: GraphSharedConfigV3;
   readonly createdCount: number;
   readonly writeCalls: number;
 }
@@ -171,7 +172,7 @@ export function attachPropertyToTag(
 }
 
 export function provisionSchemaAndMounts(
-  config: GraphSharedConfigV2,
+  config: GraphSharedConfigV3,
   catalog: GraphSchemaCatalog,
 ): Effect.Effect<ProvisionSchemaResult, LogseqSdkError | SchemaManagerError, LogseqSdk> {
   return Effect.gen(function* () {
@@ -200,20 +201,27 @@ export function provisionSchemaAndMounts(
     }
 
     const enabledProps = extractPropEnablement(config);
-    const nextPropBindings: Record<PublicPropSlot, SlotBindingConfig> = {
+    const nextPropBindings: Record<PublicPropSlot, PropSlotBindingConfig> = {
       ...config.bindings.props,
     };
 
-    const enabledPropSpecs = getEnabledPropSpecs(enabledProps);
-    const defaultEnabledPropSpecs = enabledPropSpecs.filter(
-      (spec) => config.bindings.props[spec.slot].target.mode === 'default',
-    );
-    const uniqueDefaultSpecs = getUniqueDefaultPropSpecs(defaultEnabledPropSpecs);
+    const sharingSlotsByDefaultKey = new Map<DefaultPropKey, PublicPropSlot[]>();
+    for (const slot of PUBLIC_PROP_SLOTS) {
+      const slotCfg = config.bindings.props[slot];
+      if (!slotCfg.enabled || slotCfg.target.mode !== 'default') {
+        continue;
+      }
+      const key = slotCfg.target.defaultKey;
+      let list = sharingSlotsByDefaultKey.get(key);
+      if (!list) {
+        list = [];
+        sharingSlotsByDefaultKey.set(key, list);
+      }
+      list.push(slot);
+    }
 
-    for (const spec of uniqueDefaultSpecs) {
-      const sharingSlots = defaultEnabledPropSpecs
-        .filter((s) => s.defaultKey === spec.defaultKey)
-        .map((s) => s.slot);
+    for (const [defaultKey, sharingSlots] of sharingSlotsByDefaultKey) {
+      const targetSpec = DEFAULT_PROP_TARGETS[defaultKey];
 
       let existingProp: SnapshotPropertySchema | undefined;
       for (const slot of sharingSlots) {
@@ -226,31 +234,31 @@ export function provisionSchemaAndMounts(
         }
       }
       if (!existingProp) {
-        existingProp = propsByIdent.get(spec.defaultIdent);
+        existingProp = propsByIdent.get(targetSpec.ident);
       }
 
       if (existingProp) {
         for (const slot of sharingSlots) {
           nextPropBindings[slot] = {
             ...config.bindings.props[slot],
-            target: { mode: 'default', resolvedIdent: existingProp.ident },
+            target: { mode: 'default', defaultKey, resolvedIdent: existingProp.ident },
           };
         }
         continue;
       }
 
       const fromSdk = yield* trySdkPromise('Editor.getProperty', () =>
-        sdk.Editor.getProperty(spec.defaultKey),
+        sdk.Editor.getProperty(targetSpec.key),
       );
       if (fromSdk) {
-        const resolvedIdent = readIdentFromEntity(fromSdk) ?? spec.defaultIdent;
+        const resolvedIdent = readIdentFromEntity(fromSdk) ?? targetSpec.ident;
         const entry: SnapshotPropertySchema = {
           entityId: fromSdk.id,
           uuid: fromSdk.uuid,
           ident: resolvedIdent,
-          title: fromSdk.title || spec.defaultDisplayName,
-          type: spec.type,
-          cardinality: spec.cardinality,
+          title: fromSdk.title || targetSpec.displayName,
+          type: targetSpec.type,
+          cardinality: targetSpec.cardinality,
           hide: false,
           classes: [],
         };
@@ -258,16 +266,16 @@ export function provisionSchemaAndMounts(
         for (const slot of sharingSlots) {
           nextPropBindings[slot] = {
             ...config.bindings.props[slot],
-            target: { mode: 'default', resolvedIdent },
+            target: { mode: 'default', defaultKey, resolvedIdent },
           };
         }
         continue;
       }
 
       const created = yield* trySdkPromise('Editor.upsertProperty', () =>
-        sdk.Editor.upsertProperty(spec.defaultKey, {
-          type: spec.type,
-          cardinality: spec.cardinality,
+        sdk.Editor.upsertProperty(targetSpec.key, {
+          type: targetSpec.type,
+          cardinality: targetSpec.cardinality,
           hide: false,
           public: true,
         }),
@@ -279,18 +287,18 @@ export function provisionSchemaAndMounts(
       let actualUuid = readUuidFromEntity(created);
       if (actualIdent === null || actualUuid.length === 0) {
         const fetched = yield* trySdkPromise('Editor.getProperty', () =>
-          sdk.Editor.getProperty(spec.defaultKey),
+          sdk.Editor.getProperty(targetSpec.key),
         );
         if (fetched) {
           actualIdent = actualIdent ?? readIdentFromEntity(fetched);
           actualUuid = actualUuid || fetched.uuid;
         }
       }
-      const resolvedIdent = actualIdent ?? spec.defaultIdent;
+      const resolvedIdent = actualIdent ?? targetSpec.ident;
 
-      if (spec.defaultDisplayName !== spec.defaultKey) {
+      if (targetSpec.displayName !== targetSpec.key) {
         yield* trySdkPromise('Editor.updateBlock', () =>
-          sdk.Editor.updateBlock(created.id, spec.defaultDisplayName),
+          sdk.Editor.updateBlock(created.id, targetSpec.displayName),
         );
         writeCalls += 1;
       }
@@ -304,9 +312,9 @@ export function provisionSchemaAndMounts(
         entityId: created.id,
         uuid: actualUuid,
         ident: resolvedIdent,
-        title: spec.defaultDisplayName,
-        type: spec.type,
-        cardinality: spec.cardinality,
+        title: targetSpec.displayName,
+        type: targetSpec.type,
+        cardinality: targetSpec.cardinality,
         hide: false,
         hideEmptyValue: true,
         classes: [],
@@ -315,12 +323,12 @@ export function provisionSchemaAndMounts(
       for (const slot of sharingSlots) {
         nextPropBindings[slot] = {
           ...config.bindings.props[slot],
-          target: { mode: 'default', resolvedIdent },
+          target: { mode: 'default', defaultKey, resolvedIdent },
         };
       }
     }
 
-    const nextTagBindings: Record<PublicTagSlot, SlotBindingConfig> = {
+    const nextTagBindings: Record<PublicTagSlot, TagSlotBindingConfig> = {
       ...config.bindings.tags,
     };
 
@@ -399,7 +407,7 @@ export function provisionSchemaAndMounts(
       const target = nextPropBindings[slot].target;
       return target.mode === 'existing'
         ? target.ident
-        : (target.resolvedIdent ?? PROP_SPECS[slot].defaultIdent);
+        : (target.resolvedIdent ?? DEFAULT_PROP_TARGETS[target.defaultKey].ident);
     };
 
     for (const tagSlot of PUBLIC_TAG_SLOTS) {
@@ -445,7 +453,7 @@ export function provisionSchemaAndMounts(
       }
     }
 
-    const updatedConfig: GraphSharedConfigV2 = {
+    const updatedConfig: GraphSharedConfigV3 = {
       ...config,
       bindings: {
         ...config.bindings,

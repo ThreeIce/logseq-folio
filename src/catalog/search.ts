@@ -55,6 +55,8 @@ function tokenizeQuery(rawQuery: string): readonly string[] {
 interface IndexedMetadata {
   readonly titleLower: string;
   readonly localTitleLower: string | null;
+  readonly exactIdentifiersLower: readonly string[];
+  readonly isbnStrippedLower: readonly string[];
   readonly metaFieldsLower: readonly string[];
   readonly urlFieldsLower: readonly string[];
 }
@@ -63,6 +65,8 @@ function buildIndexedMetadata(
   entry: CatalogEntry,
   localPage: ReferencePageIdentity | null,
 ): IndexedMetadata {
+  const exactIdentifiersLower: string[] = [];
+  const isbnStrippedLower: string[] = [];
   const metaFieldsLower: string[] = [];
   for (const author of entry.authors) {
     if (author.length > 0) {
@@ -81,6 +85,36 @@ function buildIndexedMetadata(
       metaFieldsLower.push(tag.toLowerCase());
     }
   }
+  if (entry.collections) {
+    for (const collection of entry.collections) {
+      if (collection.length > 0) {
+        metaFieldsLower.push(collection.toLowerCase());
+      }
+    }
+  }
+  if (entry.doi && entry.doi.length > 0) {
+    const doiLower = entry.doi.toLowerCase();
+    exactIdentifiersLower.push(doiLower);
+    metaFieldsLower.push(doiLower);
+  }
+  if (entry.isbn && entry.isbn.length > 0) {
+    const isbnLower = entry.isbn.toLowerCase();
+    exactIdentifiersLower.push(isbnLower);
+    metaFieldsLower.push(isbnLower);
+    const isbnStripped = isbnLower.replace(/-/g, '');
+    if (isbnStripped.length > 0) {
+      isbnStrippedLower.push(isbnStripped);
+      if (isbnStripped !== isbnLower) {
+        exactIdentifiersLower.push(isbnStripped);
+        metaFieldsLower.push(isbnStripped);
+      }
+    }
+  }
+  if (entry.citationKey && entry.citationKey.length > 0) {
+    const citationKeyLower = entry.citationKey.toLowerCase();
+    exactIdentifiersLower.push(citationKeyLower);
+    metaFieldsLower.push(citationKeyLower);
+  }
 
   const urlFieldsLower: string[] = [];
   if (entry.sourceUrl !== null && entry.sourceUrl.length > 0) {
@@ -89,10 +123,15 @@ function buildIndexedMetadata(
   if (entry.readerUrl !== null && entry.readerUrl.length > 0) {
     urlFieldsLower.push(entry.readerUrl.toLowerCase());
   }
+  if (entry.sourceItemUrl && entry.sourceItemUrl.length > 0) {
+    urlFieldsLower.push(entry.sourceItemUrl.toLowerCase());
+  }
 
   return {
     titleLower: entry.title.toLowerCase(),
     localTitleLower: localPage ? localPage.title.toLowerCase() : null,
+    exactIdentifiersLower,
+    isbnStrippedLower,
     metaFieldsLower,
     urlFieldsLower,
   };
@@ -108,13 +147,19 @@ function scoreToken(token: string, meta: IndexedMetadata): number | null {
   ) {
     return 1;
   }
+  const strippedToken = token.includes('-') ? token.replace(/-/g, '') : '';
   if (
     meta.titleLower.includes(token) ||
-    (meta.localTitleLower !== null && meta.localTitleLower.includes(token))
+    (meta.localTitleLower !== null && meta.localTitleLower.includes(token)) ||
+    meta.exactIdentifiersLower.includes(token) ||
+    (strippedToken.length > 0 && meta.isbnStrippedLower.includes(strippedToken))
   ) {
     return 2;
   }
-  if (meta.metaFieldsLower.some((field) => field.includes(token))) {
+  if (
+    meta.metaFieldsLower.some((field) => field.includes(token)) ||
+    (strippedToken.length > 0 && meta.isbnStrippedLower.some((field) => field.includes(strippedToken)))
+  ) {
     return 3;
   }
   if (meta.urlFieldsLower.some((field) => field.includes(token))) {

@@ -22,7 +22,7 @@ import {
   applyCatalogPatch,
   bindCatalogGraphState,
   createInitialCatalogState,
-  evictCatalogDoc,
+  evictCatalogDocs,
   hydrateDocsState,
   projectCatalogView,
   resetCatalogCacheState,
@@ -43,24 +43,28 @@ export interface CatalogCoordinatorOptions {
 export interface BindGraphParams {
   readonly configPageUuid: string;
   readonly token: string;
-  readonly includePureFeed: boolean;
+  readonly includePureFeed?: boolean;
+  readonly userId?: string | null;
 }
 
 export interface EnsureFreshForPickerParams {
   readonly token: string;
-  readonly includePureFeed: boolean;
+  readonly includePureFeed?: boolean;
+  readonly userId?: string | null;
   readonly onAuthError?: (error: SourceAuthError) => void;
 }
 
 export interface AlignIncludePureFeedParams {
   readonly token: string;
   readonly nextIncludePureFeed: boolean;
+  readonly userId?: string | null;
   readonly onAuthError?: (error: SourceAuthError) => void;
 }
 
 export interface RebuildFullParams {
   readonly token: string;
-  readonly includePureFeed: boolean;
+  readonly includePureFeed?: boolean;
+  readonly userId?: string | null;
   readonly onAuthError?: (error: SourceAuthError) => void;
 }
 
@@ -149,6 +153,7 @@ export interface CatalogCoordinator {
   readonly rebuildFull: (params: RebuildFullParams) => Effect.Effect<void>;
   readonly ingestFromSync: (params: CatalogIngestSyncParams) => Effect.Effect<void>;
   readonly evictDoc: (remoteDocId: string) => Effect.Effect<void>;
+  readonly evictDocs: (remoteDocIds: readonly string[]) => Effect.Effect<void>;
   readonly createDriverHost: () => CatalogDriverHost;
 }
 
@@ -251,11 +256,13 @@ export function makeCatalogCoordinator(
           return;
         }
         const state = yield* Ref.get(stateRef);
-        const payload = toCatalogDocsCache(state);
+        const payload = toCatalogDocsCache(state, driver.sourceId);
         if (payload === null || state.boundConfigPageUuid === null) {
           return;
         }
-        yield* storage.writeDocs(state.boundConfigPageUuid, payload).pipe(Effect.ignore);
+        yield* storage
+          .writeDocs(state.boundConfigPageUuid, payload, driver.sourceId)
+          .pipe(Effect.ignore);
       }),
       isScanActive: Effect.sync(() => isBindingActive(binding) && binding.activeScan !== null),
       toUserFacingError: (error, token) =>
@@ -331,12 +338,16 @@ export function makeCatalogCoordinator(
         const configPageUuid = current.boundConfigPageUuid;
         if (configPageUuid !== null && fp.length > 0) {
           const persisted = yield* storage
-            .readDocs(configPageUuid)
+            .readDocs(configPageUuid, driver.sourceId)
             .pipe(Effect.catch(() => Effect.succeed(null)));
           if (!isBindingActive(binding)) {
             return null;
           }
-          if (persisted !== null && persisted.tokenFingerprint === fp) {
+          if (
+            persisted !== null &&
+            persisted.sourceId === driver.sourceId &&
+            persisted.tokenFingerprint === fp
+          ) {
             yield* bindingHost.updateState((s) => hydrateDocsState(s, persisted, fp));
           }
         }
@@ -430,7 +441,7 @@ export function makeCatalogCoordinator(
             return;
           }
           yield* updateState(() =>
-            bindCatalogGraphState(params.configPageUuid, params.includePureFeed),
+            bindCatalogGraphState(params.configPageUuid, params.includePureFeed ?? false),
           );
           if (driver.onCacheReset) {
             yield* driver.onCacheReset();
@@ -438,9 +449,14 @@ export function makeCatalogCoordinator(
           const fp = yield* computeFp(params.token);
           yield* updateState((s) => applyCatalogPatch(s, { tokenFingerprint: fp }));
           const persisted = yield* storage
-            .readDocs(params.configPageUuid)
+            .readDocs(params.configPageUuid, driver.sourceId)
             .pipe(Effect.catch(() => Effect.succeed(null)));
-          if (persisted !== null && fp.length > 0 && persisted.tokenFingerprint === fp) {
+          if (
+            persisted !== null &&
+            persisted.sourceId === driver.sourceId &&
+            fp.length > 0 &&
+            persisted.tokenFingerprint === fp
+          ) {
             yield* updateState((s) => hydrateDocsState(s, persisted, fp));
           }
           if (!coordinatorClosed) {
@@ -499,6 +515,8 @@ export function makeCatalogCoordinator(
               yield* driver.expandForOptions(bindingHost, {
                 token: params.token,
                 tokenFingerprint: fp,
+                userId: params.userId,
+                configPageUuid: state.boundConfigPageUuid,
                 onAuthError: params.onAuthError,
               });
             }),
@@ -556,10 +574,13 @@ export function makeCatalogCoordinator(
             if (!isBindingActive(binding)) {
               return;
             }
+            const state = yield* Ref.get(stateRef);
             yield* driver.runRebuildFull(bindingHost, {
               token: params.token,
               tokenFingerprint: fp,
               includePureFeed: params.includePureFeed,
+              userId: params.userId,
+              configPageUuid: state.boundConfigPageUuid,
               onAuthError: params.onAuthError,
             });
           }),
@@ -577,11 +598,12 @@ export function makeCatalogCoordinator(
           'pending',
           (bindingHost, setKind) =>
             Effect.gen(function* () {
+              const includePureFeed = params.includePureFeed ?? false;
               const fp = yield* ensureTokenAligned(
                 binding,
                 bindingHost,
                 params.token,
-                params.includePureFeed,
+                includePureFeed,
               );
               if (fp === null || !isBindingActive(binding)) {
                 return;
@@ -593,7 +615,9 @@ export function makeCatalogCoordinator(
                 yield* driver.runColdStart(bindingHost, {
                   token: params.token,
                   tokenFingerprint: fp,
-                  includePureFeed: params.includePureFeed,
+                  includePureFeed,
+                  userId: params.userId,
+                  configPageUuid: state.boundConfigPageUuid,
                   onAuthError: params.onAuthError,
                 });
                 return;
@@ -604,14 +628,16 @@ export function makeCatalogCoordinator(
                 yield* driver.runResumePhase2(bindingHost, {
                   token: params.token,
                   tokenFingerprint: fp,
-                  includePureFeed: params.includePureFeed,
+                  includePureFeed,
+                  userId: params.userId,
+                  configPageUuid: state.boundConfigPageUuid,
                   onAuthError: params.onAuthError,
                 });
                 return;
               }
 
-              if (state.includesPureFeed !== params.includePureFeed) {
-                if (!params.includePureFeed) {
+              if (state.includesPureFeed !== includePureFeed) {
+                if (!includePureFeed) {
                   yield* driver.pruneForOptions(bindingHost);
                   return;
                 }
@@ -619,6 +645,8 @@ export function makeCatalogCoordinator(
                 yield* driver.expandForOptions(bindingHost, {
                   token: params.token,
                   tokenFingerprint: fp,
+                  userId: params.userId,
+                  configPageUuid: state.boundConfigPageUuid,
                   onAuthError: params.onAuthError,
                 });
                 return;
@@ -632,12 +660,14 @@ export function makeCatalogCoordinator(
                 return;
               }
 
-              if (state.lastUpdatedAfter === null) {
+              if (state.lastUpdatedAfter === null && state.lastVersion === null) {
                 setKind('rebuild');
                 yield* driver.runRebuildFull(bindingHost, {
                   token: params.token,
                   tokenFingerprint: fp,
-                  includePureFeed: params.includePureFeed,
+                  includePureFeed,
+                  userId: params.userId,
+                  configPageUuid: state.boundConfigPageUuid,
                   onAuthError: params.onAuthError,
                 });
                 return;
@@ -647,6 +677,8 @@ export function makeCatalogCoordinator(
               yield* driver.runIncrementalRefresh(bindingHost, {
                 token: params.token,
                 tokenFingerprint: fp,
+                userId: params.userId,
+                configPageUuid: state.boundConfigPageUuid,
                 onAuthError: params.onAuthError,
               });
             }),
@@ -668,7 +700,7 @@ export function makeCatalogCoordinator(
           const state = yield* Ref.get(stateRef);
           if (state.tokenFingerprint !== null && state.tokenFingerprint !== fp) {
             yield* bindingHost.updateState((s) =>
-              resetCatalogCacheState(s, fp, params.includePureFeed),
+              resetCatalogCacheState(s, fp, params.includePureFeed ?? false),
             );
             if (!isBindingActive(binding)) {
               return;
@@ -682,32 +714,38 @@ export function makeCatalogCoordinator(
           if (!isBindingActive(binding)) {
             return;
           }
+          const latestState = yield* Ref.get(stateRef);
           yield* driver.ingestFromSync(bindingHost, {
             ...params,
             tokenFingerprint: fp,
+            configPageUuid: latestState.boundConfigPageUuid,
           });
         }),
       );
 
-    const evictDoc = (remoteDocId: string): Effect.Effect<void> =>
-      runInBinding((binding, bindingHost) =>
+    const evictDocs = (remoteDocIds: readonly string[]): Effect.Effect<void> => {
+      if (remoteDocIds.length === 0) {
+        return Effect.void;
+      }
+      const uniqueIds = Array.from(new Set(remoteDocIds));
+      return runInBinding((binding, bindingHost) =>
         Effect.gen(function* () {
           const eviction = yield* Effect.sync(() => {
             if (!isBindingActive(binding)) {
               return null;
             }
-            let removed = false;
+            let removedCount = 0;
             const nextState = Effect.runSync(
               Ref.modify(stateRef, (state) => {
-                const result = evictCatalogDoc(state, remoteDocId);
-                removed = result.removed;
+                const result = evictCatalogDocs(state, uniqueIds);
+                removedCount = result.removedIds.length;
                 return [result.state, result.state] as const;
               }),
             );
-            if (removed) {
+            if (removedCount > 0) {
               publishViewSync(nextState);
             }
-            return { removed, state: nextState };
+            return { removed: removedCount > 0, state: nextState };
           });
           if (eviction === null) {
             return;
@@ -718,19 +756,24 @@ export function makeCatalogCoordinator(
             tasks.push(bindingHost.persistDocs);
           }
           if (driver.onDocEvicted) {
-            tasks.push(
-              driver.onDocEvicted(
-                remoteDocId,
-                eviction.state.boundConfigPageUuid,
-                eviction.state.tokenFingerprint,
-              ),
-            );
+            for (const remoteDocId of uniqueIds) {
+              tasks.push(
+                driver.onDocEvicted(
+                  remoteDocId,
+                  eviction.state.boundConfigPageUuid,
+                  eviction.state.tokenFingerprint,
+                ),
+              );
+            }
           }
           if (tasks.length > 0) {
             yield* Effect.all(tasks, { concurrency: 'unbounded', discard: true });
           }
         }),
       );
+    };
+
+    const evictDoc = (remoteDocId: string): Effect.Effect<void> => evictDocs([remoteDocId]);
 
     return {
       viewRef,
@@ -750,6 +793,7 @@ export function makeCatalogCoordinator(
       rebuildFull,
       ingestFromSync,
       evictDoc,
+      evictDocs,
       createDriverHost: () => {
         const binding = currentBinding;
         if (binding !== null) {

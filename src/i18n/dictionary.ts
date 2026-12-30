@@ -1,6 +1,8 @@
 import type {
-  DisabledReason,
   ImportRunPhase,
+  PublicPropSlot,
+  PublicTagSlot,
+  SourceId,
   SyncReport,
   SyncRunPhase,
 } from '../domain/types';
@@ -9,6 +11,8 @@ import type {
   LifecycleStatusName,
   ProgressDescriptor,
   ReaderListScope,
+  SourceFetchScope,
+  SourceLifecycleStatusName,
   SyncWarning,
   UnsupportedGraphReason,
   UserErrorPayload,
@@ -20,17 +24,34 @@ import { zhCNMessages } from './zh-CN';
 
 export type SyncReportStatus = SyncReport['status'];
 
+export type DisabledReasonKey =
+  | 'fresh_install'
+  | 'device_join'
+  | 'token_missing'
+  | 'token_invalidated'
+  | 'user_disabled'
+  | 'invalid_config';
+
 export interface I18nDictionary {
   readonly commands: {
     readonly syncNow: string;
     readonly openPanel: string;
+    readonly importFromZotero: string;
   };
   readonly toolbar: {
     readonly unsupportedGraph: string;
     readonly syncing: (processedDocs: number, totalDocs: number) => string;
+    readonly syncingSource: (
+      sourceLabel: string,
+      processedDocs: number,
+      totalDocs: number,
+    ) => string;
     readonly importing: (title: string) => string;
+    readonly importingSource: (sourceLabel: string, title: string) => string;
     readonly initializing: string;
     readonly booting: string;
+    readonly uninitialized: string;
+    readonly invalidConfig: string;
     readonly disabledError: string;
     readonly disabledIdle: string;
     readonly lastSyncFailed: string;
@@ -49,8 +70,10 @@ export interface I18nDictionary {
     readonly tabs: {
       readonly sync: string;
       readonly readwise: string;
+      readonly zotero: string;
       readonly schema: string;
     };
+    readonly sources: Readonly<Record<SourceId, string>>;
     readonly noGraphDetected: string;
     readonly actions: {
       readonly freshInstall: string;
@@ -62,6 +85,10 @@ export interface I18nDictionary {
       readonly syncing: string;
       readonly importing: string;
       readonly saveSettings: string;
+      readonly initSchema: string;
+      readonly saveSchema: string;
+      readonly saveSourceSettings: string;
+      readonly saving: string;
     };
     readonly settingsSaved: string;
     readonly pendingDefaultTags: (count: number) => string;
@@ -86,6 +113,23 @@ export interface I18nDictionary {
     readonly booting: string;
     readonly initializingTitle: string;
     readonly initializingDesc: string;
+    readonly initializingSchemaDesc: string;
+    readonly uninitializedTitle: string;
+    readonly uninitializedDesc: string;
+    readonly invalidConfigTitle: string;
+    readonly invalidConfigDesc: string;
+    readonly goToSchema: string;
+    readonly sources: Readonly<Record<SourceId, string>>;
+    readonly queued: string;
+    readonly queuedDesc: string;
+    readonly disconnected: string;
+    readonly disconnectedNotConfiguredDesc: (sourceLabel: string) => string;
+    readonly disconnectedTokenInvalidatedDesc: (sourceLabel: string) => string;
+    readonly configureSource: string;
+    readonly autoSync: string;
+    readonly cancelSync: string;
+    readonly syncingSourceTitle: (sourceLabel: string) => string;
+    readonly importingSourceTitle: (sourceLabel: string) => string;
     readonly configureButton: string;
     readonly syncingTitle: string;
     readonly cancelButton: string;
@@ -113,9 +157,10 @@ export interface I18nDictionary {
     readonly warningsTitle: (count: number) => string;
     readonly codeMessageSeparator: string;
     readonly disabledReasons: Readonly<
-      Record<DisabledReason, { readonly title: string; readonly detail: string }>
+      Record<DisabledReasonKey, { readonly title: string; readonly detail: string }>
     >;
     readonly syncPhases: Readonly<Record<SyncRunPhase, string>>;
+    readonly syncPhasesBySource: Readonly<Record<SourceId, Readonly<Record<SyncRunPhase, string>>>>;
     readonly importPhases: Readonly<Record<ImportRunPhase, string>>;
     readonly reportStatuses: Readonly<Record<SyncReportStatus, string>>;
     readonly reportSummary: {
@@ -183,6 +228,69 @@ export interface I18nDictionary {
       readonly cacheError: (message: string) => string;
     };
   };
+  readonly zotero: {
+    readonly cacheFreshness: {
+      readonly empty: string;
+      readonly fetching: string;
+      readonly refreshing: string;
+      readonly rebuilding: string;
+      readonly readyComplete: string;
+      readonly readyPartial: string;
+      readonly readyPartialDetail: string;
+    };
+    readonly connection: {
+      readonly sectionTitle: string;
+      readonly apiKeyLabel: string;
+      readonly apiKeyDesc: string;
+      readonly apiKeyPlaceholder: string;
+      readonly createKeyLink: string;
+      readonly show: string;
+      readonly hide: string;
+      readonly testing: string;
+      readonly testConnection: string;
+      readonly testOk: string;
+      readonly testError: (message: string) => string;
+      readonly connectedAs: (username: string | null, userId: string) => string;
+      readonly notesPermissionWarning: string;
+      readonly saveAndConnect: string;
+      readonly saveSettings: string;
+      readonly notConnected: string;
+    };
+    readonly syncSettings: {
+      readonly sectionTitle: string;
+      readonly pollIntervalLabel: string;
+      readonly pollIntervalDesc: (minMinutes: number) => string;
+      readonly includeWithHighlights: string;
+      readonly includeWithHighlightsDesc: string;
+      readonly includeWithDocumentNote: string;
+      readonly includeWithDocumentNoteDesc: string;
+      readonly syncTags: string;
+      readonly syncTagsDesc: string;
+      readonly syncTagsPlaceholder: string;
+      readonly addButton: string;
+      readonly removeTagAriaLabel: (tag: string) => string;
+      readonly syncCollections: string;
+      readonly syncCollectionsDesc: string;
+      readonly syncCollectionsPlaceholder: string;
+      readonly refreshCollections: string;
+      readonly loadingCollections: string;
+      readonly noCollections: string;
+      readonly removeCollectionAriaLabel: (name: string) => string;
+      readonly unknownCollectionLabel: (key: string) => string;
+    };
+    readonly importSettings: {
+      readonly sectionTitle: string;
+      readonly catalogCache: string;
+      readonly rebuildCache: string;
+      readonly buildCache: string;
+      readonly rebuildingButton: string;
+      readonly docCount: (count: number) => string;
+      readonly updatedAt: (time: string) => string;
+      readonly rebuildingFallback: string;
+      readonly rebuildError: (message: string) => string;
+      readonly cacheError: (message: string) => string;
+    };
+  };
   readonly schema: {
     readonly typeMismatch: (expectedType: string, actualType: string) => string;
     readonly cardinalityMismatch: (
@@ -202,6 +310,28 @@ export interface I18nDictionary {
     readonly hashReplacementLabel: string;
     readonly replacementDesc: string;
     readonly replacementPlaceholder: string;
+    readonly preserveTaxonomyHierarchy: string;
+    readonly preserveTaxonomyHierarchyDesc: string;
+    readonly publicTagsTitle: string;
+    readonly tags: Readonly<Record<PublicTagSlot, string>>;
+    readonly sections: {
+      readonly common: string;
+      readonly readwise: string;
+      readonly 'readwise-reader': string;
+      readonly zotero: string;
+    };
+    readonly props: Readonly<Record<PublicPropSlot, string>>;
+    readonly authorIncludeAllRoles: string;
+    readonly zoteroTagsExcludeAuto: string;
+    readonly defaultSharedTags: string;
+    readonly defaultSharedCollections: string;
+    readonly defaultTagsOption: string;
+    readonly defaultCollectionsOption: string;
+    readonly defaultOption: string;
+    readonly initSchema: string;
+    readonly saveSchema: string;
+    readonly schemaNotInitializedHint: string;
+    readonly goToSchema: string;
     readonly referencePageTitle: string;
     readonly documentNoteBlockTitle: string;
     readonly highlightBlockTitle: string;
@@ -231,12 +361,32 @@ export interface I18nDictionary {
       readonly expandingFeed: string;
       readonly rebuilding: (loadedCount: number) => string;
       readonly refreshing: string;
+      readonly bySource: Readonly<
+        Record<
+          SourceId,
+          {
+            readonly fetchingLibrary: string;
+            readonly fetchingAll: string;
+          }
+        >
+      >;
     };
     readonly empty: {
       readonly noMatches: string;
       readonly fetching: (loadedCount: number) => string;
       readonly preparing: string;
       readonly noneAvailable: string;
+      readonly bySource: Readonly<
+        Record<
+          SourceId,
+          {
+            readonly noMatches: string;
+            readonly fetching: (loadedCount: number) => string;
+            readonly preparing: string;
+            readonly noneAvailable: string;
+          }
+        >
+      >;
     };
     readonly count: {
       readonly showingOf: (max: number, total: number) => string;
@@ -250,6 +400,7 @@ export interface I18nDictionary {
     readonly importingBanner: (title: string, detail: string) => string;
     readonly importErrorPrefix: (title: string) => string;
     readonly openReadwiseSettings: string;
+    readonly goToZotero: string;
     readonly openSettings: string;
     readonly listAriaLabel: string;
     readonly importedPill: string;
@@ -259,17 +410,33 @@ export interface I18nDictionary {
     readonly hintSelect: string;
     readonly hintImport: string;
     readonly hintClose: string;
+    readonly bySource: Readonly<
+      Record<
+        SourceId,
+        {
+          readonly dialogAriaLabel: string;
+          readonly searchAriaLabel: string;
+          readonly searchPlaceholder: string;
+          readonly listAriaLabel: string;
+          readonly openSourceSettings: string;
+        }
+      >
+    >;
   };
   readonly descriptors: {
     readonly issueSeparator: string;
     readonly unsupportedGraphReasons: Readonly<Record<UnsupportedGraphReason, string>>;
+    readonly lifecycleStatuses: Readonly<Record<LifecycleStatusName, string>>;
     readonly listScopes: {
       readonly location: (location: string) => string;
       readonly category: (category: string) => string;
       readonly incremental: string;
       readonly full: string;
       readonly fetchDoc: string;
+      readonly collections: string;
+      readonly deleted: string;
       readonly hydrateParents: string;
+      readonly hydrateChildren: string;
       readonly hydrateAnnotationParents: string;
       readonly hydrateIncrementalParents: string;
     };
@@ -341,8 +508,8 @@ export interface I18nDictionary {
       readonly configMalformedJsonDecode: (detail?: string) => string;
       readonly configMalformedSchemaParse: (detail?: string) => string;
       readonly configBindingsInvalid: (formattedIssues: string) => string;
-      readonly tokenMissing: string;
-      readonly tokenInvalid: string;
+      readonly tokenMissing: (sourceId?: SourceId) => string;
+      readonly tokenInvalid: (sourceId?: SourceId) => string;
       readonly rateLimited: string;
       readonly catalogRefreshFailed: string;
       readonly catalogError: string;
@@ -359,7 +526,7 @@ export interface I18nDictionary {
       readonly pickerUnsupportedGraph: string;
       readonly pickerBooting: string;
       readonly pickerBusyImporting: string;
-      readonly pickerTokenInvalidated: string;
+      readonly pickerTokenInvalidated: (sourceId?: SourceId) => string;
       readonly pickerInvalidConfig: string;
       readonly pickerNotInitialized: string;
       readonly pickerGraphStateChanged: string;
@@ -368,8 +535,12 @@ export interface I18nDictionary {
       readonly importUnavailableStateChanged: string;
       readonly importCancelledGraphChanged: string;
       readonly importCancelled: string;
-      readonly importNotFound: string;
+      readonly importNotFound: (sourceId?: SourceId) => string;
       readonly tokenRequiredBeforeInit: string;
+      readonly schemaNotInitialized: string;
+      readonly sourceNotConfigured: (sourceId?: SourceId) => string;
+      readonly zoteroKeyInvalid: string;
+      readonly zoteroPermissionLibraryDenied: string;
     };
   };
 }
@@ -390,7 +561,21 @@ export function formatUnsupportedGraphReason(
   return getMessages(locale).descriptors.unsupportedGraphReasons[reason];
 }
 
-export function formatReaderListScope(locale: SupportedLocale, scope: ReaderListScope): string {
+export function formatLifecycleStatus(
+  locale: SupportedLocale,
+  status: LifecycleStatusName,
+): string {
+  return getMessages(locale).descriptors.lifecycleStatuses[status];
+}
+
+export function formatSourceStatus(
+  locale: SupportedLocale,
+  status: SourceLifecycleStatusName,
+): string {
+  return getMessages(locale).descriptors.lifecycleStatuses[status];
+}
+
+export function formatSourceFetchScope(locale: SupportedLocale, scope: SourceFetchScope): string {
   const scopes = getMessages(locale).descriptors.listScopes;
   switch (scope.kind) {
     case 'location':
@@ -403,13 +588,23 @@ export function formatReaderListScope(locale: SupportedLocale, scope: ReaderList
       return scopes.full;
     case 'fetch_doc':
       return scopes.fetchDoc;
+    case 'collections':
+      return scopes.collections;
+    case 'deleted':
+      return scopes.deleted;
     case 'hydrate_parents':
       return scopes.hydrateParents;
+    case 'hydrate_children':
+      return scopes.hydrateChildren;
     case 'hydrate_annotation_parents':
       return scopes.hydrateAnnotationParents;
     case 'hydrate_incremental_parents':
       return scopes.hydrateIncrementalParents;
   }
+}
+
+export function formatReaderListScope(locale: SupportedLocale, scope: ReaderListScope): string {
+  return formatSourceFetchScope(locale, scope);
 }
 
 function resolveWaitSeconds(
@@ -492,6 +687,14 @@ export function formatProgress(
   }
 }
 
+export function formatProgressDescriptor(
+  locale: SupportedLocale,
+  progress: ProgressDescriptor,
+  nowMs?: number,
+): string {
+  return formatProgress(locale, progress, nowMs);
+}
+
 export function formatValidationIssue(locale: SupportedLocale, issue: ValidationIssue): string {
   const issues = getMessages(locale).descriptors.validationIssues;
   switch (issue.code) {
@@ -567,9 +770,9 @@ export function formatErrorDescriptor(
         descriptor.issues.map((issue) => formatValidationIssue(locale, issue)).join(issueSeparator),
       );
     case 'token_missing':
-      return errors.tokenMissing;
+      return errors.tokenMissing(descriptor.sourceId);
     case 'token_invalid':
-      return errors.tokenInvalid;
+      return errors.tokenInvalid(descriptor.sourceId);
     case 'rate_limited':
       return errors.rateLimited;
     case 'catalog_refresh_failed':
@@ -597,7 +800,7 @@ export function formatErrorDescriptor(
     case 'picker_busy_importing':
       return errors.pickerBusyImporting;
     case 'picker_token_invalidated':
-      return errors.pickerTokenInvalidated;
+      return errors.pickerTokenInvalidated(descriptor.sourceId);
     case 'picker_invalid_config':
       return errors.pickerInvalidConfig;
     case 'picker_not_initialized':
@@ -615,9 +818,17 @@ export function formatErrorDescriptor(
     case 'import_cancelled':
       return errors.importCancelled;
     case 'import_not_found':
-      return errors.importNotFound;
+      return errors.importNotFound(descriptor.sourceId);
     case 'token_required_before_init':
       return errors.tokenRequiredBeforeInit;
+    case 'schema_not_initialized':
+      return errors.schemaNotInitialized;
+    case 'source_not_configured':
+      return errors.sourceNotConfigured(descriptor.sourceId);
+    case 'zotero_key_invalid':
+      return errors.zoteroKeyInvalid;
+    case 'zotero_permission_library_denied':
+      return errors.zoteroPermissionLibraryDenied;
     case 'raw':
       return descriptor.detail;
   }

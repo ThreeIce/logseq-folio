@@ -6,10 +6,16 @@ import * as Exit from 'effect/Exit';
 import * as Fiber from 'effect/Fiber';
 import type { CatalogCoordinator } from '../catalog/catalog-coordinator';
 import { redactError, redactText } from '../dev/redact';
-import type { ReferencePageIdentity, RemoteDocBundle, UserFacingError } from '../domain/types';
+import type {
+  ReferencePageIdentity,
+  RemoteDocBundle,
+  SourceId,
+  UserFacingError,
+} from '../domain/types';
 import {
   redactDescriptor,
   redactWarning,
+  SOURCE_ERROR_CODES,
   type ProgressDescriptor,
   type SyncWarning,
 } from '../i18n/descriptors';
@@ -28,13 +34,15 @@ import {
   buildMutationExecutionContext,
   buildTokenSecrets,
   createRedactedUserError,
+  mapSourceAuthDescriptor,
   prepareGraphWriteSession,
   type GraphJobTerminalFailure,
 } from './write-session';
 
 export interface ExecuteImportRunParams {
-  readonly sourceAdapter: Pick<SourceAdapter, 'fetchSingleDoc'>;
+  readonly sourceAdapter: Pick<SourceAdapter, 'sourceId' | 'fetchSingleDoc'>;
   readonly token: string;
+  readonly userId?: string | null;
   readonly remoteDocId: string;
   readonly catalogCoordinator?: CatalogCoordinator;
   readonly onPhase?: (phase: 'fetching_doc' | 'writing_graph', detail?: ProgressDescriptor) => void;
@@ -54,6 +62,7 @@ export type ImportExecutionOutcome =
   | GraphJobTerminalFailure;
 
 function mapSourceError(
+  sourceId: SourceId,
   error: unknown,
   nowMs: number,
   secrets: readonly string[],
@@ -61,9 +70,10 @@ function mapSourceError(
   if (error instanceof SourceAuthError) {
     return {
       kind: 'token_invalidated',
+      sourceId,
       error: createRedactedUserError(
         error.code,
-        { kind: 'token_invalid' },
+        mapSourceAuthDescriptor(sourceId, error),
         true,
         nowMs,
         secrets,
@@ -116,6 +126,7 @@ export function executeImportRun(
   params: ExecuteImportRunParams,
 ): Effect.Effect<ImportExecutionOutcome, never, LogseqSdk> {
   return Effect.gen(function* () {
+    const sourceId = params.sourceAdapter.sourceId;
     const secrets = buildTokenSecrets(params.token);
 
     const unexpectedFailure = (error: unknown): Effect.Effect<ImportExecutionOutcome> =>
@@ -136,7 +147,9 @@ export function executeImportRun(
       });
 
     if (params.token.trim().length === 0) {
-      const sessionExit = yield* Effect.exit(prepareGraphWriteSession({ token: params.token }));
+      const sessionExit = yield* Effect.exit(
+        prepareGraphWriteSession({ sourceId, token: params.token }),
+      );
       if (Exit.isFailure(sessionExit)) {
         if (Exit.hasInterrupts(sessionExit)) {
           return yield* Effect.interrupt;
@@ -149,9 +162,10 @@ export function executeImportRun(
       const nowMs = yield* Clock.currentTimeMillis;
       return {
         kind: 'token_invalidated' as const,
+        sourceId,
         error: createRedactedUserError(
-          'READER_AUTH_INVALID',
-          { kind: 'token_missing' },
+          sourceId === 'zotero' ? SOURCE_ERROR_CODES.zoteroKeyInvalid : 'READER_AUTH_INVALID',
+          { kind: 'token_missing', sourceId },
           true,
           nowMs,
           secrets,
@@ -172,7 +186,10 @@ export function executeImportRun(
     const remoteFiber = yield* Effect.forkChild(
       params.sourceAdapter
         .fetchSingleDoc({
-          credentials: { token: params.token },
+          credentials: {
+            token: params.token,
+            ...(params.userId !== undefined ? { userId: params.userId } : {}),
+          },
           remoteDocId: params.remoteDocId,
           ...(params.catalogCoordinator !== undefined
             ? { catalogCoordinator: params.catalogCoordinator }
@@ -191,7 +208,9 @@ export function executeImportRun(
     });
 
     const parallelResult = yield* Effect.gen(function* () {
-      const sessionExit = yield* Effect.exit(prepareGraphWriteSession({ token: params.token }));
+      const sessionExit = yield* Effect.exit(
+        prepareGraphWriteSession({ sourceId, token: params.token }),
+      );
       if (Exit.isFailure(sessionExit)) {
         if (Exit.hasInterrupts(sessionExit)) {
           return yield* Effect.interrupt;
@@ -209,8 +228,13 @@ export function executeImportRun(
 
       yield* Deferred.succeed(commitGate, {
         commit: true,
-        includePureFeed:
-          sessionResult.session.sharedConfig.sources.readwiseReader.importRules.includePureFeed,
+        ...(sourceId === 'readwise-reader'
+          ? {
+              includePureFeed:
+                sessionResult.session.sharedConfig.sources['readwise-reader'].importRules
+                  .includePureFeed,
+            }
+          : {}),
       });
 
       const remoteExit: Exit.Exit<RemoteDocBundle, unknown> = yield* Fiber.join(remoteFiber);
@@ -226,7 +250,7 @@ export function executeImportRun(
           };
         }
         const nowMs = yield* Clock.currentTimeMillis;
-        return { kind: 'done' as const, outcome: mapSourceError(error, nowMs, secrets) };
+        return { kind: 'done' as const, outcome: mapSourceError(sourceId, error, nowMs, secrets) };
       }
 
       return {
@@ -252,6 +276,7 @@ export function executeImportRun(
           snapshot,
           bindings,
           titleSanitization: sharedConfig.titleSanitization,
+          propOptions: sharedConfig.bindings.propOptions,
         }),
       ),
     );

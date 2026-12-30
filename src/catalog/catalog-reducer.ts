@@ -1,6 +1,7 @@
+import type { SourceId } from '../domain/types';
 import type {
   CatalogCompleteness,
-  CatalogDocsCacheV1,
+  CatalogDocsCacheV2,
   CatalogEntry,
   CatalogFreshnessState,
   CatalogSnapshotView,
@@ -14,6 +15,7 @@ export interface CatalogState {
   readonly completeness: CatalogCompleteness | null;
   readonly includesPureFeed: boolean;
   readonly lastUpdatedAfter: string | null;
+  readonly lastVersion: number | null;
   readonly lastSyncedAt: string | null;
   readonly lastRefreshCompletedAtMs: number | null;
   readonly freshness: CatalogFreshnessState;
@@ -25,6 +27,7 @@ export interface CatalogStatePatch {
   readonly completeness?: CatalogCompleteness | null;
   readonly includesPureFeed?: boolean;
   readonly lastUpdatedAfter?: string | null;
+  readonly lastVersion?: number | null;
   readonly lastSyncedAt?: string | null;
   readonly lastRefreshCompletedAtMs?: number | null;
   readonly freshness?: CatalogFreshnessState;
@@ -56,6 +59,7 @@ export function createInitialCatalogState(includePureFeed = false): CatalogState
     completeness: null,
     includesPureFeed: includePureFeed,
     lastUpdatedAfter: null,
+    lastVersion: null,
     lastSyncedAt: null,
     lastRefreshCompletedAtMs: null,
     freshness: { kind: 'empty' },
@@ -98,6 +102,7 @@ export function resetCatalogCacheState(
     completeness: null,
     includesPureFeed: includePureFeed,
     lastUpdatedAfter: null,
+    lastVersion: null,
     lastSyncedAt: null,
     lastRefreshCompletedAtMs: null,
     freshness: { kind: 'empty' },
@@ -106,7 +111,7 @@ export function resetCatalogCacheState(
 
 export function hydrateDocsState(
   state: CatalogState,
-  persisted: CatalogDocsCacheV1,
+  persisted: CatalogDocsCacheV2,
   tokenFingerprint: string,
 ): CatalogState {
   const docsById = new Map<string, CatalogEntry>();
@@ -122,6 +127,7 @@ export function hydrateDocsState(
     completeness: persisted.completeness,
     includesPureFeed: persisted.includesPureFeed,
     lastUpdatedAfter: persisted.lastUpdatedAfter,
+    lastVersion: persisted.lastVersion,
     lastSyncedAt: persisted.lastSyncedAt,
     lastRefreshCompletedAtMs: null,
     freshness: {
@@ -191,6 +197,7 @@ export function applyCatalogPatch(state: CatalogState, patch: CatalogStatePatch)
       patch.includesPureFeed !== undefined ? patch.includesPureFeed : state.includesPureFeed,
     lastUpdatedAfter:
       patch.lastUpdatedAfter !== undefined ? patch.lastUpdatedAfter : state.lastUpdatedAfter,
+    lastVersion: patch.lastVersion !== undefined ? patch.lastVersion : state.lastVersion,
     lastSyncedAt: patch.lastSyncedAt !== undefined ? patch.lastSyncedAt : state.lastSyncedAt,
     lastRefreshCompletedAtMs:
       patch.lastRefreshCompletedAtMs !== undefined
@@ -200,21 +207,35 @@ export function applyCatalogPatch(state: CatalogState, patch: CatalogStatePatch)
   };
 }
 
-export function evictCatalogDoc(
+export function evictCatalogDocs(
   state: CatalogState,
-  remoteDocId: string,
-): { readonly state: CatalogState; readonly removed: boolean } {
-  if (!state.docsById.has(remoteDocId)) {
-    return { state, removed: false };
+  remoteDocIds: readonly string[],
+): { readonly state: CatalogState; readonly removedIds: readonly string[] } {
+  if (remoteDocIds.length === 0) {
+    return { state, removedIds: [] };
   }
-  const nextDocs = new Map(state.docsById);
-  nextDocs.delete(remoteDocId);
+  let nextDocs: Map<string, CatalogEntry> | null = null;
+  const removedIds: string[] = [];
+  for (const remoteDocId of remoteDocIds) {
+    const source = nextDocs ?? state.docsById;
+    if (!source.has(remoteDocId)) {
+      continue;
+    }
+    if (nextDocs === null) {
+      nextDocs = new Map(state.docsById);
+    }
+    nextDocs.delete(remoteDocId);
+    removedIds.push(remoteDocId);
+  }
+  if (nextDocs === null) {
+    return { state, removedIds: [] };
+  }
   const nextFreshness: CatalogFreshnessState =
     state.freshness.kind === 'ready'
       ? { ...state.freshness, loadedCount: nextDocs.size }
       : state.freshness;
   return {
-    removed: true,
+    removedIds,
     state: {
       ...state,
       docsById: nextDocs,
@@ -222,6 +243,14 @@ export function evictCatalogDoc(
       freshness: nextFreshness,
     },
   };
+}
+
+export function evictCatalogDoc(
+  state: CatalogState,
+  remoteDocId: string,
+): { readonly state: CatalogState; readonly removed: boolean } {
+  const result = evictCatalogDocs(state, [remoteDocId]);
+  return { state: result.state, removed: result.removedIds.length > 0 };
 }
 
 export function pruneCatalogEntries(
@@ -250,7 +279,10 @@ export function pruneCatalogEntries(
   };
 }
 
-export function toCatalogDocsCache(state: CatalogState): CatalogDocsCacheV1 | null {
+export function toCatalogDocsCache(
+  state: CatalogState,
+  sourceId: SourceId = 'readwise-reader',
+): CatalogDocsCacheV2 | null {
   if (
     state.boundConfigPageUuid === null ||
     state.tokenFingerprint === null ||
@@ -260,11 +292,13 @@ export function toCatalogDocsCache(state: CatalogState): CatalogDocsCacheV1 | nu
     return null;
   }
   return {
-    version: 1,
+    version: 2,
+    sourceId,
     tokenFingerprint: state.tokenFingerprint,
     includesPureFeed: state.includesPureFeed,
     completeness: state.completeness,
     lastUpdatedAfter: state.lastUpdatedAfter,
+    lastVersion: state.lastVersion,
     lastSyncedAt: state.lastSyncedAt,
     entries: state.sortedEntries,
   };

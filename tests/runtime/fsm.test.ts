@@ -2,14 +2,16 @@ import { describe, expect, it } from 'vitest';
 import type {
   ActiveImportState,
   ActiveSyncRunState,
-  DisabledReason,
-  PluginLifecycleState,
+  GraphLifecycleState,
+  SourceLifecycleState,
   SyncReport,
   UserFacingError,
 } from '../../src/domain/types';
 import {
-  createInitialLifecycleState,
-  reduceLifecycleState,
+  createInitialGraphLifecycleState,
+  createInitialSourceLifecycleState,
+  reduceGraphLifecycle,
+  reduceSourceLifecycle,
 } from '../../src/runtime/fsm';
 
 const SAMPLE_ERROR: UserFacingError = {
@@ -58,345 +60,347 @@ const SAMPLE_REPORT: SyncReport = {
 };
 
 describe('runtime/fsm', () => {
-  it('starts in booting state and transitions to unsupported_graph', () => {
-    const initial = createInitialLifecycleState();
-    expect(initial).toEqual({ status: 'booting', graphKey: null });
-
-    const unsupported = reduceLifecycleState(initial, {
-      type: 'GRAPH_UNSUPPORTED',
-      graphKey: null,
-      reason: 'not_db_graph',
-    });
-    expect(unsupported).toEqual({
-      status: 'unsupported_graph',
-      graphKey: null,
-      reason: 'not_db_graph',
-    });
-  });
-
-  it('transitions from booting to disabled for all DisabledReasons', () => {
-    const reasons: readonly DisabledReason[] = [
-      'fresh_install',
-      'device_join',
-      'token_missing',
-      'token_invalidated',
-      'user_disabled',
-      'invalid_config',
-    ];
-
-    for (const reason of reasons) {
-      const next = reduceLifecycleState(
-        { status: 'booting', graphKey: 'graph-a' },
-        { type: 'BOOT_DISABLED', graphKey: 'graph-a', reason, error: SAMPLE_ERROR },
-      );
-      expect(next).toEqual({
-        status: 'disabled',
-        graphKey: 'graph-a',
-        reason,
-        lastError: SAMPLE_ERROR,
-      });
-    }
-  });
-
-  it('handles disabled -> initializing -> enabled -> syncing -> enabled lifecycle', () => {
-    let state: PluginLifecycleState = {
-      status: 'disabled',
-      graphKey: 'graph-a',
-      reason: 'fresh_install',
-      lastError: null,
-    };
-
-    state = reduceLifecycleState(state, { type: 'INIT_START', graphKey: 'graph-a' });
-    expect(state).toEqual({ status: 'initializing', graphKey: 'graph-a' });
-
-    state = reduceLifecycleState(state, {
-      type: 'INIT_SUCCEEDED',
-      graphKey: 'graph-a',
-      nextPollAt: '2026-12-05T12:30:00.000Z',
-    });
-    expect(state).toEqual({
-      status: 'enabled',
-      graphKey: 'graph-a',
-      nextPollAt: '2026-12-05T12:30:00.000Z',
-      lastReport: null,
-    });
-
-    state = reduceLifecycleState(state, { type: 'SYNC_STARTED', run: SAMPLE_RUN });
-    expect(state).toEqual({
-      status: 'syncing',
-      graphKey: 'graph-a',
-      run: SAMPLE_RUN,
-      lastReport: null,
-    });
-
-    state = reduceLifecycleState(state, {
-      type: 'SYNC_PROGRESS',
-      phase: 'applying_mutations',
-      processedDocs: 1,
-      totalDocs: 3,
-    });
-    expect(state).toMatchObject({
-      status: 'syncing',
-      run: {
-        phase: 'applying_mutations',
-        processedDocs: 1,
-        totalDocs: 3,
-        cancellable: true,
-      },
-    });
-
-    state = reduceLifecycleState(state, {
-      type: 'SYNC_COMPLETED',
-      report: SAMPLE_REPORT,
-      nextPollAt: '2026-12-05T13:00:00.000Z',
-    });
-    expect(state).toEqual({
-      status: 'enabled',
-      graphKey: 'graph-a',
-      nextPollAt: '2026-12-05T13:00:00.000Z',
-      lastReport: SAMPLE_REPORT,
-    });
-  });
-
-  it('handles INIT_FAILED back to disabled with reason and error', () => {
-    const state = reduceLifecycleState(
-      { status: 'initializing', graphKey: 'graph-a' },
-      {
-        type: 'INIT_FAILED',
-        graphKey: 'graph-a',
-        reason: 'token_invalidated',
-        error: SAMPLE_ERROR,
-      },
-    );
-    expect(state).toEqual({
-      status: 'disabled',
-      graphKey: 'graph-a',
-      reason: 'token_invalidated',
-      lastError: SAMPLE_ERROR,
-    });
-  });
-
-  it('transitions from syncing, importing, and enabled to disabled on JOB_* fatal events', () => {
-    const syncing: PluginLifecycleState = {
-      status: 'syncing',
-      graphKey: 'graph-a',
-      run: SAMPLE_RUN,
-      lastReport: SAMPLE_REPORT,
-    };
-    const importing: PluginLifecycleState = {
-      status: 'importing',
-      graphKey: 'graph-a',
-      activeImport: SAMPLE_IMPORT,
-      lastReport: SAMPLE_REPORT,
-    };
-    const enabled: PluginLifecycleState = {
-      status: 'enabled',
-      graphKey: 'graph-a',
-      nextPollAt: null,
-      lastReport: SAMPLE_REPORT,
-    };
-
-    for (const sourceState of [syncing, importing, enabled]) {
-      expect(
-        reduceLifecycleState(sourceState, { type: 'JOB_TOKEN_INVALIDATED', error: SAMPLE_ERROR }),
-      ).toEqual({
-        status: 'disabled',
-        graphKey: 'graph-a',
-        reason: 'token_invalidated',
-        lastError: SAMPLE_ERROR,
-      });
+  describe('reduceGraphLifecycle', () => {
+    it('starts in booting and transitions to unsupported_graph, uninitialized, invalid_config, or ready', () => {
+      const initial = createInitialGraphLifecycleState();
+      expect(initial).toEqual({ status: 'booting', graphKey: null });
 
       expect(
-        reduceLifecycleState(sourceState, { type: 'JOB_CONFIG_MISSING', error: SAMPLE_ERROR }),
+        reduceGraphLifecycle(initial, {
+          type: 'GRAPH_UNSUPPORTED',
+          graphKey: null,
+          reason: 'not_db_graph',
+        }),
       ).toEqual({
-        status: 'disabled',
+        status: 'unsupported_graph',
+        graphKey: null,
+        reason: 'not_db_graph',
+      });
+
+      const booting = reduceGraphLifecycle(initial, { type: 'BOOT_START', graphKey: 'graph-a' });
+      expect(
+        reduceGraphLifecycle(booting, { type: 'BOOT_UNINITIALIZED', graphKey: 'graph-a' }),
+      ).toEqual({
+        status: 'uninitialized',
         graphKey: 'graph-a',
-        reason: 'fresh_install',
         lastError: null,
       });
 
       expect(
-        reduceLifecycleState(sourceState, { type: 'JOB_INVALID_CONFIG', error: SAMPLE_ERROR }),
+        reduceGraphLifecycle(booting, {
+          type: 'BOOT_INVALID_CONFIG',
+          graphKey: 'graph-a',
+          configPageUuid: 'cfg-1',
+          error: SAMPLE_ERROR,
+        }),
       ).toEqual({
-        status: 'disabled',
+        status: 'invalid_config',
         graphKey: 'graph-a',
-        reason: 'invalid_config',
+        configPageUuid: 'cfg-1',
+        error: SAMPLE_ERROR,
+      });
+
+      expect(
+        reduceGraphLifecycle(booting, {
+          type: 'BOOT_READY',
+          graphKey: 'graph-a',
+          configPageUuid: 'cfg-1',
+        }),
+      ).toEqual({
+        status: 'ready',
+        graphKey: 'graph-a',
+        configPageUuid: 'cfg-1',
+      });
+    });
+
+    it('handles uninitialized -> initializing -> ready and INIT_FAILED recovery', () => {
+      let state: GraphLifecycleState = {
+        status: 'uninitialized',
+        graphKey: 'graph-a',
+        lastError: null,
+      };
+
+      state = reduceGraphLifecycle(state, { type: 'INIT_START', graphKey: 'graph-a' });
+      expect(state).toEqual({ status: 'initializing', graphKey: 'graph-a' });
+
+      state = reduceGraphLifecycle(state, {
+        type: 'INIT_FAILED',
+        graphKey: 'graph-a',
+        error: SAMPLE_ERROR,
+      });
+      expect(state).toEqual({
+        status: 'uninitialized',
+        graphKey: 'graph-a',
         lastError: SAMPLE_ERROR,
       });
-    }
-  });
 
-  it('handles SYNC_PREEMPTED and IMPORT_STARTED -> IMPORT_PROGRESS -> IMPORT_COMPLETED preserving lastReport', () => {
-    const syncing: PluginLifecycleState = {
-      status: 'syncing',
-      graphKey: 'graph-a',
-      run: SAMPLE_RUN,
-      lastReport: SAMPLE_REPORT,
-    };
-
-    const preempted = reduceLifecycleState(syncing, { type: 'SYNC_PREEMPTED' });
-    expect(preempted).toEqual({
-      status: 'enabled',
-      graphKey: 'graph-a',
-      nextPollAt: null,
-      lastReport: SAMPLE_REPORT,
-    });
-
-    const importing = reduceLifecycleState(preempted, {
-      type: 'IMPORT_STARTED',
-      activeImport: SAMPLE_IMPORT,
-    });
-    expect(importing).toEqual({
-      status: 'importing',
-      graphKey: 'graph-a',
-      activeImport: SAMPLE_IMPORT,
-      lastReport: SAMPLE_REPORT,
-    });
-
-    const writing = reduceLifecycleState(importing, {
-      type: 'IMPORT_PROGRESS',
-      phase: 'writing_graph',
-    });
-    expect(writing).toEqual({
-      status: 'importing',
-      graphKey: 'graph-a',
-      activeImport: {
-        ...SAMPLE_IMPORT,
-        phase: 'writing_graph',
-      },
-      lastReport: SAMPLE_REPORT,
-    });
-
-    const inserting = reduceLifecycleState(writing, {
-      type: 'IMPORT_PROGRESS',
-      phase: 'inserting_ref',
-      title: 'Resolved Page Title',
-    });
-    expect(inserting).toEqual({
-      status: 'importing',
-      graphKey: 'graph-a',
-      activeImport: {
-        ...SAMPLE_IMPORT,
-        phase: 'inserting_ref',
-        title: 'Resolved Page Title',
-      },
-      lastReport: SAMPLE_REPORT,
-    });
-
-    const completed = reduceLifecycleState(inserting, {
-      type: 'IMPORT_COMPLETED',
-      nextPollAt: '2026-12-05T13:00:00.000Z',
-    });
-    expect(completed).toEqual({
-      status: 'enabled',
-      graphKey: 'graph-a',
-      nextPollAt: '2026-12-05T13:00:00.000Z',
-      lastReport: SAMPLE_REPORT,
-    });
-  });
-
-  it('supports SCHEDULE_UPDATED, USER_DISABLED (including from importing), and GRAPH_CHANGED from active states', () => {
-    const enabled: PluginLifecycleState = {
-      status: 'enabled',
-      graphKey: 'graph-a',
-      nextPollAt: null,
-      lastReport: SAMPLE_REPORT,
-    };
-
-    const updatedSchedule = reduceLifecycleState(enabled, {
-      type: 'SCHEDULE_UPDATED',
-      nextPollAt: '2026-12-05T13:30:00.000Z',
-    });
-    expect(updatedSchedule).toEqual({
-      status: 'enabled',
-      graphKey: 'graph-a',
-      nextPollAt: '2026-12-05T13:30:00.000Z',
-      lastReport: SAMPLE_REPORT,
-    });
-
-    const userDisabled = reduceLifecycleState(updatedSchedule, { type: 'USER_DISABLED' });
-    expect(userDisabled).toEqual({
-      status: 'disabled',
-      graphKey: 'graph-a',
-      reason: 'user_disabled',
-      lastError: null,
-    });
-
-    const disabledFromImporting = reduceLifecycleState(
-      {
-        status: 'importing',
+      state = reduceGraphLifecycle(state, { type: 'INIT_START', graphKey: 'graph-a' });
+      state = reduceGraphLifecycle(state, {
+        type: 'INIT_FAILED',
         graphKey: 'graph-a',
+        configPageUuid: 'cfg-bad',
+        error: SAMPLE_ERROR,
+      });
+      expect(state).toEqual({
+        status: 'invalid_config',
+        graphKey: 'graph-a',
+        configPageUuid: 'cfg-bad',
+        error: SAMPLE_ERROR,
+      });
+
+      state = reduceGraphLifecycle(state, { type: 'INIT_START', graphKey: 'graph-a' });
+      state = reduceGraphLifecycle(state, {
+        type: 'INIT_SUCCEEDED',
+        graphKey: 'graph-a',
+        configPageUuid: 'cfg-ok',
+      });
+      expect(state).toEqual({
+        status: 'ready',
+        graphKey: 'graph-a',
+        configPageUuid: 'cfg-ok',
+      });
+    });
+
+    it('handles JOB_CONFIG_MISSING, JOB_INVALID_CONFIG, and GRAPH_CHANGED', () => {
+      const ready: GraphLifecycleState = {
+        status: 'ready',
+        graphKey: 'graph-a',
+        configPageUuid: 'cfg-1',
+      };
+
+      expect(reduceGraphLifecycle(ready, { type: 'JOB_CONFIG_MISSING' })).toEqual({
+        status: 'uninitialized',
+        graphKey: 'graph-a',
+        lastError: null,
+      });
+
+      expect(
+        reduceGraphLifecycle(ready, {
+          type: 'JOB_INVALID_CONFIG',
+          configPageUuid: 'cfg-1',
+          error: SAMPLE_ERROR,
+        }),
+      ).toEqual({
+        status: 'invalid_config',
+        graphKey: 'graph-a',
+        configPageUuid: 'cfg-1',
+        error: SAMPLE_ERROR,
+      });
+
+      expect(reduceGraphLifecycle(ready, { type: 'GRAPH_CHANGED', graphKey: 'graph-b' })).toEqual({
+        status: 'booting',
+        graphKey: 'graph-b',
+      });
+    });
+
+    it('ignores invalid graph transitions without mutating state', () => {
+      const ready: GraphLifecycleState = {
+        status: 'ready',
+        graphKey: 'graph-a',
+        configPageUuid: 'cfg-1',
+      };
+      expect(reduceGraphLifecycle(ready, { type: 'INIT_START', graphKey: 'graph-a' })).toBe(ready);
+      expect(
+        reduceGraphLifecycle(ready, { type: 'BOOT_UNINITIALIZED', graphKey: 'graph-a' }),
+      ).toBe(ready);
+
+      const uninit: GraphLifecycleState = {
+        status: 'uninitialized',
+        graphKey: 'graph-a',
+        lastError: null,
+      };
+      expect(reduceGraphLifecycle(uninit, { type: 'JOB_CONFIG_MISSING' })).toBe(uninit);
+      expect(
+        reduceGraphLifecycle(uninit, {
+          type: 'INIT_SUCCEEDED',
+          graphKey: 'graph-a',
+          configPageUuid: 'cfg-1',
+        }),
+      ).toBe(uninit);
+    });
+  });
+
+  describe('reduceSourceLifecycle', () => {
+    it('starts disconnected(not_configured) and transitions through idle, queued, syncing, importing', () => {
+      let state: SourceLifecycleState = createInitialSourceLifecycleState();
+      expect(state).toEqual({
+        status: 'disconnected',
+        reason: 'not_configured',
+        lastError: null,
+      });
+
+      state = reduceSourceLifecycle(state, {
+        type: 'SOURCE_CONNECTED',
+        nextPollAt: '2026-12-05T12:30:00.000Z',
+      });
+      expect(state).toEqual({
+        status: 'idle',
+        nextPollAt: '2026-12-05T12:30:00.000Z',
+        lastReport: null,
+      });
+
+      state = reduceSourceLifecycle(state, { type: 'SOURCE_QUEUED', trigger: 'poll' });
+      expect(state).toEqual({
+        status: 'queued',
+        trigger: 'poll',
+        lastReport: null,
+      });
+
+      state = reduceSourceLifecycle(state, { type: 'SOURCE_QUEUED', trigger: 'manual' });
+      expect(state).toEqual({
+        status: 'queued',
+        trigger: 'manual',
+        lastReport: null,
+      });
+
+      state = reduceSourceLifecycle(state, {
+        type: 'SOURCE_DEQUEUED',
+        nextPollAt: '2026-12-05T12:45:00.000Z',
+      });
+      expect(state).toEqual({
+        status: 'idle',
+        nextPollAt: '2026-12-05T12:45:00.000Z',
+        lastReport: null,
+      });
+
+      state = reduceSourceLifecycle(state, { type: 'SOURCE_SYNC_STARTED', run: SAMPLE_RUN });
+      expect(state).toEqual({
+        status: 'syncing',
+        run: SAMPLE_RUN,
+        lastReport: null,
+      });
+
+      state = reduceSourceLifecycle(state, {
+        type: 'SOURCE_SYNC_PROGRESS',
+        phase: 'applying_mutations',
+        processedDocs: 1,
+        totalDocs: 3,
+      });
+      expect(state).toMatchObject({
+        status: 'syncing',
+        run: {
+          phase: 'applying_mutations',
+          processedDocs: 1,
+          totalDocs: 3,
+          cancellable: true,
+        },
+      });
+
+      state = reduceSourceLifecycle(state, {
+        type: 'SOURCE_SYNC_COMPLETED',
+        report: SAMPLE_REPORT,
+        nextPollAt: '2026-12-05T13:00:00.000Z',
+      });
+      expect(state).toEqual({
+        status: 'idle',
+        nextPollAt: '2026-12-05T13:00:00.000Z',
+        lastReport: SAMPLE_REPORT,
+      });
+    });
+
+    it('handles preemption, import progress, and schedule updates preserving lastReport', () => {
+      const syncing: SourceLifecycleState = {
+        status: 'syncing',
+        run: SAMPLE_RUN,
+        lastReport: SAMPLE_REPORT,
+      };
+      const preempted = reduceSourceLifecycle(syncing, { type: 'SOURCE_SYNC_PREEMPTED' });
+      expect(preempted).toEqual({
+        status: 'idle',
+        nextPollAt: null,
+        lastReport: SAMPLE_REPORT,
+      });
+
+      const importing = reduceSourceLifecycle(preempted, {
+        type: 'SOURCE_IMPORT_STARTED',
+        activeImport: SAMPLE_IMPORT,
+      });
+      expect(importing).toEqual({
+        status: 'importing',
         activeImport: SAMPLE_IMPORT,
         lastReport: SAMPLE_REPORT,
-      },
-      { type: 'USER_DISABLED' },
-    );
-    expect(disabledFromImporting).toEqual({
-      status: 'disabled',
-      graphKey: 'graph-a',
-      reason: 'user_disabled',
-      lastError: null,
-    });
+      });
 
-    const graphChanged = reduceLifecycleState(
-      { status: 'syncing', graphKey: 'graph-a', run: SAMPLE_RUN, lastReport: null },
-      { type: 'GRAPH_CHANGED', graphKey: 'graph-b' },
-    );
-    expect(graphChanged).toEqual({
-      status: 'booting',
-      graphKey: 'graph-b',
-    });
-  });
+      const writing = reduceSourceLifecycle(importing, {
+        type: 'SOURCE_IMPORT_PROGRESS',
+        phase: 'writing_graph',
+        title: 'Resolved Title',
+      });
+      expect(writing).toMatchObject({
+        status: 'importing',
+        activeImport: {
+          phase: 'writing_graph',
+          title: 'Resolved Title',
+        },
+        lastReport: SAMPLE_REPORT,
+      });
 
-  it('ignores invalid state transitions without mutating state', () => {
-    const disabled: PluginLifecycleState = {
-      status: 'disabled',
-      graphKey: 'graph-a',
-      reason: 'fresh_install',
-      lastError: null,
-    };
-    expect(reduceLifecycleState(disabled, { type: 'SYNC_STARTED', run: SAMPLE_RUN })).toBe(
-      disabled,
-    );
-    expect(
-      reduceLifecycleState(disabled, {
-        type: 'SYNC_COMPLETED',
-        report: SAMPLE_REPORT,
+      const completed = reduceSourceLifecycle(writing, {
+        type: 'SOURCE_IMPORT_COMPLETED',
+        nextPollAt: '2026-12-05T13:15:00.000Z',
+      });
+      expect(completed).toEqual({
+        status: 'idle',
+        nextPollAt: '2026-12-05T13:15:00.000Z',
+        lastReport: SAMPLE_REPORT,
+      });
+
+      const rescheduled = reduceSourceLifecycle(completed, {
+        type: 'SOURCE_SCHEDULE_UPDATED',
         nextPollAt: null,
-      }),
-    ).toBe(disabled);
-    expect(reduceLifecycleState(disabled, { type: 'IMPORT_STARTED', activeImport: SAMPLE_IMPORT })).toBe(
-      disabled,
-    );
+      });
+      expect(rescheduled).toEqual({
+        status: 'idle',
+        nextPollAt: null,
+        lastReport: SAMPLE_REPORT,
+      });
+    });
 
-    const enabled: PluginLifecycleState = {
-      status: 'enabled',
-      graphKey: 'graph-a',
-      nextPollAt: null,
-      lastReport: null,
-    };
-    expect(reduceLifecycleState(enabled, { type: 'INIT_START', graphKey: 'graph-a' })).toBe(
-      enabled,
-    );
-    expect(reduceLifecycleState(enabled, { type: 'SYNC_PROGRESS', processedDocs: 1 })).toBe(
-      enabled,
-    );
-    expect(reduceLifecycleState(enabled, { type: 'SYNC_PREEMPTED' })).toBe(enabled);
-    expect(reduceLifecycleState(enabled, { type: 'IMPORT_PROGRESS', phase: 'writing_graph' })).toBe(
-      enabled,
-    );
-    expect(reduceLifecycleState(enabled, { type: 'IMPORT_COMPLETED', nextPollAt: null })).toBe(
-      enabled,
-    );
+    it('transitions only that source to disconnected(token_invalidated) or disconnected(not_configured)', () => {
+      const activeStates: readonly SourceLifecycleState[] = [
+        { status: 'idle', nextPollAt: null, lastReport: SAMPLE_REPORT },
+        { status: 'queued', trigger: 'poll', lastReport: SAMPLE_REPORT },
+        { status: 'syncing', run: SAMPLE_RUN, lastReport: SAMPLE_REPORT },
+        { status: 'importing', activeImport: SAMPLE_IMPORT, lastReport: SAMPLE_REPORT },
+      ];
 
-    const syncing: PluginLifecycleState = {
-      status: 'syncing',
-      graphKey: 'graph-a',
-      run: SAMPLE_RUN,
-      lastReport: null,
-    };
-    expect(reduceLifecycleState(syncing, { type: 'IMPORT_STARTED', activeImport: SAMPLE_IMPORT })).toBe(
-      syncing,
-    );
+      for (const state of activeStates) {
+        expect(
+          reduceSourceLifecycle(state, { type: 'SOURCE_TOKEN_INVALIDATED', error: SAMPLE_ERROR }),
+        ).toEqual({
+          status: 'disconnected',
+          reason: 'token_invalidated',
+          lastError: SAMPLE_ERROR,
+        });
+        expect(reduceSourceLifecycle(state, { type: 'SOURCE_DISCONNECTED' })).toEqual({
+          status: 'disconnected',
+          reason: 'not_configured',
+          lastError: null,
+        });
+      }
+    });
+
+    it('ignores invalid source transitions without mutating state', () => {
+      const disconnected = createInitialSourceLifecycleState();
+      expect(reduceSourceLifecycle(disconnected, { type: 'SOURCE_SYNC_STARTED', run: SAMPLE_RUN })).toBe(
+        disconnected,
+      );
+      expect(reduceSourceLifecycle(disconnected, { type: 'SOURCE_QUEUED', trigger: 'poll' })).toBe(
+        disconnected,
+      );
+      expect(
+        reduceSourceLifecycle(disconnected, {
+          type: 'SOURCE_IMPORT_STARTED',
+          activeImport: SAMPLE_IMPORT,
+        }),
+      ).toBe(disconnected);
+
+      const idle: SourceLifecycleState = { status: 'idle', nextPollAt: null, lastReport: null };
+      expect(reduceSourceLifecycle(idle, { type: 'SOURCE_DEQUEUED', nextPollAt: null })).toBe(idle);
+      expect(reduceSourceLifecycle(idle, { type: 'SOURCE_SYNC_PREEMPTED' })).toBe(idle);
+      expect(reduceSourceLifecycle(idle, { type: 'SOURCE_IMPORT_COMPLETED', nextPollAt: null })).toBe(
+        idle,
+      );
+    });
   });
 });

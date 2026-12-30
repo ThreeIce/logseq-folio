@@ -1,8 +1,27 @@
-import { getEnabledPropSpecs } from '../domain/schema-specs';
-import type { ExtractedPropValue } from '../domain/schema-specs';
-import type { PropEnablementMap, RemoteDocumentMeta, RemoteHighlight } from '../domain/types';
+import {
+  DEFAULT_TITLE_SANITIZATION,
+  type TitleSanitizationConfig,
+} from '../config/graph-config';
+import {
+  DEFAULT_PROP_SLOT_OPTIONS,
+  createAllEnabledPropsMap,
+  getApplicablePropSpecs,
+} from '../domain/schema-specs';
+import type { ExtractedPropValue, PropSpec } from '../domain/schema-specs';
+import type {
+  PropEnablementMap,
+  PropSlotOptions,
+  PublicTagSlot,
+  RemoteDocumentMeta,
+  RemoteDocumentNote,
+  RemoteHighlight,
+  SourceId,
+  TaxonomyTerm,
+} from '../domain/types';
 
-export const FINGERPRINT_VERSION = 'v1';
+export const FINGERPRINT_VERSION = 'v2';
+
+const ALL_ENABLED_PROPS = createAllEnabledPropsMap();
 
 export interface ParsedFingerprint {
   readonly version: string;
@@ -153,7 +172,13 @@ export function isExtractedValueNonEmpty(value: ExtractedPropValue): boolean {
   if (typeof value === 'string') {
     return value.length > 0;
   }
-  return value.length > 0;
+  if (value.length === 0) {
+    return false;
+  }
+  if (typeof value[0] === 'string') {
+    return (value as readonly string[]).some((item) => item.length > 0);
+  }
+  return (value as readonly TaxonomyTerm[]).some((term) => term.segments.length > 0);
 }
 
 function formatSingleFingerprint(hash16: string, nonEmptyMask: number): string {
@@ -229,57 +254,118 @@ export function upsertPageFingerprintSegment(
   return formatPageFingerprints(map);
 }
 
-export function computeDocFingerprint(
-  doc: RemoteDocumentMeta,
-  enabledProps: PropEnablementMap,
-): string {
-  const effectiveTags = enabledProps.docTags ? normalizeSortedUniqueTags(doc.tags) : [];
+function serializePropValue(spec: PropSpec, extracted: ExtractedPropValue): unknown {
+  if (extracted === null) {
+    return spec.type === 'node' ? [] : null;
+  }
+  if (spec.isTaxonomy) {
+    const terms = extracted as readonly TaxonomyTerm[];
+    const serialized = terms
+      .filter((term) => term.segments.length > 0)
+      .map((term) => term.segments.join('\0'));
+    return normalizeSortedUniqueTags(serialized);
+  }
+  if (spec.type === 'node') {
+    return extracted as readonly string[];
+  }
+  const str = extracted as string;
+  if (spec.type === 'datetime') {
+    return normalizeDateTimeForHash(str);
+  }
+  return normalizeOptionalString(str);
+}
 
+function collectFingerprintProps(
+  sourceId: SourceId,
+  nodeKind: PublicTagSlot,
+  enabledProps: PropEnablementMap,
+  extract: (spec: PropSpec) => ExtractedPropValue,
+): { readonly values: unknown[]; readonly mask: number } {
+  const specs = getApplicablePropSpecs(sourceId, nodeKind, ALL_ENABLED_PROPS);
+  const values: unknown[] = [];
   let mask = 0;
-  for (const spec of getEnabledPropSpecs(enabledProps, 'doc')) {
-    const extracted = spec.slot === 'docTags' ? effectiveTags : spec.extract(doc);
+  for (const spec of specs) {
+    if (!enabledProps[spec.slot]) {
+      values.push(spec.type === 'node' ? [] : null);
+      continue;
+    }
+    const extracted = extract(spec);
     if (isExtractedValueNonEmpty(extracted)) {
       mask |= 1 << spec.bitIndex;
     }
+    values.push(serializePropValue(spec, extracted));
   }
+  return { values, mask };
+}
 
+export function computeDocFingerprint(
+  doc: RemoteDocumentMeta,
+  enabledProps: PropEnablementMap,
+  propOptions: PropSlotOptions = DEFAULT_PROP_SLOT_OPTIONS,
+  sanitization: TitleSanitizationConfig = DEFAULT_TITLE_SANITIZATION,
+): string {
+  const { values, mask } = collectFingerprintProps(
+    doc.sourceId,
+    'reference',
+    enabledProps,
+    (spec) => spec.extractFromDoc?.(doc, propOptions) ?? null,
+  );
   const payload = JSON.stringify([
     'doc',
-    enabledProps.title ? normalizeOptionalString(doc.title) : null,
-    enabledProps.author ? doc.authors : [],
-    enabledProps.sourceUrl ? normalizeOptionalString(doc.sourceUrl) : null,
-    enabledProps.publication ? normalizeOptionalString(doc.publication) : null,
-    enabledProps.summary ? normalizeOptionalString(doc.summary) : null,
-    enabledProps.publishedDate ? normalizeOptionalString(doc.publishedDate) : null,
-    enabledProps.savedAt ? normalizeDateTimeForHash(doc.savedAt) : null,
-    effectiveTags,
-    enabledProps.docReaderUrl ? normalizeOptionalString(doc.sourceItemUrl) : null,
+    doc.sourceId,
+    sanitization.preserveTaxonomyHierarchy,
+    propOptions.author.includeAllCreatorRoles,
+    propOptions.zoteroTags.excludeAutoTags,
+    ...values,
   ]);
+  return formatSingleFingerprint(sha256Hex16(payload), mask);
+}
 
+export function computeDocumentNoteFingerprint(
+  note: RemoteDocumentNote,
+  enabledProps: PropEnablementMap,
+  propOptions: PropSlotOptions = DEFAULT_PROP_SLOT_OPTIONS,
+  sanitization: TitleSanitizationConfig = DEFAULT_TITLE_SANITIZATION,
+): string {
+  const { values, mask } = collectFingerprintProps(
+    note.sourceId,
+    'documentNote',
+    enabledProps,
+    (spec) => spec.extractFromDocNote?.(note, propOptions) ?? null,
+  );
+  const payload = JSON.stringify([
+    'doc-note',
+    note.sourceId,
+    note.text,
+    sanitization.preserveTaxonomyHierarchy,
+    propOptions.author.includeAllCreatorRoles,
+    propOptions.zoteroTags.excludeAutoTags,
+    ...values,
+  ]);
   return formatSingleFingerprint(sha256Hex16(payload), mask);
 }
 
 export function computeHighlightFingerprint(
   hl: RemoteHighlight,
   enabledProps: PropEnablementMap,
+  propOptions: PropSlotOptions = DEFAULT_PROP_SLOT_OPTIONS,
+  sanitization: TitleSanitizationConfig = DEFAULT_TITLE_SANITIZATION,
 ): string {
-  const effectiveTags = enabledProps.highlightTags ? normalizeSortedUniqueTags(hl.tags) : [];
-
-  let mask = 0;
-  for (const spec of getEnabledPropSpecs(enabledProps, 'highlight')) {
-    const extracted = spec.slot === 'highlightTags' ? effectiveTags : spec.extract(hl);
-    if (isExtractedValueNonEmpty(extracted)) {
-      mask |= 1 << spec.bitIndex;
-    }
-  }
-
+  const { values, mask } = collectFingerprintProps(
+    hl.sourceId,
+    'highlight',
+    enabledProps,
+    (spec) => spec.extractFromHighlight?.(hl, propOptions) ?? null,
+  );
   const payload = JSON.stringify([
     'highlight',
+    hl.sourceId,
     hl.text,
-    effectiveTags,
-    enabledProps.highlightReaderUrl ? normalizeOptionalString(hl.sourceItemUrl) : null,
+    sanitization.preserveTaxonomyHierarchy,
+    propOptions.author.includeAllCreatorRoles,
+    propOptions.zoteroTags.excludeAutoTags,
+    ...values,
   ]);
-
   return formatSingleFingerprint(sha256Hex16(payload), mask);
 }
 

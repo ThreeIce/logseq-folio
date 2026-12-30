@@ -2,21 +2,24 @@ import {
   DEFAULT_TITLE_SANITIZATION,
   type TitleSanitizationConfig,
 } from '../config/graph-config';
+import { PROP_SPECS } from '../domain/schema-specs';
 import type {
   EntityRef,
   GraphSnapshot,
   MutationOp,
   ResolvedNodeBinding,
   SnapshotPageCandidate,
+  TaxonomyTerm,
 } from '../domain/types';
-import { escapeNodePageTitle } from './title-resolver';
+import { escapeNodePageTitle, formatTaxonomyPageTitle } from './title-resolver';
 
 export type CreateNodePageOp = Extract<MutationOp, { kind: 'create-node-page' }>;
+export type AddTagsOp = Extract<MutationOp, { kind: 'add-tags' }>;
 
 export interface PlannedNodePageEntry {
   readonly tempId: string;
   readonly title: string;
-  readonly tagIdent: string | null;
+  readonly tagIdents: string[];
 }
 
 export interface NodePageBatchState {
@@ -27,6 +30,7 @@ export interface NodePageBatchState {
 export interface NodeRefResolutionResult {
   readonly refs: readonly EntityRef[];
   readonly createOps: readonly CreateNodePageOp[];
+  readonly addTagOps: readonly AddTagsOp[];
 }
 
 export function createNodePageBatchState(): NodePageBatchState {
@@ -36,8 +40,8 @@ export function createNodePageBatchState(): NodePageBatchState {
   };
 }
 
-function makeBatchKey(lowerTitle: string, tagIdent: string | null): string {
-  return `${lowerTitle}::${tagIdent ?? ''}`;
+function isTaxonomyTerm(item: string | TaxonomyTerm): item is TaxonomyTerm {
+  return typeof item !== 'string';
 }
 
 function collapseWhitespace(raw: string): string {
@@ -90,7 +94,7 @@ function refKey(ref: EntityRef): string {
 }
 
 export function resolveNodeRefs(
-  names: readonly string[],
+  items: readonly (string | TaxonomyTerm)[],
   nodeBinding: ResolvedNodeBinding,
   snapshot: GraphSnapshot,
   batchState: NodePageBatchState,
@@ -98,26 +102,47 @@ export function resolveNodeRefs(
 ): NodeRefResolutionResult {
   const refs: EntityRef[] = [];
   const createOps: CreateNodePageOp[] = [];
+  const addTagOps: AddTagsOp[] = [];
   const seenRefKeys = new Set<string>();
   const seenCreateTempIds = new Set<string>();
   const seenInputKeys = new Set<string>();
 
   const hasTagConstraint = nodeBinding.allowedBusinessTagIdents.length > 0;
+  const slotIsTaxonomy = PROP_SPECS[nodeBinding.slot].isTaxonomy;
 
-  for (const rawName of names) {
-    const escaped = escapeNodePageTitle(rawName, sanitization);
+  for (const item of items) {
+    const itemIsTaxonomy = isTaxonomyTerm(item) || slotIsTaxonomy;
+    const escaped = isTaxonomyTerm(item)
+      ? formatTaxonomyPageTitle(item, sanitization)
+      : escapeNodePageTitle(item, sanitization);
     if (escaped.length === 0) {
       continue;
     }
     const escapedLower = escaped.toLowerCase();
-    const rawCollapsedLower = collapseWhitespace(rawName).toLowerCase();
     if (seenInputKeys.has(escapedLower)) {
       continue;
     }
     seenInputKeys.add(escapedLower);
 
-    const lookupKeys =
-      rawCollapsedLower === escapedLower ? [escapedLower] : [escapedLower, rawCollapsedLower];
+    const allowRawFallback = !(itemIsTaxonomy && !sanitization.preserveTaxonomyHierarchy);
+    let lookupKeys: string[];
+    if (allowRawFallback) {
+      const rawCollapsedLower = isTaxonomyTerm(item)
+        ? item.segments
+            .map((segment) =>
+              collapseWhitespace(segment).replaceAll('/', sanitization.slashReplacement),
+            )
+            .filter((segment) => segment.length > 0)
+            .join('/')
+            .toLowerCase()
+        : collapseWhitespace(item).toLowerCase();
+      lookupKeys =
+        rawCollapsedLower.length === 0 || rawCollapsedLower === escapedLower
+          ? [escapedLower]
+          : [escapedLower, rawCollapsedLower];
+    } else {
+      lookupKeys = [escapedLower];
+    }
     const titleMatches = collectCandidates(snapshot.pagesByLowerTitle, lookupKeys);
     const aliasMatches = collectCandidates(snapshot.pagesByLowerAlias, lookupKeys);
 
@@ -169,18 +194,26 @@ export function resolveNodeRefs(
     }
 
     if (resolvedRef === null) {
-      const targetTagIdent = hasTagConstraint ? nodeBinding.defaultNewTagIdent : null;
-      const batchKey = makeBatchKey(escapedLower, targetTagIdent);
-      let planned = batchState.plannedByKey.get(batchKey);
+      const rawTagIdent = hasTagConstraint ? nodeBinding.defaultNewTagIdent : null;
+      const targetTagIdent =
+        rawTagIdent !== null && rawTagIdent.length > 0 ? rawTagIdent : null;
+      let planned = batchState.plannedByKey.get(escapedLower);
       if (!planned) {
         batchState.nextTempSeq += 1;
         const tempId = `node-page:${batchState.nextTempSeq}`;
         planned = {
           tempId,
           title: escaped,
-          tagIdent: targetTagIdent,
+          tagIdents: targetTagIdent !== null ? [targetTagIdent] : [],
         };
-        batchState.plannedByKey.set(batchKey, planned);
+        batchState.plannedByKey.set(escapedLower, planned);
+      } else if (targetTagIdent !== null && !planned.tagIdents.includes(targetTagIdent)) {
+        planned.tagIdents.push(targetTagIdent);
+        addTagOps.push({
+          kind: 'add-tags',
+          target: { kind: 'temp', tempId: planned.tempId },
+          tagIdents: [targetTagIdent],
+        });
       }
       if (!seenCreateTempIds.has(planned.tempId)) {
         seenCreateTempIds.add(planned.tempId);
@@ -188,7 +221,7 @@ export function resolveNodeRefs(
           kind: 'create-node-page',
           tempId: planned.tempId,
           title: planned.title,
-          tagIdent: planned.tagIdent,
+          tagIdents: planned.tagIdents,
         });
       }
       resolvedRef = { kind: 'temp', tempId: planned.tempId };
@@ -201,5 +234,5 @@ export function resolveNodeRefs(
     }
   }
 
-  return { refs, createOps };
+  return { refs, createOps, addTagOps };
 }

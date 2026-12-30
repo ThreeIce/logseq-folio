@@ -90,7 +90,7 @@ describe('resolveNodeRefs', () => {
         kind: 'create-node-page',
         tempId: 'node-page:1',
         title: 'Charlie',
-        tagIdent: null,
+        tagIdents: [],
       },
     ]);
   });
@@ -122,7 +122,7 @@ describe('resolveNodeRefs', () => {
         kind: 'create-node-page',
         tempId: 'node-page:1',
         title: 'Alan Turing',
-        tagIdent: ':user.class/Person',
+        tagIdents: [':user.class/Person'],
       },
     ]);
   });
@@ -152,7 +152,7 @@ describe('resolveNodeRefs', () => {
         kind: 'create-node-page',
         tempId: 'node-page:1',
         title: 'DeepMind',
-        tagIdent: ':user.class/Org',
+        tagIdents: [':user.class/Org'],
       },
     ]);
   });
@@ -183,7 +183,7 @@ describe('resolveNodeRefs', () => {
         kind: 'create-node-page',
         tempId: 'node-page:1',
         title: 'Unconstrained Alias',
-        tagIdent: ':user.class/Person',
+        tagIdents: [':user.class/Person'],
       },
     ]);
   });
@@ -212,7 +212,7 @@ describe('resolveNodeRefs', () => {
   it('deduplicates newly planned node pages across calls sharing batchState and escapes slashes', () => {
     const snapshot = buildSnapshot([]);
     const binding: ResolvedNodeBinding = {
-      slot: 'docTags',
+      slot: 'readwiseTags',
       propIdent: ':plugin.property.logseq-folio/tags',
       allowedBusinessTagIdents: [':user.class/Topic'],
       effectiveAllowedTagIdents: new Set<string>([':user.class/Topic']),
@@ -224,23 +224,109 @@ describe('resolveNodeRefs', () => {
     const second = resolveNodeRefs(['AI/ML', 'Distributed'], binding, snapshot, batchState);
 
     expect(first.createOps).toEqual([
-      { kind: 'create-node-page', tempId: 'node-page:1', title: 'AI／ML', tagIdent: ':user.class/Topic' },
-      { kind: 'create-node-page', tempId: 'node-page:2', title: 'Systems', tagIdent: ':user.class/Topic' },
+      { kind: 'create-node-page', tempId: 'node-page:1', title: 'AI／ML', tagIdents: [':user.class/Topic'] },
+      { kind: 'create-node-page', tempId: 'node-page:2', title: 'Systems', tagIdents: [':user.class/Topic'] },
     ]);
     expect(second.createOps).toEqual([
-      { kind: 'create-node-page', tempId: 'node-page:1', title: 'AI／ML', tagIdent: ':user.class/Topic' },
-      { kind: 'create-node-page', tempId: 'node-page:3', title: 'Distributed', tagIdent: ':user.class/Topic' },
+      { kind: 'create-node-page', tempId: 'node-page:1', title: 'AI／ML', tagIdents: [':user.class/Topic'] },
+      { kind: 'create-node-page', tempId: 'node-page:3', title: 'Distributed', tagIdents: [':user.class/Topic'] },
     ]);
+    expect(second.addTagOps).toEqual([]);
     expect(second.refs).toEqual([
       { kind: 'temp', tempId: 'node-page:1' },
       { kind: 'temp', tempId: 'node-page:3' },
     ]);
   });
 
+  it('merges tagIdents when two slots in the same batch reference the same uncreated page title', () => {
+    const snapshot = buildSnapshot([]);
+    const tagsBinding: ResolvedNodeBinding = {
+      slot: 'zoteroTags',
+      propIdent: ':plugin.property.logseq-folio/tags',
+      allowedBusinessTagIdents: [':user.class/Topic', ':user.class/Folder'],
+      effectiveAllowedTagIdents: new Set<string>([':user.class/Topic', ':user.class/Folder']),
+      defaultNewTagIdent: ':user.class/Topic',
+    };
+    const collectionsBinding: ResolvedNodeBinding = {
+      slot: 'zoteroCollections',
+      propIdent: ':plugin.property.logseq-folio/tags',
+      allowedBusinessTagIdents: [':user.class/Topic', ':user.class/Folder'],
+      effectiveAllowedTagIdents: new Set<string>([':user.class/Topic', ':user.class/Folder']),
+      defaultNewTagIdent: ':user.class/Folder',
+    };
+
+    const batchState = createNodePageBatchState();
+    const first = resolveNodeRefs([{ segments: ['AI'] }], tagsBinding, snapshot, batchState);
+    const second = resolveNodeRefs([{ segments: ['ai'] }], collectionsBinding, snapshot, batchState);
+
+    expect(first.refs).toEqual([{ kind: 'temp', tempId: 'node-page:1' }]);
+    expect(second.refs).toEqual([{ kind: 'temp', tempId: 'node-page:1' }]);
+    expect(batchState.plannedByKey.size).toBe(1);
+    expect(batchState.plannedByKey.get('ai')?.tagIdents).toEqual([
+      ':user.class/Topic',
+      ':user.class/Folder',
+    ]);
+    expect(first.createOps).toEqual([
+      {
+        kind: 'create-node-page',
+        tempId: 'node-page:1',
+        title: 'AI',
+        tagIdents: [':user.class/Topic', ':user.class/Folder'],
+      },
+    ]);
+    expect(second.addTagOps).toEqual([
+      {
+        kind: 'add-tags',
+        target: { kind: 'temp', tempId: 'node-page:1' },
+        tagIdents: [':user.class/Folder'],
+      },
+    ]);
+  });
+
+  it('does not match existing slash namespace page via rawCollapsedLower when preserveTaxonomyHierarchy is false', () => {
+    const snapshot = buildSnapshot([makePage(77, 'Research/AI')]);
+    const binding: ResolvedNodeBinding = {
+      slot: 'zoteroTags',
+      propIdent: ':plugin.property.logseq-folio/tags',
+      allowedBusinessTagIdents: [],
+      effectiveAllowedTagIdents: new Set<string>(),
+      defaultNewTagIdent: null,
+    };
+
+    const batchOff = createNodePageBatchState();
+    const resOff = resolveNodeRefs(
+      [{ segments: ['Research', 'AI'] }],
+      binding,
+      snapshot,
+      batchOff,
+      { slashReplacement: '／', hashReplacement: '＃', preserveTaxonomyHierarchy: false },
+    );
+    expect(resOff.refs).toEqual([{ kind: 'temp', tempId: 'node-page:1' }]);
+    expect(resOff.createOps).toEqual([
+      {
+        kind: 'create-node-page',
+        tempId: 'node-page:1',
+        title: 'Research／AI',
+        tagIdents: [],
+      },
+    ]);
+
+    const batchOn = createNodePageBatchState();
+    const resOn = resolveNodeRefs(
+      [{ segments: ['Research', 'AI'] }],
+      binding,
+      snapshot,
+      batchOn,
+      { slashReplacement: '／', hashReplacement: '＃', preserveTaxonomyHierarchy: true },
+    );
+    expect(resOn.refs).toEqual([{ kind: 'existing', entityId: 77, uuid: 'page-uuid-77' }]);
+    expect(resOn.createOps).toEqual([]);
+  });
+
   it('applies custom and empty titleSanitization when creating node pages and skips blank results', () => {
     const snapshot = buildSnapshot([]);
     const binding: ResolvedNodeBinding = {
-      slot: 'docTags',
+      slot: 'readwiseTags',
       propIdent: ':plugin.property.logseq-folio/tags',
       allowedBusinessTagIdents: [':user.class/Topic'],
       effectiveAllowedTagIdents: new Set<string>([':user.class/Topic']),
@@ -253,14 +339,14 @@ describe('resolveNodeRefs', () => {
       binding,
       snapshot,
       customBatch,
-      { slashReplacement: '-', hashReplacement: '_' },
+      { slashReplacement: '-', hashReplacement: '_', preserveTaxonomyHierarchy: true },
     );
     expect(customRes.createOps).toEqual([
       {
         kind: 'create-node-page',
         tempId: 'node-page:1',
         title: 'AI-ML _1',
-        tagIdent: ':user.class/Topic',
+        tagIdents: [':user.class/Topic'],
       },
     ]);
 
@@ -270,16 +356,44 @@ describe('resolveNodeRefs', () => {
       binding,
       snapshot,
       strippedBatch,
-      { slashReplacement: '', hashReplacement: '' },
+      { slashReplacement: '', hashReplacement: '', preserveTaxonomyHierarchy: true },
     );
     expect(strippedRes.createOps).toEqual([
       {
         kind: 'create-node-page',
         tempId: 'node-page:1',
         title: 'AIML 2',
-        tagIdent: ':user.class/Topic',
+        tagIdents: [':user.class/Topic'],
       },
     ]);
     expect(strippedRes.refs).toEqual([{ kind: 'temp', tempId: 'node-page:1' }]);
+  });
+
+  it('does not confuse literal slash inside TaxonomyTerm segment with hierarchy separator', () => {
+    const snapshot = buildSnapshot([makePage(100, 'Design/UI/UX')]);
+    const binding: ResolvedNodeBinding = {
+      slot: 'zoteroCollections',
+      propIdent: ':user.property/folio-tags',
+      allowedBusinessTagIdents: [],
+      effectiveAllowedTagIdents: new Set(),
+      defaultNewTagIdent: null,
+    };
+    const batch = createNodePageBatchState();
+    const res = resolveNodeRefs(
+      [{ segments: ['Design', 'UI/UX'] }],
+      binding,
+      snapshot,
+      batch,
+      { slashReplacement: '／', hashReplacement: '＃', preserveTaxonomyHierarchy: true },
+    );
+    expect(res.createOps).toEqual([
+      {
+        kind: 'create-node-page',
+        tempId: 'node-page:1',
+        title: 'Design/UI／UX',
+        tagIdents: [],
+      },
+    ]);
+    expect(res.refs).toEqual([{ kind: 'temp', tempId: 'node-page:1' }]);
   });
 });

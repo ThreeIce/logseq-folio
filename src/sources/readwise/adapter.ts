@@ -2,19 +2,30 @@ import * as Clock from 'effect/Clock';
 import * as Effect from 'effect/Effect';
 import type { CatalogCoordinator } from '../../catalog/catalog-coordinator';
 import type { ReadwiseAdmissionRules } from '../../config/graph-config';
+import type { ReadwiseCursorState } from '../../config/local-config';
 import { redactError } from '../../dev/redact';
 import type { RemoteDocBundle } from '../../domain/types';
 import type {
+  AdvanceCursorParams,
   SourceAdapter,
   SourceCredentials,
   SourceError,
   SourceSingleDocContext,
   SourceSyncBatch,
   SourceSyncContext,
+  VerifyCredentialsResult,
 } from '../types';
 import type { ReadwiseCatalogDriver, ReadwiseSyncCatalogPayload } from './catalog-driver';
-import { assembleSingleImportBundle, mergeHighlightsAndNotes } from './catalog-mapper';
-import { makeReadwiseNotFoundError } from './errors';
+import {
+  assembleSingleImportBundle,
+  maxIsoTimestamp,
+  mergeHighlightsAndNotes,
+} from './catalog-mapper';
+import {
+  buildTokenSecrets,
+  makeReadwiseAuthError,
+  makeReadwiseNotFoundError,
+} from './errors';
 import type { RawReaderItem, ReaderHttpClient } from './http-client';
 import { fetchAndHydrateReaderBundles } from './hydrator';
 import { createWaitHooks, fetchAllListPages, fetchItemById, subtractSeconds } from './list-pager';
@@ -27,6 +38,7 @@ import {
 
 export type { ReadwiseSyncCatalogPayload };
 
+const DEFAULT_SYNC_OVERLAP_SECONDS = 60;
 const HIGHLIGHT_DELTA_OVERLAP_SECONDS = 60;
 
 export interface ReadwiseSourceAdapterOptions {
@@ -55,18 +67,6 @@ function pickFetchedDoc(
   return items[0] ?? null;
 }
 
-function buildTokenSecrets(token: string): readonly string[] {
-  const trimmed = token.trim();
-  const secrets: string[] = [];
-  if (token.length > 0) {
-    secrets.push(token);
-  }
-  if (trimmed.length > 0 && trimmed !== token) {
-    secrets.push(trimmed);
-  }
-  return secrets;
-}
-
 export class ReadwiseSourceAdapter implements SourceAdapter {
   readonly sourceId = READWISE_READER_SOURCE_ID;
   readonly catalog?: ReadwiseCatalogDriver;
@@ -82,29 +82,54 @@ export class ReadwiseSourceAdapter implements SourceAdapter {
     this.catalogCoordinator = options?.catalogCoordinator;
   }
 
-  verifyCredentials(credentials: SourceCredentials): Effect.Effect<boolean, SourceError> {
-    return this.client.verifyAuth(credentials.token);
+  verifyCredentials(
+    credentials: SourceCredentials,
+  ): Effect.Effect<VerifyCredentialsResult, SourceError> {
+    return Effect.flatMap(this.client.verifyAuth(credentials.token), (ok) =>
+      ok
+        ? Effect.succeed({ ok: true })
+        : Effect.fail(
+            makeReadwiseAuthError(
+              'Readwise access token rejected',
+              buildTokenSecrets(credentials.token),
+            ),
+          ),
+    );
   }
 
   fetchSyncBatch(ctx: SourceSyncContext): Effect.Effect<SourceSyncBatch, SourceError> {
+    if (ctx.cursor.kind !== 'readwise-reader') {
+      return Effect.die(new Error(`Expected readwise-reader cursor, got ${ctx.cursor.kind}`));
+    }
+    const cursor = ctx.cursor;
     const rules = ctx.admissionRules as ReadwiseAdmissionRules;
+    const overlapSeconds = ctx.overlapSeconds ?? DEFAULT_SYNC_OVERLAP_SECONDS;
+    const updatedAfter = ctx.isFullRescan ? null : cursor.lastUpdatedAfter;
+    const updatedAfterUsed =
+      updatedAfter === null || updatedAfter.trim().length === 0
+        ? null
+        : subtractSeconds(updatedAfter, overlapSeconds);
+
     return Effect.map(
       fetchAndHydrateReaderBundles({
         client: this.client,
         token: ctx.credentials.token,
-        updatedAfter: ctx.updatedAfter,
+        updatedAfter,
         rules,
         anchoredDocIds: ctx.anchoredDocIds,
         anchoredHighlightDocIds: ctx.anchoredHighlightDocIds,
-        pendingRetryDocIds: ctx.pendingRetryDocIds ?? ctx.cursor.pendingRetryDocIds,
-        overlapSeconds: ctx.overlapSeconds,
+        pendingRetryDocIds: cursor.pendingRetryDocIds,
+        overlapSeconds,
         onPhaseChange: ctx.onPhaseChange,
         onProgress: ctx.onProgress,
       }),
       (result): SourceSyncBatch => ({
         bundles: result.bundles,
         scanStartedAt: result.scanStartedAt,
-        maxRemoteUpdatedAt: result.maxRemoteUpdatedAt,
+        watermark: {
+          kind: 'readwise-reader',
+          maxRemoteUpdatedAt: result.maxRemoteUpdatedAt,
+        },
         fetchedItemCount: result.fetchedItemCount,
         hydratedParentCount: result.hydratedParentCount,
         skippedByAdmissionCount: result.skippedByAdmissionCount,
@@ -113,9 +138,30 @@ export class ReadwiseSourceAdapter implements SourceAdapter {
         catalogPayload: {
           rawItems: result.rawItems,
           catalogCoverage: result.catalogCoverage,
+          updatedAfterUsed,
         } satisfies ReadwiseSyncCatalogPayload,
       }),
     );
+  }
+
+  advanceCursor(params: AdvanceCursorParams): ReadwiseCursorState {
+    if (params.prev.kind !== 'readwise-reader') {
+      throw new Error(`Expected readwise-reader cursor, got ${params.prev.kind}`);
+    }
+    if (params.batch.watermark.kind !== 'readwise-reader') {
+      throw new Error(`Expected readwise-reader watermark, got ${params.batch.watermark.kind}`);
+    }
+    const maxRemoteUpdatedAt = params.batch.watermark.maxRemoteUpdatedAt;
+    return {
+      kind: 'readwise-reader',
+      lastUpdatedAfter: params.fullRescan
+        ? (maxRemoteUpdatedAt ?? params.prev.lastUpdatedAfter ?? params.finishedAt)
+        : (maxIsoTimestamp(maxRemoteUpdatedAt, params.prev.lastUpdatedAfter) ??
+          params.finishedAt),
+      lastAdmissionRuleHash: params.admissionRuleHash,
+      pendingRetryDocIds: params.pendingRetryDocIds,
+      lastSuccessAt: params.finishedAt,
+    };
   }
 
   fetchSingleDoc(ctx: SourceSingleDocContext): Effect.Effect<RemoteDocBundle, SourceError> {

@@ -4,6 +4,7 @@ import {
   UNTITLED_REFERENCE_FALLBACK,
   escapeNodePageTitle,
   escapePageTitle,
+  formatTaxonomyPageTitle,
   resolveNewReferencePageTitle,
 } from '../../src/reconcile/title-resolver';
 
@@ -34,18 +35,49 @@ describe('escapePageTitle and escapeNodePageTitle', () => {
   });
 
   it('supports custom replacements, empty string stripping, and literal $ safety', () => {
-    const custom = { slashReplacement: '-', hashReplacement: '_' };
+    const custom = { slashReplacement: '-', hashReplacement: '_', preserveTaxonomyHierarchy: true };
     expect(escapePageTitle('API/Guide #42 [Draft]', custom)).toBe('API-Guide _42 ［Draft］');
     expect(escapeNodePageTitle('AC/DC #1', custom)).toBe('AC-DC _1');
 
-    const stripped = { slashReplacement: '', hashReplacement: '' };
+    const stripped = { slashReplacement: '', hashReplacement: '', preserveTaxonomyHierarchy: true };
     expect(escapePageTitle('A/B #99 [Note]', stripped)).toBe('AB 99 ［Note］');
     expect(escapeNodePageTitle('Author/#1', stripped)).toBe('Author1');
     expect(escapePageTitle('/// ###', stripped)).toBe('');
 
-    const dollarSafe = { slashReplacement: '$&', hashReplacement: '$1$$' };
+    const dollarSafe = { slashReplacement: '$&', hashReplacement: '$1$$', preserveTaxonomyHierarchy: true };
     expect(escapePageTitle('A/B #C', dollarSafe)).toBe('A$&B $1$$C');
     expect(escapeNodePageTitle('X/Y #Z', dollarSafe)).toBe('X$&Y $1$$Z');
+  });
+});
+
+describe('formatTaxonomyPageTitle', () => {
+  it('preserves hierarchy separators when enabled and escapes literal slashes, hashes, and brackets per segment', () => {
+    const enabled = { slashReplacement: '／', hashReplacement: '＃', preserveTaxonomyHierarchy: true };
+    expect(formatTaxonomyPageTitle({ segments: ['Design', 'UI/UX'] }, enabled)).toBe('Design/UI／UX');
+    expect(formatTaxonomyPageTitle({ segments: ['Research', 'AI', 'Agents'] }, enabled)).toBe(
+      'Research/AI/Agents',
+    );
+    expect(formatTaxonomyPageTitle({ segments: ['Topic #1', '[Draft]/v2'] }, enabled)).toBe(
+      'Topic ＃1/［Draft］／v2',
+    );
+  });
+
+  it('joins segments with slashReplacement when preserveTaxonomyHierarchy is false', () => {
+    const disabled = {
+      slashReplacement: '／',
+      hashReplacement: '＃',
+      preserveTaxonomyHierarchy: false,
+    };
+    expect(formatTaxonomyPageTitle({ segments: ['Design', 'UI/UX'] }, disabled)).toBe('Design／UI／UX');
+    expect(formatTaxonomyPageTitle({ segments: ['Research', 'AI', 'Agents'] }, disabled)).toBe(
+      'Research／AI／Agents',
+    );
+  });
+
+  it('filters blank segments and returns empty string when nothing remains', () => {
+    expect(formatTaxonomyPageTitle({ segments: ['  ', 'AI', ''] })).toBe('AI');
+    expect(formatTaxonomyPageTitle({ segments: ['  ', ''] })).toBe('');
+    expect(formatTaxonomyPageTitle({ segments: [] })).toBe('');
   });
 });
 
@@ -106,7 +138,7 @@ describe('resolveNewReferencePageTitle', () => {
       'doc-111111',
       existing,
       reserved,
-      { slashReplacement: '-', hashReplacement: '_' },
+      { slashReplacement: '-', hashReplacement: '_', preserveTaxonomyHierarchy: true },
     );
     expect(customTitle).toBe('AI-ML _12');
 
@@ -115,7 +147,7 @@ describe('resolveNewReferencePageTitle', () => {
       'doc-222222',
       existing,
       reserved,
-      { slashReplacement: '', hashReplacement: '' },
+      { slashReplacement: '', hashReplacement: '', preserveTaxonomyHierarchy: true },
     );
     expect(strippedTitle).toBe('AIML 12');
 
@@ -124,7 +156,7 @@ describe('resolveNewReferencePageTitle', () => {
       'doc-333333',
       existing,
       reserved,
-      { slashReplacement: '', hashReplacement: '' },
+      { slashReplacement: '', hashReplacement: '', preserveTaxonomyHierarchy: true },
     );
     expect(blankAfterStrip).toBe(UNTITLED_REFERENCE_FALLBACK);
   });

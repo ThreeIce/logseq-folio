@@ -7,34 +7,46 @@ import * as Exit from 'effect/Exit';
 import * as Fiber from 'effect/Fiber';
 import * as FiberSet from 'effect/FiberSet';
 import * as Scope from 'effect/Scope';
+import * as Semaphore from 'effect/Semaphore';
 import {
   makeCatalogCoordinator,
   type CatalogCoordinator,
 } from '../catalog/catalog-coordinator';
 import type { CatalogStorageShape } from '../catalog/storage';
-import type { CatalogIngestSyncParams } from '../catalog/types';
-import type { GraphSharedConfigV2 } from '../config/graph-config';
+import type { GraphSharedConfigV3 } from '../config/graph-config';
 import {
   createDefaultGraphLocalState,
+  createDefaultReadwiseCursor,
+  createDefaultZoteroCursor,
   parseLocalPluginSettings,
-  type LocalPluginSettings,
+  type LocalPluginSettingsV2,
   type PerGraphLocalState,
+  type ReadwiseLocalState,
+  type SourceCursor,
+  type ZoteroKeyInfo,
+  type ZoteroLocalState,
 } from '../config/local-config';
 import { redactError } from '../dev/redact';
-import type {
-  GraphSchemaCatalog,
-  ReferencePageIdentity,
-  SyncTrigger,
-  UserFacingError,
+import {
+  SOURCE_IDS,
+  type GraphSchemaCatalog,
+  type ReferencePageIdentity,
+  type SourceId,
+  type SyncTrigger,
+  type UserFacingError,
 } from '../domain/types';
-import type { ErrorDescriptor, SyncWarning } from '../i18n/descriptors';
+import {
+  SOURCE_ERROR_CODES,
+  type ErrorDescriptor,
+  type SyncWarning,
+} from '../i18n/descriptors';
 import {
   formatErrorDescriptor,
   formatUnsupportedGraphReason,
   formatUserError,
 } from '../i18n/dictionary';
 import type { SupportedLocale } from '../i18n/locale';
-import { loadSharedConfig } from '../logseq/config-page-repo';
+import { loadSharedConfig, saveSharedConfig } from '../logseq/config-page-repo';
 import { checkDbGraph, getCurrentGraphKey, LogseqSdk } from '../logseq/logseq-sdk';
 import {
   captureEditorContext,
@@ -42,24 +54,29 @@ import {
   type ReferenceInsertOutcome,
 } from '../logseq/reference-inserter';
 import { loadAnchoredReferenceIndex, loadSchemaCatalog } from '../logseq/snapshot-loader';
-import type {
-  SourceAdapter,
+import type { SourceRegistryShape } from '../sources/registry';
+import {
   SourceAuthError,
-  SourceCatalogDriver,
+  SourceRateLimitError,
+  type SourceCollectionOption,
 } from '../sources/types';
 import {
   clampPollIntervalMinutes,
   clampStartupDelaySeconds,
-  executeConfigSavePipeline,
-  type InitializeAndEnableResult,
-  type LocalPrefsInput,
-  type SaveConfigResult,
+  executeSchemaSavePipeline,
+  executeSourceSavePipeline,
+  type SaveReadwiseSourceSettingsInput,
+  type SaveSchemaResult,
+  type SaveSourceSettingsInput,
+  type SaveSourceSettingsResult,
+  type SaveZoteroSourceSettingsInput,
 } from './config-actions';
 import { executeImportRun } from './import-runner';
 import type { ControllerSnapshot, SessionStoreShape } from './session-store';
 import {
   makeSyncScheduler,
   type ScheduledSyncTrigger,
+  type SyncSchedulerShape,
 } from './sync-scheduler';
 import { executeSyncRun, type SyncExecutionOutcome } from './sync-runner';
 import {
@@ -67,7 +84,11 @@ import {
   makeWriteLane,
   type SyncSettlement,
 } from './write-lane';
-import { buildTokenSecrets, type GraphJobTerminalFailure } from './write-session';
+import {
+  buildTokenSecrets,
+  mapSourceAuthDescriptor,
+  type GraphJobTerminalFailure,
+} from './write-session';
 
 export type ConfirmImportResult =
   | {
@@ -99,6 +120,7 @@ export type OpenImportPickerResult =
       readonly reason:
         | 'unsupported_graph'
         | 'not_initialized'
+        | 'not_configured'
         | 'token_invalidated'
         | 'invalid_config'
         | 'busy_importing'
@@ -108,42 +130,98 @@ export type OpenImportPickerResult =
       readonly message: string;
     };
 
-export type TokenTestResult =
-  | { readonly ok: true }
-  | { readonly ok: false; readonly message: string };
-
 export interface LocalSettingsAdapter {
-  read(): LocalPluginSettings;
-  write(next: LocalPluginSettings): Promise<void>;
+  read(): LocalPluginSettingsV2;
+  write(next: LocalPluginSettingsV2): Promise<void>;
 }
 
 export function createLogseqSettingsAdapter(sdk: ILSPluginUser): LocalSettingsAdapter {
   return {
-    read(): LocalPluginSettings {
+    read(): LocalPluginSettingsV2 {
       return parseLocalPluginSettings(sdk.settings);
     },
-    async write(next: LocalPluginSettings): Promise<void> {
+    async write(next: LocalPluginSettingsV2): Promise<void> {
       await Promise.resolve(
         sdk.updateSettings({
-          byGraphKey: next.byGraphKey,
+          version: 2,
+          byConfigPageUuid: next.byConfigPageUuid,
+          byGraphKey: null,
         }),
       );
     },
   };
 }
 
-function createNoopCatalogDriver(sourceId: SourceAdapter['sourceId']): SourceCatalogDriver {
-  const noop = () => Effect.void;
+export function createDefaultCursorForSource(sourceId: SourceId): SourceCursor {
+  return sourceId === 'zotero' ? createDefaultZoteroCursor() : createDefaultReadwiseCursor();
+}
+
+export function getSourceLocalToken(localState: PerGraphLocalState, sourceId: SourceId): string {
+  return sourceId === 'zotero'
+    ? localState.sources.zotero.apiKey
+    : localState.sources['readwise-reader'].accessToken;
+}
+
+export function getSourceLocalCursor(
+  localState: PerGraphLocalState,
+  sourceId: SourceId,
+): SourceCursor {
+  return sourceId === 'zotero'
+    ? localState.sources.zotero.cursor
+    : localState.sources['readwise-reader'].cursor;
+}
+
+function getSourceUserId(localState: PerGraphLocalState, sourceId: SourceId): string | null {
+  if (sourceId !== 'zotero') {
+    return null;
+  }
+  const zotero = localState.sources.zotero;
+  return zotero.keyInfo?.userId ?? zotero.cursor.userId ?? null;
+}
+
+function collectAllTokenSecrets(localState: PerGraphLocalState | null): readonly string[] {
+  if (localState === null) {
+    return [];
+  }
+  return [
+    ...buildTokenSecrets(localState.sources['readwise-reader'].accessToken),
+    ...buildTokenSecrets(localState.sources.zotero.apiKey),
+  ];
+}
+
+function updateSourceSlice(
+  localState: PerGraphLocalState,
+  sourceId: SourceId,
+  updater: (
+    slice: ReadwiseLocalState | ZoteroLocalState,
+  ) => ReadwiseLocalState | ZoteroLocalState,
+): PerGraphLocalState {
+  if (sourceId === 'zotero') {
+    return {
+      sources: {
+        ...localState.sources,
+        zotero: updater(localState.sources.zotero) as ZoteroLocalState,
+      },
+    };
+  }
   return {
-    sourceId,
-    runColdStart: noop,
-    runResumePhase2: noop,
-    runIncrementalRefresh: noop,
-    pruneForOptions: noop,
-    expandForOptions: noop,
-    runRebuildFull: noop,
-    ingestFromSync: noop,
+    sources: {
+      ...localState.sources,
+      'readwise-reader': updater(localState.sources['readwise-reader']) as ReadwiseLocalState,
+    },
   };
+}
+
+function safeFormatDescriptor(
+  locale: SupportedLocale,
+  descriptor: ErrorDescriptor,
+  rawDetail?: string,
+): string {
+  const formatted = formatErrorDescriptor(locale, descriptor);
+  if (typeof formatted === 'string' && formatted.length > 0) {
+    return formatted;
+  }
+  return rawDetail ?? descriptor.kind;
 }
 
 export function makePickerError(
@@ -157,7 +235,7 @@ export function makePickerError(
     reason,
     descriptor,
     ...(rawDetail !== undefined ? { rawDetail } : {}),
-    message: formatErrorDescriptor(locale, descriptor),
+    message: safeFormatDescriptor(locale, descriptor, rawDetail),
   };
 }
 
@@ -172,11 +250,18 @@ export function makeConfirmImportError(
   },
 ): ConfirmImportResult {
   const rawDetail = options?.rawDetail ?? options?.error?.rawDetail;
-  const message =
-    options?.message ??
-    (options?.error
-      ? formatUserError(locale, options.error)
-      : formatErrorDescriptor(locale, descriptor));
+  let message = options?.message;
+  if (message === undefined) {
+    if (options?.error) {
+      const formatted = formatUserError(locale, options.error);
+      message =
+        typeof formatted === 'string' && formatted.length > 0
+          ? formatted
+          : safeFormatDescriptor(locale, descriptor, rawDetail);
+    } else {
+      message = safeFormatDescriptor(locale, descriptor, rawDetail);
+    }
+  }
   return {
     ok: false,
     kind,
@@ -192,7 +277,7 @@ export function buildCancelledSyncOutcome(
   trigger: SyncTrigger,
   startedAtMs: number,
   finishedAtMs: number,
-  nextCursor: PerGraphLocalState['readwiseCursor'],
+  nextCursor: SourceCursor,
 ): SyncExecutionOutcome {
   return {
     kind: 'completed',
@@ -223,7 +308,7 @@ export function buildCancelledSyncOutcome(
 export interface GraphSessionDeps {
   readonly sdk: ILSPluginUser;
   readonly store: SessionStoreShape;
-  readonly sourceAdapter: SourceAdapter;
+  readonly sourceRegistry: SourceRegistryShape;
   readonly settingsAdapter: LocalSettingsAdapter;
   readonly catalogStorage: CatalogStorageShape;
   readonly settleInsert?: () => Promise<void>;
@@ -236,29 +321,36 @@ export interface GraphSessionShape {
   readonly close: (reason: 'graph_changed' | 'dispose') => Effect.Effect<void>;
   readonly bootSequence: () => Effect.Effect<ControllerSnapshot>;
   readonly refreshSchemaCatalog: () => Effect.Effect<GraphSchemaCatalog>;
-  readonly initializeAndEnable: (
-    draftConfig: GraphSharedConfigV2,
-    localPrefs: LocalPrefsInput,
-  ) => Effect.Effect<InitializeAndEnableResult>;
-  readonly saveConfig: (
-    nextConfig: GraphSharedConfigV2,
-    localPrefs?: Partial<LocalPrefsInput>,
-  ) => Effect.Effect<SaveConfigResult>;
-  readonly enableAutoSync: () => Effect.Effect<SyncExecutionOutcome | null>;
-  readonly disableAutoSync: () => Effect.Effect<void>;
-  readonly disableForCurrentGraph: () => Effect.Effect<void>;
-  readonly triggerSync: (trigger?: SyncTrigger) => Effect.Effect<SyncExecutionOutcome | null>;
-  readonly cancelSync: () => boolean;
-  readonly cancelPickerScanIfNeeded: () => Effect.Effect<void>;
-  readonly openImportPicker: (slashEventUuid?: string) => Effect.Effect<OpenImportPickerResult>;
-  readonly loadLocalAnchoredReferences: () => Effect.Effect<
-    ReadonlyMap<string, ReferencePageIdentity>
-  >;
+  readonly initializeSchema: (draftConfig: GraphSharedConfigV3) => Effect.Effect<SaveSchemaResult>;
+  readonly saveSchemaConfig: (nextConfig: GraphSharedConfigV3) => Effect.Effect<SaveSchemaResult>;
+  readonly saveSourceSettings: (
+    sourceId: SourceId,
+    input: SaveSourceSettingsInput,
+  ) => Effect.Effect<SaveSourceSettingsResult>;
+  readonly enableAutoSync: (sourceId: SourceId) => Effect.Effect<SyncExecutionOutcome | null>;
+  readonly disableAutoSync: (sourceId: SourceId) => Effect.Effect<void>;
+  readonly triggerSync: (
+    sourceId: SourceId,
+    trigger?: SyncTrigger,
+  ) => Effect.Effect<SyncExecutionOutcome | null>;
+  readonly cancelSync: (sourceId: SourceId) => boolean;
+  readonly cancelPickerScanIfNeeded: (sourceId: SourceId) => Effect.Effect<void>;
+  readonly openImportPicker: (
+    sourceId: SourceId,
+    slashEventUuid?: string,
+  ) => Effect.Effect<OpenImportPickerResult>;
+  readonly loadLocalAnchoredReferences: (
+    sourceId: SourceId,
+  ) => Effect.Effect<ReadonlyMap<string, ReferencePageIdentity>>;
   readonly confirmImport: (
+    sourceId: SourceId,
     remoteDocId: string,
     titleHint?: string,
   ) => Effect.Effect<ConfirmImportResult>;
-  readonly rebuildCatalogCache: () => Effect.Effect<void>;
+  readonly rebuildCatalogCache: (sourceId: SourceId) => Effect.Effect<void>;
+  readonly loadSourceCollections: (
+    sourceId: SourceId,
+  ) => Effect.Effect<readonly SourceCollectionOption[], unknown>;
 }
 
 export function makeGraphSession(
@@ -269,38 +361,108 @@ export function makeGraphSession(
     const clock = yield* Clock.clockWith(Effect.succeed);
     const { store: rawStore } = deps;
     const scope = yield* Scope.make();
-    const writeLane = yield* makeWriteLane().pipe(Scope.provide(scope));
-    const scheduler = yield* makeSyncScheduler().pipe(Scope.provide(scope));
-    const catalogDriver = deps.sourceAdapter.catalog ?? createNoopCatalogDriver(deps.sourceAdapter.sourceId);
-    const catalogCoordinator: CatalogCoordinator = yield* makeCatalogCoordinator({
-      driver: catalogDriver,
-      storage: deps.catalogStorage,
-    }).pipe(Scope.provide(scope));
+    const configWriteLock = Semaphore.makeUnsafe(1);
+
+    const schedulers = {} as Record<SourceId, SyncSchedulerShape>;
+    const catalogs: Partial<Record<SourceId, CatalogCoordinator>> = {};
+    const catalogUnsubscribers: Array<() => void> = [];
+
+    for (const sourceId of SOURCE_IDS) {
+      schedulers[sourceId] = yield* makeSyncScheduler().pipe(Scope.provide(scope));
+      const adapter = deps.sourceRegistry.get(sourceId);
+      if (adapter?.catalog) {
+        const coordinator = yield* makeCatalogCoordinator({
+          driver: adapter.catalog,
+          storage: deps.catalogStorage,
+        }).pipe(Scope.provide(scope));
+        catalogs[sourceId] = coordinator;
+      }
+    }
+
     const opsFibers = yield* FiberSet.make<unknown, unknown>().pipe(Scope.provide(scope));
     const bgFibers = yield* FiberSet.make<void, never>().pipe(Scope.provide(scope));
 
     let active = true;
     let runSequence = 0;
-    let activeSyncDeferred: Deferred.Deferred<SyncExecutionOutcome | null> | null = null;
+    const activeSyncDeferreds: Partial<
+      Record<SourceId, Deferred.Deferred<SyncExecutionOutcome | null>>
+    > = {};
 
     const store: SessionStoreShape = {
       ...rawStore,
-      dispatch: (event) => (active ? rawStore.dispatch(event) : rawStore.getSnapshot()),
+      dispatchGraph: (event) => (active ? rawStore.dispatchGraph(event) : rawStore.getSnapshot()),
+      dispatchSource: (sourceId, event) =>
+        active ? rawStore.dispatchSource(sourceId, event) : rawStore.getSnapshot(),
+      resetAllSources: () => (active ? rawStore.resetAllSources() : rawStore.getSnapshot()),
       patch: (partial) => (active ? rawStore.patch(partial) : rawStore.getSnapshot()),
       setUiSurface: (uiSurface) =>
         active ? rawStore.setUiSurface(uiSurface) : rawStore.getSnapshot(),
-      setCatalogView: (view) => (active ? rawStore.setCatalogView(view) : rawStore.getSnapshot()),
+      setCatalogView: (sourceId, view) =>
+        active ? rawStore.setCatalogView(sourceId, view) : rawStore.getSnapshot(),
     };
 
-    const unsubscribeCatalog = catalogCoordinator.subscribe((view) => {
-      store.setCatalogView(view);
-    });
+    for (const sourceId of SOURCE_IDS) {
+      const coordinator = catalogs[sourceId];
+      if (coordinator) {
+        catalogUnsubscribers.push(
+          coordinator.subscribe((view) => {
+            store.setCatalogView(sourceId, view);
+          }),
+        );
+      }
+    }
+
+    const unsubscribeAllCatalogs = (): void => {
+      for (const unsub of catalogUnsubscribers) {
+        unsub();
+      }
+      catalogUnsubscribers.length = 0;
+    };
+
+    const syncQueuedStates = (deferred: ReadonlyMap<SourceId, SyncTrigger>): void => {
+      if (!active) {
+        return;
+      }
+      const snap = store.getSnapshot();
+      for (const sourceId of SOURCE_IDS) {
+        const queuedTrigger = deferred.get(sourceId);
+        const sourceState = snap.sources[sourceId];
+        if (queuedTrigger !== undefined) {
+          if (sourceState.status === 'idle' || sourceState.status === 'queued') {
+            store.dispatchSource(sourceId, { type: 'SOURCE_QUEUED', trigger: queuedTrigger });
+          }
+        } else if (sourceState.status === 'queued') {
+          store.dispatchSource(sourceId, {
+            type: 'SOURCE_DEQUEUED',
+            nextPollAt: schedulers[sourceId].getNextPollAt(),
+          });
+        }
+      }
+    };
+
+    const writeLane = yield* makeWriteLane({
+      onResumeSync: (sourceId, trigger) =>
+        Effect.gen(function* () {
+          if (!active) {
+            return;
+          }
+          const snap = store.getSnapshot();
+          const sourceState = snap.sources[sourceId];
+          if (
+            snap.graph.status === 'ready' &&
+            (sourceState.status === 'idle' || sourceState.status === 'queued')
+          ) {
+            yield* Effect.asVoid(triggerSync(sourceId, trigger));
+          }
+        }),
+      onDeferredChange: syncQueuedStates,
+    }).pipe(Scope.provide(scope));
 
     yield* Scope.addFinalizer(
       scope,
       Effect.sync(() => {
         active = false;
-        unsubscribeCatalog();
+        unsubscribeAllCatalogs();
       }),
     );
 
@@ -352,114 +514,126 @@ export function makeGraphSession(
     ): ConfirmImportResult =>
       makeConfirmImportError(store.getSnapshot().locale, kind, descriptor, options);
 
-    const persistGraphLocalState = (
-      configPageUuid: string,
-      nextState: PerGraphLocalState,
-    ): Effect.Effect<void, unknown> =>
-      Effect.tryPromise(() => {
-        const current = deps.settingsAdapter.read();
-        return deps.settingsAdapter.write({
-          byGraphKey: {
-            ...current.byGraphKey,
-            [configPageUuid]: nextState,
-          },
-        });
-      });
-
-    const removeGraphLocalState = (configPageUuid: string): Effect.Effect<void, unknown> =>
-      Effect.tryPromise(() => {
-        const current = deps.settingsAdapter.read();
-        if (!(configPageUuid in current.byGraphKey)) {
-          return Promise.resolve();
-        }
-        const nextByGraphKey = { ...current.byGraphKey };
-        delete nextByGraphKey[configPageUuid];
-        return deps.settingsAdapter.write({
-          byGraphKey: nextByGraphKey,
-        });
-      });
-
-    const logRedacted = (label: string, token: string, error: unknown): Effect.Effect<void> =>
+    const logRedacted = (label: string, secrets: readonly string[], error: unknown): Effect.Effect<void> =>
       Effect.sync(() => {
-        console.error(label, redactError(error, buildTokenSecrets(token)));
+        console.error(label, redactError(error, secrets));
       });
 
-    const tryPersistGraphLocalState = (
+    const updateGraphLocalState = (
       configPageUuid: string,
-      nextState: PerGraphLocalState,
-    ): Effect.Effect<void> =>
-      persistGraphLocalState(configPageUuid, nextState).pipe(
+      updater: (current: PerGraphLocalState) => PerGraphLocalState,
+    ): Effect.Effect<PerGraphLocalState, unknown> =>
+      configWriteLock.withPermit(
+        Effect.tryPromise(async () => {
+          const all = deps.settingsAdapter.read();
+          const current = all.byConfigPageUuid[configPageUuid] ?? createDefaultGraphLocalState();
+          const next = updater(current);
+          await deps.settingsAdapter.write({
+            version: 2,
+            byConfigPageUuid: {
+              ...all.byConfigPageUuid,
+              [configPageUuid]: next,
+            },
+          });
+          return next;
+        }),
+      );
+
+    const tryUpdateGraphLocalState = (
+      configPageUuid: string,
+      updater: (current: PerGraphLocalState) => PerGraphLocalState,
+      secrets: readonly string[],
+    ): Effect.Effect<PerGraphLocalState | null> =>
+      updateGraphLocalState(configPageUuid, updater).pipe(
         Effect.catch((error) =>
-          logRedacted(
-            '[logseq-folio] failed to persist local graph state',
-            nextState.readwiseAccessToken,
-            error,
+          logRedacted('[logseq-folio] failed to persist local graph state', secrets, error).pipe(
+            Effect.as(null),
           ),
         ),
+      );
+
+    const removeGraphLocalState = (configPageUuid: string): Effect.Effect<void, unknown> =>
+      configWriteLock.withPermit(
+        Effect.tryPromise(async () => {
+          const current = deps.settingsAdapter.read();
+          if (!(configPageUuid in current.byConfigPageUuid)) {
+            return;
+          }
+          const nextByUuid = { ...current.byConfigPageUuid };
+          delete nextByUuid[configPageUuid];
+          await deps.settingsAdapter.write({
+            version: 2,
+            byConfigPageUuid: nextByUuid,
+          });
+        }),
       );
 
     const tryRemoveGraphLocalState = (
       configPageUuid: string,
-      tokenForRedaction: string,
+      secrets: readonly string[],
     ): Effect.Effect<void> =>
       removeGraphLocalState(configPageUuid).pipe(
         Effect.catch((error) =>
-          logRedacted(
-            '[logseq-folio] failed to remove local graph state',
-            tokenForRedaction,
-            error,
-          ),
+          logRedacted('[logseq-folio] failed to remove local graph state', secrets, error),
         ),
       );
 
     const tryBindCatalog = (
+      sourceId: SourceId,
       configPageUuid: string,
       token: string,
       includePureFeed: boolean,
-    ): Effect.Effect<void> =>
-      catalogCoordinator
+      userId?: string | null,
+    ): Effect.Effect<void> => {
+      const coordinator = catalogs[sourceId];
+      if (!coordinator) {
+        return Effect.void;
+      }
+      return coordinator
         .bindGraph({
           configPageUuid,
           token,
           includePureFeed,
+          ...(userId !== undefined ? { userId } : {}),
         })
         .pipe(
           Effect.catchDefect((error) =>
-            logRedacted('[logseq-folio] failed to bind catalog cache', token, error),
+            logRedacted(
+              '[logseq-folio] failed to bind catalog cache',
+              buildTokenSecrets(token),
+              error,
+            ),
           ),
           Effect.andThen(Effect.suspend(() => (active ? Effect.void : Effect.interrupt))),
         );
+    };
 
-    const tryIngestCatalogFromSync = (
-      ingestParams: CatalogIngestSyncParams,
-      tokenForRedaction: string,
-    ): Effect.Effect<void> =>
-      catalogCoordinator.ingestFromSync(ingestParams).pipe(
-        Effect.catchDefect((error) =>
-          logRedacted(
-            '[logseq-folio] failed to ingest sync data into catalog cache',
-            tokenForRedaction,
-            error,
-          ),
-        ),
-      );
-
-    const disableLocalAndPersist = (
-      baseLocal: PerGraphLocalState | null,
-      configPageUuid: string | null,
-    ): Effect.Effect<boolean> =>
+    const stopAllSchedulersAndDeferred = (): Effect.Effect<void> =>
       Effect.gen(function* () {
-        if (baseLocal !== null) {
-          const disabledLocal: PerGraphLocalState = { ...baseLocal, enabled: false };
-          store.patch({ localState: disabledLocal });
-          if (configPageUuid !== null) {
-            yield* tryPersistGraphLocalState(configPageUuid, disabledLocal);
-            if (!active) {
-              return false;
-            }
+        for (const sid of SOURCE_IDS) {
+          yield* schedulers[sid].clear();
+          yield* writeLane.dropDeferredSync(sid);
+        }
+      });
+
+    const cancelAllCatalogScans = (): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        for (const sid of SOURCE_IDS) {
+          const coordinator = catalogs[sid];
+          if (coordinator) {
+            yield* forkBg(coordinator.cancelActiveScan());
           }
         }
-        return true;
+      });
+
+    const unbindAllCatalogs = (): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        for (const sid of SOURCE_IDS) {
+          const coordinator = catalogs[sid];
+          if (coordinator) {
+            yield* forkBg(coordinator.unbindGraph());
+          }
+        }
       });
 
     const applyJobTerminalFailure = (
@@ -471,65 +645,105 @@ export function makeGraphSession(
         if (!active) {
           return;
         }
-        yield* scheduler.clear();
         const snap = store.getSnapshot();
-        const graphKey = snap.graphKey;
+        const graphKey = snap.graph.graphKey;
 
         switch (failure.kind) {
-          case 'token_invalidated':
-          case 'invalid_config': {
-            yield* forkBg(catalogCoordinator.cancelActiveScan());
-            if (!(yield* disableLocalAndPersist(snap.localState ?? localStateFallback, configPageUuid))) {
-              return;
+          case 'token_invalidated': {
+            const sid = failure.sourceId;
+            yield* writeLane.cancelActiveSync(sid, 'user');
+            yield* schedulers[sid].clear();
+            const coordinator = catalogs[sid];
+            if (coordinator) {
+              yield* forkBg(coordinator.cancelActiveScan());
             }
-            store.dispatch({
-              type:
-                failure.kind === 'token_invalidated'
-                  ? 'JOB_TOKEN_INVALIDATED'
-                  : 'JOB_INVALID_CONFIG',
+            const baseLocal = snap.localState ?? localStateFallback;
+            if (baseLocal !== null) {
+              const patchedLocal = updateSourceSlice(baseLocal, sid, (slice) => ({
+                ...slice,
+                connected: false,
+              }));
+              store.patch({ localState: patchedLocal });
+              if (configPageUuid !== null) {
+                const persisted = yield* tryUpdateGraphLocalState(
+                  configPageUuid,
+                  (current) =>
+                    updateSourceSlice(current, sid, (slice) => ({
+                      ...slice,
+                      connected: false,
+                    })),
+                  buildTokenSecrets(getSourceLocalToken(baseLocal, sid)),
+                );
+                if (!active) {
+                  return;
+                }
+                if (persisted !== null) {
+                  store.patch({ localState: persisted });
+                }
+              }
+            }
+            store.dispatchSource(sid, {
+              type: 'SOURCE_TOKEN_INVALIDATED',
               error: failure.error,
             });
             break;
           }
 
+          case 'invalid_config': {
+            yield* stopAllSchedulersAndDeferred();
+            yield* cancelAllCatalogScans();
+            store.dispatchGraph({
+              type: 'JOB_INVALID_CONFIG',
+              configPageUuid: failure.configPageUuid,
+              error: failure.error,
+            });
+            store.resetAllSources();
+            break;
+          }
+
           case 'config_missing': {
-            yield* forkBg(catalogCoordinator.unbindGraph());
-            const tokenForRedaction =
-              (snap.localState ?? localStateFallback)?.readwiseAccessToken ?? '';
+            yield* stopAllSchedulersAndDeferred();
+            yield* unbindAllCatalogs();
+            const secrets = collectAllTokenSecrets(snap.localState ?? localStateFallback);
             store.patch({
               graphConfig: null,
               configPageUuid: null,
-              localState: createDefaultGraphLocalState('fresh_init'),
+              localState: createDefaultGraphLocalState(),
             });
             if (configPageUuid !== null) {
-              yield* tryRemoveGraphLocalState(configPageUuid, tokenForRedaction);
+              yield* tryRemoveGraphLocalState(configPageUuid, secrets);
               if (!active) {
                 return;
               }
             }
-            store.dispatch({ type: 'JOB_CONFIG_MISSING', error: failure.error });
+            store.dispatchGraph({ type: 'JOB_CONFIG_MISSING', error: null });
+            store.resetAllSources();
             break;
           }
 
           case 'unsupported_graph': {
-            yield* forkBg(catalogCoordinator.unbindGraph());
+            yield* stopAllSchedulersAndDeferred();
+            yield* unbindAllCatalogs();
             store.setUiSurface({ kind: 'closed' });
-            store.dispatch({
+            store.dispatchGraph({
               type: 'GRAPH_UNSUPPORTED',
               graphKey,
               reason: failure.reason,
             });
+            store.resetAllSources();
             break;
           }
         }
       });
 
-    const createCatalogAuthErrorHandler = (): ((error: SourceAuthError) => void) => {
+    const createCatalogAuthErrorHandler = (
+      sourceId: SourceId,
+    ): ((error: SourceAuthError) => void) => {
       const snap = store.getSnapshot();
       const configPageUuid = snap.configPageUuid;
       const localStateAtStart = snap.localState;
       const secrets = localStateAtStart
-        ? buildTokenSecrets(localStateAtStart.readwiseAccessToken)
+        ? buildTokenSecrets(getSourceLocalToken(localStateAtStart, sourceId))
         : [];
       return (error: SourceAuthError) => {
         if (!active) {
@@ -537,7 +751,7 @@ export function makeGraphSession(
         }
         const userError = store.makeError(
           error.code,
-          { kind: 'token_invalid' },
+          mapSourceAuthDescriptor(sourceId, error),
           true,
           deps.nowMs(),
           secrets,
@@ -547,7 +761,7 @@ export function makeGraphSession(
           Effect.provideService(
             forkBg(
               applyJobTerminalFailure(
-                { kind: 'token_invalidated', error: userError },
+                { kind: 'token_invalidated', sourceId, error: userError },
                 configPageUuid,
                 localStateAtStart,
               ),
@@ -559,17 +773,56 @@ export function makeGraphSession(
       };
     };
 
-    const handleScheduledTrigger = (trigger: ScheduledSyncTrigger): Effect.Effect<void> =>
+    const handleScheduledTrigger = (
+      sourceId: SourceId,
+      trigger: ScheduledSyncTrigger,
+    ): Effect.Effect<void> =>
       Effect.gen(function* () {
         if (!active) {
           return;
         }
-        const status = store.getSnapshot().lifecycle.status;
-        if (status !== 'enabled' && status !== 'importing' && status !== 'syncing') {
-          yield* scheduler.clear();
+        const snap = store.getSnapshot();
+        const sourceState = snap.sources[sourceId];
+        if (snap.graph.status !== 'ready' || sourceState.status === 'disconnected') {
+          yield* schedulers[sourceId].clear();
           return;
         }
-        yield* Effect.asVoid(triggerSync(trigger));
+        yield* Effect.asVoid(triggerSync(sourceId, trigger));
+      });
+
+    const connectBootedSources = (
+      configPageUuid: string,
+      graphConfig: GraphSharedConfigV3,
+      localState: PerGraphLocalState,
+    ): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        for (const sourceId of SOURCE_IDS) {
+          const slice = localState.sources[sourceId];
+          const token = getSourceLocalToken(localState, sourceId);
+          if (!slice.connected || token.trim().length === 0) {
+            continue;
+          }
+          const includePureFeed =
+            sourceId === 'readwise-reader'
+              ? graphConfig.sources['readwise-reader'].importRules.includePureFeed
+              : false;
+          const userId = getSourceUserId(localState, sourceId);
+          yield* tryBindCatalog(sourceId, configPageUuid, token, includePureFeed, userId);
+
+          let nextPollAt: string | null = null;
+          if (slice.autoSyncEnabled) {
+            nextPollAt = yield* schedulers[sourceId].scheduleAfterBootEnabled(
+              slice.startupDelaySeconds,
+              slice.pollIntervalMinutes,
+              (trigger) => handleScheduledTrigger(sourceId, trigger),
+            );
+          }
+
+          store.dispatchSource(sourceId, {
+            type: 'SOURCE_CONNECTED',
+            nextPollAt,
+          });
+        }
       });
 
     const bootSequence = (): Effect.Effect<ControllerSnapshot> =>
@@ -582,7 +835,7 @@ export function makeGraphSession(
                 { concurrency: 'unbounded' },
               );
               if (!isDb) {
-                store.dispatch({
+                store.dispatchGraph({
                   type: 'GRAPH_UNSUPPORTED',
                   graphKey: null,
                   reason: 'not_db_graph',
@@ -592,7 +845,7 @@ export function makeGraphSession(
 
               const graphKey = yield* provideSdk(getCurrentGraphKey());
               if (!graphKey) {
-                store.dispatch({
+                store.dispatchGraph({
                   type: 'GRAPH_UNSUPPORTED',
                   graphKey: null,
                   reason: 'no_active_graph',
@@ -600,8 +853,7 @@ export function makeGraphSession(
                 return store.getSnapshot();
               }
 
-              store.patch({ graphKey });
-              store.dispatch({ type: 'BOOT_START', graphKey });
+              store.dispatchGraph({ type: 'BOOT_START', graphKey });
 
               const [loadedConfig, schemaCatalog] = yield* Effect.all(
                 [provideSdk(loadSharedConfig()), provideSdk(loadSchemaCatalog())],
@@ -614,31 +866,30 @@ export function makeGraphSession(
                 store.patch({
                   graphConfig: null,
                   configPageUuid: null,
-                  localState: createDefaultGraphLocalState('fresh_init'),
+                  localState: createDefaultGraphLocalState(),
                 });
-                store.dispatch({
-                  type: 'BOOT_DISABLED',
+                store.dispatchGraph({
+                  type: 'BOOT_UNINITIALIZED',
                   graphKey,
-                  reason: 'fresh_install',
                 });
                 return store.getSnapshot();
               }
 
               const allSettings = deps.settingsAdapter.read();
               const pageUuid = loadedConfig.pageUuid;
-              const existingLocal = allSettings.byGraphKey[pageUuid] ?? null;
+              const existingLocal = allSettings.byConfigPageUuid[pageUuid] ?? null;
 
               if (loadedConfig.error !== undefined || !loadedConfig.config) {
                 const nowMs = yield* Clock.currentTimeMillis;
                 store.patch({
                   graphConfig: null,
                   configPageUuid: pageUuid,
-                  localState: existingLocal ?? createDefaultGraphLocalState('device_join'),
+                  localState: existingLocal ?? createDefaultGraphLocalState(),
                 });
-                store.dispatch({
-                  type: 'BOOT_DISABLED',
+                store.dispatchGraph({
+                  type: 'BOOT_INVALID_CONFIG',
                   graphKey,
-                  reason: 'invalid_config',
+                  configPageUuid: pageUuid,
                   error: store.makeError(
                     'INVALID_GRAPH_CONFIG',
                     {
@@ -657,64 +908,22 @@ export function makeGraphSession(
                 return store.getSnapshot();
               }
 
+              const resolvedLocal = existingLocal ?? createDefaultGraphLocalState();
               store.patch({
                 graphConfig: loadedConfig.config,
                 configPageUuid: pageUuid,
+                localState: resolvedLocal,
               });
-
-              if (existingLocal === null) {
-                store.patch({
-                  localState: createDefaultGraphLocalState('device_join'),
-                });
-                store.dispatch({
-                  type: 'BOOT_DISABLED',
-                  graphKey,
-                  reason: 'device_join',
-                });
-                return store.getSnapshot();
-              }
-
-              store.patch({ localState: existingLocal });
-              const hasToken = existingLocal.readwiseAccessToken.trim().length > 0;
-
-              if (!existingLocal.enabled) {
-                store.dispatch({
-                  type: 'BOOT_DISABLED',
-                  graphKey,
-                  reason: hasToken ? 'user_disabled' : 'token_missing',
-                });
-                return store.getSnapshot();
-              }
-
-              if (!hasToken) {
-                store.dispatch({
-                  type: 'BOOT_DISABLED',
-                  graphKey,
-                  reason: 'token_missing',
-                });
-                return store.getSnapshot();
-              }
-
-              yield* tryBindCatalog(
-                pageUuid,
-                existingLocal.readwiseAccessToken,
-                loadedConfig.config.sources.readwiseReader.importRules.includePureFeed,
-              );
-
-              let nextPollAt: string | null = null;
-              if (existingLocal.autoSyncEnabled) {
-                nextPollAt = yield* scheduler.scheduleAfterBootEnabled(
-                  existingLocal.startupDelaySeconds,
-                  existingLocal.pollIntervalMinutes,
-                  (trigger) => handleScheduledTrigger(trigger),
-                );
-              }
-
-              store.dispatch({
-                type: 'BOOT_ENABLED',
+              store.dispatchGraph({
+                type: 'BOOT_READY',
                 graphKey,
-                nextPollAt,
+                configPageUuid: pageUuid,
               });
+
+              if (existingLocal !== null) {
+                yield* connectBootedSources(pageUuid, loadedConfig.config, existingLocal);
+              }
+
               return store.getSnapshot();
             }),
           );
@@ -727,25 +936,32 @@ export function makeGraphSession(
           }
           const error = Cause.squash(bootExit.cause);
           const snap = store.getSnapshot();
-          const secrets = snap.localState
-            ? buildTokenSecrets(snap.localState.readwiseAccessToken)
-            : [];
+          const secrets = collectAllTokenSecrets(snap.localState);
           const message = redactError(error, secrets);
           console.error('[logseq-folio] boot failed:', message);
           const nowMs = yield* Clock.currentTimeMillis;
-          store.dispatch({
-            type: 'BOOT_DISABLED',
-            graphKey: snap.graphKey ?? '',
-            reason: 'invalid_config',
-            error: store.makeError(
-              'BOOT_FAILED',
-              { kind: 'raw', detail: message },
-              true,
-              nowMs,
-              secrets,
-              message,
-            ),
-          });
+          const bootError = store.makeError(
+            'BOOT_FAILED',
+            { kind: 'raw', detail: message },
+            true,
+            nowMs,
+            secrets,
+            message,
+          );
+          if (snap.configPageUuid !== null) {
+            store.dispatchGraph({
+              type: 'BOOT_INVALID_CONFIG',
+              graphKey: snap.graph.graphKey ?? '',
+              configPageUuid: snap.configPageUuid,
+              error: bootError,
+            });
+          } else {
+            store.dispatchGraph({
+              type: 'BOOT_UNINITIALIZED',
+              graphKey: snap.graph.graphKey ?? '',
+              error: bootError,
+            });
+          }
           return store.getSnapshot();
         }),
       );
@@ -753,22 +969,23 @@ export function makeGraphSession(
     const refreshSchemaCatalog = (): Effect.Effect<GraphSchemaCatalog> =>
       runInSession(
         Effect.gen(function* () {
-          const catalog = yield* provideSdk(loadSchemaCatalog()).pipe(
-            Effect.orDie,
-          );
+          const catalog = yield* provideSdk(loadSchemaCatalog()).pipe(Effect.orDie);
           store.patch({ schemaCatalog: catalog });
           return catalog;
         }),
       );
 
-    const initializeAndEnable = (
-      draftConfig: GraphSharedConfigV2,
-      localPrefs: LocalPrefsInput,
-    ): Effect.Effect<InitializeAndEnableResult> =>
+    const initializeSchema = (
+      draftConfig: GraphSharedConfigV3,
+    ): Effect.Effect<SaveSchemaResult> =>
       runInSession(
         Effect.gen(function* () {
           const snap = store.getSnapshot();
-          if (snap.lifecycle.status !== 'disabled' || snap.graphKey === null) {
+          const graphKey = snap.graph.graphKey;
+          if (
+            (snap.graph.status !== 'uninitialized' && snap.graph.status !== 'invalid_config') ||
+            graphKey === null
+          ) {
             const nowMs = yield* Clock.currentTimeMillis;
             return {
               ok: false as const,
@@ -777,7 +994,7 @@ export function makeGraphSession(
                 {
                   kind: 'invalid_lifecycle_state',
                   operation: 'initialize',
-                  status: snap.lifecycle.status,
+                  status: snap.graph.status,
                 },
                 true,
                 nowMs,
@@ -785,52 +1002,33 @@ export function makeGraphSession(
             };
           }
 
-          const graphKey = snap.graphKey;
-          const previousReason = snap.lifecycle.reason;
-          const baseLocal = snap.localState ?? createDefaultGraphLocalState('fresh_init');
-          const nextLocalState: PerGraphLocalState = {
-            readwiseAccessToken: localPrefs.readwiseAccessToken.trim(),
-            enabled: true,
-            autoSyncEnabled: localPrefs.autoSyncEnabled ?? false,
-            pollIntervalMinutes: clampPollIntervalMinutes(localPrefs.pollIntervalMinutes),
-            startupDelaySeconds: clampStartupDelaySeconds(
-              localPrefs.startupDelaySeconds ?? baseLocal.startupDelaySeconds,
+          const prevConfigPageUuid = snap.configPageUuid;
+          const wasInvalidConfig = snap.graph.status === 'invalid_config';
+          store.dispatchGraph({ type: 'INIT_START', graphKey });
+
+          const pipelineResult = yield* configWriteLock.withPermit(
+            provideSdk(
+              executeSchemaSavePipeline({
+                mode: 'initialize',
+                draftConfig,
+                existingConfigPageUuid: prevConfigPageUuid,
+                locale: snap.locale,
+                onSchemaCatalogLoaded: (catalog) => {
+                  store.patch({ schemaCatalog: catalog });
+                },
+                makeError: store.makeError,
+              }),
             ),
-            readwiseCursor: baseLocal.readwiseCursor,
-          };
-
-          store.dispatch({ type: 'INIT_START', graphKey });
-
-          const pipelineResult = yield* provideSdk(
-            executeConfigSavePipeline({
-              mode: 'initialize',
-              sourceAdapter: deps.sourceAdapter,
-              draftConfig,
-              verifyToken: true,
-              nextToken: localPrefs.readwiseAccessToken,
-              existingConfigPageUuid: snap.configPageUuid,
-              locale: snap.locale,
-              nextLocalState,
-              persistLocalState: persistGraphLocalState,
-              onSchemaCatalogLoaded: (catalog) => {
-                store.patch({ schemaCatalog: catalog });
-              },
-              makeError: store.makeError,
-            }),
           );
 
           if (!pipelineResult.ok) {
-            const failReason =
-              pipelineResult.stage === 'auth' && pipelineResult.isAuthFailure
-                ? localPrefs.readwiseAccessToken.trim().length === 0
-                  ? 'token_missing'
-                  : 'token_invalidated'
-                : previousReason;
-            store.dispatch({
+            store.dispatchGraph({
               type: 'INIT_FAILED',
               graphKey,
-              reason: failReason,
               error: pipelineResult.error,
+              ...(wasInvalidConfig && prevConfigPageUuid !== null
+                ? { configPageUuid: prevConfigPageUuid }
+                : {}),
             });
             return {
               ok: false as const,
@@ -839,34 +1037,25 @@ export function makeGraphSession(
             };
           }
 
+          const nextLocal = store.getSnapshot().localState ?? createDefaultGraphLocalState();
           store.patch({
             graphConfig: pipelineResult.config,
             configPageUuid: pipelineResult.configPageUuid,
-            localState: pipelineResult.localState,
             schemaCatalog: pipelineResult.schemaCatalog,
+            localState: nextLocal,
           });
-
-          yield* tryBindCatalog(
-            pipelineResult.configPageUuid,
-            pipelineResult.localState.readwiseAccessToken,
-            pipelineResult.config.sources.readwiseReader.importRules.includePureFeed,
-          );
-
-          let nextPollAt: string | null = null;
-          if (pipelineResult.localState.autoSyncEnabled) {
-            nextPollAt = yield* scheduler.scheduleAfterInit(
-              pipelineResult.localState.pollIntervalMinutes,
-              (trigger) => handleScheduledTrigger(trigger),
-            );
-          } else {
-            yield* scheduler.clear();
-          }
-
-          store.dispatch({
+          store.dispatchGraph({
             type: 'INIT_SUCCEEDED',
             graphKey,
-            nextPollAt,
+            configPageUuid: pipelineResult.configPageUuid,
           });
+          if (wasInvalidConfig) {
+            yield* connectBootedSources(
+              pipelineResult.configPageUuid,
+              pipelineResult.config,
+              nextLocal,
+            );
+          }
 
           return {
             ok: true as const,
@@ -876,17 +1065,16 @@ export function makeGraphSession(
         }),
       );
 
-    const saveConfig = (
-      nextConfig: GraphSharedConfigV2,
-      localPrefs?: Partial<LocalPrefsInput>,
-    ): Effect.Effect<SaveConfigResult> =>
+    const saveSchemaConfig = (
+      nextConfig: GraphSharedConfigV3,
+    ): Effect.Effect<SaveSchemaResult> =>
       runInSession(
         Effect.gen(function* () {
           const snap = store.getSnapshot();
+          const graphKey = snap.graph.graphKey;
           if (
-            snap.lifecycle.status !== 'enabled' ||
-            snap.graphKey === null ||
-            snap.localState === null
+            (snap.graph.status !== 'ready' && snap.graph.status !== 'invalid_config') ||
+            graphKey === null
           ) {
             const nowMs = yield* Clock.currentTimeMillis;
             return {
@@ -896,7 +1084,7 @@ export function makeGraphSession(
                 {
                   kind: 'invalid_lifecycle_state',
                   operation: 'save_config',
-                  status: snap.lifecycle.status,
+                  status: snap.graph.status,
                 },
                 true,
                 nowMs,
@@ -904,45 +1092,37 @@ export function makeGraphSession(
             };
           }
 
-          const prevToken = snap.localState.readwiseAccessToken;
-          const prevIncludePureFeed =
-            snap.graphConfig?.sources.readwiseReader.importRules.includePureFeed ?? false;
-          const nextToken =
-            localPrefs?.readwiseAccessToken !== undefined
-              ? localPrefs.readwiseAccessToken.trim()
-              : snap.localState.readwiseAccessToken;
-          const verifyToken =
-            localPrefs?.readwiseAccessToken !== undefined && nextToken !== prevToken;
-
-          const nextLocalState: PerGraphLocalState = {
-            ...snap.localState,
-            readwiseAccessToken: nextToken,
-            autoSyncEnabled: localPrefs?.autoSyncEnabled ?? snap.localState.autoSyncEnabled,
-            pollIntervalMinutes:
-              localPrefs?.pollIntervalMinutes !== undefined
-                ? clampPollIntervalMinutes(localPrefs.pollIntervalMinutes)
-                : snap.localState.pollIntervalMinutes,
-            startupDelaySeconds:
-              localPrefs?.startupDelaySeconds !== undefined
-                ? clampStartupDelaySeconds(localPrefs.startupDelaySeconds)
-                : snap.localState.startupDelaySeconds,
-          };
-
-          const pipelineResult = yield* provideSdk(
-            executeConfigSavePipeline({
-              mode: 'save_config',
-              sourceAdapter: deps.sourceAdapter,
-              draftConfig: nextConfig,
-              verifyToken,
-              nextToken,
-              existingConfigPageUuid: snap.configPageUuid,
-              locale: snap.locale,
-              nextLocalState,
-              persistLocalState: persistGraphLocalState,
-              onSchemaCatalogLoaded: (catalog) => {
-                store.patch({ schemaCatalog: catalog });
-              },
-              makeError: store.makeError,
+          const wasInvalidConfig = snap.graph.status === 'invalid_config';
+          const pipelineResult = yield* configWriteLock.withPermit(
+            Effect.gen(function* () {
+              const lockedSnap = store.getSnapshot();
+              const mergedDraft: GraphSharedConfigV3 =
+                lockedSnap.graphConfig !== null &&
+                snap.graphConfig !== null &&
+                lockedSnap.graphConfig !== snap.graphConfig &&
+                nextConfig.sources === snap.graphConfig.sources
+                  ? { ...nextConfig, sources: lockedSnap.graphConfig.sources }
+                  : nextConfig;
+              const result = yield* provideSdk(
+                executeSchemaSavePipeline({
+                  mode: 'save_config',
+                  draftConfig: mergedDraft,
+                  existingConfigPageUuid: lockedSnap.configPageUuid ?? snap.configPageUuid,
+                  locale: lockedSnap.locale,
+                  onSchemaCatalogLoaded: (catalog) => {
+                    store.patch({ schemaCatalog: catalog });
+                  },
+                  makeError: store.makeError,
+                }),
+              );
+              if (result.ok) {
+                store.patch({
+                  graphConfig: result.config,
+                  configPageUuid: result.configPageUuid,
+                  schemaCatalog: result.schemaCatalog,
+                });
+              }
+              return result;
             }),
           );
 
@@ -954,45 +1134,20 @@ export function makeGraphSession(
             };
           }
 
-          store.patch({
-            graphConfig: pipelineResult.config,
-            configPageUuid: pipelineResult.configPageUuid,
-            localState: pipelineResult.localState,
-            schemaCatalog: pipelineResult.schemaCatalog,
-          });
-
-          const nextIncludePureFeed =
-            pipelineResult.config.sources.readwiseReader.importRules.includePureFeed;
-          if (nextToken !== prevToken) {
-            yield* tryBindCatalog(
-              pipelineResult.configPageUuid,
-              nextToken,
-              nextIncludePureFeed,
-            );
-          } else if (nextIncludePureFeed !== prevIncludePureFeed) {
-            yield* forkBg(
-              catalogCoordinator.alignIncludePureFeed({
-                token: nextToken,
-                nextIncludePureFeed,
-                onAuthError: createCatalogAuthErrorHandler(),
-              }),
-            );
-          }
-
-          if (store.getSnapshot().lifecycle.status === 'enabled') {
-            let nextPollAt: string | null = null;
-            if (pipelineResult.localState.autoSyncEnabled) {
-              nextPollAt = yield* scheduler.scheduleNextPoll(
-                pipelineResult.localState.pollIntervalMinutes,
-                (trigger) => handleScheduledTrigger(trigger),
-              );
-            } else {
-              yield* scheduler.clear();
-            }
-            store.dispatch({
-              type: 'SCHEDULE_UPDATED',
-              nextPollAt,
+          if (wasInvalidConfig) {
+            store.dispatchGraph({
+              type: 'BOOT_READY',
+              graphKey,
+              configPageUuid: pipelineResult.configPageUuid,
             });
+            const localAfterSave = store.getSnapshot().localState;
+            if (localAfterSave !== null) {
+              yield* connectBootedSources(
+                pipelineResult.configPageUuid,
+                pipelineResult.config,
+                localAfterSave,
+              );
+            }
           }
 
           return {
@@ -1003,156 +1158,431 @@ export function makeGraphSession(
         }),
       );
 
-    const enableAutoSync = (): Effect.Effect<SyncExecutionOutcome | null> =>
+    const saveSourceSettings = (
+      sourceId: SourceId,
+      input: SaveSourceSettingsInput,
+    ): Effect.Effect<SaveSourceSettingsResult> =>
       runInSession(
         Effect.gen(function* () {
           const snap = store.getSnapshot();
-          if (snap.lifecycle.status === 'syncing') {
-            return activeSyncDeferred !== null ? yield* Deferred.await(activeSyncDeferred) : null;
-          }
           if (
-            snap.lifecycle.status !== 'enabled' ||
-            snap.graphKey === null ||
+            snap.graph.status !== 'ready' ||
+            snap.configPageUuid === null ||
+            snap.graphConfig === null
+          ) {
+            const nowMs = yield* Clock.currentTimeMillis;
+            return {
+              ok: false as const,
+              sourceId,
+              error: store.makeError(
+                SOURCE_ERROR_CODES.schemaNotInitialized,
+                { kind: 'schema_not_initialized' },
+                true,
+                nowMs,
+              ),
+            };
+          }
+
+          const configPageUuid = snap.configPageUuid;
+          const baseLocal = snap.localState ?? createDefaultGraphLocalState();
+          const prevSlice = baseLocal.sources[sourceId];
+          const prevToken = getSourceLocalToken(baseLocal, sourceId);
+          const prevIncludePureFeed =
+            sourceId === 'readwise-reader'
+              ? snap.graphConfig.sources['readwise-reader'].importRules.includePureFeed
+              : false;
+          const nextToken = input.token !== undefined ? input.token.trim() : prevToken;
+          const tokenChanged = input.token !== undefined && nextToken !== prevToken;
+          const shouldVerify = input.token !== undefined && (tokenChanged || !prevSlice.connected);
+
+          if (shouldVerify && nextToken.length === 0) {
+            const nowMs = yield* Clock.currentTimeMillis;
+            return {
+              ok: false as const,
+              sourceId,
+              error: store.makeError(
+                sourceId === 'zotero'
+                  ? SOURCE_ERROR_CODES.zoteroKeyInvalid
+                  : 'READER_AUTH_INVALID',
+                { kind: 'token_missing', sourceId },
+                true,
+                nowMs,
+              ),
+            };
+          }
+
+          const adapter = deps.sourceRegistry.get(sourceId);
+          let shouldResetZoteroCache = false;
+          let zoteroNextUserId: string | null = getSourceUserId(baseLocal, sourceId);
+
+          const pipelineResult = yield* provideSdk(
+            executeSourceSavePipeline({
+              sourceId,
+              sourceAdapter: adapter,
+              verifyCredentials: shouldVerify,
+              credentials: { token: nextToken },
+              makeError: store.makeError,
+              persist: (verified) =>
+                configWriteLock.withPermit(
+                  Effect.gen(function* () {
+                    const latestSnap = store.getSnapshot();
+                    const latestConfig = latestSnap.graphConfig ?? snap.graphConfig!;
+                    let updatedConfig = latestConfig;
+                    let sharedConfigChanged = false;
+
+                    if (sourceId === 'readwise-reader') {
+                      const rwInput = input as SaveReadwiseSourceSettingsInput;
+                      if (rwInput.admission !== undefined || rwInput.importRules !== undefined) {
+                        const nowIso = new Date(yield* Clock.currentTimeMillis).toISOString();
+                        updatedConfig = {
+                          ...latestConfig,
+                          updatedAt: nowIso,
+                          sources: {
+                            ...latestConfig.sources,
+                            'readwise-reader': {
+                              admission:
+                                rwInput.admission ?? latestConfig.sources['readwise-reader'].admission,
+                              importRules:
+                                rwInput.importRules ??
+                                latestConfig.sources['readwise-reader'].importRules,
+                            },
+                          },
+                        };
+                        sharedConfigChanged = true;
+                      }
+                    } else {
+                      const zInput = input as SaveZoteroSourceSettingsInput;
+                      if (zInput.admission !== undefined) {
+                        const nowIso = new Date(yield* Clock.currentTimeMillis).toISOString();
+                        updatedConfig = {
+                          ...latestConfig,
+                          updatedAt: nowIso,
+                          sources: {
+                            ...latestConfig.sources,
+                            zotero: {
+                              admission: zInput.admission,
+                            },
+                          },
+                        };
+                        sharedConfigChanged = true;
+                      }
+                    }
+
+                    if (sharedConfigChanged) {
+                      yield* saveSharedConfig(updatedConfig, configPageUuid, {
+                        locale: latestSnap.locale,
+                      });
+                    }
+
+                    const nextLocal = yield* Effect.tryPromise(async () => {
+                      const all = deps.settingsAdapter.read();
+                      const currentGraphLocal =
+                        all.byConfigPageUuid[configPageUuid] ?? createDefaultGraphLocalState();
+                      const nextGraphLocal = updateSourceSlice(
+                        currentGraphLocal,
+                        sourceId,
+                        (slice) => {
+                          const common = {
+                            connected: verified !== null ? true : slice.connected,
+                            autoSyncEnabled: input.autoSyncEnabled ?? slice.autoSyncEnabled,
+                            pollIntervalMinutes:
+                              input.pollIntervalMinutes !== undefined
+                                ? clampPollIntervalMinutes(input.pollIntervalMinutes)
+                                : slice.pollIntervalMinutes,
+                            startupDelaySeconds:
+                              input.startupDelaySeconds !== undefined
+                                ? clampStartupDelaySeconds(input.startupDelaySeconds)
+                                : slice.startupDelaySeconds,
+                          };
+                          if (sourceId === 'zotero') {
+                            const zSlice = slice as ZoteroLocalState;
+                            let nextKeyInfo: ZoteroKeyInfo | null = zSlice.keyInfo;
+                            let nextCursor = zSlice.cursor;
+                            if (verified?.userId) {
+                              nextKeyInfo = {
+                                userId: verified.userId,
+                                username: verified.username ?? null,
+                                libraryRead: verified.permissions?.library ?? true,
+                                notesRead: verified.permissions?.notes ?? false,
+                              };
+                              if (
+                                zSlice.cursor.userId !== null &&
+                                zSlice.cursor.userId !== verified.userId
+                              ) {
+                                nextCursor = {
+                                  ...createDefaultZoteroCursor(),
+                                  userId: verified.userId,
+                                };
+                                shouldResetZoteroCache = true;
+                              } else if (zSlice.cursor.userId === null) {
+                                nextCursor = {
+                                  ...zSlice.cursor,
+                                  userId: verified.userId,
+                                };
+                              }
+                              zoteroNextUserId = verified.userId;
+                            }
+                            return {
+                              ...zSlice,
+                              ...common,
+                              apiKey: nextToken,
+                              keyInfo: nextKeyInfo,
+                              cursor: nextCursor,
+                            };
+                          }
+                          const rwSlice = slice as ReadwiseLocalState;
+                          return {
+                            ...rwSlice,
+                            ...common,
+                            accessToken: nextToken,
+                          };
+                        },
+                      );
+                      await deps.settingsAdapter.write({
+                        version: 2,
+                        byConfigPageUuid: {
+                          ...all.byConfigPageUuid,
+                          [configPageUuid]: nextGraphLocal,
+                        },
+                      });
+                      return nextGraphLocal;
+                    });
+
+                    store.patch({
+                      graphConfig: updatedConfig,
+                      localState: nextLocal,
+                    });
+
+                    return { config: updatedConfig, localState: nextLocal };
+                  }),
+                ),
+            }),
+          );
+
+          if (!pipelineResult.ok) {
+            return {
+              ok: false as const,
+              sourceId,
+              error: pipelineResult.error,
+            };
+          }
+
+          const nextSlice = pipelineResult.localState.sources[sourceId];
+          const justConnected = !prevSlice.connected && nextSlice.connected;
+          const nextIncludePureFeed =
+            sourceId === 'readwise-reader'
+              ? pipelineResult.config.sources['readwise-reader'].importRules.includePureFeed
+              : false;
+
+          if (sourceId === 'zotero' && shouldResetZoteroCache) {
+            yield* writeLane.cancelActiveSync('zotero', 'user');
+            const zCoord = catalogs.zotero;
+            if (zCoord) {
+              yield* zCoord.unbindGraph().pipe(Effect.catchDefect(() => Effect.void));
+            }
+            yield* deps.catalogStorage.removeDocs(configPageUuid, 'zotero').pipe(Effect.ignore);
+            if (adapter?.catalog?.onCacheReset) {
+              yield* adapter.catalog.onCacheReset().pipe(Effect.ignore);
+            }
+          }
+
+          const coordinator = catalogs[sourceId];
+          if (coordinator && nextSlice.connected && nextToken.length > 0) {
+            if (tokenChanged || justConnected || shouldResetZoteroCache) {
+              yield* tryBindCatalog(
+                sourceId,
+                configPageUuid,
+                nextToken,
+                nextIncludePureFeed,
+                sourceId === 'zotero' ? zoteroNextUserId : undefined,
+              );
+            } else if (
+              sourceId === 'readwise-reader' &&
+              nextIncludePureFeed !== prevIncludePureFeed
+            ) {
+              yield* forkBg(
+                coordinator.alignIncludePureFeed({
+                  token: nextToken,
+                  nextIncludePureFeed,
+                  onAuthError: createCatalogAuthErrorHandler(sourceId),
+                }),
+              );
+            }
+          }
+
+          const latestSnap = store.getSnapshot();
+          const currentSourceStatus = latestSnap.sources[sourceId].status;
+          if (nextSlice.connected && nextToken.length > 0 && latestSnap.graph.status === 'ready') {
+            let nextPollAt: string | null = null;
+            if (nextSlice.autoSyncEnabled) {
+              if (
+                currentSourceStatus === 'idle' ||
+                (currentSourceStatus === 'disconnected' && pipelineResult.verified !== null)
+              ) {
+                nextPollAt = yield* schedulers[sourceId].scheduleNextPoll(
+                  nextSlice.pollIntervalMinutes,
+                  (trigger) => handleScheduledTrigger(sourceId, trigger),
+                );
+              }
+            } else {
+              yield* schedulers[sourceId].clear();
+              yield* writeLane.dropDeferredSync(sourceId);
+            }
+
+            if (currentSourceStatus === 'disconnected' && pipelineResult.verified !== null) {
+              store.dispatchSource(sourceId, {
+                type: 'SOURCE_CONNECTED',
+                nextPollAt,
+              });
+            } else if (currentSourceStatus === 'idle') {
+              store.dispatchSource(sourceId, {
+                type: 'SOURCE_SCHEDULE_UPDATED',
+                nextPollAt,
+              });
+            }
+          } else {
+            yield* schedulers[sourceId].clear();
+          }
+
+          return {
+            ok: true as const,
+            sourceId,
+            config: pipelineResult.config,
+            localState: pipelineResult.localState,
+            verified: pipelineResult.verified,
+          };
+        }),
+      );
+
+    const enableAutoSync = (
+      sourceId: SourceId,
+    ): Effect.Effect<SyncExecutionOutcome | null> =>
+      runInSession(
+        Effect.gen(function* () {
+          const snap = store.getSnapshot();
+          const initialStatus = snap.sources[sourceId].status;
+          if (
+            snap.graph.status !== 'ready' ||
+            (initialStatus !== 'idle' && initialStatus !== 'queued' && initialStatus !== 'syncing') ||
             snap.configPageUuid === null ||
             snap.localState === null
           ) {
             return null;
           }
 
-          const nextLocalState: PerGraphLocalState = {
-            ...snap.localState,
-            autoSyncEnabled: true,
-          };
+          const configPageUuid = snap.configPageUuid;
+          const nextLocal = yield* updateGraphLocalState(configPageUuid, (current) =>
+            updateSourceSlice(current, sourceId, (slice) => ({
+              ...slice,
+              autoSyncEnabled: true,
+            })),
+          ).pipe(Effect.orDie);
 
-          yield* persistGraphLocalState(snap.configPageUuid, nextLocalState).pipe(Effect.orDie);
-          if (store.getSnapshot().lifecycle.status !== 'enabled') {
+          store.patch({ localState: nextLocal });
+
+          const latest = store.getSnapshot();
+          const latestStatus = latest.sources[sourceId].status;
+          if (latest.graph.status !== 'ready') {
+            return null;
+          }
+          if (latestStatus === 'syncing') {
+            const existingDeferred = activeSyncDeferreds[sourceId];
+            return existingDeferred !== undefined ? yield* Deferred.await(existingDeferred) : null;
+          }
+          if (latestStatus !== 'idle') {
             return null;
           }
 
-          store.patch({ localState: nextLocalState });
-          return yield* triggerSync('manual');
+          return yield* triggerSync(sourceId, 'manual');
         }),
       );
 
-    const disableAutoSync = (): Effect.Effect<void> =>
+    const disableAutoSync = (sourceId: SourceId): Effect.Effect<void> =>
       runInSession(
         Effect.gen(function* () {
           const snap = store.getSnapshot();
           if (
-            snap.graphKey === null ||
+            snap.graph.status !== 'ready' ||
             snap.configPageUuid === null ||
-            snap.localState === null ||
-            (snap.lifecycle.status !== 'enabled' &&
-              snap.lifecycle.status !== 'syncing' &&
-              snap.lifecycle.status !== 'importing')
+            snap.localState === null
           ) {
             return;
           }
 
-          yield* scheduler.clear();
+          yield* schedulers[sourceId].clear();
+          yield* writeLane.dropDeferredSync(sourceId);
 
-          const nextLocalState: PerGraphLocalState = {
-            ...snap.localState,
-            autoSyncEnabled: false,
-          };
-          store.patch({ localState: nextLocalState });
-          yield* persistGraphLocalState(snap.configPageUuid, nextLocalState).pipe(Effect.orDie);
+          const nextLocal = yield* updateGraphLocalState(snap.configPageUuid, (current) =>
+            updateSourceSlice(current, sourceId, (slice) => ({
+              ...slice,
+              autoSyncEnabled: false,
+            })),
+          ).pipe(Effect.orDie);
 
-          if (store.getSnapshot().lifecycle.status === 'enabled') {
-            store.dispatch({ type: 'SCHEDULE_UPDATED', nextPollAt: null });
-          }
-        }),
-      );
+          store.patch({ localState: nextLocal });
 
-    const disableForCurrentGraph = (): Effect.Effect<void> =>
-      runInSession(
-        Effect.gen(function* () {
-          yield* writeLane.cancelActiveSync('user');
-          yield* forkBg(catalogCoordinator.cancelActiveScan());
-          yield* scheduler.clear();
-          store.setUiSurface({ kind: 'closed' });
-
-          const snap = store.getSnapshot();
-          if (snap.graphKey !== null) {
-            const nextLocalState: PerGraphLocalState = {
-              ...(snap.localState ?? createDefaultGraphLocalState('fresh_init')),
-              enabled: false,
-            };
-            store.patch({ localState: nextLocalState });
-            if (snap.configPageUuid !== null) {
-              yield* persistGraphLocalState(snap.configPageUuid, nextLocalState).pipe(
-                Effect.orDie,
-              );
-            }
-            store.dispatch({ type: 'USER_DISABLED' });
+          if (store.getSnapshot().sources[sourceId].status === 'idle') {
+            store.dispatchSource(sourceId, { type: 'SOURCE_SCHEDULE_UPDATED', nextPollAt: null });
           }
         }),
       );
 
     const triggerSync = (
+      sourceId: SourceId,
       trigger: SyncTrigger = 'manual',
     ): Effect.Effect<SyncExecutionOutcome | null> =>
       runInSession(
         Effect.gen(function* () {
-          const laneState = writeLane.getState();
-          if (laneState.kind === 'running_sync' && activeSyncDeferred !== null) {
-            return yield* Deferred.await(activeSyncDeferred);
-          }
-
-          const snap = store.getSnapshot();
-          if (laneState.kind === 'preempting_sync' || laneState.kind === 'running_import') {
-            if (snap.graphKey === null || snap.localState === null) {
-              return null;
-            }
-            yield* writeLane.runSync('deferred', trigger, () =>
-              Effect.succeed('completed' as const),
-            );
+          const adapter = deps.sourceRegistry.get(sourceId);
+          if (!adapter) {
             return null;
           }
 
+          const laneState = writeLane.getState();
+          if (laneState.kind === 'running_sync' && laneState.sourceId === sourceId) {
+            const existingDeferred = activeSyncDeferreds[sourceId];
+            return existingDeferred !== undefined ? yield* Deferred.await(existingDeferred) : null;
+          }
+
+          const snap = store.getSnapshot();
+          const sourceState = snap.sources[sourceId];
           if (
-            snap.lifecycle.status !== 'enabled' ||
-            snap.graphKey === null ||
-            snap.localState === null
+            snap.graph.status !== 'ready' ||
+            snap.configPageUuid === null ||
+            snap.localState === null ||
+            sourceState.status === 'disconnected'
           ) {
-            yield* scheduler.clear();
+            yield* schedulers[sourceId].clear();
             return null;
           }
 
           const configPageUuid = snap.configPageUuid;
           const localStateAtStart = snap.localState;
-
-          yield* scheduler.clear();
+          const cursorAtStart = getSourceLocalCursor(localStateAtStart, sourceId);
 
           runSequence += 1;
           const startedAtMs = yield* Clock.currentTimeMillis;
           const runId = `sync-${startedAtMs.toString(36)}-${runSequence.toString(36)}`;
           const outcomeDeferred = yield* Deferred.make<SyncExecutionOutcome | null>();
-          activeSyncDeferred = outcomeDeferred;
 
           let capturedOutcome: SyncExecutionOutcome | null = null;
+          let outcomeResolved = false;
 
           const buildCancelledFallback = (finishedAtMs: number): SyncExecutionOutcome =>
-            buildCancelledSyncOutcome(
-              runId,
-              trigger,
-              startedAtMs,
-              finishedAtMs,
-              localStateAtStart.readwiseCursor,
-            );
-
-          let outcomeResolved = false;
+            buildCancelledSyncOutcome(runId, trigger, startedAtMs, finishedAtMs, cursorAtStart);
 
           const laneExit = yield* Effect.exit(
             provideSdk(
-              writeLane.runSync(runId, trigger, (control) =>
+              writeLane.runSync(sourceId, runId, trigger, (control) =>
                 Effect.gen(function* (): Generator<
                   Effect.Effect<unknown, never, LogseqSdk>,
                   SyncSettlement,
                   unknown
                 > {
-                  store.dispatch({
-                    type: 'SYNC_STARTED',
+                  yield* schedulers[sourceId].clear();
+                  activeSyncDeferreds[sourceId] = outcomeDeferred;
+                  store.dispatchSource(sourceId, {
+                    type: 'SOURCE_SYNC_STARTED',
                     run: {
                       runId,
                       trigger,
@@ -1164,32 +1594,27 @@ export function makeGraphSession(
                     },
                   });
 
+                  const coordinator = catalogs[sourceId];
                   const outcome = (yield* executeSyncRun({
-                    sourceAdapter: deps.sourceAdapter,
+                    sourceAdapter: adapter,
                     localState: localStateAtStart,
                     trigger,
                     runId,
                     control,
+                    ...(coordinator !== undefined ? { catalogCoordinator: coordinator } : {}),
                     onProgress: (progress) => {
                       if (!active) {
                         return;
                       }
-                      store.dispatch({
-                        type: 'SYNC_PROGRESS',
+                      store.dispatchSource(sourceId, {
+                        type: 'SOURCE_SYNC_PROGRESS',
                         ...progress,
                       });
                     },
                   })) as SyncExecutionOutcome;
                   capturedOutcome = outcome;
 
-                  if (outcome.kind === 'completed' && outcome.catalogIngest && active) {
-                    yield* tryIngestCatalogFromSync(
-                      outcome.catalogIngest,
-                      localStateAtStart.readwiseAccessToken,
-                    );
-                  }
-
-                  if (!active || store.getSnapshot().lifecycle.status !== 'syncing') {
+                  if (!active || store.getSnapshot().sources[sourceId].status !== 'syncing') {
                     return outcome.kind === 'completed' && outcome.preempted
                       ? 'preempted'
                       : 'cancelled';
@@ -1208,37 +1633,74 @@ export function makeGraphSession(
                     }
 
                     case 'completed': {
-                      const currentLocal =
-                        store.getSnapshot().localState ?? localStateAtStart;
-                      const nextLocalState: PerGraphLocalState = {
-                        ...currentLocal,
-                        readwiseCursor: outcome.nextCursor,
-                      };
-                      store.patch({ localState: nextLocalState });
-                      if (configPageUuid !== null) {
-                        yield* tryPersistGraphLocalState(configPageUuid, nextLocalState);
-                        if (!active) {
-                          return outcome.preempted ? 'preempted' : 'cancelled';
+                      const shouldWriteCursor = (current: PerGraphLocalState): boolean => {
+                        if (sourceId !== 'zotero' || outcome.nextCursor.kind !== 'zotero') {
+                          return true;
                         }
+                        const currentUserId = current.sources.zotero.cursor.userId;
+                        const startedUserId =
+                          cursorAtStart.kind === 'zotero' ? cursorAtStart.userId : null;
+                        if (currentUserId === startedUserId) {
+                          return true;
+                        }
+                        return (
+                          outcome.nextCursor.userId !== null &&
+                          currentUserId === outcome.nextCursor.userId
+                        );
+                      };
+                      const applyCursorIfMatching = (
+                        current: PerGraphLocalState,
+                      ): PerGraphLocalState =>
+                        shouldWriteCursor(current)
+                          ? updateSourceSlice(current, sourceId, (slice) =>
+                              sourceId === 'zotero'
+                                ? {
+                                    ...(slice as ZoteroLocalState),
+                                    cursor: outcome.nextCursor as ZoteroLocalState['cursor'],
+                                  }
+                                : {
+                                    ...(slice as ReadwiseLocalState),
+                                    cursor: outcome.nextCursor as ReadwiseLocalState['cursor'],
+                                  },
+                            )
+                          : current;
+
+                      const currentLocal = store.getSnapshot().localState ?? localStateAtStart;
+                      const patchedLocal = applyCursorIfMatching(currentLocal);
+                      if (patchedLocal !== currentLocal) {
+                        store.patch({ localState: patchedLocal });
+                      }
+                      const persisted = (yield* tryUpdateGraphLocalState(
+                        configPageUuid,
+                        applyCursorIfMatching,
+                        buildTokenSecrets(getSourceLocalToken(localStateAtStart, sourceId)),
+                      )) as PerGraphLocalState | null;
+                      if (!active) {
+                        return outcome.preempted ? 'preempted' : 'cancelled';
+                      }
+                      const finalLocal = persisted ?? patchedLocal;
+                      if (persisted !== null) {
+                        store.patch({ localState: persisted });
                       }
 
                       if (outcome.preempted) {
-                        store.dispatch({ type: 'SYNC_PREEMPTED' });
+                        store.dispatchSource(sourceId, { type: 'SOURCE_SYNC_PREEMPTED' });
                         return 'preempted';
                       }
 
+                      const finalSlice = finalLocal.sources[sourceId];
                       let nextPollAt: string | null = null;
-                      if (nextLocalState.autoSyncEnabled) {
-                        nextPollAt = (yield* scheduler.scheduleNextPoll(
-                          nextLocalState.pollIntervalMinutes,
-                          (nextTrigger) => handleScheduledTrigger(nextTrigger),
+                      if (finalSlice.autoSyncEnabled) {
+                        nextPollAt = (yield* schedulers[sourceId].scheduleNextPoll(
+                          finalSlice.pollIntervalMinutes,
+                          (nextTrigger) => handleScheduledTrigger(sourceId, nextTrigger),
                         )) as string;
                       } else {
-                        yield* scheduler.clear();
+                        yield* schedulers[sourceId].clear();
                       }
 
-                      store.dispatch({
-                        type: 'SYNC_COMPLETED',
+                      store.dispatchSource(sourceId, {
+                        type: 'SOURCE_SYNC_COMPLETED',
                         report: outcome.report,
                         nextPollAt,
                       });
@@ -1251,8 +1713,8 @@ export function makeGraphSession(
           ).pipe(
             Effect.onInterrupt(() =>
               Effect.gen(function* () {
-                if (activeSyncDeferred === outcomeDeferred) {
-                  activeSyncDeferred = null;
+                if (activeSyncDeferreds[sourceId] === outcomeDeferred) {
+                  delete activeSyncDeferreds[sourceId];
                 }
                 if (!outcomeResolved) {
                   outcomeResolved = true;
@@ -1265,8 +1727,8 @@ export function makeGraphSession(
             ),
           );
 
-          if (activeSyncDeferred === outcomeDeferred) {
-            activeSyncDeferred = null;
+          if (activeSyncDeferreds[sourceId] === outcomeDeferred) {
+            delete activeSyncDeferreds[sourceId];
           }
 
           let resolvedOutcome: SyncExecutionOutcome | null;
@@ -1287,14 +1749,43 @@ export function makeGraphSession(
         }),
       );
 
-    const cancelSync = (): boolean => {
+    const cancelSync = (sourceId: SourceId): boolean => {
       const state = writeLane.getState();
-      if (state.kind !== 'running_sync' && state.kind !== 'preempting_sync') {
+      const hasDeferred = writeLane.getDeferredSyncs().has(sourceId);
+      const isMatchingActive =
+        (state.kind === 'running_sync' && state.sourceId === sourceId) ||
+        (state.kind === 'preempting_sync' && state.interruptedSourceId === sourceId);
+      if (!isMatchingActive && !hasDeferred) {
         return false;
       }
+      const cancelQueuedOnly = !isMatchingActive && hasDeferred;
       Effect.runFork(
         Effect.provideService(
-          forkBg(Effect.asVoid(writeLane.cancelActiveSync('user'))),
+          forkBg(
+            Effect.gen(function* () {
+              yield* writeLane.cancelActiveSync(sourceId, 'user');
+              if (!active || !cancelQueuedOnly) {
+                return;
+              }
+              const snap = store.getSnapshot();
+              const slice = snap.localState?.sources[sourceId];
+              if (
+                snap.graph.status === 'ready' &&
+                snap.sources[sourceId].status === 'idle' &&
+                slice?.autoSyncEnabled &&
+                schedulers[sourceId].getNextPollAt() === null
+              ) {
+                const nextPollAt = yield* schedulers[sourceId].scheduleNextPoll(
+                  slice.pollIntervalMinutes,
+                  (trigger) => handleScheduledTrigger(sourceId, trigger),
+                );
+                store.dispatchSource(sourceId, {
+                  type: 'SOURCE_SCHEDULE_UPDATED',
+                  nextPollAt,
+                });
+              }
+            }),
+          ),
           Clock.Clock,
           clock,
         ),
@@ -1302,45 +1793,68 @@ export function makeGraphSession(
       return true;
     };
 
-    const cancelPickerScanIfNeeded = (): Effect.Effect<void> =>
-      catalogCoordinator.getView().freshness.kind !== 'rebuilding'
-        ? forkBg(catalogCoordinator.cancelActiveScan())
+    const cancelPickerScanIfNeeded = (sourceId: SourceId): Effect.Effect<void> => {
+      const coordinator = catalogs[sourceId];
+      if (!coordinator) {
+        return Effect.void;
+      }
+      return coordinator.getView().freshness.kind !== 'rebuilding'
+        ? forkBg(coordinator.cancelActiveScan())
         : Effect.void;
+    };
 
-    const openImportPicker = (slashEventUuid?: string): Effect.Effect<OpenImportPickerResult> =>
+    const isAnySourceImporting = (snap: ControllerSnapshot): boolean =>
+      SOURCE_IDS.some((id) => snap.sources[id].status === 'importing');
+
+    const openImportPicker = (
+      sourceId: SourceId,
+      slashEventUuid?: string,
+    ): Effect.Effect<OpenImportPickerResult> =>
       runInSession(
         Effect.gen(function* () {
           yield* store.refreshLocale();
           const snap = store.getSnapshot();
 
-          switch (snap.lifecycle.status) {
+          switch (snap.graph.status) {
             case 'unsupported_graph':
               return pickerError('unsupported_graph', { kind: 'picker_unsupported_graph' });
             case 'booting':
             case 'initializing':
               return pickerError('booting', { kind: 'picker_booting' });
-            case 'importing':
-              return pickerError('busy_importing', { kind: 'picker_busy_importing' });
-            case 'disabled': {
-              if (snap.lifecycle.reason === 'token_invalidated') {
-                return pickerError('token_invalidated', { kind: 'picker_token_invalidated' });
-              }
-              if (snap.lifecycle.reason === 'invalid_config') {
-                return pickerError('invalid_config', { kind: 'picker_invalid_config' });
-              }
+            case 'invalid_config':
+              return pickerError('invalid_config', { kind: 'picker_invalid_config' });
+            case 'uninitialized':
               return pickerError('not_initialized', { kind: 'picker_not_initialized' });
-            }
-            case 'enabled':
-            case 'syncing':
+            case 'ready':
               break;
+          }
+
+          if (isAnySourceImporting(snap)) {
+            return pickerError('busy_importing', { kind: 'picker_busy_importing' });
+          }
+
+          const adapter = deps.sourceRegistry.get(sourceId);
+          if (!adapter) {
+            return pickerError('not_configured', { kind: 'source_not_configured', sourceId });
+          }
+
+          const sourceState = snap.sources[sourceId];
+          if (sourceState.status === 'disconnected') {
+            if (sourceState.reason === 'token_invalidated') {
+              return pickerError('token_invalidated', {
+                kind: 'picker_token_invalidated',
+                sourceId,
+              });
+            }
+            return pickerError('not_configured', { kind: 'source_not_configured', sourceId });
           }
 
           if (
             snap.graphConfig === null ||
             snap.localState === null ||
-            snap.localState.readwiseAccessToken.trim().length === 0
+            getSourceLocalToken(snap.localState, sourceId).trim().length === 0
           ) {
-            return pickerError('not_initialized', { kind: 'picker_not_initialized' });
+            return pickerError('not_configured', { kind: 'source_not_configured', sourceId });
           }
 
           const editorContext = yield* provideSdk(captureEditorContext(slashEventUuid));
@@ -1349,59 +1863,78 @@ export function makeGraphSession(
           }
           const latest = store.getSnapshot();
           if (
-            (latest.lifecycle.status !== 'enabled' && latest.lifecycle.status !== 'syncing') ||
+            latest.graph.status !== 'ready' ||
+            latest.sources[sourceId].status === 'disconnected' ||
             latest.graphConfig === null ||
             latest.localState === null
           ) {
             return pickerError('booting', { kind: 'picker_graph_state_changed' });
           }
 
-          store.setUiSurface({ kind: 'import_picker', editorContext });
+          store.setUiSurface({ kind: 'import_picker', sourceId, editorContext });
 
-          yield* forkBg(
-            catalogCoordinator.ensureFreshForPicker({
-              token: latest.localState.readwiseAccessToken,
-              includePureFeed:
-                latest.graphConfig.sources.readwiseReader.importRules.includePureFeed,
-              onAuthError: createCatalogAuthErrorHandler(),
-            }),
-          );
+          const coordinator = catalogs[sourceId];
+          if (coordinator) {
+            yield* forkBg(
+              coordinator.ensureFreshForPicker({
+                token: getSourceLocalToken(latest.localState, sourceId),
+                ...(sourceId === 'readwise-reader'
+                  ? {
+                      includePureFeed:
+                        latest.graphConfig.sources['readwise-reader'].importRules.includePureFeed,
+                    }
+                  : {
+                      userId: getSourceUserId(latest.localState, 'zotero'),
+                    }),
+                onAuthError: createCatalogAuthErrorHandler(sourceId),
+              }),
+            );
+          }
 
           return { ok: true as const };
         }),
       );
 
-    const loadLocalAnchoredReferences = (): Effect.Effect<
-      ReadonlyMap<string, ReferencePageIdentity>
-    > => runInSession(provideSdk(loadAnchoredReferenceIndex()).pipe(Effect.orDie));
+    const loadLocalAnchoredReferences = (
+      sourceId: SourceId,
+    ): Effect.Effect<ReadonlyMap<string, ReferencePageIdentity>> =>
+      runInSession(provideSdk(loadAnchoredReferenceIndex(sourceId)).pipe(Effect.orDie));
 
     const confirmImport = (
+      sourceId: SourceId,
       remoteDocId: string,
       titleHint?: string,
     ): Effect.Effect<ConfirmImportResult> =>
       runInSession(
         Effect.gen(function* () {
           const snap = store.getSnapshot();
-          if (snap.lifecycle.status === 'importing') {
+          if (isAnySourceImporting(snap)) {
             return confirmImportError('unavailable', { kind: 'import_unavailable_busy' });
           }
+          const adapter = deps.sourceRegistry.get(sourceId);
           if (
-            (snap.lifecycle.status !== 'enabled' && snap.lifecycle.status !== 'syncing') ||
-            snap.graphKey === null ||
+            !adapter ||
+            snap.graph.status !== 'ready' ||
+            snap.sources[sourceId].status === 'disconnected' ||
+            snap.configPageUuid === null ||
             snap.graphConfig === null ||
             snap.localState === null ||
-            snap.localState.readwiseAccessToken.trim().length === 0
+            getSourceLocalToken(snap.localState, sourceId).trim().length === 0
           ) {
             return confirmImportError('unavailable', { kind: 'import_unavailable_not_ready' });
           }
 
           const configPageUuid = snap.configPageUuid;
           const localStateAtStart = snap.localState;
-          const token = localStateAtStart.readwiseAccessToken;
+          const token = getSourceLocalToken(localStateAtStart, sourceId);
+          const userId = getSourceUserId(localStateAtStart, sourceId);
           const editorContext =
-            snap.uiSurface.kind === 'import_picker' ? snap.uiSurface.editorContext : null;
-          const catalogTitle = catalogCoordinator
-            .getView()
+            snap.uiSurface.kind === 'import_picker' && snap.uiSurface.sourceId === sourceId
+              ? snap.uiSurface.editorContext
+              : null;
+          const coordinator = catalogs[sourceId];
+          const catalogTitle = coordinator
+            ?.getView()
             .entries.find((entry) => entry.remoteDocId === remoteDocId)?.title;
           const resolvedTitleHint =
             titleHint !== undefined && titleHint.trim().length > 0
@@ -1412,26 +1945,33 @@ export function makeGraphSession(
           const nowMs = yield* Clock.currentTimeMillis;
           const importId = `import-${nowMs.toString(36)}-${runSequence.toString(36)}`;
 
-          yield* forkBg(catalogCoordinator.cancelActiveScan());
+          if (coordinator) {
+            yield* forkBg(coordinator.cancelActiveScan());
+          }
 
           const importExit = yield* Effect.exit(
             provideSdk(
               writeLane.runImport<ConfirmImportResult, never, LogseqSdk>({
+                sourceId,
                 importId,
                 remoteDocId,
                 task: Effect.gen(function* () {
                   const currentSnap = store.getSnapshot();
-                  if (currentSnap.lifecycle.status !== 'enabled') {
+                  const currentSource = currentSnap.sources[sourceId];
+                  if (
+                    currentSnap.graph.status !== 'ready' ||
+                    (currentSource.status !== 'idle' && currentSource.status !== 'queued')
+                  ) {
                     if (
-                      currentSnap.lifecycle.status === 'disabled' &&
-                      currentSnap.lifecycle.reason === 'token_invalidated'
+                      currentSource.status === 'disconnected' &&
+                      currentSource.reason === 'token_invalidated'
                     ) {
-                      const descriptor: ErrorDescriptor =
-                        currentSnap.lifecycle.lastError?.descriptor ?? { kind: 'token_invalid' };
+                      const descriptor: ErrorDescriptor = currentSource.lastError?.descriptor ?? {
+                        kind: 'token_invalid',
+                        sourceId,
+                      };
                       return confirmImportError('token_invalidated', descriptor, {
-                        ...(currentSnap.lifecycle.lastError
-                          ? { error: currentSnap.lifecycle.lastError }
-                          : {}),
+                        ...(currentSource.lastError ? { error: currentSource.lastError } : {}),
                       });
                     }
                     return confirmImportError('unavailable', {
@@ -1440,8 +1980,8 @@ export function makeGraphSession(
                   }
 
                   const startedAtMs = yield* Clock.currentTimeMillis;
-                  store.dispatch({
-                    type: 'IMPORT_STARTED',
+                  store.dispatchSource(sourceId, {
+                    type: 'SOURCE_IMPORT_STARTED',
                     activeImport: {
                       importId,
                       remoteDocId,
@@ -1452,16 +1992,17 @@ export function makeGraphSession(
                   });
 
                   const outcome = yield* executeImportRun({
-                    sourceAdapter: deps.sourceAdapter,
+                    sourceAdapter: adapter,
                     token,
+                    ...(userId !== null ? { userId } : {}),
                     remoteDocId,
-                    catalogCoordinator,
+                    ...(coordinator !== undefined ? { catalogCoordinator: coordinator } : {}),
                     onPhase: (phase, detail) => {
                       if (!active) {
                         return;
                       }
-                      store.dispatch({
-                        type: 'IMPORT_PROGRESS',
+                      store.dispatchSource(sourceId, {
+                        type: 'SOURCE_IMPORT_PROGRESS',
                         phase,
                         ...(detail !== undefined ? { detail } : {}),
                       });
@@ -1470,8 +2011,8 @@ export function makeGraphSession(
 
                   switch (outcome.kind) {
                     case 'imported': {
-                      store.dispatch({
-                        type: 'IMPORT_PROGRESS',
+                      store.dispatchSource(sourceId, {
+                        type: 'SOURCE_IMPORT_PROGRESS',
                         phase: 'inserting_ref',
                         title: outcome.page.title,
                       });
@@ -1484,7 +2025,7 @@ export function makeGraphSession(
                       );
 
                       if (!insertOutcome.ok && typeof deps.sdk.UI?.showMsg === 'function') {
-                        const insertMessage = formatErrorDescriptor(
+                        const insertMessage = safeFormatDescriptor(
                           store.getSnapshot().locale,
                           insertOutcome.descriptor,
                         );
@@ -1495,9 +2036,9 @@ export function makeGraphSession(
                         );
                       }
 
-                      store.dispatch({
-                        type: 'IMPORT_COMPLETED',
-                        nextPollAt: scheduler.getNextPollAt(),
+                      store.dispatchSource(sourceId, {
+                        type: 'SOURCE_IMPORT_COMPLETED',
+                        nextPollAt: schedulers[sourceId].getNextPollAt(),
                       });
 
                       return {
@@ -1535,12 +2076,15 @@ export function makeGraphSession(
                     case 'not_found':
                     case 'transient_error':
                     case 'cancelled': {
-                      store.dispatch({
-                        type: 'IMPORT_COMPLETED',
-                        nextPollAt: scheduler.getNextPollAt(),
+                      store.dispatchSource(sourceId, {
+                        type: 'SOURCE_IMPORT_COMPLETED',
+                        nextPollAt: schedulers[sourceId].getNextPollAt(),
                       });
                       if (outcome.kind === 'not_found') {
-                        return confirmImportError('not_found', { kind: 'import_not_found' });
+                        return confirmImportError('not_found', {
+                          kind: 'import_not_found',
+                          sourceId,
+                        });
                       }
                       if (outcome.kind === 'cancelled') {
                         return confirmImportError('cancelled', { kind: 'import_cancelled' });
@@ -1551,12 +2095,6 @@ export function makeGraphSession(
                     }
                   }
                 }),
-                onResumeSync: (trigger) =>
-                  Effect.gen(function* () {
-                    if (active && store.getSnapshot().lifecycle.status === 'enabled') {
-                      yield* Effect.asVoid(triggerSync(trigger));
-                    }
-                  }),
               }),
             ),
           );
@@ -1584,10 +2122,10 @@ export function makeGraphSession(
             secrets,
             detail,
           );
-          if (active && store.getSnapshot().lifecycle.status === 'importing') {
-            store.dispatch({
-              type: 'IMPORT_COMPLETED',
-              nextPollAt: scheduler.getNextPollAt(),
+          if (active && store.getSnapshot().sources[sourceId].status === 'importing') {
+            store.dispatchSource(sourceId, {
+              type: 'SOURCE_IMPORT_COMPLETED',
+              nextPollAt: schedulers[sourceId].getNextPollAt(),
             });
           }
           return confirmImportError('transient_error', userError.descriptor, {
@@ -1596,23 +2134,108 @@ export function makeGraphSession(
         }),
       );
 
-    const rebuildCatalogCache = (): Effect.Effect<void> =>
+    const rebuildCatalogCache = (sourceId: SourceId): Effect.Effect<void> =>
       runInSession(
         Effect.gen(function* () {
+          const coordinator = catalogs[sourceId];
           const snap = store.getSnapshot();
           if (
-            (snap.lifecycle.status !== 'enabled' && snap.lifecycle.status !== 'syncing') ||
+            !coordinator ||
+            snap.graph.status !== 'ready' ||
+            snap.sources[sourceId].status === 'disconnected' ||
             snap.graphConfig === null ||
-            snap.localState === null ||
-            snap.localState.readwiseAccessToken.trim().length === 0
+            snap.localState === null
           ) {
             return;
           }
-          yield* catalogCoordinator.rebuildFull({
-            token: snap.localState.readwiseAccessToken,
-            includePureFeed: snap.graphConfig.sources.readwiseReader.importRules.includePureFeed,
-            onAuthError: createCatalogAuthErrorHandler(),
+          const token = getSourceLocalToken(snap.localState, sourceId);
+          if (token.trim().length === 0) {
+            return;
+          }
+          yield* coordinator.rebuildFull({
+            token,
+            ...(sourceId === 'readwise-reader'
+              ? {
+                  includePureFeed:
+                    snap.graphConfig.sources['readwise-reader'].importRules.includePureFeed,
+                }
+              : {
+                  userId: getSourceUserId(snap.localState, 'zotero'),
+                }),
+            onAuthError: createCatalogAuthErrorHandler(sourceId),
           });
+        }),
+      );
+
+    const loadSourceCollections = (
+      sourceId: SourceId,
+    ): Effect.Effect<readonly SourceCollectionOption[], unknown> =>
+      runInSession(
+        Effect.gen(function* () {
+          const adapter = deps.sourceRegistry.get(sourceId);
+          if (!adapter?.listCollections) {
+            return [];
+          }
+          const snap = store.getSnapshot();
+          if (
+            snap.graph.status !== 'ready' ||
+            snap.sources[sourceId].status === 'disconnected' ||
+            snap.localState === null
+          ) {
+            return [];
+          }
+          const token = getSourceLocalToken(snap.localState, sourceId);
+          if (token.trim().length === 0) {
+            return [];
+          }
+          const userId = getSourceUserId(snap.localState, sourceId);
+          return yield* adapter
+            .listCollections(
+              { token, ...(userId !== null ? { userId } : {}) },
+              snap.configPageUuid,
+            )
+            .pipe(
+              Effect.catch((error) =>
+                Effect.gen(function* () {
+                  const secrets = buildTokenSecrets(token);
+                  yield* logRedacted(
+                    '[logseq-folio] failed to load source collections',
+                    secrets,
+                    error,
+                  );
+                  const nowMs = yield* Clock.currentTimeMillis;
+                  const detail = redactError(error, secrets);
+                  const userError =
+                    error instanceof SourceAuthError
+                      ? store.makeError(
+                          error.code,
+                          mapSourceAuthDescriptor(sourceId, error),
+                          true,
+                          nowMs,
+                          secrets,
+                          error.message,
+                        )
+                      : error instanceof SourceRateLimitError
+                        ? store.makeError(
+                            error.code,
+                            { kind: 'rate_limited' },
+                            true,
+                            nowMs,
+                            secrets,
+                            error.message,
+                          )
+                        : store.makeError(
+                            'CATALOG_REFRESH_FAILED',
+                            { kind: 'catalog_refresh_failed' },
+                            true,
+                            nowMs,
+                            secrets,
+                            detail,
+                          );
+                  return yield* Effect.fail(Object.assign(new Error(detail), { userError }));
+                }),
+              ),
+            );
         }),
       );
 
@@ -1623,11 +2246,11 @@ export function makeGraphSession(
             return;
           }
           active = false;
-          unsubscribeCatalog();
+          unsubscribeAllCatalogs();
           yield* FiberSet.clear(opsFibers);
           yield* FiberSet.clear(bgFibers);
           yield* writeLane.abortAll(reason);
-          yield* scheduler.clear();
+          yield* stopAllSchedulersAndDeferred();
           yield* Scope.close(scope, Exit.void);
         }),
       );
@@ -1638,11 +2261,11 @@ export function makeGraphSession(
       close,
       bootSequence,
       refreshSchemaCatalog,
-      initializeAndEnable,
-      saveConfig,
+      initializeSchema,
+      saveSchemaConfig,
+      saveSourceSettings,
       enableAutoSync,
       disableAutoSync,
-      disableForCurrentGraph,
       triggerSync,
       cancelSync,
       cancelPickerScanIfNeeded,
@@ -1650,6 +2273,7 @@ export function makeGraphSession(
       loadLocalAnchoredReferences,
       confirmImport,
       rebuildCatalogCache,
+      loadSourceCollections,
     };
   });
 }

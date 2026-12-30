@@ -5,6 +5,7 @@ import {
   compareEntriesDesc,
   createInitialCatalogState,
   evictCatalogDoc,
+  evictCatalogDocs,
   hydrateDocsState,
   projectCatalogView,
   pruneCatalogEntries,
@@ -16,7 +17,7 @@ import {
   upsertCatalogEntries,
 } from '../../src/catalog/catalog-reducer';
 import { filterAndRankCatalog } from '../../src/catalog/search';
-import type { CatalogDocsCacheV1, CatalogEntry } from '../../src/catalog/types';
+import type { CatalogDocsCacheV2, CatalogEntry } from '../../src/catalog/types';
 
 function makeEntry(overrides: Partial<CatalogEntry> & { remoteDocId: string }): CatalogEntry {
   const updatedAt = overrides.updatedAt ?? '2026-12-07T10:00:00.000Z';
@@ -61,13 +62,15 @@ describe('catalog-reducer (pure sync)', () => {
     expect(projectCatalogView(freshnessUpdated).entries).toBe(view1.entries);
   });
 
-  it('hydrates, resets, replaces, prunes, evicts, and serializes CatalogDocsCacheV1 cleanly', () => {
-    const persisted: CatalogDocsCacheV1 = {
-      version: 1,
+  it('hydrates, resets, replaces, prunes, evicts, and serializes CatalogDocsCacheV2 cleanly', () => {
+    const persisted: CatalogDocsCacheV2 = {
+      version: 2,
+      sourceId: 'readwise-reader',
       tokenFingerprint: 'fp-1234567890abcd',
       includesPureFeed: true,
       completeness: 'complete',
       lastUpdatedAfter: '2026-12-07T10:00:00.000Z',
+      lastVersion: 7,
       lastSyncedAt: '2026-12-07T10:00:00.000Z',
       entries: [
         makeEntry({ remoteDocId: 'doc-1', location: 'later', sortTimestampMs: 100 }),
@@ -82,15 +85,19 @@ describe('catalog-reducer (pure sync)', () => {
     };
 
     const bound = bindCatalogGraphState('cfg-1', false);
+    expect(bound.lastVersion).toBeNull();
     expect(toCatalogDocsCache(bound)).toBeNull();
 
     const hydrated = hydrateDocsState(bound, persisted, persisted.tokenFingerprint);
     expect(hydrated.freshness.kind).toBe('ready');
+    expect(hydrated.lastVersion).toBe(7);
     expect(hydrated.sortedEntries.map((e) => e.remoteDocId)).toEqual(['doc-feed', 'doc-1']);
-    expect(toCatalogDocsCache(hydrated)?.entries.map((e) => e.remoteDocId)).toEqual([
-      'doc-feed',
-      'doc-1',
-    ]);
+    const serialized = toCatalogDocsCache(hydrated);
+    expect(serialized?.version).toBe(2);
+    expect(serialized?.sourceId).toBe('readwise-reader');
+    expect(serialized?.lastVersion).toBe(7);
+    expect(serialized?.entries.map((e) => e.remoteDocId)).toEqual(['doc-feed', 'doc-1']);
+    expect(toCatalogDocsCache(hydrated, 'zotero')?.sourceId).toBe('zotero');
 
     const pruned = pruneCatalogEntries(hydrated, (e) => e.location === 'feed');
     expect(pruned.removed).toBe(true);
@@ -107,17 +114,26 @@ describe('catalog-reducer (pure sync)', () => {
 
     const replaced = replaceCatalogEntries(evictedHit.state, [
       makeEntry({ remoteDocId: 'doc-new', sortTimestampMs: 500 }),
+      makeEntry({ remoteDocId: 'doc-keep', sortTimestampMs: 400 }),
+      makeEntry({ remoteDocId: 'doc-drop', sortTimestampMs: 300 }),
     ]);
-    expect(replaced.sortedEntries.map((e) => e.remoteDocId)).toEqual(['doc-new']);
+    const batchEvicted = evictCatalogDocs(replaced, ['doc-new', 'missing', 'doc-drop', 'doc-new']);
+    expect(batchEvicted.removedIds).toEqual(['doc-new', 'doc-drop']);
+    expect(batchEvicted.state.sortedEntries.map((e) => e.remoteDocId)).toEqual(['doc-keep']);
 
-    const patched = applyCatalogPatch(replaced, { includesPureFeed: false });
+    const patched = applyCatalogPatch(batchEvicted.state, {
+      includesPureFeed: false,
+      lastVersion: 15,
+    });
     expect(patched.includesPureFeed).toBe(false);
-    expect(patched.sortedEntries).toBe(replaced.sortedEntries);
+    expect(patched.lastVersion).toBe(15);
+    expect(patched.sortedEntries).toBe(batchEvicted.state.sortedEntries);
 
     const reset = resetCatalogCacheState(patched, 'fp-new', true);
     expect(reset.boundConfigPageUuid).toBe('cfg-1');
     expect(reset.docsById.size).toBe(0);
     expect(reset.completeness).toBeNull();
+    expect(reset.lastVersion).toBeNull();
 
     const unbound = unbindCatalogGraphState();
     expect(unbound).toEqual(createInitialCatalogState(false));

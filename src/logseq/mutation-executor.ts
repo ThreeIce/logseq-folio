@@ -89,6 +89,8 @@ function runWriteStep<T>(
 export interface ResolvedTempRef {
   readonly entityId: number;
   readonly uuid: string;
+  readonly alreadyKnown?: boolean;
+  readonly appliedTagIdents?: ReadonlySet<string>;
 }
 
 export interface MutationExecutionContext {
@@ -187,7 +189,12 @@ function applyAddTags(
 ): Effect.Effect<void, MutationStepError, LogseqSdk> {
   return Effect.gen(function* () {
     const sdk = yield* LogseqSdk;
+    const seen = new Set<string>();
     for (const tagIdent of tagIdents) {
+      if (tagIdent.length === 0 || seen.has(tagIdent)) {
+        continue;
+      }
+      seen.add(tagIdent);
       const tagId = ctx.tagUuidByIdent.get(tagIdent) ?? tagIdent;
       yield* runWriteStep(
         `add-tag(${tagIdent})`,
@@ -220,9 +227,17 @@ function applyPropertyWrite(
           valuePreview: previewValue(previewTarget),
         }),
         async () => {
-          const entityIds = write.nodeRefs
+          const rawEntityIds = write.nodeRefs
             ? write.nodeRefs.map((ref) => resolveEntityRef(ref, tempRefs).entityId)
             : [...extractEntityIds(write.value)];
+          const seenIds = new Set<number>();
+          const entityIds: number[] = [];
+          for (const id of rawEntityIds) {
+            if (!seenIds.has(id)) {
+              seenIds.add(id);
+              entityIds.push(id);
+            }
+          }
           previewTarget = entityIds;
           await sdk.Editor.upsertBlockProperty(targetUuid, write.propIdent, entityIds, {
             entityId: true,
@@ -600,7 +615,7 @@ export function executeDocumentMutationPlan(
             () => ({
               tempId: op.tempId,
               titlePreview: truncatePreview(op.title),
-              tagIdent: op.tagIdent,
+              tagIdents: op.tagIdents,
             }),
             async () => {
               const created = await sdk.Editor.createPage(op.title, undefined, { redirect: false });
@@ -612,11 +627,20 @@ export function executeDocumentMutationPlan(
           );
           counters.writeCalls += 1;
           const alreadyKnown = isKnownPageUuid(page.uuid, ctx, tempRefs);
-          tempRefs.set(op.tempId, { entityId: page.id, uuid: page.uuid });
+          const appliedTagIdents = new Set<string>();
+          tempRefs.set(op.tempId, {
+            entityId: page.id,
+            uuid: page.uuid,
+            alreadyKnown,
+            ...(alreadyKnown ? {} : { appliedTagIdents }),
+          });
           if (!alreadyKnown) {
             counters.createdPages += 1;
-            if (op.tagIdent !== null) {
-              yield* applyAddTags(page.uuid, [op.tagIdent], ctx, counters);
+            if (op.tagIdents.length > 0) {
+              yield* applyAddTags(page.uuid, op.tagIdents, ctx, counters);
+              for (const tagIdent of op.tagIdents) {
+                appliedTagIdents.add(tagIdent);
+              }
             }
           }
           break;
@@ -717,6 +741,24 @@ export function executeDocumentMutationPlan(
 
         case 'add-tags': {
           const target = yield* resolveEntityRefEffect('add-tags', op.target, tempRefs);
+          if (op.target.kind === 'temp') {
+            if (target.alreadyKnown) {
+              break;
+            }
+            const remaining = target.appliedTagIdents
+              ? op.tagIdents.filter((ident) => !target.appliedTagIdents!.has(ident))
+              : op.tagIdents;
+            if (remaining.length === 0) {
+              break;
+            }
+            yield* applyAddTags(target.uuid, remaining, ctx, counters);
+            if (target.appliedTagIdents instanceof Set) {
+              for (const ident of remaining) {
+                target.appliedTagIdents.add(ident);
+              }
+            }
+            break;
+          }
           yield* applyAddTags(target.uuid, op.tagIdents, ctx, counters);
           recordExistingMutation(op.target, 'auto', ctx, counters);
           break;

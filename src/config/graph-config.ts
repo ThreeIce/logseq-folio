@@ -4,22 +4,31 @@ import * as Result from 'effect/Result';
 import * as Schema from 'effect/Schema';
 import * as SchemaGetter from 'effect/SchemaGetter';
 import {
+  DEFAULT_PROP_KEYS,
+  DEFAULT_PROP_SLOT_OPTIONS,
   NODE_PROP_SLOTS,
+  PROP_SPECS,
   PUBLIC_PROP_SLOTS,
   PUBLIC_TAG_SLOTS,
 } from '../domain/schema-specs';
 import type {
+  DefaultPropKey,
   NodePropSlot,
   PropEnablementMap,
+  PropSlotOptions,
   PublicPropSlot,
   PublicTagSlot,
+  SourceId,
+  TagEnablementMap,
 } from '../domain/types';
 
 const NonEmptyTrimmedString = Schema.String.check(
   Schema.makeFilter((value) => value.trim().length > 0 || 'Expected a non-empty string'),
 );
 
-const DefaultBindingTargetSchema = Schema.Struct({
+export const DefaultPropKeySchema = Schema.Literals(DEFAULT_PROP_KEYS);
+
+const DefaultTagBindingTargetSchema = Schema.Struct({
   mode: Schema.Literal('default'),
   resolvedIdent: Schema.optional(NonEmptyTrimmedString),
 }).pipe(
@@ -33,37 +42,79 @@ const DefaultBindingTargetSchema = Schema.Struct({
   }),
 );
 
+const DefaultPropBindingTargetSchema = Schema.Struct({
+  mode: Schema.Literal('default'),
+  defaultKey: DefaultPropKeySchema,
+  resolvedIdent: Schema.optional(NonEmptyTrimmedString),
+}).pipe(
+  Schema.decode({
+    decode: SchemaGetter.transform((target) =>
+      target.resolvedIdent !== undefined
+        ? {
+            mode: 'default' as const,
+            defaultKey: target.defaultKey,
+            resolvedIdent: target.resolvedIdent,
+          }
+        : { mode: 'default' as const, defaultKey: target.defaultKey },
+    ),
+    encode: SchemaGetter.passthrough(),
+  }),
+);
+
 const ExistingBindingTargetSchema = Schema.Struct({
   mode: Schema.Literal('existing'),
   ident: NonEmptyTrimmedString,
 });
 
-export const BindingTargetSchema = Schema.Union([
-  DefaultBindingTargetSchema,
+export const TagBindingTargetSchema = Schema.Union([
+  DefaultTagBindingTargetSchema,
   ExistingBindingTargetSchema,
 ]);
 
-export type BindingTarget =
+export type TagBindingTarget =
   | { readonly mode: 'default'; readonly resolvedIdent?: string }
   | { readonly mode: 'existing'; readonly ident: string };
 
-export const SlotBindingConfigSchema = Schema.Struct({
+export const PropBindingTargetSchema = Schema.Union([
+  DefaultPropBindingTargetSchema,
+  ExistingBindingTargetSchema,
+]);
+
+export type PropBindingTarget =
+  | {
+      readonly mode: 'default';
+      readonly defaultKey: DefaultPropKey;
+      readonly resolvedIdent?: string;
+    }
+  | { readonly mode: 'existing'; readonly ident: string };
+
+export const TagSlotBindingConfigSchema = Schema.Struct({
   enabled: Schema.Boolean,
-  target: BindingTargetSchema,
+  target: TagBindingTargetSchema,
 });
 
-export interface SlotBindingConfig {
+export interface TagSlotBindingConfig {
   readonly enabled: boolean;
-  readonly target: BindingTarget;
+  readonly target: TagBindingTarget;
 }
 
-const SyncTagsSchema = Schema.Array(Schema.String).pipe(
+export const PropSlotBindingConfigSchema = Schema.Struct({
+  enabled: Schema.Boolean,
+  target: PropBindingTargetSchema,
+});
+
+export interface PropSlotBindingConfig {
+  readonly enabled: boolean;
+  readonly target: PropBindingTarget;
+}
+
+const TrimmedNonEmptyStringsSchema = Schema.Array(Schema.String).pipe(
   Schema.decode({
-    decode: SchemaGetter.transform((tags) =>
-      tags.map((t) => t.trim()).filter((t) => t.length > 0),
+    decode: SchemaGetter.transform((items) =>
+      items.map((item) => item.trim()).filter((item) => item.length > 0),
     ),
-    encode: SchemaGetter.transform((tags) =>
-      tags.map((t) => t.trim()).filter((t) => t.length > 0),
+    encode: SchemaGetter.transform((items) =>
+      items.map((item) => item.trim()).filter((item) => item.length > 0),
     ),
   }),
 );
@@ -72,7 +123,7 @@ export const ReadwiseAdmissionRulesSchema = Schema.Struct({
   excludePureFeed: Schema.Boolean,
   includeWithHighlights: Schema.Boolean,
   includeWithDocumentNote: Schema.Boolean,
-  syncTags: SyncTagsSchema,
+  syncTags: TrimmedNonEmptyStringsSchema,
 });
 
 export interface ReadwiseAdmissionRules {
@@ -106,14 +157,45 @@ export interface ReadwiseSourceConfig {
   readonly importRules: ReadwiseImportRules;
 }
 
+export const ZoteroAdmissionRulesSchema = Schema.Struct({
+  includeWithHighlights: Schema.Boolean,
+  includeWithDocumentNote: Schema.Boolean,
+  syncTags: TrimmedNonEmptyStringsSchema,
+  syncCollectionKeys: TrimmedNonEmptyStringsSchema,
+});
+
+export interface ZoteroAdmissionRules {
+  readonly includeWithHighlights: boolean;
+  readonly includeWithDocumentNote: boolean;
+  readonly syncTags: readonly string[];
+  readonly syncCollectionKeys: readonly string[];
+}
+
+export const DEFAULT_ZOTERO_ADMISSION_RULES: ZoteroAdmissionRules = {
+  includeWithHighlights: true,
+  includeWithDocumentNote: true,
+  syncTags: [],
+  syncCollectionKeys: [],
+};
+
+export const ZoteroSourceConfigSchema = Schema.Struct({
+  admission: ZoteroAdmissionRulesSchema,
+});
+
+export interface ZoteroSourceConfig {
+  readonly admission: ZoteroAdmissionRules;
+}
+
 export interface TitleSanitizationConfig {
   readonly slashReplacement: string;
   readonly hashReplacement: string;
+  readonly preserveTaxonomyHierarchy: boolean;
 }
 
 export const DEFAULT_TITLE_SANITIZATION: TitleSanitizationConfig = {
   slashReplacement: '／',
   hashReplacement: '＃',
+  preserveTaxonomyHierarchy: true,
 };
 
 export function isValidTitleReplacement(value: string): boolean {
@@ -131,20 +213,37 @@ const TitleReplacementSchema = Schema.String.check(
 export const TitleSanitizationConfigSchema = Schema.Struct({
   slashReplacement: TitleReplacementSchema,
   hashReplacement: TitleReplacementSchema,
+  preserveTaxonomyHierarchy: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_TITLE_SANITIZATION.preserveTaxonomyHierarchy)),
+  ),
 });
 
-function buildSlotBindingsFields<const Slots extends readonly string[]>(
+export const PropSlotOptionsSchema = Schema.Struct({
+  author: Schema.Struct({
+    includeAllCreatorRoles: Schema.Boolean,
+  }),
+  zoteroTags: Schema.Struct({
+    excludeAutoTags: Schema.Boolean,
+  }),
+});
+
+function buildSlotBindingsFields<const Slots extends readonly string[], S>(
   slots: Slots,
-): Record<Slots[number], typeof SlotBindingConfigSchema> {
-  const fields = {} as Record<Slots[number], typeof SlotBindingConfigSchema>;
+  schema: S,
+): Record<Slots[number], S> {
+  const fields = {} as Record<Slots[number], S>;
   for (const slot of slots) {
-    fields[slot as Slots[number]] = SlotBindingConfigSchema;
+    fields[slot as Slots[number]] = schema;
   }
   return fields;
 }
 
-const TagBindingsSchema = Schema.Struct(buildSlotBindingsFields(PUBLIC_TAG_SLOTS));
-const PropBindingsSchema = Schema.Struct(buildSlotBindingsFields(PUBLIC_PROP_SLOTS));
+const TagBindingsSchema = Schema.Struct(
+  buildSlotBindingsFields(PUBLIC_TAG_SLOTS, TagSlotBindingConfigSchema),
+);
+const PropBindingsSchema = Schema.Struct(
+  buildSlotBindingsFields(PUBLIC_PROP_SLOTS, PropSlotBindingConfigSchema),
+);
 
 const multiClassFields = {} as Record<
   NodePropSlot,
@@ -170,12 +269,13 @@ const MultiClassDefaultTagIdentsSchema = Schema.Struct(multiClassFields).pipe(
   }),
 );
 
-export const GraphSharedConfigV2Schema = Schema.Struct({
-  schemaVersion: Schema.Literal(2),
+export const GraphSharedConfigV3Schema = Schema.Struct({
+  schemaVersion: Schema.Literal(3),
   updatedAt: NonEmptyTrimmedString,
   titleSanitization: TitleSanitizationConfigSchema,
   sources: Schema.Struct({
-    readwiseReader: ReadwiseSourceConfigSchema,
+    'readwise-reader': ReadwiseSourceConfigSchema,
+    zotero: ZoteroSourceConfigSchema,
   }),
   bindings: Schema.Struct({
     tags: TagBindingsSchema,
@@ -183,30 +283,40 @@ export const GraphSharedConfigV2Schema = Schema.Struct({
     multiClassDefaultTagIdents: MultiClassDefaultTagIdentsSchema.pipe(
       Schema.withDecodingDefault(Effect.succeed({})),
     ),
+    propOptions: PropSlotOptionsSchema.pipe(
+      Schema.withDecodingDefault(
+        Effect.succeed({
+          author: { ...DEFAULT_PROP_SLOT_OPTIONS.author },
+          zoteroTags: { ...DEFAULT_PROP_SLOT_OPTIONS.zoteroTags },
+        }),
+      ),
+    ),
   }),
 });
 
-export interface GraphSharedConfigV2 {
-  readonly schemaVersion: 2;
+export interface GraphSharedConfigV3 {
+  readonly schemaVersion: 3;
   readonly updatedAt: string;
   readonly titleSanitization: TitleSanitizationConfig;
   readonly sources: {
-    readonly readwiseReader: ReadwiseSourceConfig;
+    readonly 'readwise-reader': ReadwiseSourceConfig;
+    readonly zotero: ZoteroSourceConfig;
   };
   readonly bindings: {
-    readonly tags: Readonly<Record<PublicTagSlot, SlotBindingConfig>>;
-    readonly props: Readonly<Record<PublicPropSlot, SlotBindingConfig>>;
+    readonly tags: Readonly<Record<PublicTagSlot, TagSlotBindingConfig>>;
+    readonly props: Readonly<Record<PublicPropSlot, PropSlotBindingConfig>>;
     readonly multiClassDefaultTagIdents: Readonly<Partial<Record<NodePropSlot, string>>>;
+    readonly propOptions: PropSlotOptions;
   };
 }
 
 export type ParseGraphConfigResult =
-  | { readonly ok: true; readonly value: GraphSharedConfigV2 }
+  | { readonly ok: true; readonly value: GraphSharedConfigV3 }
   | { readonly ok: false; readonly error: string };
 
-const decodeGraphSharedConfig = Schema.decodeUnknownResult(GraphSharedConfigV2Schema);
+const decodeGraphSharedConfig = Schema.decodeUnknownResult(GraphSharedConfigV3Schema);
 
-function sanitizeBindingTarget(target: BindingTarget): BindingTarget {
+function sanitizeTagBindingTarget(target: TagBindingTarget): TagBindingTarget {
   if (target.mode === 'default') {
     return target.resolvedIdent !== undefined
       ? { mode: 'default', resolvedIdent: target.resolvedIdent }
@@ -215,30 +325,41 @@ function sanitizeBindingTarget(target: BindingTarget): BindingTarget {
   return { mode: 'existing', ident: target.ident };
 }
 
-function sanitizeSlotBindingConfig(slotCfg: SlotBindingConfig): SlotBindingConfig {
-  return {
-    enabled: Boolean(slotCfg.enabled),
-    target: sanitizeBindingTarget(slotCfg.target),
-  };
+function sanitizePropBindingTarget(target: PropBindingTarget): PropBindingTarget {
+  if (target.mode === 'default') {
+    return target.resolvedIdent !== undefined
+      ? { mode: 'default', defaultKey: target.defaultKey, resolvedIdent: target.resolvedIdent }
+      : { mode: 'default', defaultKey: target.defaultKey };
+  }
+  return { mode: 'existing', ident: target.ident };
 }
 
-export function createDefaultGraphConfig(now: string = new Date().toISOString()): GraphSharedConfigV2 {
-  const tags = {} as Record<PublicTagSlot, SlotBindingConfig>;
+function trimNonEmptyStrings(items: readonly string[]): string[] {
+  return items.map((item) => item.trim()).filter((item) => item.length > 0);
+}
+
+export function createDefaultGraphConfig(
+  now: string = new Date().toISOString(),
+): GraphSharedConfigV3 {
+  const tags = {} as Record<PublicTagSlot, TagSlotBindingConfig>;
   for (const slot of PUBLIC_TAG_SLOTS) {
     tags[slot] = { enabled: true, target: { mode: 'default' } };
   }
 
-  const props = {} as Record<PublicPropSlot, SlotBindingConfig>;
+  const props = {} as Record<PublicPropSlot, PropSlotBindingConfig>;
   for (const slot of PUBLIC_PROP_SLOTS) {
-    props[slot] = { enabled: true, target: { mode: 'default' } };
+    props[slot] = {
+      enabled: true,
+      target: { mode: 'default', defaultKey: PROP_SPECS[slot].defaultKey },
+    };
   }
 
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     updatedAt: now,
     titleSanitization: { ...DEFAULT_TITLE_SANITIZATION },
     sources: {
-      readwiseReader: {
+      'readwise-reader': {
         admission: {
           excludePureFeed: true,
           includeWithHighlights: true,
@@ -247,16 +368,36 @@ export function createDefaultGraphConfig(now: string = new Date().toISOString())
         },
         importRules: { ...DEFAULT_READWISE_IMPORT_RULES },
       },
+      zotero: {
+        admission: {
+          includeWithHighlights: DEFAULT_ZOTERO_ADMISSION_RULES.includeWithHighlights,
+          includeWithDocumentNote: DEFAULT_ZOTERO_ADMISSION_RULES.includeWithDocumentNote,
+          syncTags: [],
+          syncCollectionKeys: [],
+        },
+      },
     },
     bindings: {
       tags,
       props,
       multiClassDefaultTagIdents: {},
+      propOptions: {
+        author: { ...DEFAULT_PROP_SLOT_OPTIONS.author },
+        zoteroTags: { ...DEFAULT_PROP_SLOT_OPTIONS.zoteroTags },
+      },
     },
   };
 }
 
-export function extractPropEnablement(config: GraphSharedConfigV2): PropEnablementMap {
+export function extractTagEnablement(config: GraphSharedConfigV3): TagEnablementMap {
+  const enabled = {} as Record<PublicTagSlot, boolean>;
+  for (const slot of PUBLIC_TAG_SLOTS) {
+    enabled[slot] = config.bindings.tags[slot].enabled;
+  }
+  return enabled;
+}
+
+export function extractPropEnablement(config: GraphSharedConfigV3): PropEnablementMap {
   const enabled = {} as Record<PublicPropSlot, boolean>;
   for (const slot of PUBLIC_PROP_SLOTS) {
     enabled[slot] = config.bindings.props[slot].enabled;
@@ -278,7 +419,7 @@ export function parseGraphSharedConfig(raw: unknown): ParseGraphConfigResult {
     return { ok: false, error: 'Graph config must be an object' };
   }
 
-  if (decoded.schemaVersion !== 2) {
+  if (decoded.schemaVersion !== 3) {
     return { ok: false, error: `Unsupported schemaVersion: ${String(decoded.schemaVersion)}` };
   }
 
@@ -289,15 +430,23 @@ export function parseGraphSharedConfig(raw: unknown): ParseGraphConfigResult {
   return { ok: false, error: result.failure.message };
 }
 
-export function serializeGraphSharedConfig(config: GraphSharedConfigV2): string {
-  const tags = {} as Record<PublicTagSlot, SlotBindingConfig>;
+export function serializeGraphSharedConfig(config: GraphSharedConfigV3): string {
+  const tags = {} as Record<PublicTagSlot, TagSlotBindingConfig>;
   for (const slot of PUBLIC_TAG_SLOTS) {
-    tags[slot] = sanitizeSlotBindingConfig(config.bindings.tags[slot]);
+    const slotCfg = config.bindings.tags[slot];
+    tags[slot] = {
+      enabled: Boolean(slotCfg.enabled),
+      target: sanitizeTagBindingTarget(slotCfg.target),
+    };
   }
 
-  const props = {} as Record<PublicPropSlot, SlotBindingConfig>;
+  const props = {} as Record<PublicPropSlot, PropSlotBindingConfig>;
   for (const slot of PUBLIC_PROP_SLOTS) {
-    props[slot] = sanitizeSlotBindingConfig(config.bindings.props[slot]);
+    const slotCfg = config.bindings.props[slot];
+    props[slot] = {
+      enabled: Boolean(slotCfg.enabled),
+      target: sanitizePropBindingTarget(slotCfg.target),
+    };
   }
 
   const multiClassDefaultTagIdents: Partial<Record<NodePropSlot, string>> = {};
@@ -308,31 +457,35 @@ export function serializeGraphSharedConfig(config: GraphSharedConfigV2): string 
     }
   }
 
-  const canonical: GraphSharedConfigV2 = {
-    schemaVersion: 2,
+  const readwise = config.sources['readwise-reader'];
+  const zotero = config.sources.zotero;
+
+  const canonical: GraphSharedConfigV3 = {
+    schemaVersion: 3,
     updatedAt: config.updatedAt,
     titleSanitization: {
       slashReplacement: config.titleSanitization.slashReplacement,
       hashReplacement: config.titleSanitization.hashReplacement,
+      preserveTaxonomyHierarchy: Boolean(config.titleSanitization.preserveTaxonomyHierarchy),
     },
     sources: {
-      readwiseReader: {
+      'readwise-reader': {
         admission: {
-          excludePureFeed: Boolean(
-            config.sources.readwiseReader.admission.excludePureFeed,
-          ),
-          includeWithHighlights: Boolean(
-            config.sources.readwiseReader.admission.includeWithHighlights,
-          ),
-          includeWithDocumentNote: Boolean(
-            config.sources.readwiseReader.admission.includeWithDocumentNote,
-          ),
-          syncTags: config.sources.readwiseReader.admission.syncTags
-            .map((t) => t.trim())
-            .filter((t) => t.length > 0),
+          excludePureFeed: Boolean(readwise.admission.excludePureFeed),
+          includeWithHighlights: Boolean(readwise.admission.includeWithHighlights),
+          includeWithDocumentNote: Boolean(readwise.admission.includeWithDocumentNote),
+          syncTags: trimNonEmptyStrings(readwise.admission.syncTags),
         },
         importRules: {
-          includePureFeed: Boolean(config.sources.readwiseReader.importRules?.includePureFeed),
+          includePureFeed: Boolean(readwise.importRules?.includePureFeed),
+        },
+      },
+      zotero: {
+        admission: {
+          includeWithHighlights: Boolean(zotero.admission.includeWithHighlights),
+          includeWithDocumentNote: Boolean(zotero.admission.includeWithDocumentNote),
+          syncTags: trimNonEmptyStrings(zotero.admission.syncTags),
+          syncCollectionKeys: trimNonEmptyStrings(zotero.admission.syncCollectionKeys),
         },
       },
     },
@@ -340,6 +493,14 @@ export function serializeGraphSharedConfig(config: GraphSharedConfigV2): string 
       tags,
       props,
       multiClassDefaultTagIdents,
+      propOptions: {
+        author: {
+          includeAllCreatorRoles: Boolean(config.bindings.propOptions.author.includeAllCreatorRoles),
+        },
+        zoteroTags: {
+          excludeAutoTags: Boolean(config.bindings.propOptions.zoteroTags.excludeAutoTags),
+        },
+      },
     },
   };
 
@@ -358,22 +519,39 @@ function fnv1a64Hex(input: string): string {
   return hash.toString(16).padStart(16, '0');
 }
 
-export function computeAdmissionRuleHash(config: GraphSharedConfigV2): string {
-  const admission = config.sources.readwiseReader.admission;
-  const normalizedTags = Array.from(
-    new Set(
+function dedupeSorted(items: readonly string[]): string[] {
+  return Array.from(new Set(items)).sort();
+}
+
+export function computeAdmissionRuleHash(
+  sourceId: SourceId,
+  config: GraphSharedConfigV3,
+): string {
+  if (sourceId === 'readwise-reader') {
+    const admission = config.sources['readwise-reader'].admission;
+    const normalizedTags = dedupeSorted(
       admission.syncTags
         .map((tag) => tag.trim().toLowerCase())
         .filter((tag) => tag.length > 0),
-    ),
-  ).sort();
+    );
+    const payload = JSON.stringify({
+      excludePureFeed: admission.excludePureFeed,
+      includeWithHighlights: admission.includeWithHighlights,
+      includeWithDocumentNote: admission.includeWithDocumentNote,
+      syncTags: normalizedTags,
+    });
+    return `v1:${fnv1a64Hex(payload)}`;
+  }
 
+  const admission = config.sources.zotero.admission;
+  const normalizedTags = dedupeSorted(trimNonEmptyStrings(admission.syncTags));
+  const normalizedCollectionKeys = dedupeSorted(trimNonEmptyStrings(admission.syncCollectionKeys));
   const payload = JSON.stringify({
-    excludePureFeed: admission.excludePureFeed,
+    sourceId: 'zotero',
     includeWithHighlights: admission.includeWithHighlights,
     includeWithDocumentNote: admission.includeWithDocumentNote,
     syncTags: normalizedTags,
+    syncCollectionKeys: normalizedCollectionKeys,
   });
-
   return `v1:${fnv1a64Hex(payload)}`;
 }

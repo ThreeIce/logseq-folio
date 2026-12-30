@@ -13,7 +13,7 @@ import {
   makeCatalogStorageFromPort,
 } from '../../src/catalog/storage';
 import type {
-  CatalogDocsCacheV1,
+  CatalogDocsCacheV2,
   CatalogStoragePort,
 } from '../../src/catalog/types';
 import { createReadwiseSourceAdapter } from '../../src/sources/readwise/adapter';
@@ -26,17 +26,17 @@ import {
   createDefaultGraphConfig,
   extractPropEnablement,
   serializeGraphSharedConfig,
-  type GraphSharedConfigV2,
+  type GraphSharedConfigV3,
 } from '../../src/config/graph-config';
 import { makeAnchorKey } from '../../src/domain/anchors';
 import {
   BUILTIN_CLASS_IDENTS,
+  DEFAULT_PROP_TARGETS,
   INTERNAL_PROPS,
   PROP_SPECS,
   PUBLIC_PROP_SLOTS,
   PUBLIC_TAG_SLOTS,
   TAG_SPECS,
-  getUniqueDefaultPropSpecs,
 } from '../../src/domain/schema-specs';
 import type { RemoteDocumentMeta } from '../../src/domain/types';
 import {
@@ -53,8 +53,8 @@ import type {
 
 function createTestCacheWriter(port: CatalogStoragePort) {
   return {
-    writeDocs: (configPageUuid: string, data: CatalogDocsCacheV1) =>
-      port.writeText(catalogDocsFileKey(configPageUuid), JSON.stringify(data)),
+    writeDocs: (configPageUuid: string, data: CatalogDocsCacheV2) =>
+      port.writeText(catalogDocsFileKey(configPageUuid, 'readwise-reader'), JSON.stringify(data)),
     writeHighlights: (configPageUuid: string, data: CatalogHighlightsCacheV1) =>
       port.writeText(catalogHighlightsFileKey(configPageUuid), JSON.stringify(data)),
   };
@@ -165,7 +165,7 @@ interface MockImportGraphState {
   pageTagPairs: Array<[number, string]>;
 }
 
-function buildProvisionedConfig(): GraphSharedConfigV2 {
+function buildProvisionedConfig(): GraphSharedConfigV3 {
   const base = createDefaultGraphConfig('2026-12-07T00:00:00.000Z');
   const tags = { ...base.bindings.tags };
   for (const slot of PUBLIC_TAG_SLOTS) {
@@ -173,7 +173,11 @@ function buildProvisionedConfig(): GraphSharedConfigV2 {
   }
   const props = { ...base.bindings.props };
   for (const slot of PUBLIC_PROP_SLOTS) {
-    props[slot] = { enabled: true, target: { mode: 'default', resolvedIdent: PROP_SPECS[slot].defaultIdent } };
+    const defaultKey = PROP_SPECS[slot].defaultKey;
+    props[slot] = {
+      enabled: true,
+      target: { mode: 'default', defaultKey, resolvedIdent: DEFAULT_PROP_TARGETS[defaultKey].ident },
+    };
   }
   return {
     ...base,
@@ -202,14 +206,14 @@ function createMemoryStoragePort(): {
 
 function createMockSdk(state: MockImportGraphState) {
   let nextEntityId = 2000;
-  const uniqueProps = getUniqueDefaultPropSpecs(Object.values(PROP_SPECS));
+  const uniqueProps = Object.values(DEFAULT_PROP_TARGETS);
 
   const propEntities: PageEntity[] = uniqueProps.map((spec, idx) => ({
     id: 100 + idx,
-    uuid: `prop-uuid-${spec.defaultKey}`,
-    ident: spec.defaultIdent,
-    title: spec.defaultDisplayName,
-    name: spec.defaultKey,
+    uuid: `prop-uuid-${spec.key}`,
+    ident: spec.ident,
+    title: spec.displayName,
+    name: spec.key,
     ':logseq.property/type': spec.type,
     cardinality: spec.cardinality === 'many' ? ':db.cardinality/many' : ':db.cardinality/one',
   })) as unknown as PageEntity[];
@@ -723,12 +727,14 @@ describe('runtime/import-runner', () => {
     const storage = createTestCacheWriter(port);
     const fp = await computeTokenFingerprint(TEST_TOKEN);
 
-    const cachedDocs: CatalogDocsCacheV1 = {
-      version: 1,
+    const cachedDocs: CatalogDocsCacheV2 = {
+      version: 2,
+      sourceId: 'readwise-reader',
       tokenFingerprint: fp,
       includesPureFeed: false,
       completeness: 'complete',
       lastUpdatedAfter: '2026-12-07T09:00:00.000Z',
+      lastVersion: null,
       lastSyncedAt: '2026-12-07T09:00:00.000Z',
       entries: [
         {
@@ -842,13 +848,13 @@ describe('runtime/import-runner', () => {
           ],
           [INTERNAL_PROPS.sourceAnchors.ident]: [docAnchor],
           [INTERNAL_PROPS.syncFingerprint.ident]: docFp,
-          [PROP_SPECS.title.defaultIdent]: docMeta.title,
-          [PROP_SPECS.author.defaultIdent]: [{ ':db/id': 888 }],
-          [PROP_SPECS.sourceUrl.defaultIdent]: docMeta.sourceUrl,
-          [PROP_SPECS.publication.defaultIdent]: docMeta.publication,
-          [PROP_SPECS.summary.defaultIdent]: docMeta.summary,
-          [PROP_SPECS.savedAt.defaultIdent]: Date.parse(docMeta.savedAt!),
-          [PROP_SPECS.docReaderUrl.defaultIdent]: docMeta.sourceItemUrl,
+          [DEFAULT_PROP_TARGETS.title.ident]: docMeta.title,
+          [DEFAULT_PROP_TARGETS.author.ident]: [{ ':db/id': 888 }],
+          [DEFAULT_PROP_TARGETS['source-url'].ident]: docMeta.sourceUrl,
+          [DEFAULT_PROP_TARGETS.publication.ident]: docMeta.publication,
+          [DEFAULT_PROP_TARGETS.summary.ident]: docMeta.summary,
+          [DEFAULT_PROP_TARGETS['saved-at'].ident]: Date.parse(docMeta.savedAt!),
+          [DEFAULT_PROP_TARGETS['reader-url'].ident]: docMeta.sourceItemUrl,
         },
       ],
       allPages: [
@@ -972,13 +978,13 @@ describe('runtime/import-runner', () => {
           ],
           [INTERNAL_PROPS.sourceAnchors.ident]: [docAnchor],
           [INTERNAL_PROPS.syncFingerprint.ident]: docFp,
-          [PROP_SPECS.title.defaultIdent]: docMeta.title,
-          [PROP_SPECS.author.defaultIdent]: [{ ':db/id': 888 }],
-          [PROP_SPECS.sourceUrl.defaultIdent]: docMeta.sourceUrl,
-          [PROP_SPECS.publication.defaultIdent]: docMeta.publication,
-          [PROP_SPECS.summary.defaultIdent]: docMeta.summary,
-          [PROP_SPECS.savedAt.defaultIdent]: Date.parse(docMeta.savedAt!),
-          [PROP_SPECS.docReaderUrl.defaultIdent]: docMeta.sourceItemUrl,
+          [DEFAULT_PROP_TARGETS.title.ident]: docMeta.title,
+          [DEFAULT_PROP_TARGETS.author.ident]: [{ ':db/id': 888 }],
+          [DEFAULT_PROP_TARGETS['source-url'].ident]: docMeta.sourceUrl,
+          [DEFAULT_PROP_TARGETS.publication.ident]: docMeta.publication,
+          [DEFAULT_PROP_TARGETS.summary.ident]: docMeta.summary,
+          [DEFAULT_PROP_TARGETS['saved-at'].ident]: Date.parse(docMeta.savedAt!),
+          [DEFAULT_PROP_TARGETS['reader-url'].ident]: docMeta.sourceItemUrl,
         },
         {
           ':db/id': 702,
@@ -989,7 +995,7 @@ describe('runtime/import-runner', () => {
           ':block/tags': [{ ':db/ident': TAG_SPECS.highlight.defaultIdent }],
           [INTERNAL_PROPS.sourceAnchors.ident]: [hlAnchor],
           [INTERNAL_PROPS.syncFingerprint.ident]: hlFp,
-          [PROP_SPECS.highlightReaderUrl.defaultIdent]: 'https://read.readwise.io/read/hl-clear-1',
+          [DEFAULT_PROP_TARGETS['reader-url'].ident]: 'https://read.readwise.io/read/hl-clear-1',
         },
         {
           ':db/id': 703,
@@ -1200,6 +1206,7 @@ describe('runtime/import-runner', () => {
     });
     expect(res401.kind).toBe('token_invalidated');
     if (res401.kind === 'token_invalidated') {
+      expect(res401.sourceId).toBe('readwise-reader');
       expect(res401.error.descriptor).toEqual({ kind: 'token_invalid' });
       expect(res401.error.rawDetail).not.toContain(TEST_TOKEN);
       expect(res401.error.rawDetail).toContain('[REDACTED]');
@@ -1354,7 +1361,7 @@ describe('runtime/import-runner', () => {
 
   it('skips disabled tags and properties during manual Import while still writing enabled properties', async () => {
     const base = buildProvisionedConfig();
-    const config: GraphSharedConfigV2 = {
+    const config: GraphSharedConfigV3 = {
       ...base,
       bindings: {
         ...base.bindings,
@@ -1365,8 +1372,8 @@ describe('runtime/import-runner', () => {
         },
         props: {
           ...base.bindings.props,
-          publication: { enabled: false, target: { mode: 'default' } },
-          summary: { enabled: false, target: { mode: 'default' } },
+          publication: { enabled: false, target: { mode: 'default', defaultKey: 'publication' } },
+          summary: { enabled: false, target: { mode: 'default', defaultKey: 'summary' } },
         },
       },
     };
@@ -1417,8 +1424,8 @@ describe('runtime/import-runner', () => {
     const upsertedPropKeys = writeCalls
       .filter((c) => c.method === 'upsertBlockProperty')
       .map((c) => c.args[1]);
-    expect(upsertedPropKeys).toContain(PROP_SPECS.title.defaultIdent);
-    expect(upsertedPropKeys).not.toContain(PROP_SPECS.publication.defaultIdent);
-    expect(upsertedPropKeys).not.toContain(PROP_SPECS.summary.defaultIdent);
+    expect(upsertedPropKeys).toContain(DEFAULT_PROP_TARGETS.title.ident);
+    expect(upsertedPropKeys).not.toContain(DEFAULT_PROP_TARGETS.publication.ident);
+    expect(upsertedPropKeys).not.toContain(DEFAULT_PROP_TARGETS.summary.ident);
   });
 });

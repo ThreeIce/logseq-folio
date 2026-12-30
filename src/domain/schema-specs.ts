@@ -1,12 +1,19 @@
 import type {
   Cardinality,
+  DefaultPropKey,
   NodePropSlot,
   PropEnablementMap,
+  PropSlotOptions,
   PropValueType,
   PublicPropSlot,
   PublicTagSlot,
   RemoteDocumentMeta,
+  RemoteDocumentNote,
   RemoteHighlight,
+  SourceId,
+  TagEnablementMap,
+  TaxonomyPropSlot,
+  TaxonomyTerm,
 } from './types';
 
 export const PLUGIN_ID = 'logseq-folio' as const;
@@ -91,177 +98,396 @@ export const PUBLIC_TAG_SLOTS: readonly PublicTagSlot[] = [
   'highlight',
 ];
 
-export type PropLevel = 'common' | 'source-specific';
-export type PropEntityKind = 'doc' | 'highlight';
-export type ExtractedPropValue = string | readonly string[] | null;
+export const DEFAULT_PROP_KEYS = [
+  'title',
+  'author',
+  'source-url',
+  'publication',
+  'summary',
+  'published-date',
+  'saved-at',
+  'doi',
+  'isbn',
+  'citation-key',
+  'tags',
+  'reader-url',
+  'collections',
+  'zotero-url',
+] as const satisfies readonly DefaultPropKey[];
 
-export interface BasePropSpec {
-  readonly slot: PublicPropSlot;
-  readonly defaultKey: string;
-  readonly defaultIdent: string;
-  readonly defaultDisplayName: string;
+export interface DefaultPropTargetSpec {
+  readonly key: DefaultPropKey;
+  readonly ident: string;
+  readonly displayName: string;
   readonly type: PropValueType;
   readonly cardinality: Cardinality;
-  readonly level: PropLevel;
-  readonly mountOn: PublicTagSlot;
+  readonly shareableInTaxonomyPicker?: boolean;
+}
+
+export const DEFAULT_PROP_TARGETS: Readonly<Record<DefaultPropKey, DefaultPropTargetSpec>> = {
+  title: {
+    key: 'title',
+    ident: `:plugin.property.${PLUGIN_ID}/title`,
+    displayName: 'Title',
+    type: 'default',
+    cardinality: 'one',
+  },
+  author: {
+    key: 'author',
+    ident: `:plugin.property.${PLUGIN_ID}/author`,
+    displayName: 'Author',
+    type: 'node',
+    cardinality: 'many',
+  },
+  'source-url': {
+    key: 'source-url',
+    ident: `:plugin.property.${PLUGIN_ID}/source-url`,
+    displayName: 'Source URL',
+    type: 'url',
+    cardinality: 'one',
+  },
+  publication: {
+    key: 'publication',
+    ident: `:plugin.property.${PLUGIN_ID}/publication`,
+    displayName: 'Publication',
+    type: 'default',
+    cardinality: 'one',
+  },
+  summary: {
+    key: 'summary',
+    ident: `:plugin.property.${PLUGIN_ID}/summary`,
+    displayName: 'Summary',
+    type: 'default',
+    cardinality: 'one',
+  },
+  'published-date': {
+    key: 'published-date',
+    ident: `:plugin.property.${PLUGIN_ID}/published-date`,
+    displayName: 'Published Date',
+    type: 'date',
+    cardinality: 'one',
+  },
+  'saved-at': {
+    key: 'saved-at',
+    ident: `:plugin.property.${PLUGIN_ID}/saved-at`,
+    displayName: 'Saved At',
+    type: 'datetime',
+    cardinality: 'one',
+  },
+  doi: {
+    key: 'doi',
+    ident: `:plugin.property.${PLUGIN_ID}/doi`,
+    displayName: 'DOI',
+    type: 'default',
+    cardinality: 'one',
+  },
+  isbn: {
+    key: 'isbn',
+    ident: `:plugin.property.${PLUGIN_ID}/isbn`,
+    displayName: 'ISBN',
+    type: 'default',
+    cardinality: 'one',
+  },
+  'citation-key': {
+    key: 'citation-key',
+    ident: `:plugin.property.${PLUGIN_ID}/citation-key`,
+    displayName: 'Citation Key',
+    type: 'default',
+    cardinality: 'one',
+  },
+  tags: {
+    key: 'tags',
+    ident: `:plugin.property.${PLUGIN_ID}/tags`,
+    displayName: 'Tags',
+    type: 'node',
+    cardinality: 'many',
+    shareableInTaxonomyPicker: true,
+  },
+  'reader-url': {
+    key: 'reader-url',
+    ident: `:plugin.property.${PLUGIN_ID}/reader-url`,
+    displayName: 'Reader URL',
+    type: 'url',
+    cardinality: 'one',
+  },
+  collections: {
+    key: 'collections',
+    ident: `:plugin.property.${PLUGIN_ID}/collections`,
+    displayName: 'Collections',
+    type: 'node',
+    cardinality: 'many',
+    shareableInTaxonomyPicker: true,
+  },
+  'zotero-url': {
+    key: 'zotero-url',
+    ident: `:plugin.property.${PLUGIN_ID}/zotero-url`,
+    displayName: 'Zotero URL',
+    type: 'url',
+    cardinality: 'one',
+  },
+};
+
+export type PropSection = 'common' | SourceId;
+
+export type ExtractedPropValue =
+  | string
+  | readonly string[]
+  | readonly TaxonomyTerm[]
+  | null;
+
+export const DEFAULT_PROP_SLOT_OPTIONS: PropSlotOptions = {
+  author: { includeAllCreatorRoles: false },
+  zoteroTags: { excludeAutoTags: true },
+};
+
+export function splitTagIntoTaxonomyTerm(name: string): TaxonomyTerm | null {
+  const segments = name
+    .split('/')
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0);
+  return segments.length > 0 ? { segments } : null;
+}
+
+function splitTagsIntoTaxonomyTerms(tags: readonly string[]): readonly TaxonomyTerm[] {
+  const result: TaxonomyTerm[] = [];
+  for (const tag of tags) {
+    const term = splitTagIntoTaxonomyTerm(tag);
+    if (term !== null) {
+      result.push(term);
+    }
+  }
+  return result;
+}
+
+export interface PropSpec {
+  readonly slot: PublicPropSlot;
+  readonly label: string;
+  readonly section: PropSection;
+  readonly ownerSource: SourceId | null;
+  readonly defaultKey: DefaultPropKey;
+  readonly type: PropValueType;
+  readonly cardinality: Cardinality;
+  readonly isTaxonomy: boolean;
+  readonly mountOn: readonly PublicTagSlot[];
   readonly bitIndex: number;
+  readonly extractFromDoc?: (
+    doc: RemoteDocumentMeta,
+    options: PropSlotOptions,
+  ) => ExtractedPropValue;
+  readonly extractFromDocNote?: (
+    note: RemoteDocumentNote,
+    options: PropSlotOptions,
+  ) => ExtractedPropValue;
+  readonly extractFromHighlight?: (
+    highlight: RemoteHighlight,
+    options: PropSlotOptions,
+  ) => ExtractedPropValue;
 }
-
-export interface DocPropSpec extends BasePropSpec {
-  readonly entityKind: 'doc';
-  readonly extract: (doc: RemoteDocumentMeta) => ExtractedPropValue;
-}
-
-export interface HighlightPropSpec extends BasePropSpec {
-  readonly entityKind: 'highlight';
-  readonly extract: (highlight: RemoteHighlight) => ExtractedPropValue;
-}
-
-export type PropSpec = DocPropSpec | HighlightPropSpec;
 
 export const PROP_SPECS: Readonly<Record<PublicPropSlot, PropSpec>> = {
   title: {
     slot: 'title',
+    label: 'Title',
+    section: 'common',
+    ownerSource: null,
     defaultKey: 'title',
-    defaultIdent: `:plugin.property.${PLUGIN_ID}/title`,
-    defaultDisplayName: 'Title',
     type: 'default',
     cardinality: 'one',
-    level: 'common',
-    entityKind: 'doc',
-    mountOn: 'reference',
+    isTaxonomy: false,
+    mountOn: ['reference'],
     bitIndex: 0,
-    extract: (doc) => (doc.title.length > 0 ? doc.title : null),
+    extractFromDoc: (doc) => (doc.title.length > 0 ? doc.title : null),
   },
   author: {
     slot: 'author',
+    label: 'Author',
+    section: 'common',
+    ownerSource: null,
     defaultKey: 'author',
-    defaultIdent: `:plugin.property.${PLUGIN_ID}/author`,
-    defaultDisplayName: 'Author',
     type: 'node',
     cardinality: 'many',
-    level: 'common',
-    entityKind: 'doc',
-    mountOn: 'reference',
+    isTaxonomy: false,
+    mountOn: ['reference'],
     bitIndex: 1,
-    extract: (doc) => doc.authors,
+    extractFromDoc: (doc, options) =>
+      options.author.includeAllCreatorRoles && doc.allAuthors ? doc.allAuthors : doc.authors,
   },
   sourceUrl: {
     slot: 'sourceUrl',
+    label: 'Source URL',
+    section: 'common',
+    ownerSource: null,
     defaultKey: 'source-url',
-    defaultIdent: `:plugin.property.${PLUGIN_ID}/source-url`,
-    defaultDisplayName: 'Source URL',
     type: 'url',
     cardinality: 'one',
-    level: 'common',
-    entityKind: 'doc',
-    mountOn: 'reference',
+    isTaxonomy: false,
+    mountOn: ['reference'],
     bitIndex: 2,
-    extract: (doc) => doc.sourceUrl,
+    extractFromDoc: (doc) => doc.sourceUrl,
   },
   publication: {
     slot: 'publication',
+    label: 'Publication',
+    section: 'common',
+    ownerSource: null,
     defaultKey: 'publication',
-    defaultIdent: `:plugin.property.${PLUGIN_ID}/publication`,
-    defaultDisplayName: 'Publication',
     type: 'default',
     cardinality: 'one',
-    level: 'common',
-    entityKind: 'doc',
-    mountOn: 'reference',
+    isTaxonomy: false,
+    mountOn: ['reference'],
     bitIndex: 3,
-    extract: (doc) => doc.publication,
+    extractFromDoc: (doc) => doc.publication,
   },
   summary: {
     slot: 'summary',
+    label: 'Summary',
+    section: 'common',
+    ownerSource: null,
     defaultKey: 'summary',
-    defaultIdent: `:plugin.property.${PLUGIN_ID}/summary`,
-    defaultDisplayName: 'Summary',
     type: 'default',
     cardinality: 'one',
-    level: 'common',
-    entityKind: 'doc',
-    mountOn: 'reference',
+    isTaxonomy: false,
+    mountOn: ['reference'],
     bitIndex: 4,
-    extract: (doc) => doc.summary,
+    extractFromDoc: (doc) => doc.summary,
   },
   publishedDate: {
     slot: 'publishedDate',
+    label: 'Published Date',
+    section: 'common',
+    ownerSource: null,
     defaultKey: 'published-date',
-    defaultIdent: `:plugin.property.${PLUGIN_ID}/published-date`,
-    defaultDisplayName: 'Published Date',
     type: 'date',
     cardinality: 'one',
-    level: 'common',
-    entityKind: 'doc',
-    mountOn: 'reference',
+    isTaxonomy: false,
+    mountOn: ['reference'],
     bitIndex: 5,
-    extract: (doc) => doc.publishedDate,
+    extractFromDoc: (doc) => doc.publishedDate,
   },
   savedAt: {
     slot: 'savedAt',
+    label: 'Saved At',
+    section: 'common',
+    ownerSource: null,
     defaultKey: 'saved-at',
-    defaultIdent: `:plugin.property.${PLUGIN_ID}/saved-at`,
-    defaultDisplayName: 'Saved At',
     type: 'datetime',
     cardinality: 'one',
-    level: 'common',
-    entityKind: 'doc',
-    mountOn: 'reference',
+    isTaxonomy: false,
+    mountOn: ['reference'],
     bitIndex: 6,
-    extract: (doc) => doc.savedAt,
+    extractFromDoc: (doc) => doc.savedAt,
   },
-  docTags: {
-    slot: 'docTags',
-    defaultKey: 'tags',
-    defaultIdent: `:plugin.property.${PLUGIN_ID}/tags`,
-    defaultDisplayName: 'Tags',
-    type: 'node',
-    cardinality: 'many',
-    level: 'common',
-    entityKind: 'doc',
-    mountOn: 'reference',
+  doi: {
+    slot: 'doi',
+    label: 'DOI',
+    section: 'common',
+    ownerSource: null,
+    defaultKey: 'doi',
+    type: 'default',
+    cardinality: 'one',
+    isTaxonomy: false,
+    mountOn: ['reference'],
     bitIndex: 7,
-    extract: (doc) => doc.tags,
+    extractFromDoc: (doc) => doc.doi ?? null,
   },
-  docReaderUrl: {
-    slot: 'docReaderUrl',
-    defaultKey: 'reader-url',
-    defaultIdent: `:plugin.property.${PLUGIN_ID}/reader-url`,
-    defaultDisplayName: 'Reader URL',
-    type: 'url',
+  isbn: {
+    slot: 'isbn',
+    label: 'ISBN',
+    section: 'common',
+    ownerSource: null,
+    defaultKey: 'isbn',
+    type: 'default',
     cardinality: 'one',
-    level: 'source-specific',
-    entityKind: 'doc',
-    mountOn: 'reference',
+    isTaxonomy: false,
+    mountOn: ['reference'],
     bitIndex: 8,
-    extract: (doc) => doc.sourceItemUrl,
+    extractFromDoc: (doc) => doc.isbn ?? null,
   },
-  highlightTags: {
-    slot: 'highlightTags',
+  citationKey: {
+    slot: 'citationKey',
+    label: 'Citation Key',
+    section: 'common',
+    ownerSource: null,
+    defaultKey: 'citation-key',
+    type: 'default',
+    cardinality: 'one',
+    isTaxonomy: false,
+    mountOn: ['reference'],
+    bitIndex: 9,
+    extractFromDoc: (doc) => doc.citationKey ?? null,
+  },
+  readwiseTags: {
+    slot: 'readwiseTags',
+    label: 'Readwise Tags',
+    section: 'readwise-reader',
+    ownerSource: 'readwise-reader',
     defaultKey: 'tags',
-    defaultIdent: `:plugin.property.${PLUGIN_ID}/tags`,
-    defaultDisplayName: 'Tags',
     type: 'node',
     cardinality: 'many',
-    level: 'common',
-    entityKind: 'highlight',
-    mountOn: 'highlight',
-    bitIndex: 0,
-    extract: (highlight) => highlight.tags,
+    isTaxonomy: true,
+    mountOn: ['reference', 'highlight'],
+    bitIndex: 10,
+    extractFromDoc: (doc) => splitTagsIntoTaxonomyTerms(doc.tags),
+    extractFromHighlight: (highlight) => splitTagsIntoTaxonomyTerms(highlight.tags),
   },
-  highlightReaderUrl: {
-    slot: 'highlightReaderUrl',
+  readerUrl: {
+    slot: 'readerUrl',
+    label: 'Reader URL',
+    section: 'readwise-reader',
+    ownerSource: 'readwise-reader',
     defaultKey: 'reader-url',
-    defaultIdent: `:plugin.property.${PLUGIN_ID}/reader-url`,
-    defaultDisplayName: 'Reader URL',
     type: 'url',
     cardinality: 'one',
-    level: 'source-specific',
-    entityKind: 'highlight',
-    mountOn: 'highlight',
-    bitIndex: 1,
-    extract: (highlight) => highlight.sourceItemUrl,
+    isTaxonomy: false,
+    mountOn: ['reference', 'highlight'],
+    bitIndex: 11,
+    extractFromDoc: (doc) => doc.sourceItemUrl,
+    extractFromHighlight: (highlight) => highlight.sourceItemUrl,
+  },
+  zoteroTags: {
+    slot: 'zoteroTags',
+    label: 'Zotero Tags',
+    section: 'zotero',
+    ownerSource: 'zotero',
+    defaultKey: 'tags',
+    type: 'node',
+    cardinality: 'many',
+    isTaxonomy: true,
+    mountOn: ['reference', 'highlight'],
+    bitIndex: 12,
+    extractFromDoc: (doc, options) =>
+      splitTagsIntoTaxonomyTerms(
+        options.zoteroTags.excludeAutoTags && doc.manualTags ? doc.manualTags : doc.tags,
+      ),
+    extractFromHighlight: (highlight) => splitTagsIntoTaxonomyTerms(highlight.tags),
+  },
+  zoteroCollections: {
+    slot: 'zoteroCollections',
+    label: 'Zotero Collections',
+    section: 'zotero',
+    ownerSource: 'zotero',
+    defaultKey: 'collections',
+    type: 'node',
+    cardinality: 'many',
+    isTaxonomy: true,
+    mountOn: ['reference'],
+    bitIndex: 13,
+    extractFromDoc: (doc) => doc.collections ?? [],
+  },
+  zoteroUrl: {
+    slot: 'zoteroUrl',
+    label: 'Zotero URL',
+    section: 'zotero',
+    ownerSource: 'zotero',
+    defaultKey: 'zotero-url',
+    type: 'url',
+    cardinality: 'one',
+    isTaxonomy: false,
+    mountOn: ['reference', 'documentNote', 'highlight'],
+    bitIndex: 14,
+    extractFromDoc: (doc) => doc.sourceItemUrl ?? null,
+    extractFromDocNote: (note) => note.sourceItemUrl ?? null,
+    extractFromHighlight: (highlight) => highlight.sourceItemUrl ?? null,
   },
 };
 
@@ -273,16 +499,27 @@ export const PUBLIC_PROP_SLOTS: readonly PublicPropSlot[] = [
   'summary',
   'publishedDate',
   'savedAt',
-  'docTags',
-  'docReaderUrl',
-  'highlightTags',
-  'highlightReaderUrl',
+  'doi',
+  'isbn',
+  'citationKey',
+  'readwiseTags',
+  'readerUrl',
+  'zoteroTags',
+  'zoteroCollections',
+  'zoteroUrl',
+];
+
+export const TAXONOMY_PROP_SLOTS: readonly TaxonomyPropSlot[] = [
+  'readwiseTags',
+  'zoteroTags',
+  'zoteroCollections',
 ];
 
 export const NODE_PROP_SLOTS: readonly NodePropSlot[] = [
   'author',
-  'docTags',
-  'highlightTags',
+  'readwiseTags',
+  'zoteroTags',
+  'zoteroCollections',
 ];
 
 export const SCHEMA_SPECS = {
@@ -290,8 +527,17 @@ export const SCHEMA_SPECS = {
   builtinClassIdents: BUILTIN_CLASS_IDENTS,
   internalProps: INTERNAL_PROPS,
   tags: TAG_SPECS,
+  defaultPropTargets: DEFAULT_PROP_TARGETS,
   props: PROP_SPECS,
 } as const;
+
+export function createAllEnabledTagsMap(): TagEnablementMap {
+  return {
+    reference: true,
+    documentNote: true,
+    highlight: true,
+  };
+}
 
 export function createAllEnabledPropsMap(): PropEnablementMap {
   return {
@@ -302,69 +548,65 @@ export function createAllEnabledPropsMap(): PropEnablementMap {
     summary: true,
     publishedDate: true,
     savedAt: true,
-    docTags: true,
-    docReaderUrl: true,
-    highlightTags: true,
-    highlightReaderUrl: true,
+    doi: true,
+    isbn: true,
+    citationKey: true,
+    readwiseTags: true,
+    readerUrl: true,
+    zoteroTags: true,
+    zoteroCollections: true,
+    zoteroUrl: true,
   };
 }
 
-export function getEnabledPropSpecs(
-  enabledProps: PropEnablementMap,
-  entityKind: 'doc',
-): readonly DocPropSpec[];
-export function getEnabledPropSpecs(
-  enabledProps: PropEnablementMap,
-  entityKind: 'highlight',
-): readonly HighlightPropSpec[];
-export function getEnabledPropSpecs(
-  enabledProps: PropEnablementMap,
-  entityKind?: PropEntityKind,
-): readonly PropSpec[];
-export function getEnabledPropSpecs(
-  enabledProps: PropEnablementMap,
-  entityKind?: PropEntityKind,
+export function getApplicablePropSpecs(
+  sourceId: SourceId,
+  nodeKind: PublicTagSlot,
+  enabled: PropEnablementMap,
 ): readonly PropSpec[] {
   const result: PropSpec[] = [];
   for (const slot of PUBLIC_PROP_SLOTS) {
-    if (!enabledProps[slot]) {
+    if (!enabled[slot]) {
       continue;
     }
     const spec = PROP_SPECS[slot];
-    if (entityKind !== undefined && spec.entityKind !== entityKind) {
-      continue;
+    if (
+      (spec.ownerSource === null || spec.ownerSource === sourceId) &&
+      spec.mountOn.includes(nodeKind)
+    ) {
+      result.push(spec);
     }
-    result.push(spec);
   }
   return result;
 }
 
-export function getUniqueDefaultPropSpecs(specs: readonly PropSpec[]): readonly PropSpec[] {
-  const seenKeys = new Set<string>();
-  const unique: PropSpec[] = [];
+export function getMountedPropSlotsForTag(
+  tagSlot: PublicTagSlot,
+  enabled: PropEnablementMap,
+): readonly PublicPropSlot[] {
+  const mounted: PublicPropSlot[] = [];
+  for (const slot of PUBLIC_PROP_SLOTS) {
+    if (!enabled[slot]) {
+      continue;
+    }
+    if (PROP_SPECS[slot].mountOn.includes(tagSlot)) {
+      mounted.push(slot);
+    }
+  }
+  return mounted;
+}
+
+export function getUniqueDefaultPropTargets(
+  specs: readonly PropSpec[],
+): readonly DefaultPropTargetSpec[] {
+  const seenKeys = new Set<DefaultPropKey>();
+  const unique: DefaultPropTargetSpec[] = [];
   for (const spec of specs) {
     if (seenKeys.has(spec.defaultKey)) {
       continue;
     }
     seenKeys.add(spec.defaultKey);
-    unique.push(spec);
+    unique.push(DEFAULT_PROP_TARGETS[spec.defaultKey]);
   }
   return unique;
-}
-
-export function getMountedPropSlotsForTag(
-  tagSlot: PublicTagSlot,
-  enabledProps: PropEnablementMap,
-): readonly PublicPropSlot[] {
-  const mounted: PublicPropSlot[] = [];
-  for (const slot of PUBLIC_PROP_SLOTS) {
-    if (!enabledProps[slot]) {
-      continue;
-    }
-    const spec = PROP_SPECS[slot];
-    if (spec.mountOn === tagSlot) {
-      mounted.push(slot);
-    }
-  }
-  return mounted;
 }

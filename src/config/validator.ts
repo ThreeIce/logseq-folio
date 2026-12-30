@@ -1,5 +1,6 @@
 import {
   BUILTIN_CLASS_IDENTS,
+  DEFAULT_PROP_TARGETS,
   NODE_PROP_SLOTS,
   PROP_SPECS,
   PUBLIC_PROP_SLOTS,
@@ -21,7 +22,7 @@ import type {
   ValidationIssueCode,
   ValidationWarning,
 } from '../i18n/descriptors';
-import { isValidTitleReplacement, type GraphSharedConfigV2 } from './graph-config';
+import { isValidTitleReplacement, type GraphSharedConfigV3 } from './graph-config';
 
 export type { ValidationIssue, ValidationIssueCode, ValidationWarning };
 
@@ -101,7 +102,7 @@ export function expandTagSubclasses(
 }
 
 export function validateAndResolveConfig(
-  config: GraphSharedConfigV2,
+  config: GraphSharedConfigV3,
   catalog: GraphSchemaCatalog,
   opts: ValidateConfigOptions,
 ): ConfigValidationResult {
@@ -182,8 +183,40 @@ export function validateAndResolveConfig(
 
     const spec = PROP_SPECS[slot];
     const target = slotCfg.target;
+    const defaultTarget =
+      target.mode === 'default' ? DEFAULT_PROP_TARGETS[target.defaultKey] : null;
+
+    if (defaultTarget !== null) {
+      let defaultCompatible = true;
+      if (defaultTarget.type !== spec.type) {
+        issues.push({
+          code: 'INCOMPATIBLE_PROPERTY_TYPE',
+          slot,
+          ident: defaultTarget.ident,
+          actualType: defaultTarget.type,
+          expectedType: spec.type,
+        });
+        defaultCompatible = false;
+      }
+      if (defaultTarget.cardinality !== spec.cardinality) {
+        issues.push({
+          code: 'INCOMPATIBLE_PROPERTY_CARDINALITY',
+          slot,
+          ident: defaultTarget.ident,
+          actualCardinality: defaultTarget.cardinality,
+          expectedCardinality: spec.cardinality,
+        });
+        defaultCompatible = false;
+      }
+      if (!defaultCompatible) {
+        continue;
+      }
+    }
+
     const targetIdent =
-      target.mode === 'existing' ? target.ident : (target.resolvedIdent ?? spec.defaultIdent);
+      target.mode === 'existing'
+        ? target.ident
+        : (target.resolvedIdent ?? DEFAULT_PROP_TARGETS[target.defaultKey].ident);
     const existingProp = catalog.propertiesByIdent.get(targetIdent);
 
     if (existingProp) {
@@ -205,28 +238,44 @@ export function validateAndResolveConfig(
           expectedCardinality: spec.cardinality,
         });
       }
-      resolvedProps[slot] = {
-        slot,
-        enabled: true,
-        ident: existingProp.ident,
-        mode: target.mode,
-        existsInGraph: true,
-        entityId: existingProp.entityId,
-        uuid: existingProp.uuid,
-        displayName: existingProp.title,
-        type: spec.type,
-        cardinality: spec.cardinality,
-      };
-    } else if (target.mode === 'default' && opts.allowPendingDefaults) {
+      resolvedProps[slot] =
+        target.mode === 'default'
+          ? {
+              slot,
+              enabled: true,
+              ident: existingProp.ident,
+              mode: 'default',
+              defaultKey: target.defaultKey,
+              existsInGraph: true,
+              entityId: existingProp.entityId,
+              uuid: existingProp.uuid,
+              displayName: existingProp.title,
+              type: spec.type,
+              cardinality: spec.cardinality,
+            }
+          : {
+              slot,
+              enabled: true,
+              ident: existingProp.ident,
+              mode: 'existing',
+              existsInGraph: true,
+              entityId: existingProp.entityId,
+              uuid: existingProp.uuid,
+              displayName: existingProp.title,
+              type: spec.type,
+              cardinality: spec.cardinality,
+            };
+    } else if (target.mode === 'default' && opts.allowPendingDefaults && defaultTarget !== null) {
       resolvedProps[slot] = {
         slot,
         enabled: true,
         ident: targetIdent,
         mode: 'default',
+        defaultKey: target.defaultKey,
         existsInGraph: false,
         entityId: null,
         uuid: null,
-        displayName: spec.defaultDisplayName,
+        displayName: defaultTarget.displayName,
         type: spec.type,
         cardinality: spec.cardinality,
       };

@@ -35,6 +35,17 @@ describe('anchors', () => {
 
     const hlNoteAnchor = makeAnchorKey('readwise-reader', 'highlight-note', 'hl_99');
     expect(parseAnchorKey(hlNoteAnchor)?.kind).toBe('highlight-note');
+
+    const zoteroAnchor = makeAnchorKey('zotero', 'doc', 'ABCD1234');
+    expect(zoteroAnchor).toBe('zotero:doc:ABCD1234');
+    expect(parseAnchorKey(zoteroAnchor)).toEqual({
+      source: 'zotero',
+      kind: 'doc',
+      remoteId: 'ABCD1234',
+    });
+    expect(isAnchorKeyForSource(zoteroAnchor, 'zotero')).toBe(true);
+    expect(isAnchorKeyForSource(zoteroAnchor, 'readwise-reader')).toBe(false);
+    expect(isAnchorKeyForSource(docAnchor, 'zotero')).toBe(false);
   });
 
   it('rejects empty remoteId and malformed anchor strings', () => {

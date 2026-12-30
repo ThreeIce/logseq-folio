@@ -5,6 +5,7 @@ import {
   makeCatalogCoordinator,
   type CatalogCoordinator,
 } from '../../src/catalog/catalog-coordinator';
+import { applyCatalogPatch } from '../../src/catalog/catalog-reducer';
 import {
   catalogDocsFileKey,
   computeTokenFingerprint,
@@ -12,10 +13,11 @@ import {
   parseCatalogDocsCache,
 } from '../../src/catalog/storage';
 import type {
-  CatalogDocsCacheV1,
+  CatalogDocsCacheV2,
   CatalogFreshnessState,
   CatalogStoragePort,
 } from '../../src/catalog/types';
+import type { SourceCatalogDriver } from '../../src/sources/types';
 import {
   catalogHighlightsFileKey,
   createReadwiseCatalogDriver,
@@ -319,12 +321,14 @@ describe('CatalogCoordinator + ReadwiseCatalogDriver (Effect + TestClock)', () =
         const { port, files, readCountByKey } = createMemoryPort();
         const fp = yield* Effect.promise(() => computeTokenFingerprint(TOKEN));
 
-        const warmDocs: CatalogDocsCacheV1 = {
-          version: 1,
+        const warmDocs: CatalogDocsCacheV2 = {
+          version: 2,
+          sourceId: 'readwise-reader',
           tokenFingerprint: fp,
           includesPureFeed: false,
           completeness: 'complete',
           lastUpdatedAfter: '2026-12-07T09:50:00.000Z',
+          lastVersion: null,
           lastSyncedAt: '2026-12-07T09:50:00.000Z',
           entries: [
             {
@@ -411,12 +415,14 @@ describe('CatalogCoordinator + ReadwiseCatalogDriver (Effect + TestClock)', () =
       Effect.gen(function* () {
         const { port, files } = createMemoryPort();
         const oldFp = yield* Effect.promise(() => computeTokenFingerprint('old_token'));
-        const oldDocs: CatalogDocsCacheV1 = {
-          version: 1,
+        const oldDocs: CatalogDocsCacheV2 = {
+          version: 2,
+          sourceId: 'readwise-reader',
           tokenFingerprint: oldFp,
           includesPureFeed: false,
           completeness: 'complete',
           lastUpdatedAfter: '2026-12-07T09:00:00.000Z',
+          lastVersion: null,
           lastSyncedAt: '2026-12-07T09:00:00.000Z',
           entries: [
             {
@@ -462,12 +468,14 @@ describe('CatalogCoordinator + ReadwiseCatalogDriver (Effect + TestClock)', () =
         const { port, files } = createMemoryPort();
         const fp = yield* Effect.promise(() => computeTokenFingerprint(TOKEN));
 
-        const initialDocs: CatalogDocsCacheV1 = {
-          version: 1,
+        const initialDocs: CatalogDocsCacheV2 = {
+          version: 2,
+          sourceId: 'readwise-reader',
           tokenFingerprint: fp,
           includesPureFeed: true,
           completeness: 'complete',
           lastUpdatedAfter: '2026-12-07T09:00:00.000Z',
+          lastVersion: null,
           lastSyncedAt: '2026-12-07T09:00:00.000Z',
           entries: [
             {
@@ -553,12 +561,14 @@ describe('CatalogCoordinator + ReadwiseCatalogDriver (Effect + TestClock)', () =
         const { port, files } = createMemoryPort();
         const fp = yield* Effect.promise(() => computeTokenFingerprint(TOKEN));
 
-        const existingDocs: CatalogDocsCacheV1 = {
-          version: 1,
+        const existingDocs: CatalogDocsCacheV2 = {
+          version: 2,
+          sourceId: 'readwise-reader',
           tokenFingerprint: fp,
           includesPureFeed: false,
           completeness: 'complete',
           lastUpdatedAfter: '2026-12-07T09:00:00.000Z',
+          lastVersion: null,
           lastSyncedAt: '2026-12-07T09:00:00.000Z',
           entries: [
             {
@@ -906,12 +916,14 @@ describe('CatalogCoordinator + ReadwiseCatalogDriver (Effect + TestClock)', () =
         const { port, files } = createMemoryPort();
         const fp = yield* Effect.promise(() => computeTokenFingerprint(TOKEN));
 
-        const warmDocs: CatalogDocsCacheV1 = {
-          version: 1,
+        const warmDocs: CatalogDocsCacheV2 = {
+          version: 2,
+          sourceId: 'readwise-reader',
           tokenFingerprint: fp,
           includesPureFeed: false,
           completeness: 'complete',
           lastUpdatedAfter: '2026-12-07T09:50:00.000Z',
+          lastVersion: null,
           lastSyncedAt: '2026-12-07T09:50:00.000Z',
           entries: [
             {
@@ -977,12 +989,14 @@ describe('CatalogCoordinator + ReadwiseCatalogDriver (Effect + TestClock)', () =
         const { port, files } = createMemoryPort();
         const fp = yield* Effect.promise(() => computeTokenFingerprint(TOKEN));
 
-        const warmDocs: CatalogDocsCacheV1 = {
-          version: 1,
+        const warmDocs: CatalogDocsCacheV2 = {
+          version: 2,
+          sourceId: 'readwise-reader',
           tokenFingerprint: fp,
           includesPureFeed: false,
           completeness: 'complete',
           lastUpdatedAfter: '2026-12-07T09:00:00.000Z',
+          lastVersion: null,
           lastSyncedAt: '2026-12-07T09:00:00.000Z',
           entries: [
             {
@@ -1199,12 +1213,14 @@ describe('CatalogCoordinator + ReadwiseCatalogDriver (Effect + TestClock)', () =
         const files = new Map<string, string>();
         const fp = yield* Effect.promise(() => computeTokenFingerprint(TOKEN));
 
-        const initialDocs: CatalogDocsCacheV1 = {
-          version: 1,
+        const initialDocs: CatalogDocsCacheV2 = {
+          version: 2,
+          sourceId: 'readwise-reader',
           tokenFingerprint: fp,
           includesPureFeed: false,
           completeness: 'complete',
           lastUpdatedAfter: '2026-12-07T09:50:00.000Z',
+          lastVersion: null,
           lastSyncedAt: '2026-12-07T09:50:00.000Z',
           entries: [
             {
@@ -1346,6 +1362,163 @@ describe('CatalogCoordinator + ReadwiseCatalogDriver (Effect + TestClock)', () =
           'doc-after-cancel',
         ]);
         expect(coordinator.getView().freshness.kind).toBe('ready');
+      }),
+    );
+  });
+
+  it('scopes storage by driver.sourceId, forwards userId/configPageUuid, uses lastVersion for incremental refresh, and batches evictDocs', async () => {
+    await runWithTestClock(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse('2026-12-18T00:00:00.000Z'));
+        const { port, files } = createMemoryPort();
+        const storage = makeCatalogStorageFromPort(port);
+        const calls: Array<{
+          readonly method: string;
+          readonly userId?: string | null;
+          readonly configPageUuid?: string | null;
+        }> = [];
+        const evicted: string[] = [];
+
+        const zoteroDriver: SourceCatalogDriver = {
+          sourceId: 'zotero',
+          runColdStart: (host, params) =>
+            Effect.gen(function* () {
+              calls.push({
+                method: 'cold',
+                userId: params.userId,
+                configPageUuid: params.configPageUuid,
+              });
+              yield* host.updateState((s) =>
+                applyCatalogPatch(s, {
+                  completeness: 'complete',
+                  lastUpdatedAfter: null,
+                  lastVersion: 10,
+                  lastSyncedAt: '2026-12-18T00:00:00.000Z',
+                  docsById: new Map([
+                    [
+                      'Z1',
+                      {
+                        sourceId: 'zotero',
+                        remoteDocId: 'Z1',
+                        title: 'Zotero Paper 1',
+                        authors: [],
+                        publication: null,
+                        sourceUrl: null,
+                        readerUrl: null,
+                        tags: [],
+                        category: 'journalArticle',
+                        location: null,
+                        hasHighlight: false,
+                        hasDocumentNote: false,
+                        savedAt: null,
+                        updatedAt: '2026-12-18T00:00:00.000Z',
+                        sortTimestampMs: 200,
+                      },
+                    ],
+                    [
+                      'Z2',
+                      {
+                        sourceId: 'zotero',
+                        remoteDocId: 'Z2',
+                        title: 'Zotero Paper 2',
+                        authors: [],
+                        publication: null,
+                        sourceUrl: null,
+                        readerUrl: null,
+                        tags: [],
+                        category: 'book',
+                        location: null,
+                        hasHighlight: false,
+                        hasDocumentNote: false,
+                        savedAt: null,
+                        updatedAt: '2026-12-18T00:00:00.000Z',
+                        sortTimestampMs: 100,
+                      },
+                    ],
+                  ]),
+                  freshness: {
+                    kind: 'ready',
+                    completeness: 'complete',
+                    loadedCount: 2,
+                    lastSyncedAt: '2026-12-18T00:00:00.000Z',
+                    lastError: null,
+                  },
+                }),
+              );
+              yield* host.persistDocs;
+            }),
+          runResumePhase2: () => Effect.void,
+          runIncrementalRefresh: (host, params) =>
+            Effect.gen(function* () {
+              calls.push({
+                method: 'incremental',
+                userId: params.userId,
+                configPageUuid: params.configPageUuid,
+              });
+              yield* host.updateState((s) => applyCatalogPatch(s, { lastVersion: 11 }));
+              yield* host.persistDocs;
+            }),
+          pruneForOptions: () => Effect.void,
+          expandForOptions: () => Effect.void,
+          runRebuildFull: (_host, params) =>
+            Effect.sync(() => {
+              calls.push({
+                method: 'rebuild',
+                userId: params.userId,
+                configPageUuid: params.configPageUuid,
+              });
+            }),
+          ingestFromSync: (_host, params) =>
+            Effect.sync(() => {
+              calls.push({
+                method: 'ingest',
+                userId: params.userId,
+                configPageUuid: params.configPageUuid,
+              });
+            }),
+          onDocEvicted: (remoteDocId) =>
+            Effect.sync(() => {
+              evicted.push(remoteDocId);
+            }),
+        };
+
+        const coordinator = yield* makeCatalogCoordinator({ driver: zoteroDriver, storage });
+        yield* coordinator.bindGraph({
+          configPageUuid: CFG_UUID,
+          token: 'z_api_key',
+          userId: '12345',
+        });
+        yield* coordinator.ensureFreshForPicker({ token: 'z_api_key', userId: '12345' });
+
+        expect(files.has(catalogDocsFileKey(CFG_UUID, 'zotero'))).toBe(true);
+        expect(files.has(catalogDocsFileKey(CFG_UUID, 'readwise-reader'))).toBe(false);
+        const persisted = parseCatalogDocsCache(
+          files.get(catalogDocsFileKey(CFG_UUID, 'zotero')) ?? '',
+        );
+        expect(persisted?.version).toBe(2);
+        expect(persisted?.sourceId).toBe('zotero');
+        expect(persisted?.lastVersion).toBe(10);
+
+        yield* coordinator.ensureFreshForPicker({ token: 'z_api_key', userId: '12345' });
+        yield* coordinator.rebuildFull({ token: 'z_api_key', userId: '12345' });
+        yield* coordinator.ingestFromSync({
+          payload: null,
+          scanStartedAt: '2026-12-18T00:01:00.000Z',
+          lastVersion: 12,
+          userId: '12345',
+          token: 'z_api_key',
+        });
+
+        expect(calls).toEqual([
+          { method: 'cold', userId: '12345', configPageUuid: CFG_UUID },
+          { method: 'incremental', userId: '12345', configPageUuid: CFG_UUID },
+          { method: 'rebuild', userId: '12345', configPageUuid: CFG_UUID },
+          { method: 'ingest', userId: '12345', configPageUuid: CFG_UUID },
+        ]);
+
+        yield* coordinator.evictDocs(['Z1', 'Z1', 'Z3']);
+        expect(coordinator.getView().entries.map((e) => e.remoteDocId)).toEqual(['Z2']);
+        expect(evicted).toEqual(['Z1', 'Z3']);
       }),
     );
   });

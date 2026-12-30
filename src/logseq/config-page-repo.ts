@@ -3,7 +3,7 @@ import * as Schema from 'effect/Schema';
 import {
   parseGraphSharedConfig,
   serializeGraphSharedConfig,
-  type GraphSharedConfigV2,
+  type GraphSharedConfigV3,
 } from '../config/graph-config';
 import { INTERNAL_PROPS } from '../domain/schema-specs';
 import { getMessages } from '../i18n/dictionary';
@@ -40,7 +40,7 @@ export type LoadSharedConfigResult =
       readonly pageUuid: string;
       readonly pageEntityId: number;
       readonly title: string;
-      readonly config: GraphSharedConfigV2;
+      readonly config: GraphSharedConfigV3;
       readonly error?: undefined;
       readonly errorKind?: undefined;
     }
@@ -244,7 +244,7 @@ function resolveAvailableConfigPageTitle(): Effect.Effect<string, LogseqSdkError
 }
 
 export function saveSharedConfig(
-  config: GraphSharedConfigV2,
+  config: GraphSharedConfigV3,
   existingPageUuid?: string,
   options?: SaveSharedConfigOptions,
 ): Effect.Effect<SaveSharedConfigResult, LogseqSdkError | ConfigPageRepoError, LogseqSdk> {

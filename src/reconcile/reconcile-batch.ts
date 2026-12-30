@@ -15,15 +15,24 @@ export async function reconcileBatch(
   const sharedState = createReconcileSharedState();
   const plans: DocumentMutationPlan[] = [];
   const nodePageOps: CreateNodePageOp[] = [];
-  const seenNodeTempIds = new Set<string>();
+  const nodePageOpIndexByTempId = new Map<string, number>();
 
   for (const bundle of bundles) {
     const plan = await reconcileDocument(bundle, ctx, sharedState);
     plans.push(plan);
     for (const op of plan.ops) {
-      if (op.kind === 'create-node-page' && !seenNodeTempIds.has(op.tempId)) {
-        seenNodeTempIds.add(op.tempId);
-        nodePageOps.push(op);
+      if (op.kind === 'create-node-page') {
+        const existingIndex = nodePageOpIndexByTempId.get(op.tempId);
+        if (existingIndex === undefined) {
+          nodePageOpIndexByTempId.set(op.tempId, nodePageOps.length);
+          nodePageOps.push(op);
+        } else {
+          const prev = nodePageOps[existingIndex]!;
+          const merged = Array.from(new Set([...prev.tagIdents, ...op.tagIdents]));
+          if (merged.length !== prev.tagIdents.length) {
+            nodePageOps[existingIndex] = { ...prev, tagIdents: merged };
+          }
+        }
       }
     }
   }

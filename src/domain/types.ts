@@ -5,7 +5,9 @@ import type {
   UserErrorPayload,
 } from '../i18n/descriptors';
 
-export type SourceId = 'readwise-reader';
+export const SOURCE_IDS = ['readwise-reader', 'zotero'] as const;
+
+export type SourceId = (typeof SOURCE_IDS)[number];
 
 export type AnchorEntityKind = 'doc' | 'doc-note' | 'highlight' | 'highlight-note';
 
@@ -23,12 +25,43 @@ export type PublicPropSlot =
   | 'summary'
   | 'publishedDate'
   | 'savedAt'
-  | 'docTags'
-  | 'docReaderUrl'
-  | 'highlightTags'
-  | 'highlightReaderUrl';
+  | 'doi'
+  | 'isbn'
+  | 'citationKey'
+  | 'readwiseTags'
+  | 'readerUrl'
+  | 'zoteroTags'
+  | 'zoteroCollections'
+  | 'zoteroUrl';
 
-export type NodePropSlot = 'author' | 'docTags' | 'highlightTags';
+export type TaxonomyPropSlot = 'readwiseTags' | 'zoteroTags' | 'zoteroCollections';
+
+export type NodePropSlot = 'author' | TaxonomyPropSlot;
+
+export type DefaultPropKey =
+  | 'title'
+  | 'author'
+  | 'source-url'
+  | 'publication'
+  | 'summary'
+  | 'published-date'
+  | 'saved-at'
+  | 'doi'
+  | 'isbn'
+  | 'citation-key'
+  | 'tags'
+  | 'reader-url'
+  | 'collections'
+  | 'zotero-url';
+
+export interface TaxonomyTerm {
+  readonly segments: readonly string[];
+}
+
+export interface PropSlotOptions {
+  readonly author: { readonly includeAllCreatorRoles: boolean };
+  readonly zoteroTags: { readonly excludeAutoTags: boolean };
+}
 
 export type PropValueType = 'default' | 'node' | 'url' | 'date' | 'datetime' | 'json';
 
@@ -43,12 +76,18 @@ export interface RemoteDocumentMeta {
   readonly remoteDocId: string;
   readonly title: string;
   readonly authors: readonly string[];
+  readonly allAuthors?: readonly string[];
   readonly sourceUrl: string | null;
   readonly publication: string | null;
   readonly summary: string | null;
   readonly publishedDate: string | null;
   readonly savedAt: string | null;
+  readonly doi?: string | null;
+  readonly isbn?: string | null;
+  readonly citationKey?: string | null;
   readonly tags: readonly string[];
+  readonly manualTags?: readonly string[];
+  readonly collections?: readonly TaxonomyTerm[];
   readonly sourceItemUrl: string | null;
   readonly location: string | null;
   readonly category: string | null;
@@ -59,6 +98,7 @@ export interface RemoteDocumentNote {
   readonly sourceId: SourceId;
   readonly remoteNoteId: string;
   readonly text: string;
+  readonly sourceItemUrl?: string | null;
   readonly updatedAt: string;
 }
 
@@ -207,7 +247,20 @@ export type ResolvedPropBinding =
       readonly slot: PublicPropSlot;
       readonly enabled: true;
       readonly ident: string;
-      readonly mode: 'default' | 'existing';
+      readonly mode: 'default';
+      readonly defaultKey: DefaultPropKey;
+      readonly existsInGraph: boolean;
+      readonly entityId: number | null;
+      readonly uuid: string | null;
+      readonly displayName: string;
+      readonly type: PropValueType;
+      readonly cardinality: Cardinality;
+    }
+  | {
+      readonly slot: PublicPropSlot;
+      readonly enabled: true;
+      readonly ident: string;
+      readonly mode: 'existing';
       readonly existsInGraph: boolean;
       readonly entityId: number | null;
       readonly uuid: string | null;
@@ -251,7 +304,7 @@ export type MutationOp =
       readonly kind: 'create-node-page';
       readonly tempId: string;
       readonly title: string;
-      readonly tagIdent: string | null;
+      readonly tagIdents: readonly string[];
     }
   | {
       readonly kind: 'create-reference-page';
@@ -324,14 +377,6 @@ export interface DocumentMutationPlan {
   readonly warnings: readonly SyncWarning[];
 }
 
-export type DisabledReason =
-  | 'fresh_install'
-  | 'device_join'
-  | 'token_missing'
-  | 'token_invalidated'
-  | 'user_disabled'
-  | 'invalid_config';
-
 export type SyncRunPhase =
   | 'checking_auth'
   | 'fetching_remote'
@@ -400,7 +445,7 @@ export interface ActiveImportState {
   readonly startedAt: string;
 }
 
-export type PluginLifecycleState =
+export type GraphLifecycleState =
   | { readonly status: 'booting'; readonly graphKey: string | null }
   | {
       readonly status: 'unsupported_graph';
@@ -408,27 +453,44 @@ export type PluginLifecycleState =
       readonly reason: UnsupportedGraphReason;
     }
   | {
-      readonly status: 'disabled';
+      readonly status: 'uninitialized';
       readonly graphKey: string;
-      readonly reason: DisabledReason;
       readonly lastError: UserFacingError | null;
     }
   | { readonly status: 'initializing'; readonly graphKey: string }
   | {
-      readonly status: 'enabled';
+      readonly status: 'invalid_config';
       readonly graphKey: string;
+      readonly configPageUuid: string;
+      readonly error: UserFacingError;
+    }
+  | { readonly status: 'ready'; readonly graphKey: string; readonly configPageUuid: string };
+
+export type SourceDisconnectedReason = 'not_configured' | 'token_invalidated';
+
+export type SourceLifecycleState =
+  | {
+      readonly status: 'disconnected';
+      readonly reason: SourceDisconnectedReason;
+      readonly lastError: UserFacingError | null;
+    }
+  | {
+      readonly status: 'idle';
       readonly nextPollAt: string | null;
       readonly lastReport: SyncReport | null;
     }
   | {
+      readonly status: 'queued';
+      readonly trigger: SyncTrigger;
+      readonly lastReport: SyncReport | null;
+    }
+  | {
       readonly status: 'syncing';
-      readonly graphKey: string;
       readonly run: ActiveSyncRunState;
       readonly lastReport: SyncReport | null;
     }
   | {
       readonly status: 'importing';
-      readonly graphKey: string;
       readonly activeImport: ActiveImportState;
       readonly lastReport: SyncReport | null;
     };

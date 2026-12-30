@@ -1,38 +1,37 @@
-import type { PerGraphLocalState } from '../config/local-config';
-import type {
-  DisabledReason,
-  PluginLifecycleState,
-  SyncReport,
+import {
+  DEFAULT_POLL_INTERVAL_MINUTES,
+  type PerGraphLocalState,
+} from '../config/local-config';
+import {
+  SOURCE_IDS,
+  type GraphLifecycleState,
+  type SourceId,
+  type SourceLifecycleState,
+  type SyncReport,
 } from '../domain/types';
 import {
   formatProgress,
+  formatSourceStatus,
   formatSyncWarning,
   formatUnsupportedGraphReason,
   formatUserError,
   type I18nDictionary,
 } from '../i18n/dictionary';
 import { useI18n } from './i18n';
+import { FlatSwitch } from './source-controls';
 import { getProgressResumeAtMs, useCountdownNow } from './useCountdownNow';
 
 export interface SyncStatusTabProps {
-  readonly lifecycle: PluginLifecycleState;
+  readonly graph: GraphLifecycleState;
+  readonly sources: Readonly<Record<SourceId, SourceLifecycleState>>;
   readonly localState: PerGraphLocalState | null;
-  readonly lastReport: SyncReport | null;
-  readonly pollIntervalMinutes: number;
   readonly isBusy: boolean;
-  readonly canInitialize: boolean;
-  readonly initActionLabel: string;
-  readonly onGoToReadwise: () => void;
+  readonly onGoToSource: (sourceId: SourceId) => void;
   readonly onGoToSchema: () => void;
-  readonly onInitialize: () => Promise<void>;
-  readonly onTriggerSync: () => Promise<void>;
-  readonly onEnableAutoSync: () => Promise<void>;
-  readonly onDisableAutoSync: () => Promise<void>;
-  readonly onCancelSync: () => void;
-}
-
-function isErrorDisabledReason(reason: DisabledReason): boolean {
-  return reason === 'token_invalidated' || reason === 'invalid_config';
+  readonly onTriggerSync: (sourceId: SourceId) => Promise<void>;
+  readonly onEnableAutoSync: (sourceId: SourceId) => Promise<void>;
+  readonly onDisableAutoSync: (sourceId: SourceId) => Promise<void>;
+  readonly onCancelSync: (sourceId: SourceId) => void;
 }
 
 function formatShortTime(iso: string | null | undefined): string {
@@ -69,18 +68,23 @@ function formatReportSummary(
   return parts.join(summary.separator);
 }
 
-export function SyncStatusTab(props: SyncStatusTabProps) {
+function SourceStatusSection(props: {
+  readonly sourceId: SourceId;
+  readonly source: SourceLifecycleState;
+  readonly localState: PerGraphLocalState | null;
+  readonly isBusy: boolean;
+  readonly onGoToSource: (sourceId: SourceId) => void;
+  readonly onTriggerSync: (sourceId: SourceId) => Promise<void>;
+  readonly onEnableAutoSync: (sourceId: SourceId) => Promise<void>;
+  readonly onDisableAutoSync: (sourceId: SourceId) => Promise<void>;
+  readonly onCancelSync: (sourceId: SourceId) => void;
+}) {
   const {
-    lifecycle,
+    sourceId,
+    source,
     localState,
-    lastReport,
-    pollIntervalMinutes,
     isBusy,
-    canInitialize,
-    initActionLabel,
-    onGoToReadwise,
-    onGoToSchema,
-    onInitialize,
+    onGoToSource,
     onTriggerSync,
     onEnableAutoSync,
     onDisableAutoSync,
@@ -88,132 +92,58 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
   } = props;
   const { locale, t } = useI18n();
   const countdownNowMs = useCountdownNow(
-    lifecycle.status === 'syncing' ? getProgressResumeAtMs(lifecycle.run.detail) : null,
+    source.status === 'syncing' ? getProgressResumeAtMs(source.run.detail) : null,
   );
+  const sourceLabel = t.syncStatus.sources[sourceId];
+  const statusLabel = formatSourceStatus(locale, source.status);
 
-  if (lifecycle.status === 'booting') {
+  if (source.status === 'disconnected') {
+    const isTokenInvalidated = source.reason === 'token_invalidated';
+    const hasError = isTokenInvalidated || source.lastError !== null;
+    const desc = isTokenInvalidated
+      ? t.syncStatus.disconnectedTokenInvalidatedDesc(sourceLabel)
+      : t.syncStatus.disconnectedNotConfiguredDesc(sourceLabel);
+
     return (
-      <div class="folio-row">
-        <div class="folio-row-text">
-          <div class="folio-row-title">
-            <span class="folio-dot folio-dot--idle" />
-            <span>{t.syncStatus.booting}</span>
-          </div>
+      <section class="folio-group" data-source-id={sourceId} aria-label={sourceLabel}>
+        <div class="folio-group-head folio-source-head">
+          <span class="folio-group-title">{sourceLabel}</span>
         </div>
-      </div>
-    );
-  }
-
-  if (lifecycle.status === 'unsupported_graph') {
-    return (
-      <div class="folio-notice" role="alert">
-        <div class="folio-notice-title">{t.app.unsupportedGraphTitle}</div>
-        <div>{formatUnsupportedGraphReason(locale, lifecycle.reason)}</div>
-      </div>
-    );
-  }
-
-  if (lifecycle.status === 'initializing') {
-    return (
-      <div class="folio-row">
-        <div class="folio-row-text">
-          <div class="folio-row-title">
-            <span class="folio-dot folio-dot--run" />
-            <span>{t.syncStatus.initializingTitle}</span>
-          </div>
-          <div class="folio-row-desc">{t.syncStatus.initializingDesc}</div>
-        </div>
-      </div>
-    );
-  }
-
-  if (lifecycle.status === 'disabled') {
-    const copy = t.syncStatus.disabledReasons[lifecycle.reason];
-    const hasError = isErrorDisabledReason(lifecycle.reason) || lifecycle.lastError !== null;
-    const handleGoToConfig =
-      lifecycle.reason === 'invalid_config' ? onGoToSchema : onGoToReadwise;
-    return (
-      <div class="folio-row">
-        <div class="folio-row-text">
-          <div class="folio-row-title">
-            <span class={`folio-dot ${hasError ? 'folio-dot--err' : 'folio-dot--idle'}`} />
-            <span>{copy.title}</span>
-          </div>
-          <div class="folio-row-desc">{copy.detail}</div>
-          {lifecycle.lastError && (
-            <div class="folio-row-desc">
-              {lifecycle.lastError.code}
-              {t.syncStatus.codeMessageSeparator}
-              {formatUserError(locale, lifecycle.lastError)}
-            </div>
-          )}
-        </div>
-        <div class="folio-row-actions">
-          <button
-            type="button"
-            class="folio-btn"
-            disabled={isBusy}
-            onClick={handleGoToConfig}
-          >
-            {t.syncStatus.configureButton}
-          </button>
-          <button
-            type="button"
-            class="folio-btn folio-btn--primary"
-            disabled={isBusy || !canInitialize}
-            onClick={() => void onInitialize()}
-          >
-            {initActionLabel}
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  if (lifecycle.status === 'syncing') {
-    const { run } = lifecycle;
-    const pct =
-      run.totalDocs > 0
-        ? Math.min(100, Math.round((run.processedDocs / run.totalDocs) * 100))
-        : 20;
-    const phaseLabel = t.syncStatus.syncPhases[run.phase];
-    const progressDetail = run.detail
-      ? formatProgress(locale, run.detail, countdownNowMs)
-      : run.totalDocs > 0
-        ? t.syncStatus.syncingProgressWithCount(phaseLabel, run.processedDocs, run.totalDocs)
-        : phaseLabel;
-
-    return (
-      <div class="folio-row folio-row--stack">
-        <div class="folio-row-head">
+        <div class="folio-row">
           <div class="folio-row-text">
             <div class="folio-row-title">
-              <span class="folio-dot folio-dot--run" />
-              <span>{t.syncStatus.syncingTitle}</span>
+              <span class={`folio-dot ${hasError ? 'folio-dot--err' : 'folio-dot--idle'}`} />
+              <span>{t.syncStatus.disconnected}</span>
             </div>
-            <div class="folio-row-desc">{progressDetail}</div>
+            <div class="folio-row-desc">{desc}</div>
+            {source.lastError && (
+              <div class="folio-row-desc">
+                {source.lastError.code}
+                {t.syncStatus.codeMessageSeparator}
+                {formatUserError(locale, source.lastError)}
+              </div>
+            )}
           </div>
-          <button
-            type="button"
-            class="folio-btn"
-            disabled={!run.cancellable}
-            onClick={onCancelSync}
-          >
-            {t.syncStatus.cancelButton}
-          </button>
+          <div class="folio-row-actions">
+            <button
+              type="button"
+              class="folio-btn"
+              disabled={isBusy}
+              onClick={() => onGoToSource(sourceId)}
+            >
+              {t.syncStatus.configureSource}
+            </button>
+          </div>
         </div>
-        <div class="folio-progress-track">
-          <div class="folio-progress-fill" style={{ width: `${pct}%` }} />
-        </div>
-      </div>
+      </section>
     );
   }
 
-  const isImporting = lifecycle.status === 'importing';
-  const controlsDisabled = isBusy || isImporting;
-  const nextPollAt = lifecycle.status === 'enabled' ? lifecycle.nextPollAt : null;
-  const isAuto = localState?.autoSyncEnabled === true;
-  const effectivePollMinutes = localState?.pollIntervalMinutes ?? pollIntervalMinutes;
+  const sourceLocal = localState?.sources[sourceId];
+  const isAuto = sourceLocal?.autoSyncEnabled === true;
+  const effectivePollMinutes = sourceLocal?.pollIntervalMinutes ?? DEFAULT_POLL_INTERVAL_MINUTES;
+  const lastSuccessAt = sourceLocal?.cursor.lastSuccessAt ?? null;
+  const lastReport = source.lastReport;
   const hasReportError =
     lastReport !== null &&
     (lastReport.status === 'failed' ||
@@ -221,86 +151,131 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
       lastReport.docErrors.length > 0 ||
       lastReport.fatalError !== null);
 
-  return (
-    <>
-      {isImporting && (
-        <div class="folio-notice folio-import-banner" role="status">
-          <div class="folio-row-title">
-            <span class="folio-dot folio-dot--run" />
-            <span>{t.syncStatus.importingTitle}</span>
-            <span class="folio-badge folio-badge--run">{t.syncStatus.importingBadge}</span>
-          </div>
-          <div class="folio-row-desc">
-            {t.syncStatus.importingDetail(
-              lifecycle.activeImport.title,
-              t.syncStatus.importPhases[lifecycle.activeImport.phase],
-            )}
-          </div>
-        </div>
-      )}
+  const isSyncing = source.status === 'syncing';
+  const isImporting = source.status === 'importing';
+  const isQueued = source.status === 'queued';
 
-      {isAuto ? (
-        <div class="folio-row">
-          <div class="folio-row-text">
-            <div class="folio-row-title">
-              <span class={`folio-dot ${hasReportError ? 'folio-dot--err' : 'folio-dot--ok'}`} />
-              <span>{t.syncStatus.autoSyncActiveTitle}</span>
+  const dotClass =
+    isSyncing || isImporting || isQueued
+      ? 'folio-dot--run'
+      : hasReportError
+        ? 'folio-dot--err'
+        : isAuto
+          ? 'folio-dot--ok'
+          : 'folio-dot--idle';
+
+  const renderPrimaryRow = () => {
+    if (source.status === 'syncing') {
+      const { run } = source;
+      const pct =
+        run.totalDocs > 0
+          ? Math.min(100, Math.round((run.processedDocs / run.totalDocs) * 100))
+          : 20;
+      const phaseLabel = t.syncStatus.syncPhasesBySource[sourceId][run.phase];
+      const progressDetail = run.detail
+        ? formatProgress(locale, run.detail, countdownNowMs)
+        : run.totalDocs > 0
+          ? t.syncStatus.syncingProgressWithCount(phaseLabel, run.processedDocs, run.totalDocs)
+          : phaseLabel;
+
+      return (
+        <div class="folio-row folio-row--stack">
+          <div class="folio-row-head">
+            <div class="folio-row-text">
+              <div class="folio-row-title">
+                <span class={`folio-dot ${dotClass}`} />
+                <span>{t.syncStatus.syncingSourceTitle(sourceLabel)}</span>
+              </div>
+              <div class="folio-row-desc">{progressDetail}</div>
             </div>
-            <div class="folio-row-desc">
-              {t.syncStatus.autoSyncActiveDesc(effectivePollMinutes)}
-              {nextPollAt ? t.syncStatus.nextSyncSuffix(formatShortTime(nextPollAt)) : ''}
-            </div>
-          </div>
-          <div class="folio-row-actions">
-            <button
-              type="button"
-              class="folio-btn folio-btn--danger"
-              disabled={controlsDisabled}
-              onClick={() => void onDisableAutoSync()}
-            >
-              {t.syncStatus.pauseAutoSync}
-            </button>
-            <button
-              type="button"
-              class="folio-btn folio-btn--primary"
-              disabled={controlsDisabled}
-              onClick={() => void onTriggerSync()}
-            >
-              {t.syncStatus.syncNow}
-            </button>
-          </div>
-        </div>
-      ) : (
-        <div class="folio-row">
-          <div class="folio-row-text">
-            <div class="folio-row-title">
-              <span class={`folio-dot ${hasReportError ? 'folio-dot--err' : 'folio-dot--idle'}`} />
-              <span>{t.syncStatus.autoSyncPausedTitle}</span>
-            </div>
-            <div class="folio-row-desc">
-              {t.syncStatus.autoSyncPausedDesc(effectivePollMinutes)}
-            </div>
-          </div>
-          <div class="folio-row-actions">
             <button
               type="button"
               class="folio-btn"
-              disabled={controlsDisabled}
-              onClick={() => void onTriggerSync()}
+              disabled={!run.cancellable}
+              onClick={() => onCancelSync(sourceId)}
             >
-              {t.syncStatus.syncNow}
-            </button>
-            <button
-              type="button"
-              class="folio-btn folio-btn--primary"
-              disabled={controlsDisabled}
-              onClick={() => void onEnableAutoSync()}
-            >
-              {t.syncStatus.enableAutoSync}
+              {t.syncStatus.cancelSync}
             </button>
           </div>
+          <div class="folio-progress-track">
+            <div class="folio-progress-fill" style={{ width: `${pct}%` }} />
+          </div>
         </div>
-      )}
+      );
+    }
+
+    const titleText =
+      source.status === 'importing'
+        ? t.syncStatus.importingSourceTitle(sourceLabel)
+        : source.status === 'queued'
+          ? t.syncStatus.queued
+          : isAuto
+            ? t.syncStatus.autoSyncActiveTitle
+            : t.syncStatus.autoSyncPausedTitle;
+
+    const descText =
+      source.status === 'importing'
+        ? t.syncStatus.importingDetail(
+            source.activeImport.title,
+            t.syncStatus.importPhases[source.activeImport.phase],
+          )
+        : source.status === 'queued'
+          ? t.syncStatus.queuedDesc
+          : isAuto
+            ? `${t.syncStatus.autoSyncActiveDesc(effectivePollMinutes)}${
+                source.nextPollAt ? t.syncStatus.nextSyncSuffix(formatShortTime(source.nextPollAt)) : ''
+              }`
+            : t.syncStatus.autoSyncPausedDesc(effectivePollMinutes);
+
+    return (
+      <div class="folio-row">
+        <div class="folio-row-text">
+          <div class="folio-row-title">
+            <span class={`folio-dot ${dotClass}`} />
+            <span>{titleText}</span>
+            {source.status === 'importing' && (
+              <span class="folio-badge folio-badge--run">{t.syncStatus.importingBadge}</span>
+            )}
+          </div>
+          <div class="folio-row-desc">{descText}</div>
+        </div>
+        <div class="folio-row-actions">
+          <span class="folio-switch-field">
+            <span>{t.syncStatus.autoSync}</span>
+            <FlatSwitch
+              label={`${sourceLabel} ${t.syncStatus.autoSync}`}
+              checked={isAuto}
+              disabled={isBusy || isImporting}
+              onChange={(checked) => {
+                if (checked) {
+                  void onEnableAutoSync(sourceId);
+                } else {
+                  void onDisableAutoSync(sourceId);
+                }
+              }}
+            />
+          </span>
+          <button
+            type="button"
+            class="folio-btn"
+            disabled={isBusy || isImporting || isQueued}
+            onClick={() => void onTriggerSync(sourceId)}
+          >
+            {t.syncStatus.syncNow}
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <section class="folio-group" data-source-id={sourceId} aria-label={sourceLabel}>
+      <div class="folio-group-head folio-source-head">
+        <span class="folio-group-title">{sourceLabel}</span>
+        {!isQueued && <span class="folio-source-status-text">{statusLabel}</span>}
+      </div>
+
+      {renderPrimaryRow()}
 
       {lastReport && (lastReport.fatalError !== null || lastReport.docErrors.length > 0) ? (
         <div class="folio-notice folio-notice--err" role="alert">
@@ -338,10 +313,8 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
                     t.syncStatus.reportStatuses[lastReport.status],
                     formatReportSummary(lastReport, t.syncStatus.reportSummary),
                   )
-                : localState?.readwiseCursor.lastSuccessAt
-                  ? t.syncStatus.lastSyncCompletedAt(
-                      formatShortTime(localState.readwiseCursor.lastSuccessAt),
-                    )
+                : lastSuccessAt
+                  ? t.syncStatus.lastSyncCompletedAt(formatShortTime(lastSuccessAt))
                   : t.syncStatus.neverSynced}
             </div>
           </div>
@@ -360,6 +333,137 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
           </ul>
         </div>
       )}
-    </>
+    </section>
+  );
+}
+
+export function SyncStatusTab(props: SyncStatusTabProps) {
+  const {
+    graph,
+    sources,
+    localState,
+    isBusy,
+    onGoToSource,
+    onGoToSchema,
+    onTriggerSync,
+    onEnableAutoSync,
+    onDisableAutoSync,
+    onCancelSync,
+  } = props;
+  const { locale, t } = useI18n();
+
+  if (graph.status === 'booting') {
+    return (
+      <div class="folio-row">
+        <div class="folio-row-text">
+          <div class="folio-row-title">
+            <span class="folio-dot folio-dot--idle" />
+            <span>{t.syncStatus.booting}</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (graph.status === 'unsupported_graph') {
+    return (
+      <div class="folio-notice" role="alert">
+        <div class="folio-notice-title">{t.app.unsupportedGraphTitle}</div>
+        <div>{formatUnsupportedGraphReason(locale, graph.reason)}</div>
+      </div>
+    );
+  }
+
+  if (graph.status === 'initializing') {
+    return (
+      <div class="folio-row">
+        <div class="folio-row-text">
+          <div class="folio-row-title">
+            <span class="folio-dot folio-dot--run" />
+            <span>{t.syncStatus.initializingTitle}</span>
+          </div>
+          <div class="folio-row-desc">{t.syncStatus.initializingSchemaDesc}</div>
+        </div>
+      </div>
+    );
+  }
+
+  if (graph.status === 'uninitialized') {
+    return (
+      <div class="folio-row">
+        <div class="folio-row-text">
+          <div class="folio-row-title">
+            <span class="folio-dot folio-dot--idle" />
+            <span>{t.syncStatus.uninitializedTitle}</span>
+          </div>
+          <div class="folio-row-desc">{t.syncStatus.uninitializedDesc}</div>
+          {graph.lastError && (
+            <div class="folio-row-desc">
+              {graph.lastError.code}
+              {t.syncStatus.codeMessageSeparator}
+              {formatUserError(locale, graph.lastError)}
+            </div>
+          )}
+        </div>
+        <div class="folio-row-actions">
+          <button
+            type="button"
+            class="folio-btn folio-btn--primary"
+            disabled={isBusy}
+            onClick={onGoToSchema}
+          >
+            {t.syncStatus.goToSchema}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (graph.status === 'invalid_config') {
+    return (
+      <div class="folio-row">
+        <div class="folio-row-text">
+          <div class="folio-row-title">
+            <span class="folio-dot folio-dot--err" />
+            <span>{t.syncStatus.invalidConfigTitle}</span>
+          </div>
+          <div class="folio-row-desc">{t.syncStatus.invalidConfigDesc}</div>
+          <div class="folio-row-desc">
+            {graph.error.code}
+            {t.syncStatus.codeMessageSeparator}
+            {formatUserError(locale, graph.error)}
+          </div>
+        </div>
+        <div class="folio-row-actions">
+          <button
+            type="button"
+            class="folio-btn folio-btn--primary"
+            disabled={isBusy}
+            onClick={onGoToSchema}
+          >
+            {t.syncStatus.goToSchema}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div class="folio-groups">
+      {SOURCE_IDS.map((sourceId) => (
+        <SourceStatusSection
+          key={sourceId}
+          sourceId={sourceId}
+          source={sources[sourceId]}
+          localState={localState}
+          isBusy={isBusy}
+          onGoToSource={onGoToSource}
+          onTriggerSync={onTriggerSync}
+          onEnableAutoSync={onEnableAutoSync}
+          onDisableAutoSync={onDisableAutoSync}
+          onCancelSync={onCancelSync}
+        />
+      ))}
+    </div>
   );
 }

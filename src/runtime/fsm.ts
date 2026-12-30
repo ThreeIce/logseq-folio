@@ -1,48 +1,80 @@
 import type {
   ActiveImportState,
   ActiveSyncRunState,
-  DisabledReason,
+  GraphLifecycleState,
   ImportRunPhase,
-  PluginLifecycleState,
+  SourceDisconnectedReason,
+  SourceLifecycleState,
   SyncReport,
   SyncRunPhase,
+  SyncTrigger,
   UserFacingError,
 } from '../domain/types';
 import type { ProgressDescriptor, UnsupportedGraphReason } from '../i18n/descriptors';
 
-export type LifecycleEvent =
+export type GraphLifecycleEvent =
   | { readonly type: 'BOOT_START'; readonly graphKey: string | null }
+  | { readonly type: 'GRAPH_CHANGED'; readonly graphKey: string | null }
   | {
       readonly type: 'GRAPH_UNSUPPORTED';
       readonly graphKey: string | null;
       readonly reason: UnsupportedGraphReason;
     }
   | {
-      readonly type: 'BOOT_DISABLED';
+      readonly type: 'BOOT_UNINITIALIZED';
       readonly graphKey: string;
-      readonly reason: DisabledReason;
       readonly error?: UserFacingError | null;
     }
   | {
-      readonly type: 'BOOT_ENABLED';
+      readonly type: 'BOOT_INVALID_CONFIG';
       readonly graphKey: string;
-      readonly nextPollAt: string | null;
+      readonly configPageUuid: string;
+      readonly error: UserFacingError;
+    }
+  | {
+      readonly type: 'BOOT_READY';
+      readonly graphKey: string;
+      readonly configPageUuid: string;
     }
   | { readonly type: 'INIT_START'; readonly graphKey: string }
   | {
       readonly type: 'INIT_FAILED';
       readonly graphKey: string;
-      readonly reason: DisabledReason;
       readonly error: UserFacingError;
+      readonly configPageUuid?: string | null;
     }
   | {
       readonly type: 'INIT_SUCCEEDED';
       readonly graphKey: string;
-      readonly nextPollAt: string | null;
+      readonly configPageUuid: string;
     }
-  | { readonly type: 'SYNC_STARTED'; readonly run: ActiveSyncRunState }
+  | { readonly type: 'JOB_CONFIG_MISSING'; readonly error?: UserFacingError | null }
   | {
-      readonly type: 'SYNC_PROGRESS';
+      readonly type: 'JOB_INVALID_CONFIG';
+      readonly configPageUuid: string;
+      readonly error: UserFacingError;
+    };
+
+export type SourceLifecycleEvent =
+  | {
+      readonly type: 'SOURCE_CONNECTED';
+      readonly nextPollAt: string | null;
+      readonly lastReport?: SyncReport | null;
+    }
+  | {
+      readonly type: 'SOURCE_DISCONNECTED';
+      readonly reason?: SourceDisconnectedReason;
+      readonly error?: UserFacingError | null;
+    }
+  | {
+      readonly type: 'SOURCE_TOKEN_INVALIDATED';
+      readonly error: UserFacingError;
+    }
+  | { readonly type: 'SOURCE_QUEUED'; readonly trigger: SyncTrigger }
+  | { readonly type: 'SOURCE_DEQUEUED'; readonly nextPollAt: string | null }
+  | { readonly type: 'SOURCE_SYNC_STARTED'; readonly run: ActiveSyncRunState }
+  | {
+      readonly type: 'SOURCE_SYNC_PROGRESS';
       readonly phase?: SyncRunPhase;
       readonly detail?: ProgressDescriptor;
       readonly processedDocs?: number;
@@ -50,34 +82,33 @@ export type LifecycleEvent =
       readonly cancellable?: boolean;
     }
   | {
-      readonly type: 'SYNC_COMPLETED';
+      readonly type: 'SOURCE_SYNC_COMPLETED';
       readonly report: SyncReport;
       readonly nextPollAt: string | null;
     }
-  | { readonly type: 'SYNC_PREEMPTED' }
-  | { readonly type: 'IMPORT_STARTED'; readonly activeImport: ActiveImportState }
+  | { readonly type: 'SOURCE_SYNC_PREEMPTED' }
+  | { readonly type: 'SOURCE_IMPORT_STARTED'; readonly activeImport: ActiveImportState }
   | {
-      readonly type: 'IMPORT_PROGRESS';
+      readonly type: 'SOURCE_IMPORT_PROGRESS';
       readonly phase: ImportRunPhase;
       readonly title?: string;
       readonly detail?: ProgressDescriptor;
     }
-  | { readonly type: 'IMPORT_COMPLETED'; readonly nextPollAt: string | null }
-  | { readonly type: 'JOB_TOKEN_INVALIDATED'; readonly error: UserFacingError }
-  | { readonly type: 'JOB_CONFIG_MISSING'; readonly error: UserFacingError }
-  | { readonly type: 'JOB_INVALID_CONFIG'; readonly error: UserFacingError }
-  | { readonly type: 'SCHEDULE_UPDATED'; readonly nextPollAt: string | null }
-  | { readonly type: 'USER_DISABLED' }
-  | { readonly type: 'GRAPH_CHANGED'; readonly graphKey: string | null };
+  | { readonly type: 'SOURCE_IMPORT_COMPLETED'; readonly nextPollAt: string | null }
+  | { readonly type: 'SOURCE_SCHEDULE_UPDATED'; readonly nextPollAt: string | null };
 
-export function createInitialLifecycleState(): PluginLifecycleState {
+export function createInitialGraphLifecycleState(): GraphLifecycleState {
   return { status: 'booting', graphKey: null };
 }
 
-export function reduceLifecycleState(
-  state: PluginLifecycleState,
-  event: LifecycleEvent,
-): PluginLifecycleState {
+export function createInitialSourceLifecycleState(): SourceLifecycleState {
+  return { status: 'disconnected', reason: 'not_configured', lastError: null };
+}
+
+export function reduceGraphLifecycle(
+  state: GraphLifecycleState,
+  event: GraphLifecycleEvent,
+): GraphLifecycleState {
   switch (event.type) {
     case 'BOOT_START':
     case 'GRAPH_CHANGED':
@@ -93,30 +124,39 @@ export function reduceLifecycleState(
         reason: event.reason,
       };
 
-    case 'BOOT_DISABLED':
+    case 'BOOT_UNINITIALIZED':
       if (state.status !== 'booting') {
         return state;
       }
       return {
-        status: 'disabled',
+        status: 'uninitialized',
         graphKey: event.graphKey,
-        reason: event.reason,
         lastError: event.error ?? null,
       };
 
-    case 'BOOT_ENABLED':
+    case 'BOOT_INVALID_CONFIG':
       if (state.status !== 'booting') {
         return state;
       }
       return {
-        status: 'enabled',
+        status: 'invalid_config',
         graphKey: event.graphKey,
-        nextPollAt: event.nextPollAt,
-        lastReport: null,
+        configPageUuid: event.configPageUuid,
+        error: event.error,
+      };
+
+    case 'BOOT_READY':
+      if (state.status !== 'booting' && state.status !== 'invalid_config') {
+        return state;
+      }
+      return {
+        status: 'ready',
+        graphKey: event.graphKey,
+        configPageUuid: event.configPageUuid,
       };
 
     case 'INIT_START':
-      if (state.status !== 'disabled') {
+      if (state.status !== 'uninitialized' && state.status !== 'invalid_config') {
         return state;
       }
       return {
@@ -128,10 +168,17 @@ export function reduceLifecycleState(
       if (state.status !== 'initializing') {
         return state;
       }
+      if (event.configPageUuid) {
+        return {
+          status: 'invalid_config',
+          graphKey: event.graphKey,
+          configPageUuid: event.configPageUuid,
+          error: event.error,
+        };
+      }
       return {
-        status: 'disabled',
+        status: 'uninitialized',
         graphKey: event.graphKey,
-        reason: event.reason,
         lastError: event.error,
       };
 
@@ -140,24 +187,101 @@ export function reduceLifecycleState(
         return state;
       }
       return {
-        status: 'enabled',
+        status: 'ready',
         graphKey: event.graphKey,
-        nextPollAt: event.nextPollAt,
-        lastReport: null,
+        configPageUuid: event.configPageUuid,
       };
 
-    case 'SYNC_STARTED':
-      if (state.status !== 'enabled') {
+    case 'JOB_CONFIG_MISSING':
+      if (state.status !== 'ready') {
+        return state;
+      }
+      return {
+        status: 'uninitialized',
+        graphKey: state.graphKey,
+        lastError: event.error ?? null,
+      };
+
+    case 'JOB_INVALID_CONFIG':
+      if (state.status !== 'ready') {
+        return state;
+      }
+      return {
+        status: 'invalid_config',
+        graphKey: state.graphKey,
+        configPageUuid: event.configPageUuid,
+        error: event.error,
+      };
+  }
+}
+
+export function reduceSourceLifecycle(
+  state: SourceLifecycleState,
+  event: SourceLifecycleEvent,
+): SourceLifecycleState {
+  switch (event.type) {
+    case 'SOURCE_CONNECTED':
+      if (state.status === 'disconnected') {
+        return {
+          status: 'idle',
+          nextPollAt: event.nextPollAt,
+          lastReport: event.lastReport ?? null,
+        };
+      }
+      if (state.status === 'idle') {
+        return {
+          status: 'idle',
+          nextPollAt: event.nextPollAt,
+          lastReport: event.lastReport !== undefined ? event.lastReport : state.lastReport,
+        };
+      }
+      return state;
+
+    case 'SOURCE_DISCONNECTED':
+      return {
+        status: 'disconnected',
+        reason: event.reason ?? 'not_configured',
+        lastError: event.error ?? null,
+      };
+
+    case 'SOURCE_TOKEN_INVALIDATED':
+      return {
+        status: 'disconnected',
+        reason: 'token_invalidated',
+        lastError: event.error,
+      };
+
+    case 'SOURCE_QUEUED':
+      if (state.status !== 'idle' && state.status !== 'queued') {
+        return state;
+      }
+      return {
+        status: 'queued',
+        trigger: event.trigger,
+        lastReport: state.lastReport,
+      };
+
+    case 'SOURCE_DEQUEUED':
+      if (state.status !== 'queued') {
+        return state;
+      }
+      return {
+        status: 'idle',
+        nextPollAt: event.nextPollAt,
+        lastReport: state.lastReport,
+      };
+
+    case 'SOURCE_SYNC_STARTED':
+      if (state.status !== 'idle' && state.status !== 'queued') {
         return state;
       }
       return {
         status: 'syncing',
-        graphKey: state.graphKey,
         run: event.run,
         lastReport: state.lastReport,
       };
 
-    case 'SYNC_PROGRESS':
+    case 'SOURCE_SYNC_PROGRESS':
       if (state.status !== 'syncing') {
         return state;
       }
@@ -173,40 +297,37 @@ export function reduceLifecycleState(
         },
       };
 
-    case 'SYNC_COMPLETED':
+    case 'SOURCE_SYNC_COMPLETED':
       if (state.status !== 'syncing') {
         return state;
       }
       return {
-        status: 'enabled',
-        graphKey: state.graphKey,
+        status: 'idle',
         nextPollAt: event.nextPollAt,
         lastReport: event.report,
       };
 
-    case 'SYNC_PREEMPTED':
+    case 'SOURCE_SYNC_PREEMPTED':
       if (state.status !== 'syncing') {
         return state;
       }
       return {
-        status: 'enabled',
-        graphKey: state.graphKey,
+        status: 'idle',
         nextPollAt: null,
         lastReport: state.lastReport,
       };
 
-    case 'IMPORT_STARTED':
-      if (state.status !== 'enabled') {
+    case 'SOURCE_IMPORT_STARTED':
+      if (state.status !== 'idle' && state.status !== 'queued') {
         return state;
       }
       return {
         status: 'importing',
-        graphKey: state.graphKey,
         activeImport: event.activeImport,
         lastReport: state.lastReport,
       };
 
-    case 'IMPORT_PROGRESS': {
+    case 'SOURCE_IMPORT_PROGRESS': {
       if (state.status !== 'importing') {
         return state;
       }
@@ -228,86 +349,23 @@ export function reduceLifecycleState(
       };
     }
 
-    case 'IMPORT_COMPLETED':
+    case 'SOURCE_IMPORT_COMPLETED':
       if (state.status !== 'importing') {
         return state;
       }
       return {
-        status: 'enabled',
-        graphKey: state.graphKey,
+        status: 'idle',
         nextPollAt: event.nextPollAt,
         lastReport: state.lastReport,
       };
 
-    case 'JOB_TOKEN_INVALIDATED':
-      if (
-        state.status !== 'syncing' &&
-        state.status !== 'importing' &&
-        state.status !== 'enabled'
-      ) {
-        return state;
-      }
-      return {
-        status: 'disabled',
-        graphKey: state.graphKey,
-        reason: 'token_invalidated',
-        lastError: event.error,
-      };
-
-    case 'JOB_CONFIG_MISSING':
-      if (
-        state.status !== 'syncing' &&
-        state.status !== 'importing' &&
-        state.status !== 'enabled'
-      ) {
-        return state;
-      }
-      return {
-        status: 'disabled',
-        graphKey: state.graphKey,
-        reason: 'fresh_install',
-        lastError: null,
-      };
-
-    case 'JOB_INVALID_CONFIG':
-      if (
-        state.status !== 'syncing' &&
-        state.status !== 'importing' &&
-        state.status !== 'enabled'
-      ) {
-        return state;
-      }
-      return {
-        status: 'disabled',
-        graphKey: state.graphKey,
-        reason: 'invalid_config',
-        lastError: event.error,
-      };
-
-    case 'SCHEDULE_UPDATED':
-      if (state.status !== 'enabled') {
+    case 'SOURCE_SCHEDULE_UPDATED':
+      if (state.status !== 'idle') {
         return state;
       }
       return {
         ...state,
         nextPollAt: event.nextPollAt,
-      };
-
-    case 'USER_DISABLED':
-      if (
-        state.status !== 'enabled' &&
-        state.status !== 'syncing' &&
-        state.status !== 'importing' &&
-        state.status !== 'initializing' &&
-        state.status !== 'disabled'
-      ) {
-        return state;
-      }
-      return {
-        status: 'disabled',
-        graphKey: state.graphKey,
-        reason: 'user_disabled',
-        lastError: null,
       };
   }
 }

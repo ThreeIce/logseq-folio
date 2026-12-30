@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   BUILTIN_CLASS_IDENTS,
+  DEFAULT_PROP_KEYS,
+  DEFAULT_PROP_SLOT_OPTIONS,
+  DEFAULT_PROP_TARGETS,
   INTERNAL_PROPS,
   NODE_PROP_SLOTS,
   PLUGIN_ID,
@@ -9,14 +12,18 @@ import {
   PUBLIC_TAG_SLOTS,
   SCHEMA_SPECS,
   TAG_SPECS,
+  TAXONOMY_PROP_SLOTS,
   createAllEnabledPropsMap,
-  getEnabledPropSpecs,
+  createAllEnabledTagsMap,
+  getApplicablePropSpecs,
   getMountedPropSlotsForTag,
-  getUniqueDefaultPropSpecs,
+  getUniqueDefaultPropTargets,
+  splitTagIntoTaxonomyTerm,
 } from '../../src/domain/schema-specs';
 import type {
   PropEnablementMap,
   RemoteDocumentMeta,
+  RemoteDocumentNote,
   RemoteHighlight,
 } from '../../src/domain/types';
 
@@ -51,6 +58,11 @@ describe('SCHEMA_SPECS registry', () => {
     expect(PUBLIC_TAG_SLOTS).toEqual(['reference', 'documentNote', 'highlight']);
     expect(Object.keys(TAG_SPECS)).toEqual(PUBLIC_TAG_SLOTS);
     expect(SCHEMA_SPECS.tags).toBe(TAG_SPECS);
+    expect(createAllEnabledTagsMap()).toEqual({
+      reference: true,
+      documentNote: true,
+      highlight: true,
+    });
 
     for (const slot of PUBLIC_TAG_SLOTS) {
       expect('extendsSlot' in TAG_SPECS[slot]).toBe(false);
@@ -60,93 +72,62 @@ describe('SCHEMA_SPECS registry', () => {
     }
   });
 
-  it('defines all 11 public prop slots with unique bitIndex per entityKind', () => {
-    expect(PUBLIC_PROP_SLOTS).toHaveLength(11);
-    expect(Object.keys(PROP_SPECS)).toEqual(PUBLIC_PROP_SLOTS);
-    expect(NODE_PROP_SLOTS).toEqual(['author', 'docTags', 'highlightTags']);
+  it('defines 14 physical default prop targets and marks tags/collections shareable', () => {
+    expect(DEFAULT_PROP_KEYS).toHaveLength(14);
+    expect(Object.keys(DEFAULT_PROP_TARGETS)).toEqual(DEFAULT_PROP_KEYS);
+    expect(SCHEMA_SPECS.defaultPropTargets).toBe(DEFAULT_PROP_TARGETS);
 
-    const docBits = new Set<number>();
-    const highlightBits = new Set<number>();
-
-    for (const slot of PUBLIC_PROP_SLOTS) {
-      const spec = PROP_SPECS[slot];
-      expect(spec.slot).toBe(slot);
-      expect(spec.defaultIdent).toBe(`:plugin.property.${PLUGIN_ID}/${spec.defaultKey}`);
-      if (spec.entityKind === 'doc') {
-        expect(docBits.has(spec.bitIndex)).toBe(false);
-        docBits.add(spec.bitIndex);
-      } else {
-        expect(highlightBits.has(spec.bitIndex)).toBe(false);
-        highlightBits.add(spec.bitIndex);
-      }
+    for (const key of DEFAULT_PROP_KEYS) {
+      const target = DEFAULT_PROP_TARGETS[key];
+      expect(target.key).toBe(key);
+      expect(target.ident).toBe(`:plugin.property.${PLUGIN_ID}/${key}`);
+      const expectedShareable = key === 'tags' || key === 'collections';
+      expect(Boolean(target.shareableInTaxonomyPicker)).toBe(expectedShareable);
     }
-
-    expect(docBits.size).toBe(9);
-    expect(highlightBits.size).toBe(2);
-    expect(PROP_SPECS.docTags.defaultKey).toBe('tags');
-    expect(PROP_SPECS.highlightTags.defaultKey).toBe('tags');
-    expect(PROP_SPECS.docReaderUrl.defaultKey).toBe('reader-url');
-    expect(PROP_SPECS.highlightReaderUrl.defaultKey).toBe('reader-url');
-    expect(PROP_SPECS.highlightReaderUrl.mountOn).toBe('highlight');
   });
 
-  it('filters enabled prop specs by PropEnablementMap and entityKind, and deduplicates shared default keys', () => {
-    const allEnabled = createAllEnabledPropsMap();
-    const onAll = getEnabledPropSpecs(allEnabled);
-    expect(onAll).toHaveLength(11);
-    expect(onAll.map((s) => s.slot)).toContain('docTags');
-    expect(onAll.map((s) => s.slot)).toContain('highlightTags');
-
-    const partialDisabled: PropEnablementMap = {
-      ...allEnabled,
-      docTags: false,
-      highlightTags: false,
-      summary: false,
-    };
-    const filtered = getEnabledPropSpecs(partialDisabled);
-    expect(filtered.map((s) => s.slot)).not.toContain('docTags');
-    expect(filtered.map((s) => s.slot)).not.toContain('highlightTags');
-    expect(filtered.map((s) => s.slot)).not.toContain('summary');
-    expect(filtered).toHaveLength(8);
-
-    const docOnly = getEnabledPropSpecs(allEnabled, 'doc');
-    expect(docOnly).toHaveLength(9);
-    expect(docOnly.every((s) => s.entityKind === 'doc')).toBe(true);
-
-    const hlOnly = getEnabledPropSpecs(allEnabled, 'highlight');
-    expect(hlOnly).toHaveLength(2);
-    expect(hlOnly.every((s) => s.entityKind === 'highlight')).toBe(true);
-
-    const dedupedOn = getUniqueDefaultPropSpecs(onAll);
-    expect(dedupedOn).toHaveLength(9);
-    expect(dedupedOn.filter((s) => s.defaultKey === 'tags')).toHaveLength(1);
-    expect(dedupedOn.filter((s) => s.defaultKey === 'reader-url')).toHaveLength(1);
-
-    const dedupedPartial = getUniqueDefaultPropSpecs(filtered);
-    expect(dedupedPartial).toHaveLength(7);
-    expect(dedupedPartial.filter((s) => s.defaultKey === 'tags')).toHaveLength(0);
-    expect(dedupedPartial.filter((s) => s.defaultKey === 'reader-url')).toHaveLength(1);
-  });
-
-  it('computes mounted prop slots per tag respecting PropEnablementMap', () => {
-    const allEnabled = createAllEnabledPropsMap();
-    const tagsAndSummaryOff: PropEnablementMap = {
-      ...allEnabled,
-      summary: false,
-      docTags: false,
-      highlightTags: false,
-    };
-
-    expect(getMountedPropSlotsForTag('reference', tagsAndSummaryOff)).toEqual([
-      'title',
+  it('defines all 15 public prop slots with unique global bitIndex 0..14', () => {
+    expect(PUBLIC_PROP_SLOTS).toHaveLength(15);
+    expect(Object.keys(PROP_SPECS)).toEqual(PUBLIC_PROP_SLOTS);
+    expect(TAXONOMY_PROP_SLOTS).toEqual(['readwiseTags', 'zoteroTags', 'zoteroCollections']);
+    expect(NODE_PROP_SLOTS).toEqual([
       'author',
-      'sourceUrl',
-      'publication',
-      'publishedDate',
-      'savedAt',
-      'docReaderUrl',
+      'readwiseTags',
+      'zoteroTags',
+      'zoteroCollections',
     ]);
-    expect(getMountedPropSlotsForTag('reference', allEnabled)).toEqual([
+    expect(DEFAULT_PROP_SLOT_OPTIONS).toEqual({
+      author: { includeAllCreatorRoles: false },
+      zoteroTags: { excludeAutoTags: true },
+    });
+
+    const bits = new Set<number>();
+    PUBLIC_PROP_SLOTS.forEach((slot, index) => {
+      const spec = PROP_SPECS[slot];
+      const defaultTarget = DEFAULT_PROP_TARGETS[spec.defaultKey];
+      expect(spec.slot).toBe(slot);
+      expect(spec.bitIndex).toBe(index);
+      expect(bits.has(spec.bitIndex)).toBe(false);
+      bits.add(spec.bitIndex);
+      expect(spec.type).toBe(defaultTarget.type);
+      expect(spec.cardinality).toBe(defaultTarget.cardinality);
+      expect(spec.isTaxonomy).toBe(TAXONOMY_PROP_SLOTS.includes(slot as (typeof TAXONOMY_PROP_SLOTS)[number]));
+    });
+
+    expect(bits.size).toBe(15);
+    expect(PROP_SPECS.readwiseTags.defaultKey).toBe('tags');
+    expect(PROP_SPECS.zoteroTags.defaultKey).toBe('tags');
+    expect(PROP_SPECS.zoteroCollections.defaultKey).toBe('collections');
+    expect(PROP_SPECS.zoteroUrl.mountOn).toEqual(['reference', 'documentNote', 'highlight']);
+    expect(PROP_SPECS.readerUrl.mountOn).toEqual(['reference', 'highlight']);
+  });
+
+  it('filters applicable prop specs by sourceId, nodeKind, and enablement, and deduplicates default targets', () => {
+    const allEnabled = createAllEnabledPropsMap();
+    expect(Object.keys(allEnabled)).toHaveLength(15);
+
+    const rwRef = getApplicablePropSpecs('readwise-reader', 'reference', allEnabled);
+    expect(rwRef.map((s) => s.slot)).toEqual([
       'title',
       'author',
       'sourceUrl',
@@ -154,88 +135,188 @@ describe('SCHEMA_SPECS registry', () => {
       'summary',
       'publishedDate',
       'savedAt',
-      'docTags',
-      'docReaderUrl',
+      'doi',
+      'isbn',
+      'citationKey',
+      'readwiseTags',
+      'readerUrl',
     ]);
-    expect(getMountedPropSlotsForTag('documentNote', allEnabled)).toEqual([]);
-    expect(getMountedPropSlotsForTag('highlight', tagsAndSummaryOff)).toEqual([
-      'highlightReaderUrl',
+    expect(getApplicablePropSpecs('readwise-reader', 'documentNote', allEnabled)).toEqual([]);
+    expect(
+      getApplicablePropSpecs('readwise-reader', 'highlight', allEnabled).map((s) => s.slot),
+    ).toEqual(['readwiseTags', 'readerUrl']);
+
+    const zoteroRef = getApplicablePropSpecs('zotero', 'reference', allEnabled);
+    expect(zoteroRef.map((s) => s.slot)).toEqual([
+      'title',
+      'author',
+      'sourceUrl',
+      'publication',
+      'summary',
+      'publishedDate',
+      'savedAt',
+      'doi',
+      'isbn',
+      'citationKey',
+      'zoteroTags',
+      'zoteroCollections',
+      'zoteroUrl',
     ]);
+    expect(getApplicablePropSpecs('zotero', 'documentNote', allEnabled).map((s) => s.slot)).toEqual([
+      'zoteroUrl',
+    ]);
+    expect(getApplicablePropSpecs('zotero', 'highlight', allEnabled).map((s) => s.slot)).toEqual([
+      'zoteroTags',
+      'zoteroUrl',
+    ]);
+
+    const partialDisabled: PropEnablementMap = {
+      ...allEnabled,
+      readwiseTags: false,
+      zoteroTags: false,
+      summary: false,
+    };
+    const enabledSpecs = PUBLIC_PROP_SLOTS.filter((s) => partialDisabled[s]).map(
+      (s) => PROP_SPECS[s],
+    );
+    expect(enabledSpecs).toHaveLength(12);
+
+    const allUniqueTargets = getUniqueDefaultPropTargets(PUBLIC_PROP_SLOTS.map((s) => PROP_SPECS[s]));
+    expect(allUniqueTargets).toHaveLength(14);
+    expect(allUniqueTargets.filter((t) => t.key === 'tags')).toHaveLength(1);
+
+    const partialUniqueTargets = getUniqueDefaultPropTargets(enabledSpecs);
+    expect(partialUniqueTargets).toHaveLength(12);
+    expect(partialUniqueTargets.some((t) => t.key === 'tags')).toBe(false);
+  });
+
+  it('computes mounted prop slots per tag across all sources respecting PropEnablementMap', () => {
+    const allEnabled = createAllEnabledPropsMap();
+    expect(getMountedPropSlotsForTag('reference', allEnabled)).toEqual(PUBLIC_PROP_SLOTS);
+    expect(getMountedPropSlotsForTag('documentNote', allEnabled)).toEqual(['zoteroUrl']);
     expect(getMountedPropSlotsForTag('highlight', allEnabled)).toEqual([
-      'highlightTags',
-      'highlightReaderUrl',
+      'readwiseTags',
+      'readerUrl',
+      'zoteroTags',
+      'zoteroUrl',
+    ]);
+
+    const someDisabled: PropEnablementMap = {
+      ...allEnabled,
+      summary: false,
+      readwiseTags: false,
+      zoteroUrl: false,
+    };
+    expect(getMountedPropSlotsForTag('documentNote', someDisabled)).toEqual([]);
+    expect(getMountedPropSlotsForTag('highlight', someDisabled)).toEqual([
+      'readerUrl',
+      'zoteroTags',
     ]);
   });
 
-  it('extracts field values from remote document and highlight records', () => {
+  it('splits tag strings into normalized TaxonomyTerm segments', () => {
+    expect(splitTagIntoTaxonomyTerm('Research/AI/Agents')).toEqual({
+      segments: ['Research', 'AI', 'Agents'],
+    });
+    expect(splitTagIntoTaxonomyTerm('  Research /  AI // Agents / ')).toEqual({
+      segments: ['Research', 'AI', 'Agents'],
+    });
+    expect(splitTagIntoTaxonomyTerm('simple')).toEqual({ segments: ['simple'] });
+    expect(splitTagIntoTaxonomyTerm('')).toBeNull();
+    expect(splitTagIntoTaxonomyTerm('   ///  ')).toBeNull();
+  });
+
+  it('extracts field values with PropSlotOptions from doc, doc note, and highlight', () => {
     const doc: RemoteDocumentMeta = {
-      sourceId: 'readwise-reader',
-      remoteDocId: 'doc_1',
+      sourceId: 'zotero',
+      remoteDocId: 'ITEM1',
       title: 'Deep Modules',
       authors: ['John Ousterhout'],
+      allAuthors: ['John Ousterhout', 'Jane Editor'],
       sourceUrl: 'https://example.com/deep',
       publication: 'ACM',
       summary: 'A summary',
       publishedDate: '2026-01-10',
       savedAt: '2026-12-05T10:00:00.000Z',
-      tags: ['architecture', 'design'],
-      sourceItemUrl: 'https://read.readwise.io/read/doc_1',
-      location: 'later',
-      category: 'article',
+      doi: '10.1000/xyz',
+      isbn: '978-0-123456-47-2',
+      citationKey: 'ousterhout2026',
+      tags: ['architecture / design', 'auto-tag', '///'],
+      manualTags: ['architecture / design'],
+      collections: [{ segments: ['Design', 'UI/UX'] }],
+      sourceItemUrl: 'zotero://select/library/items/ITEM1',
+      location: null,
+      category: 'journalArticle',
+      updatedAt: '2026-12-05T10:00:00.000Z',
+    };
+
+    const note: RemoteDocumentNote = {
+      sourceId: 'zotero',
+      remoteNoteId: 'NOTE1',
+      text: 'Note text',
+      sourceItemUrl: 'zotero://select/library/items/NOTE1',
       updatedAt: '2026-12-05T10:00:00.000Z',
     };
 
     const highlight: RemoteHighlight = {
-      sourceId: 'readwise-reader',
-      remoteHighlightId: 'hl_1',
+      sourceId: 'zotero',
+      remoteHighlightId: 'HL1',
       text: 'Important excerpt',
       note: 'My note',
-      tags: ['key-point'],
-      sourceItemUrl: 'https://read.readwise.io/read/hl_1',
+      tags: ['key/point', ''],
+      sourceItemUrl: 'zotero://open-pdf/library/items/ATT1?page=2&annotation=HL1',
       sortOrder: {
         locationOffset: 100,
         createdAt: '2026-12-05T10:00:00.000Z',
-        remoteHighlightId: 'hl_1',
+        remoteHighlightId: 'HL1',
       },
       updatedAt: '2026-12-05T10:00:00.000Z',
     };
 
-    expect(PROP_SPECS.title.entityKind === 'doc' && PROP_SPECS.title.extract(doc)).toBe(
-      'Deep Modules',
-    );
-    expect(PROP_SPECS.author.entityKind === 'doc' && PROP_SPECS.author.extract(doc)).toEqual([
-      'John Ousterhout',
-    ]);
-    expect(PROP_SPECS.sourceUrl.entityKind === 'doc' && PROP_SPECS.sourceUrl.extract(doc)).toBe(
-      'https://example.com/deep',
-    );
-    expect(
-      PROP_SPECS.publication.entityKind === 'doc' && PROP_SPECS.publication.extract(doc),
-    ).toBe('ACM');
-    expect(PROP_SPECS.summary.entityKind === 'doc' && PROP_SPECS.summary.extract(doc)).toBe(
-      'A summary',
-    );
-    expect(
-      PROP_SPECS.publishedDate.entityKind === 'doc' && PROP_SPECS.publishedDate.extract(doc),
-    ).toBe('2026-01-10');
-    expect(PROP_SPECS.savedAt.entityKind === 'doc' && PROP_SPECS.savedAt.extract(doc)).toBe(
-      '2026-12-05T10:00:00.000Z',
-    );
-    expect(PROP_SPECS.docTags.entityKind === 'doc' && PROP_SPECS.docTags.extract(doc)).toEqual([
-      'architecture',
-      'design',
-    ]);
-    expect(
-      PROP_SPECS.docReaderUrl.entityKind === 'doc' && PROP_SPECS.docReaderUrl.extract(doc),
-    ).toBe('https://read.readwise.io/read/doc_1');
+    const defaultOpts = DEFAULT_PROP_SLOT_OPTIONS;
+    const allOpts = {
+      author: { includeAllCreatorRoles: true },
+      zoteroTags: { excludeAutoTags: false },
+    };
 
-    expect(
-      PROP_SPECS.highlightTags.entityKind === 'highlight' &&
-        PROP_SPECS.highlightTags.extract(highlight),
-    ).toEqual(['key-point']);
-    expect(
-      PROP_SPECS.highlightReaderUrl.entityKind === 'highlight' &&
-        PROP_SPECS.highlightReaderUrl.extract(highlight),
-    ).toBe('https://read.readwise.io/read/hl_1');
+    expect(PROP_SPECS.title.extractFromDoc?.(doc, defaultOpts)).toBe('Deep Modules');
+    expect(PROP_SPECS.author.extractFromDoc?.(doc, defaultOpts)).toEqual(['John Ousterhout']);
+    expect(PROP_SPECS.author.extractFromDoc?.(doc, allOpts)).toEqual([
+      'John Ousterhout',
+      'Jane Editor',
+    ]);
+    expect(PROP_SPECS.doi.extractFromDoc?.(doc, defaultOpts)).toBe('10.1000/xyz');
+    expect(PROP_SPECS.isbn.extractFromDoc?.(doc, defaultOpts)).toBe('978-0-123456-47-2');
+    expect(PROP_SPECS.citationKey.extractFromDoc?.(doc, defaultOpts)).toBe('ousterhout2026');
+
+    expect(PROP_SPECS.zoteroTags.extractFromDoc?.(doc, defaultOpts)).toEqual([
+      { segments: ['architecture', 'design'] },
+    ]);
+    expect(PROP_SPECS.zoteroTags.extractFromDoc?.(doc, allOpts)).toEqual([
+      { segments: ['architecture', 'design'] },
+      { segments: ['auto-tag'] },
+    ]);
+    expect(PROP_SPECS.zoteroTags.extractFromHighlight?.(highlight, defaultOpts)).toEqual([
+      { segments: ['key', 'point'] },
+    ]);
+    expect(PROP_SPECS.readwiseTags.extractFromDoc?.(doc, defaultOpts)).toEqual([
+      { segments: ['architecture', 'design'] },
+      { segments: ['auto-tag'] },
+    ]);
+    expect(PROP_SPECS.readwiseTags.extractFromHighlight?.(highlight, defaultOpts)).toEqual([
+      { segments: ['key', 'point'] },
+    ]);
+    expect(PROP_SPECS.zoteroCollections.extractFromDoc?.(doc, defaultOpts)).toEqual([
+      { segments: ['Design', 'UI/UX'] },
+    ]);
+    expect(PROP_SPECS.zoteroUrl.extractFromDoc?.(doc, defaultOpts)).toBe(
+      'zotero://select/library/items/ITEM1',
+    );
+    expect(PROP_SPECS.zoteroUrl.extractFromDocNote?.(note, defaultOpts)).toBe(
+      'zotero://select/library/items/NOTE1',
+    );
+    expect(PROP_SPECS.zoteroUrl.extractFromHighlight?.(highlight, defaultOpts)).toBe(
+      'zotero://open-pdf/library/items/ATT1?page=2&annotation=HL1',
+    );
   });
 });

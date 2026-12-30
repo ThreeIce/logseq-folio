@@ -2,7 +2,7 @@ import {
   DEFAULT_TITLE_SANITIZATION,
   type TitleSanitizationConfig,
 } from '../config/graph-config';
-import type { SnapshotPageCandidate } from '../domain/types';
+import type { SnapshotPageCandidate, TaxonomyTerm } from '../domain/types';
 
 export const UNTITLED_REFERENCE_FALLBACK = 'Untitled Reference';
 
@@ -25,6 +25,20 @@ export function escapeNodePageTitle(
   sanitization: TitleSanitizationConfig = DEFAULT_TITLE_SANITIZATION,
 ): string {
   return escapePageTitle(rawName, sanitization);
+}
+
+export function formatTaxonomyPageTitle(
+  term: TaxonomyTerm,
+  sanitization: TitleSanitizationConfig = DEFAULT_TITLE_SANITIZATION,
+): string {
+  const escapedSegments = term.segments
+    .map((segment) => escapePageTitle(segment, sanitization))
+    .filter((segment) => segment.length > 0);
+  if (escapedSegments.length === 0) {
+    return '';
+  }
+  const separator = sanitization.preserveTaxonomyHierarchy ? '/' : sanitization.slashReplacement;
+  return escapedSegments.join(separator);
 }
 
 function isTitleTaken(

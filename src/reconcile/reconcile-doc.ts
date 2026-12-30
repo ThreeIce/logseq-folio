@@ -9,11 +9,16 @@ import {
   makeContainerMapKey,
   makeContainerUuidSeed,
 } from '../domain/anchors';
-import { PUBLIC_PROP_SLOTS, getEnabledPropSpecs } from '../domain/schema-specs';
+import {
+  DEFAULT_PROP_SLOT_OPTIONS,
+  PUBLIC_PROP_SLOTS,
+  getApplicablePropSpecs,
+} from '../domain/schema-specs';
 import type { ExtractedPropValue, PropSpec } from '../domain/schema-specs';
 import type { SyncWarning } from '../i18n/descriptors';
 import type {
   AnchorKey,
+  Cardinality,
   ContainerRole,
   DocumentMutationPlan,
   EntityRef,
@@ -24,16 +29,20 @@ import type {
   PlannedPropertyWrite,
   PlannedTargetPage,
   PropEnablementMap,
+  PropSlotOptions,
   PropValueType,
   PublicPropSlot,
   RemoteDocBundle,
+  RemoteDocumentNote,
   ResolvedBindings,
   ResolvedNodeBinding,
   SnapshotManagedBlock,
+  TaxonomyTerm,
 } from '../domain/types';
 import { escapeBlockContent } from './block-content';
 import {
   computeDocFingerprint,
+  computeDocumentNoteFingerprint,
   computeHighlightFingerprint,
   computeTextBlockFingerprint,
   formatPageFingerprints,
@@ -46,13 +55,14 @@ import {
   createNodePageBatchState,
   resolveNodeRefs,
 } from './node-ref-resolver';
-import type { CreateNodePageOp, NodePageBatchState } from './node-ref-resolver';
+import type { AddTagsOp, CreateNodePageOp, NodePageBatchState } from './node-ref-resolver';
 import { resolveNewReferencePageTitle } from './title-resolver';
 
 export interface ReconcileContext {
   readonly snapshot: GraphSnapshot;
   readonly bindings: ResolvedBindings;
   readonly titleSanitization?: TitleSanitizationConfig;
+  readonly propOptions?: PropSlotOptions;
 }
 
 function getPropEnablementFromBindings(bindings: ResolvedBindings): PropEnablementMap {
@@ -164,6 +174,28 @@ function extractCurrentNodeEntityIds(raw: unknown): number[] | null {
   return ids;
 }
 
+function reserveNodePageTitles(
+  reserved: Set<string>,
+  title: string,
+  preserveHierarchy: boolean,
+): void {
+  const lower = title.toLowerCase();
+  reserved.add(lower);
+  if (!preserveHierarchy || !lower.includes('/')) {
+    return;
+  }
+  const parts = lower.split('/');
+  let prefix = '';
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    const part = parts[i] ?? '';
+    if (part.length === 0) {
+      continue;
+    }
+    prefix = prefix.length === 0 ? part : `${prefix}/${part}`;
+    reserved.add(prefix);
+  }
+}
+
 function hasExistingPropValue(raw: unknown, type: PropValueType): boolean {
   if (raw === null || raw === undefined) {
     return false;
@@ -212,52 +244,50 @@ function areNodeRefsEqualToCurrent(refs: readonly EntityRef[], rawCurrent: unkno
   return true;
 }
 
-function buildPropertyWrite(
+interface TargetPropGroup {
+  readonly propIdent: string;
+  readonly type: PropValueType;
+  readonly cardinality: Cardinality;
+  readonly specs: PropSpec[];
+}
+
+function refKey(ref: EntityRef): string {
+  return ref.kind === 'existing' ? `e:${ref.entityId}` : `t:${ref.tempId}`;
+}
+
+function groupSpecsByTargetProp(
+  specs: readonly PropSpec[],
+  bindings: ResolvedBindings,
+): TargetPropGroup[] {
+  const byIdent = new Map<string, TargetPropGroup>();
+  const groups: TargetPropGroup[] = [];
+  for (const spec of specs) {
+    const boundProp = bindings.props[spec.slot];
+    if (!boundProp.enabled) {
+      continue;
+    }
+    let group = byIdent.get(boundProp.ident);
+    if (!group) {
+      group = {
+        propIdent: boundProp.ident,
+        type: spec.type,
+        cardinality: spec.cardinality,
+        specs: [],
+      };
+      byIdent.set(boundProp.ident, group);
+      groups.push(group);
+    }
+    group.specs.push(spec);
+  }
+  return groups;
+}
+
+function buildScalarPropertyWrite(
   spec: PropSpec,
-  extracted: ExtractedPropValue,
-  ctx: ReconcileContext,
-  nodePageState: NodePageBatchState,
-  nodePageCreateOps: CreateNodePageOp[],
+  propIdent: string,
+  scalarStr: string,
   warnings: SyncWarning[],
 ): PlannedPropertyWrite | null {
-  if (!isExtractedValueNonEmpty(extracted)) {
-    return null;
-  }
-  const boundProp = ctx.bindings.props[spec.slot];
-  if (!boundProp.enabled) {
-    return null;
-  }
-
-  if (spec.type === 'node') {
-    const names = Array.isArray(extracted) ? extracted : [extracted as string];
-    const nodeBinding = getNodeBindingOrDefault(
-      spec.slot as NodePropSlot,
-      boundProp.ident,
-      ctx.bindings,
-    );
-    const resolved = resolveNodeRefs(
-      names,
-      nodeBinding,
-      ctx.snapshot,
-      nodePageState,
-      ctx.titleSanitization ?? DEFAULT_TITLE_SANITIZATION,
-    );
-    if (resolved.refs.length === 0) {
-      return null;
-    }
-    if (resolved.createOps.length > 0) {
-      nodePageCreateOps.push(...resolved.createOps);
-    }
-    return {
-      propIdent: boundProp.ident,
-      value: resolved.refs,
-      mode: 'node-entity-ids',
-      nodeRefs: resolved.refs,
-      reset: true,
-    };
-  }
-
-  const scalarStr = extracted as string;
   if (spec.type === 'datetime') {
     const ms = Date.parse(scalarStr);
     if (!Number.isFinite(ms)) {
@@ -269,32 +299,134 @@ function buildPropertyWrite(
       return null;
     }
     return {
-      propIdent: boundProp.ident,
+      propIdent,
       value: ms,
       mode: 'scalar',
     };
   }
-
   return {
-    propIdent: boundProp.ident,
+    propIdent,
     value: scalarStr,
     mode: 'scalar',
   };
 }
 
+function buildGroupPropertyWrite(params: {
+  readonly group: TargetPropGroup;
+  readonly extractValue: (spec: PropSpec) => ExtractedPropValue;
+  readonly ctx: ReconcileContext;
+  readonly sanitization: TitleSanitizationConfig;
+  readonly nodePageState: NodePageBatchState;
+  readonly nodePageCreateOps: CreateNodePageOp[];
+  readonly nodePageAddTagOps: AddTagsOp[];
+  readonly warnings: SyncWarning[];
+}): PlannedPropertyWrite | null {
+  const { group } = params;
+
+  if (group.type === 'node' && group.cardinality === 'many') {
+    const mergedRefs: EntityRef[] = [];
+    const seenRefKeys = new Set<string>();
+    for (const spec of group.specs) {
+      const extracted = params.extractValue(spec);
+      if (!isExtractedValueNonEmpty(extracted)) {
+        continue;
+      }
+      const items: readonly (string | TaxonomyTerm)[] = Array.isArray(extracted)
+        ? extracted
+        : [extracted as string];
+      const nodeBinding = getNodeBindingOrDefault(
+        spec.slot as NodePropSlot,
+        group.propIdent,
+        params.ctx.bindings,
+      );
+      const resolved = resolveNodeRefs(
+        items,
+        nodeBinding,
+        params.ctx.snapshot,
+        params.nodePageState,
+        params.sanitization,
+      );
+      if (resolved.createOps.length > 0) {
+        params.nodePageCreateOps.push(...resolved.createOps);
+      }
+      if (resolved.addTagOps.length > 0) {
+        params.nodePageAddTagOps.push(...resolved.addTagOps);
+      }
+      for (const ref of resolved.refs) {
+        const key = refKey(ref);
+        if (!seenRefKeys.has(key)) {
+          seenRefKeys.add(key);
+          mergedRefs.push(ref);
+        }
+      }
+    }
+    if (mergedRefs.length === 0) {
+      return null;
+    }
+    return {
+      propIdent: group.propIdent,
+      value: mergedRefs,
+      mode: 'node-entity-ids',
+      nodeRefs: mergedRefs,
+      reset: true,
+    };
+  }
+
+  for (const spec of group.specs) {
+    const extracted = params.extractValue(spec);
+    if (!isExtractedValueNonEmpty(extracted)) {
+      continue;
+    }
+    const write = buildScalarPropertyWrite(spec, group.propIdent, extracted as string, params.warnings);
+    if (write !== null) {
+      return write;
+    }
+  }
+  return null;
+}
+
+function buildNewEntityPropertyWrites(params: {
+  readonly specs: readonly PropSpec[];
+  readonly extractValue: (spec: PropSpec) => ExtractedPropValue;
+  readonly ctx: ReconcileContext;
+  readonly sanitization: TitleSanitizationConfig;
+  readonly nodePageState: NodePageBatchState;
+  readonly nodePageCreateOps: CreateNodePageOp[];
+  readonly nodePageAddTagOps: AddTagsOp[];
+  readonly warnings: SyncWarning[];
+}): PlannedPropertyWrite[] {
+  const writes: PlannedPropertyWrite[] = [];
+  for (const group of groupSpecsByTargetProp(params.specs, params.ctx.bindings)) {
+    const write = buildGroupPropertyWrite({
+      group,
+      extractValue: params.extractValue,
+      ctx: params.ctx,
+      sanitization: params.sanitization,
+      nodePageState: params.nodePageState,
+      nodePageCreateOps: params.nodePageCreateOps,
+      nodePageAddTagOps: params.nodePageAddTagOps,
+      warnings: params.warnings,
+    });
+    if (write !== null) {
+      writes.push(write);
+    }
+  }
+  return writes;
+}
+
 function isPropertyWriteEqualToCurrent(
-  spec: PropSpec,
+  type: PropValueType,
   write: PlannedPropertyWrite,
   rawCurrent: unknown,
 ): boolean {
-  if (spec.type === 'node') {
+  if (type === 'node') {
     return areNodeRefsEqualToCurrent(write.nodeRefs ?? [], rawCurrent);
   }
-  if (spec.type === 'datetime') {
+  if (type === 'datetime') {
     const currentMs = normalizeCurrentDateTimeValue(rawCurrent);
     return currentMs !== null && currentMs === write.value;
   }
-  if (spec.type === 'date') {
+  if (type === 'date') {
     const currentDate = normalizeCurrentDateValue(rawCurrent);
     return currentDate !== null && currentDate === write.value;
   }
@@ -309,75 +441,90 @@ function reconcileExistingProps(params: {
   readonly prevMask: number;
   readonly isRebindOnly: boolean;
   readonly ctx: ReconcileContext;
+  readonly sanitization: TitleSanitizationConfig;
   readonly nodePageState: NodePageBatchState;
   readonly nodePageCreateOps: CreateNodePageOp[];
+  readonly nodePageAddTagOps: AddTagsOp[];
   readonly warnings: SyncWarning[];
 }): { readonly writes: PlannedPropertyWrite[]; readonly removals: string[] } {
   const writes: PlannedPropertyWrite[] = [];
-  const writtenIdents = new Set<string>();
-  const removalCandidates: string[] = [];
+  const removals: string[] = [];
 
-  for (const spec of params.specs) {
-    const boundProp = params.ctx.bindings.props[spec.slot];
-    if (!boundProp.enabled) {
-      continue;
-    }
-    const extracted = params.extractValue(spec);
-    const currentVal = params.existingPublicProps.get(boundProp.ident);
+  for (const group of groupSpecsByTargetProp(params.specs, params.ctx.bindings)) {
+    const currentVal = params.existingPublicProps.get(group.propIdent);
+    const anyNonEmpty = group.specs.some((spec) =>
+      isExtractedValueNonEmpty(params.extractValue(spec)),
+    );
 
-    if (isExtractedValueNonEmpty(extracted)) {
+    if (anyNonEmpty) {
       if (params.isRebindOnly) {
-        if (hasExistingPropValue(currentVal, spec.type)) {
+        if (hasExistingPropValue(currentVal, group.type)) {
           continue;
         }
-        const write = buildPropertyWrite(
-          spec,
-          extracted,
-          params.ctx,
-          params.nodePageState,
-          params.nodePageCreateOps,
-          params.warnings,
-        );
+        const write = buildGroupPropertyWrite({
+          group,
+          extractValue: params.extractValue,
+          ctx: params.ctx,
+          sanitization: params.sanitization,
+          nodePageState: params.nodePageState,
+          nodePageCreateOps: params.nodePageCreateOps,
+          nodePageAddTagOps: params.nodePageAddTagOps,
+          warnings: params.warnings,
+        });
         if (write !== null) {
           writes.push(write);
-          writtenIdents.add(write.propIdent);
         }
       } else {
-        const write = buildPropertyWrite(
-          spec,
-          extracted,
-          params.ctx,
-          params.nodePageState,
-          params.nodePageCreateOps,
-          params.warnings,
-        );
-        if (write !== null && !isPropertyWriteEqualToCurrent(spec, write, currentVal)) {
+        const write = buildGroupPropertyWrite({
+          group,
+          extractValue: params.extractValue,
+          ctx: params.ctx,
+          sanitization: params.sanitization,
+          nodePageState: params.nodePageState,
+          nodePageCreateOps: params.nodePageCreateOps,
+          nodePageAddTagOps: params.nodePageAddTagOps,
+          warnings: params.warnings,
+        });
+        if (write !== null && !isPropertyWriteEqualToCurrent(group.type, write, currentVal)) {
           writes.push(write);
-          writtenIdents.add(write.propIdent);
         }
       }
     } else if (!params.isRebindOnly) {
-      const wasNonEmpty = (params.prevMask & (1 << spec.bitIndex)) !== 0;
+      const wasAnyNonEmpty = group.specs.some(
+        (spec) => (params.prevMask & (1 << spec.bitIndex)) !== 0,
+      );
       if (
-        wasNonEmpty &&
+        wasAnyNonEmpty &&
         params.existingSourceAnchors.length === 1 &&
-        params.existingPublicProps.has(boundProp.ident)
+        params.existingPublicProps.has(group.propIdent)
       ) {
-        removalCandidates.push(boundProp.ident);
+        removals.push(group.propIdent);
       }
-    }
-  }
-
-  const removals: string[] = [];
-  const seenRemovals = new Set<string>();
-  for (const ident of removalCandidates) {
-    if (!writtenIdents.has(ident) && !seenRemovals.has(ident)) {
-      seenRemovals.add(ident);
-      removals.push(ident);
     }
   }
 
   return { writes, removals };
+}
+
+function hasAnyMissingBoundProp(
+  specs: readonly PropSpec[],
+  extractValue: (spec: PropSpec) => ExtractedPropValue,
+  bindings: ResolvedBindings,
+  existingPublicProps: ReadonlyMap<string, unknown>,
+): boolean {
+  for (const spec of specs) {
+    if (!isExtractedValueNonEmpty(extractValue(spec))) {
+      continue;
+    }
+    const boundProp = bindings.props[spec.slot];
+    if (!boundProp.enabled) {
+      continue;
+    }
+    if (!hasExistingPropValue(existingPublicProps.get(boundProp.ident), spec.type)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function reconcileExistingTextBlock(
@@ -429,24 +576,149 @@ function reconcileExistingTextBlock(
   });
 }
 
+function reconcileExistingTextWithPropsBlock(params: {
+  readonly block: SnapshotManagedBlock;
+  readonly targetText: string;
+  readonly requiredTagIdent: string | null;
+  readonly desiredFp: string;
+  readonly specs: readonly PropSpec[];
+  readonly extractValue: (spec: PropSpec) => ExtractedPropValue;
+  readonly ctx: ReconcileContext;
+  readonly sanitization: TitleSanitizationConfig;
+  readonly nodePageState: NodePageBatchState;
+  readonly nodePageCreateOps: CreateNodePageOp[];
+  readonly nodePageAddTagOps: AddTagsOp[];
+  readonly warnings: SyncWarning[];
+  readonly ops: MutationOp[];
+}): void {
+  const { block, requiredTagIdent, desiredFp, specs, extractValue, ops } = params;
+  const blockRef: EntityRef = {
+    kind: 'existing',
+    entityId: block.entityId,
+    uuid: block.uuid,
+  };
+  const needsTag = requiredTagIdent !== null && !block.tagIdents.includes(requiredTagIdent);
+  const fpMatches = block.syncFingerprint === desiredFp;
+
+  if (fpMatches) {
+    const hasMissingProp = hasAnyMissingBoundProp(
+      specs,
+      extractValue,
+      params.ctx.bindings,
+      block.publicProps,
+    );
+    if (needsTag && requiredTagIdent !== null) {
+      ops.push({
+        kind: 'add-tags',
+        target: blockRef,
+        tagIdents: [requiredTagIdent],
+      });
+    }
+    if (hasMissingProp) {
+      const { writes } = reconcileExistingProps({
+        specs,
+        extractValue,
+        existingPublicProps: block.publicProps,
+        existingSourceAnchors: block.sourceAnchors,
+        prevMask: 0,
+        isRebindOnly: true,
+        ctx: params.ctx,
+        sanitization: params.sanitization,
+        nodePageState: params.nodePageState,
+        nodePageCreateOps: params.nodePageCreateOps,
+        nodePageAddTagOps: params.nodePageAddTagOps,
+        warnings: params.warnings,
+      });
+      if (writes.length > 0) {
+        ops.push({
+          kind: 'upsert-properties',
+          target: blockRef,
+          writes,
+        });
+      }
+    }
+    return;
+  }
+
+  const prevMask = parseSingleFingerprint(block.syncFingerprint)?.nonEmptyMask ?? 0;
+  if (needsTag && requiredTagIdent !== null) {
+    ops.push({
+      kind: 'add-tags',
+      target: blockRef,
+      tagIdents: [requiredTagIdent],
+    });
+  }
+  const escapedTitle = escapeBlockContent(params.targetText);
+  if (block.title !== escapedTitle) {
+    ops.push({
+      kind: 'update-block-title',
+      target: blockRef,
+      title: escapedTitle,
+    });
+  }
+  if (specs.length > 0) {
+    const { writes, removals } = reconcileExistingProps({
+      specs,
+      extractValue,
+      existingPublicProps: block.publicProps,
+      existingSourceAnchors: block.sourceAnchors,
+      prevMask,
+      isRebindOnly: false,
+      ctx: params.ctx,
+      sanitization: params.sanitization,
+      nodePageState: params.nodePageState,
+      nodePageCreateOps: params.nodePageCreateOps,
+      nodePageAddTagOps: params.nodePageAddTagOps,
+      warnings: params.warnings,
+    });
+    if (writes.length > 0) {
+      ops.push({
+        kind: 'upsert-properties',
+        target: blockRef,
+        writes,
+      });
+    }
+    if (removals.length > 0) {
+      ops.push({
+        kind: 'remove-properties',
+        target: blockRef,
+        propIdents: removals,
+      });
+    }
+  }
+  ops.push({
+    kind: 'commit-fingerprint',
+    target: blockRef,
+    fingerprint: desiredFp,
+  });
+}
+
 export async function reconcileDocument(
   bundle: RemoteDocBundle,
   ctx: ReconcileContext,
   sharedState?: ReconcileSharedState,
 ): Promise<DocumentMutationPlan> {
   const state = sharedState ?? createReconcileSharedState();
+  const sanitization = ctx.titleSanitization ?? DEFAULT_TITLE_SANITIZATION;
+  const propOptions = ctx.propOptions ?? DEFAULT_PROP_SLOT_OPTIONS;
+  const preExistingNodeTempIds = new Set<string>(
+    Array.from(state.nodePageState.plannedByKey.values(), (entry) => entry.tempId),
+  );
   const { doc } = bundle;
   const { sourceId } = doc;
   const docAnchor = makeAnchorKey(sourceId, 'doc', doc.remoteDocId);
 
   const nodePageCreateOps: CreateNodePageOp[] = [];
+  const nodePageAddTagOps: AddTagsOp[] = [];
   const docOps: MutationOp[] = [];
   const warnings: SyncWarning[] = [];
 
   const existingPage = ctx.snapshot.pagesBySourceAnchor.get(docAnchor);
   const enabledProps = getPropEnablementFromBindings(ctx.bindings);
-  const activeDocSpecs = getEnabledPropSpecs(enabledProps, 'doc');
-  const desiredDocFp = computeDocFingerprint(doc, enabledProps);
+  const activeDocSpecs = getApplicablePropSpecs(sourceId, 'reference', enabledProps);
+  const extractDocProp = (spec: PropSpec): ExtractedPropValue =>
+    spec.extractFromDoc?.(doc, propOptions) ?? null;
+  const desiredDocFp = computeDocFingerprint(doc, enabledProps, propOptions, sanitization);
   const refTagIdent = ctx.bindings.tags.reference.enabled ? ctx.bindings.tags.reference.ident : null;
 
   let refPageRef: EntityRef;
@@ -454,29 +726,29 @@ export async function reconcileDocument(
 
   if (!existingPage) {
     const customUuid = await generateDeterministicUuidV5(docAnchor);
-    const propertyWrites: PlannedPropertyWrite[] = [];
-    for (const spec of activeDocSpecs) {
-      const write = buildPropertyWrite(
-        spec,
-        spec.extract(doc),
-        ctx,
-        state.nodePageState,
-        nodePageCreateOps,
-        warnings,
-      );
-      if (write !== null) {
-        propertyWrites.push(write);
-      }
-    }
+    const propertyWrites = buildNewEntityPropertyWrites({
+      specs: activeDocSpecs,
+      extractValue: extractDocProp,
+      ctx,
+      sanitization,
+      nodePageState: state.nodePageState,
+      nodePageCreateOps,
+      nodePageAddTagOps,
+      warnings,
+    });
     for (const nodeOp of nodePageCreateOps) {
-      state.batchReservedLowerTitles.add(nodeOp.title.toLowerCase());
+      reserveNodePageTitles(
+        state.batchReservedLowerTitles,
+        nodeOp.title,
+        sanitization.preserveTaxonomyHierarchy,
+      );
     }
     const resolvedTitle = resolveNewReferencePageTitle(
       doc.title,
       doc.remoteDocId,
       ctx.snapshot.pagesByLowerTitle,
       state.batchReservedLowerTitles,
-      ctx.titleSanitization ?? DEFAULT_TITLE_SANITIZATION,
+      sanitization,
     );
     const pageTempId = `ref-page:${docAnchor}`;
     const pageFingerprint = formatPageFingerprints(new Map([[sourceId, desiredDocFp]]));
@@ -515,20 +787,12 @@ export async function reconcileDocument(
       refTagIdent !== null && !existingPage.tagIdents.includes(refTagIdent);
 
     if (fpMatches) {
-      let hasMissingProp = false;
-      for (const spec of activeDocSpecs) {
-        if (!isExtractedValueNonEmpty(spec.extract(doc))) {
-          continue;
-        }
-        const boundProp = ctx.bindings.props[spec.slot];
-        if (!boundProp.enabled) {
-          continue;
-        }
-        if (!hasExistingPropValue(existingPage.publicProps.get(boundProp.ident), spec.type)) {
-          hasMissingProp = true;
-          break;
-        }
-      }
+      const hasMissingProp = hasAnyMissingBoundProp(
+        activeDocSpecs,
+        extractDocProp,
+        ctx.bindings,
+        existingPage.publicProps,
+      );
 
       if (needsRefTag || hasMissingProp) {
         if (needsRefTag && refTagIdent !== null) {
@@ -541,14 +805,16 @@ export async function reconcileDocument(
         if (hasMissingProp) {
           const { writes } = reconcileExistingProps({
             specs: activeDocSpecs,
-            extractValue: (spec) => (spec.entityKind === 'doc' ? spec.extract(doc) : null),
+            extractValue: extractDocProp,
             existingPublicProps: existingPage.publicProps,
             existingSourceAnchors: existingPage.sourceAnchors,
             prevMask: 0,
             isRebindOnly: true,
             ctx,
+            sanitization,
             nodePageState: state.nodePageState,
             nodePageCreateOps,
+            nodePageAddTagOps,
             warnings,
           });
           if (writes.length > 0) {
@@ -571,14 +837,16 @@ export async function reconcileDocument(
       }
       const { writes, removals } = reconcileExistingProps({
         specs: activeDocSpecs,
-        extractValue: (spec) => (spec.entityKind === 'doc' ? spec.extract(doc) : null),
+        extractValue: extractDocProp,
         existingPublicProps: existingPage.publicProps,
         existingSourceAnchors: existingPage.sourceAnchors,
         prevMask,
         isRebindOnly: false,
         ctx,
+        sanitization,
         nodePageState: state.nodePageState,
         nodePageCreateOps,
+        nodePageAddTagOps,
         warnings,
       });
       if (writes.length > 0) {
@@ -608,6 +876,7 @@ export async function reconcileDocument(
   }
 
   const pendingNewDocNotes: PlannedBlockNode[] = [];
+  const activeDocNoteSpecs = getApplicablePropSpecs(sourceId, 'documentNote', enabledProps);
   const docNoteTagIdent = ctx.bindings.tags.documentNote.enabled
     ? ctx.bindings.tags.documentNote.ident
     : null;
@@ -617,9 +886,41 @@ export async function reconcileDocument(
     processedDocNoteIds.add(note.remoteNoteId);
     const noteAnchor = makeAnchorKey(note.sourceId, 'doc-note', note.remoteNoteId);
     const existingNote = ctx.snapshot.managedBlocksBySourceAnchor.get(noteAnchor);
+    const extractDocNoteProp = (spec: PropSpec): ExtractedPropValue =>
+      spec.extractFromDocNote?.(note, propOptions) ?? null;
+    const desiredNoteFp = computeDocumentNoteFingerprint(
+      note,
+      enabledProps,
+      propOptions,
+      sanitization,
+    );
     if (existingNote) {
-      reconcileExistingTextBlock(existingNote, note.text, docNoteTagIdent, docOps);
+      reconcileExistingTextWithPropsBlock({
+        block: existingNote,
+        targetText: note.text,
+        requiredTagIdent: docNoteTagIdent,
+        desiredFp: desiredNoteFp,
+        specs: activeDocNoteSpecs,
+        extractValue: extractDocNoteProp,
+        ctx,
+        sanitization,
+        nodePageState: state.nodePageState,
+        nodePageCreateOps,
+        nodePageAddTagOps,
+        warnings,
+        ops: docOps,
+      });
     } else if (note.text.trim().length > 0) {
+      const notePropWrites = buildNewEntityPropertyWrites({
+        specs: activeDocNoteSpecs,
+        extractValue: extractDocNoteProp,
+        ctx,
+        sanitization,
+        nodePageState: state.nodePageState,
+        nodePageCreateOps,
+        nodePageAddTagOps,
+        warnings,
+      });
       pendingNewDocNotes.push({
         tempId: `block:${noteAnchor}`,
         customUuid: await generateDeterministicUuidV5(noteAnchor),
@@ -627,23 +928,49 @@ export async function reconcileDocument(
         sourceAnchor: noteAnchor,
         containerRole: null,
         tagIdents: docNoteTagIdent !== null ? [docNoteTagIdent] : [],
-        propertyWrites: [],
-        syncFingerprint: computeTextBlockFingerprint(note.text),
+        propertyWrites: notePropWrites,
+        syncFingerprint: desiredNoteFp,
         children: [],
       });
     }
   }
 
-  if (!processedDocNoteIds.has(doc.remoteDocId)) {
+  if (sourceId === 'readwise-reader' && !processedDocNoteIds.has(doc.remoteDocId)) {
     const fallbackNoteAnchor = makeAnchorKey(sourceId, 'doc-note', doc.remoteDocId);
     const existingFallbackNote = ctx.snapshot.managedBlocksBySourceAnchor.get(fallbackNoteAnchor);
     if (existingFallbackNote) {
-      reconcileExistingTextBlock(existingFallbackNote, '', docNoteTagIdent, docOps);
+      const emptyNote: RemoteDocumentNote = {
+        sourceId,
+        remoteNoteId: doc.remoteDocId,
+        text: '',
+        sourceItemUrl: null,
+        updatedAt: '',
+      };
+      reconcileExistingTextWithPropsBlock({
+        block: existingFallbackNote,
+        targetText: '',
+        requiredTagIdent: docNoteTagIdent,
+        desiredFp: computeDocumentNoteFingerprint(
+          emptyNote,
+          enabledProps,
+          propOptions,
+          sanitization,
+        ),
+        specs: activeDocNoteSpecs,
+        extractValue: (spec) => spec.extractFromDocNote?.(emptyNote, propOptions) ?? null,
+        ctx,
+        sanitization,
+        nodePageState: state.nodePageState,
+        nodePageCreateOps,
+        nodePageAddTagOps,
+        warnings,
+        ops: docOps,
+      });
     }
   }
 
   const pendingNewHighlights: PlannedBlockNode[] = [];
-  const activeHlSpecs = getEnabledPropSpecs(enabledProps, 'highlight');
+  const activeHlSpecs = getApplicablePropSpecs(sourceId, 'highlight', enabledProps);
   const hlTagIdent = ctx.bindings.tags.highlight.enabled ? ctx.bindings.tags.highlight.ident : null;
 
   for (const hl of bundle.highlights) {
@@ -651,7 +978,9 @@ export async function reconcileDocument(
     const hlNoteAnchor = makeAnchorKey(hl.sourceId, 'highlight-note', hl.remoteHighlightId);
     const existingHl = ctx.snapshot.managedBlocksBySourceAnchor.get(hlAnchor);
     const existingHlNote = ctx.snapshot.managedBlocksBySourceAnchor.get(hlNoteAnchor);
-    const desiredHlFp = computeHighlightFingerprint(hl, enabledProps);
+    const extractHlProp = (spec: PropSpec): ExtractedPropValue =>
+      spec.extractFromHighlight?.(hl, propOptions) ?? null;
+    const desiredHlFp = computeHighlightFingerprint(hl, enabledProps, propOptions, sanitization);
 
     if (existingHl) {
       const hlRef: EntityRef = {
@@ -659,104 +988,21 @@ export async function reconcileDocument(
         entityId: existingHl.entityId,
         uuid: existingHl.uuid,
       };
-      const needsHlTag = hlTagIdent !== null && !existingHl.tagIdents.includes(hlTagIdent);
-      const fpMatches = existingHl.syncFingerprint === desiredHlFp;
-
-      if (fpMatches) {
-        let hasMissingProp = false;
-        for (const spec of activeHlSpecs) {
-          if (!isExtractedValueNonEmpty(spec.extract(hl))) {
-            continue;
-          }
-          const boundProp = ctx.bindings.props[spec.slot];
-          if (!boundProp.enabled) {
-            continue;
-          }
-          if (!hasExistingPropValue(existingHl.publicProps.get(boundProp.ident), spec.type)) {
-            hasMissingProp = true;
-            break;
-          }
-        }
-
-        if (needsHlTag || hasMissingProp) {
-          if (needsHlTag && hlTagIdent !== null) {
-            docOps.push({
-              kind: 'add-tags',
-              target: hlRef,
-              tagIdents: [hlTagIdent],
-            });
-          }
-          if (hasMissingProp) {
-            const { writes } = reconcileExistingProps({
-              specs: activeHlSpecs,
-              extractValue: (spec) => (spec.entityKind === 'highlight' ? spec.extract(hl) : null),
-              existingPublicProps: existingHl.publicProps,
-              existingSourceAnchors: existingHl.sourceAnchors,
-              prevMask: 0,
-              isRebindOnly: true,
-              ctx,
-              nodePageState: state.nodePageState,
-              nodePageCreateOps,
-              warnings,
-            });
-            if (writes.length > 0) {
-              docOps.push({
-                kind: 'upsert-properties',
-                target: hlRef,
-                writes,
-              });
-            }
-          }
-        }
-      } else {
-        const prevMask = parseSingleFingerprint(existingHl.syncFingerprint)?.nonEmptyMask ?? 0;
-        if (needsHlTag && hlTagIdent !== null) {
-          docOps.push({
-            kind: 'add-tags',
-            target: hlRef,
-            tagIdents: [hlTagIdent],
-          });
-        }
-        const escapedHlTitle = escapeBlockContent(hl.text);
-        if (existingHl.title !== escapedHlTitle) {
-          docOps.push({
-            kind: 'update-block-title',
-            target: hlRef,
-            title: escapedHlTitle,
-          });
-        }
-        const { writes, removals } = reconcileExistingProps({
-          specs: activeHlSpecs,
-          extractValue: (spec) => (spec.entityKind === 'highlight' ? spec.extract(hl) : null),
-          existingPublicProps: existingHl.publicProps,
-          existingSourceAnchors: existingHl.sourceAnchors,
-          prevMask,
-          isRebindOnly: false,
-          ctx,
-          nodePageState: state.nodePageState,
-          nodePageCreateOps,
-          warnings,
-        });
-        if (writes.length > 0) {
-          docOps.push({
-            kind: 'upsert-properties',
-            target: hlRef,
-            writes,
-          });
-        }
-        if (removals.length > 0) {
-          docOps.push({
-            kind: 'remove-properties',
-            target: hlRef,
-            propIdents: removals,
-          });
-        }
-        docOps.push({
-          kind: 'commit-fingerprint',
-          target: hlRef,
-          fingerprint: desiredHlFp,
-        });
-      }
+      reconcileExistingTextWithPropsBlock({
+        block: existingHl,
+        targetText: hl.text,
+        requiredTagIdent: hlTagIdent,
+        desiredFp: desiredHlFp,
+        specs: activeHlSpecs,
+        extractValue: extractHlProp,
+        ctx,
+        sanitization,
+        nodePageState: state.nodePageState,
+        nodePageCreateOps,
+        nodePageAddTagOps,
+        warnings,
+        ops: docOps,
+      });
 
       if (existingHlNote) {
         reconcileExistingTextBlock(existingHlNote, hl.note, null, docOps);
@@ -780,20 +1026,16 @@ export async function reconcileDocument(
         });
       }
     } else {
-      const hlPropWrites: PlannedPropertyWrite[] = [];
-      for (const spec of activeHlSpecs) {
-        const write = buildPropertyWrite(
-          spec,
-          spec.extract(hl),
-          ctx,
-          state.nodePageState,
-          nodePageCreateOps,
-          warnings,
-        );
-        if (write !== null) {
-          hlPropWrites.push(write);
-        }
-      }
+      const hlPropWrites = buildNewEntityPropertyWrites({
+        specs: activeHlSpecs,
+        extractValue: extractHlProp,
+        ctx,
+        sanitization,
+        nodePageState: state.nodePageState,
+        nodePageCreateOps,
+        nodePageAddTagOps,
+        warnings,
+      });
 
       const children: PlannedBlockNode[] = [];
       if (existingHlNote) {
@@ -879,16 +1121,57 @@ export async function reconcileDocument(
 
   const dedupedNodePageCreateOps: CreateNodePageOp[] = [];
   const seenNodeCreateTempIds = new Set<string>();
+  const plannedTagsByTempId = new Map<string, readonly string[]>();
+  for (const entry of state.nodePageState.plannedByKey.values()) {
+    plannedTagsByTempId.set(entry.tempId, entry.tagIdents);
+  }
   for (const nodeOp of nodePageCreateOps) {
-    state.batchReservedLowerTitles.add(nodeOp.title.toLowerCase());
+    reserveNodePageTitles(
+      state.batchReservedLowerTitles,
+      nodeOp.title,
+      sanitization.preserveTaxonomyHierarchy,
+    );
     if (!seenNodeCreateTempIds.has(nodeOp.tempId)) {
       seenNodeCreateTempIds.add(nodeOp.tempId);
-      dedupedNodePageCreateOps.push(nodeOp);
+      const mergedTagIdents = plannedTagsByTempId.get(nodeOp.tempId) ?? nodeOp.tagIdents;
+      dedupedNodePageCreateOps.push({
+        kind: 'create-node-page',
+        tempId: nodeOp.tempId,
+        title: nodeOp.title,
+        tagIdents: [...mergedTagIdents],
+      });
     }
   }
 
-  const ops: MutationOp[] =
-    dedupedNodePageCreateOps.length > 0 ? [...dedupedNodePageCreateOps, ...docOps] : docOps;
+  const dedupedNodePageAddTagOps: AddTagsOp[] = [];
+  const addedTagsByTempId = new Map<string, Set<string>>();
+  for (const addOp of nodePageAddTagOps) {
+    if (addOp.target.kind !== 'temp' || !preExistingNodeTempIds.has(addOp.target.tempId)) {
+      continue;
+    }
+    let seen = addedTagsByTempId.get(addOp.target.tempId);
+    if (!seen) {
+      seen = new Set<string>();
+      addedTagsByTempId.set(addOp.target.tempId, seen);
+    }
+    const freshTags: string[] = [];
+    for (const tagIdent of addOp.tagIdents) {
+      if (!seen.has(tagIdent)) {
+        seen.add(tagIdent);
+        freshTags.push(tagIdent);
+      }
+    }
+    if (freshTags.length > 0) {
+      dedupedNodePageAddTagOps.push({
+        kind: 'add-tags',
+        target: addOp.target,
+        tagIdents: freshTags,
+      });
+    }
+  }
+
+  const prefixOps: MutationOp[] = [...dedupedNodePageCreateOps, ...dedupedNodePageAddTagOps];
+  const ops: MutationOp[] = prefixOps.length > 0 ? [...prefixOps, ...docOps] : docOps;
 
   return {
     sourceId,

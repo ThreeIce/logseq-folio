@@ -1,21 +1,26 @@
 import { useMemo } from 'preact/hooks';
 import type {
-  BindingTarget,
-  GraphSharedConfigV2,
+  GraphSharedConfigV3,
+  PropBindingTarget,
+  TagBindingTarget,
   TitleSanitizationConfig,
 } from '../config/graph-config';
 import {
   BUILTIN_CLASS_IDENTS,
+  DEFAULT_PROP_TARGETS,
   INTERNAL_PROPS,
   PROP_SPECS,
   PUBLIC_PROP_SLOTS,
+  PUBLIC_TAG_SLOTS,
   TAG_SPECS,
   type PropSpec,
 } from '../domain/schema-specs';
 import type {
   Cardinality,
+  DefaultPropKey,
   GraphSchemaCatalog,
   NodePropSlot,
+  PropSlotOptions,
   PropValueType,
   PublicPropSlot,
   PublicTagSlot,
@@ -28,19 +33,23 @@ import {
   SearchSelect,
   TagPicker,
   type SearchSelectOption,
+  type SearchSelectSharedDefaultOption,
+  type SearchSelectValue,
   type TagPickerOption,
 } from './SearchSelect';
+import { FlatSwitch } from './source-controls';
 
 export interface SchemaTabProps {
-  readonly draftConfig: GraphSharedConfigV2;
+  readonly draftConfig: GraphSharedConfigV3;
   readonly schemaCatalog: GraphSchemaCatalog | null;
   readonly disabled?: boolean;
   readonly onTitleSanitizationChange: (next: TitleSanitizationConfig) => void;
   readonly onTagEnabledChange: (slot: PublicTagSlot, enabled: boolean) => void;
   readonly onPropEnabledChange: (slot: PublicPropSlot, enabled: boolean) => void;
-  readonly onTagBindingChange: (slot: PublicTagSlot, target: BindingTarget) => void;
-  readonly onPropBindingChange: (slot: PublicPropSlot, target: BindingTarget) => void;
+  readonly onTagBindingChange: (slot: PublicTagSlot, target: TagBindingTarget) => void;
+  readonly onPropBindingChange: (slot: PublicPropSlot, target: PropBindingTarget) => void;
   readonly onMultiClassDefaultChange: (slot: NodePropSlot, tagIdent: string | null) => void;
+  readonly onPropOptionsChange: (next: PropSlotOptions) => void;
 }
 
 const INTERNAL_PROP_IDENT_SET = new Set<string>(
@@ -108,12 +117,43 @@ function buildPropOptionsForShape(
   return [...compatible, ...incompatible];
 }
 
-function resolveCurrentTargetIdent(binding: BindingTarget, defaultIdent: string): string {
-  return binding.mode === 'existing' ? binding.ident : (binding.resolvedIdent ?? defaultIdent);
-}
-
 function isNodePropSpec(spec: PropSpec): spec is PropSpec & { readonly slot: NodePropSlot } {
   return spec.type === 'node';
+}
+
+function getDefaultTriggerLabel(
+  defaultKey: DefaultPropKey,
+  schemaCopy: I18nDictionary['schema'],
+): string {
+  if (defaultKey === 'tags') {
+    return schemaCopy.defaultSharedTags;
+  }
+  if (defaultKey === 'collections') {
+    return schemaCopy.defaultSharedCollections;
+  }
+  return schemaCopy.defaultOption;
+}
+
+function toTagBindingTarget(value: SearchSelectValue): TagBindingTarget {
+  if (value.mode === 'existing') {
+    return { mode: 'existing', ident: value.ident };
+  }
+  return value.resolvedIdent !== undefined
+    ? { mode: 'default', resolvedIdent: value.resolvedIdent }
+    : { mode: 'default' };
+}
+
+function toPropBindingTarget(
+  value: SearchSelectValue,
+  fallbackDefaultKey: DefaultPropKey,
+): PropBindingTarget {
+  if (value.mode === 'existing') {
+    return { mode: 'existing', ident: value.ident };
+  }
+  const defaultKey = value.defaultKey ?? fallbackDefaultKey;
+  return value.resolvedIdent !== undefined
+    ? { mode: 'default', defaultKey, resolvedIdent: value.resolvedIdent }
+    : { mode: 'default', defaultKey };
 }
 
 function FlatCheckbox(props: {
@@ -161,6 +201,7 @@ export function SchemaTab(props: SchemaTabProps) {
     onTagBindingChange,
     onPropBindingChange,
     onMultiClassDefaultChange,
+    onPropOptionsChange,
   } = props;
   const { t } = useI18n();
 
@@ -201,13 +242,43 @@ export function SchemaTab(props: SchemaTabProps) {
     return map;
   }, [schemaCatalog, t.schema]);
 
-  const refPropSlots = useMemo(
-    () => PUBLIC_PROP_SLOTS.filter((slot) => PROP_SPECS[slot].mountOn === 'reference'),
+  const taxonomySharedDefaultOptions = useMemo<readonly SearchSelectSharedDefaultOption[]>(() => {
+    const result: SearchSelectSharedDefaultOption[] = [];
+    for (const target of Object.values(DEFAULT_PROP_TARGETS)) {
+      if (!target.shareableInTaxonomyPicker) {
+        continue;
+      }
+      if (schemaCatalog?.propertiesByIdent.has(target.ident)) {
+        continue;
+      }
+      const label =
+        target.key === 'tags'
+          ? t.schema.defaultTagsOption
+          : target.key === 'collections'
+            ? t.schema.defaultCollectionsOption
+            : target.displayName;
+      result.push({
+        defaultKey: target.key,
+        label,
+        ident: target.ident,
+        metaText: `${target.type} · ${target.cardinality}`,
+      });
+    }
+    return result;
+  }, [schemaCatalog, t.schema]);
+
+  const commonPropSlots = useMemo(
+    () => PUBLIC_PROP_SLOTS.filter((slot) => PROP_SPECS[slot].section === 'common'),
     [],
   );
 
-  const highlightPropSlots = useMemo(
-    () => PUBLIC_PROP_SLOTS.filter((slot) => PROP_SPECS[slot].mountOn === 'highlight'),
+  const readwisePropSlots = useMemo(
+    () => PUBLIC_PROP_SLOTS.filter((slot) => PROP_SPECS[slot].section === 'readwise-reader'),
+    [],
+  );
+
+  const zoteroPropSlots = useMemo(
+    () => PUBLIC_PROP_SLOTS.filter((slot) => PROP_SPECS[slot].section === 'zotero'),
     [],
   );
 
@@ -236,7 +307,7 @@ export function SchemaTab(props: SchemaTabProps) {
               disabled={disabled}
               onToggle={() => onTagEnabledChange(slot, !slotCfg.enabled)}
             />
-            <span class="folio-flat-name">#{spec.defaultName}</span>
+            <span class="folio-flat-name">{t.schema.tags[slot]}</span>
           </div>
 
           <div class="folio-flat-right">
@@ -252,7 +323,7 @@ export function SchemaTab(props: SchemaTabProps) {
                 options={tagOptions}
                 value={binding}
                 disabled={disabled}
-                onChange={(next) => onTagBindingChange(slot, next)}
+                onChange={(next) => onTagBindingChange(slot, toTagBindingTarget(next))}
               />
             )}
           </div>
@@ -265,14 +336,21 @@ export function SchemaTab(props: SchemaTabProps) {
     const spec = PROP_SPECS[slot];
     const slotCfg = draftConfig.bindings.props[slot];
     const binding = slotCfg.target;
-    const defaultIdent =
-      binding.mode === 'default'
-        ? (binding.resolvedIdent ?? spec.defaultIdent)
-        : spec.defaultIdent;
-    const liveDefaultProp = schemaCatalog?.propertiesByIdent.get(defaultIdent);
+    const displayName = t.schema.props[slot];
+    const ownDefaultTarget = DEFAULT_PROP_TARGETS[spec.defaultKey];
+    const ownDefaultIdent =
+      binding.mode === 'default' && binding.defaultKey === spec.defaultKey
+        ? (binding.resolvedIdent ?? ownDefaultTarget.ident)
+        : ownDefaultTarget.ident;
+    const liveOwnDefaultProp = schemaCatalog?.propertiesByIdent.get(ownDefaultIdent);
     const options = propOptionsByShape.get(`${spec.type}:${spec.cardinality}`) ?? [];
 
-    const resolvedIdent = resolveCurrentTargetIdent(binding, spec.defaultIdent);
+    const effectiveDefaultTarget =
+      binding.mode === 'default' ? DEFAULT_PROP_TARGETS[binding.defaultKey] : ownDefaultTarget;
+    const resolvedIdent =
+      binding.mode === 'existing'
+        ? binding.ident
+        : (binding.resolvedIdent ?? effectiveDefaultTarget.ident);
     const resolvedSchemaProp = schemaCatalog?.propertiesByIdent.get(resolvedIdent);
     const allowedBusinessTagIdents =
       isNodePropSpec(spec) && resolvedSchemaProp
@@ -292,6 +370,8 @@ export function SchemaTab(props: SchemaTabProps) {
 
     const cardLabel =
       spec.cardinality === 'many' ? t.schema.cardinalityMany : t.schema.cardinalityOne;
+    const defaultTriggerLabel =
+      binding.mode === 'default' ? getDefaultTriggerLabel(binding.defaultKey, t.schema) : undefined;
 
     return (
       <div
@@ -304,11 +384,11 @@ export function SchemaTab(props: SchemaTabProps) {
           <div class="folio-flat-left">
             <FlatCheckbox
               checked={slotCfg.enabled}
-              ariaLabel={t.schema.enablePropAriaLabel(spec.defaultDisplayName, slot)}
+              ariaLabel={t.schema.enablePropAriaLabel(displayName, slot)}
               disabled={disabled}
               onToggle={() => onPropEnabledChange(slot, !slotCfg.enabled)}
             />
-            <span class="folio-flat-name">{spec.defaultDisplayName}</span>
+            <span class="folio-flat-name">{displayName}</span>
             <span class="folio-flat-meta">
               {spec.type} · {cardLabel}
             </span>
@@ -318,21 +398,72 @@ export function SchemaTab(props: SchemaTabProps) {
             {slotCfg.enabled && (
               <SearchSelect
                 id={`folio-prop-select-${slot}`}
-                ariaLabel={t.schema.propSlotAriaLabel(spec.defaultDisplayName, slot)}
+                ariaLabel={t.schema.propSlotAriaLabel(displayName, slot)}
                 defaultOption={{
-                  label: liveDefaultProp?.title || spec.defaultDisplayName,
-                  ident: defaultIdent,
-                  existsInGraph: Boolean(liveDefaultProp),
+                  label: liveOwnDefaultProp?.title || ownDefaultTarget.displayName,
+                  ident: ownDefaultIdent,
+                  existsInGraph: Boolean(liveOwnDefaultProp),
                   metaText: `${spec.type} · ${spec.cardinality}`,
+                  defaultKey: spec.defaultKey,
                 }}
+                sharedDefaultOptions={spec.isTaxonomy ? taxonomySharedDefaultOptions : undefined}
+                defaultTriggerLabel={defaultTriggerLabel}
                 options={options}
                 value={binding}
                 disabled={disabled}
-                onChange={(next) => onPropBindingChange(slot, next)}
+                onChange={(next) =>
+                  onPropBindingChange(slot, toPropBindingTarget(next, spec.defaultKey))
+                }
               />
             )}
           </div>
         </div>
+
+        {slotCfg.enabled && slot === 'author' && (
+          <div class="folio-sub-row">
+            <span class="folio-sub-label">
+              <span class="folio-sub-branch" aria-hidden="true">
+                └
+              </span>
+              {t.schema.authorIncludeAllRoles}
+            </span>
+            <FlatSwitch
+              id="folio-prop-opt-author-all-roles"
+              label={t.schema.authorIncludeAllRoles}
+              checked={draftConfig.bindings.propOptions.author.includeAllCreatorRoles}
+              disabled={disabled}
+              onChange={(checked) =>
+                onPropOptionsChange({
+                  ...draftConfig.bindings.propOptions,
+                  author: { includeAllCreatorRoles: checked },
+                })
+              }
+            />
+          </div>
+        )}
+
+        {slotCfg.enabled && slot === 'zoteroTags' && (
+          <div class="folio-sub-row">
+            <span class="folio-sub-label">
+              <span class="folio-sub-branch" aria-hidden="true">
+                └
+              </span>
+              {t.schema.zoteroTagsExcludeAuto}
+            </span>
+            <FlatSwitch
+              id="folio-prop-opt-zotero-exclude-auto"
+              label={t.schema.zoteroTagsExcludeAuto}
+              checked={draftConfig.bindings.propOptions.zoteroTags.excludeAutoTags}
+              disabled={disabled}
+              onChange={(checked) =>
+                onPropOptionsChange({
+                  ...draftConfig.bindings.propOptions,
+                  zoteroTags: { excludeAutoTags: checked },
+                })
+              }
+            />
+          </div>
+        )}
 
         {slotCfg.enabled && isNodePropSpec(spec) && allowedBusinessTagIdents.length >= 2 && (
           <div class="folio-sub-row">
@@ -344,10 +475,7 @@ export function SchemaTab(props: SchemaTabProps) {
             </span>
             <TagPicker
               id={`folio-multiclass-select-${spec.slot}`}
-              ariaLabel={t.schema.multiClassTagPickerAriaLabel(
-                spec.defaultDisplayName,
-                spec.slot,
-              )}
+              ariaLabel={t.schema.multiClassTagPickerAriaLabel(displayName, spec.slot)}
               options={tagPickerOptions}
               value={draftConfig.bindings.multiClassDefaultTagIdents[spec.slot] ?? null}
               disabled={disabled}
@@ -433,29 +561,53 @@ export function SchemaTab(props: SchemaTabProps) {
             />
           </div>
         </div>
+
+        <div class="folio-item folio-sanitization-toggle">
+          <div class="folio-row-text">
+            <div class="folio-row-title">{t.schema.preserveTaxonomyHierarchy}</div>
+            <div class="folio-row-desc">{t.schema.preserveTaxonomyHierarchyDesc}</div>
+          </div>
+          <FlatSwitch
+            id="folio-preserve-taxonomy-hierarchy"
+            label={t.schema.preserveTaxonomyHierarchy}
+            checked={draftConfig.titleSanitization.preserveTaxonomyHierarchy}
+            disabled={disabled}
+            onChange={(checked) =>
+              onTitleSanitizationChange({
+                ...draftConfig.titleSanitization,
+                preserveTaxonomyHierarchy: checked,
+              })
+            }
+          />
+        </div>
       </section>
 
-      <section class="folio-group" aria-label={t.schema.referencePageTitle}>
+      <section class="folio-group" aria-label={t.schema.publicTagsTitle}>
         <div class="folio-group-head">
-          <span class="folio-group-title">{t.schema.referencePageTitle}</span>
+          <span class="folio-group-title">{t.schema.publicTagsTitle}</span>
         </div>
-        {renderTagRow('reference')}
-        {refPropSlots.map(renderPropRow)}
+        {PUBLIC_TAG_SLOTS.map(renderTagRow)}
       </section>
 
-      <section class="folio-group" aria-label={t.schema.documentNoteBlockTitle}>
+      <section class="folio-group" aria-label={t.schema.sections.common}>
         <div class="folio-group-head">
-          <span class="folio-group-title">{t.schema.documentNoteBlockTitle}</span>
+          <span class="folio-group-title">{t.schema.sections.common}</span>
         </div>
-        {renderTagRow('documentNote')}
+        {commonPropSlots.map(renderPropRow)}
       </section>
 
-      <section class="folio-group" aria-label={t.schema.highlightBlockTitle}>
+      <section class="folio-group" aria-label={t.schema.sections.readwise}>
         <div class="folio-group-head">
-          <span class="folio-group-title">{t.schema.highlightBlockTitle}</span>
+          <span class="folio-group-title">{t.schema.sections.readwise}</span>
         </div>
-        {renderTagRow('highlight')}
-        {highlightPropSlots.map(renderPropRow)}
+        {readwisePropSlots.map(renderPropRow)}
+      </section>
+
+      <section class="folio-group" aria-label={t.schema.sections.zotero}>
+        <div class="folio-group-head">
+          <span class="folio-group-title">{t.schema.sections.zotero}</span>
+        </div>
+        {zoteroPropSlots.map(renderPropRow)}
       </section>
     </div>
   );

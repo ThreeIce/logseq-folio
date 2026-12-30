@@ -634,7 +634,7 @@ describe('fetchAndHydrateReaderBundles', () => {
       `增量列表 请求异常（${longDetail.slice(0, 80)}），等待 4 秒后重试...`,
     );
     expect(formattedZh).toContain('增量列表 请求异常，等待 1 秒后重试...');
-    expect(formattedZh).toContain('增量列表 触发 Readwise 429 限流，等待 5 秒后重试...');
+    expect(formattedZh).toContain('增量列表 触发 429 限流，等待 5 秒后重试...');
   });
 
   it('backfills historical highlights for anchored pendingRetryDocIds in incremental mode so partial-failure retries recover missing highlights', async () => {

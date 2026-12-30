@@ -60,6 +60,7 @@ export type { CachedHighlightRecord, CatalogHighlightsCacheV1 };
 export interface ReadwiseSyncCatalogPayload {
   readonly rawItems: readonly RawReaderItem[];
   readonly catalogCoverage: SyncCatalogCoverage;
+  readonly updatedAfterUsed?: string | null;
 }
 
 export interface HighlightsForImportResult {
@@ -768,7 +769,8 @@ export class ReadwiseCatalogDriver implements SourceCatalogDriver {
   }
 
   runColdStart(host: CatalogDriverHost, params: DriverColdStartParams): Effect.Effect<void> {
-    const { token, tokenFingerprint: fp, includePureFeed, onAuthError } = params;
+    const { token, tokenFingerprint: fp, onAuthError } = params;
+    const includePureFeed = params.includePureFeed ?? false;
     const secrets = buildTokenSecrets(token);
 
     const resetToEmpty = () =>
@@ -1278,7 +1280,8 @@ export class ReadwiseCatalogDriver implements SourceCatalogDriver {
   }
 
   runRebuildFull(host: CatalogDriverHost, params: DriverRebuildFullParams): Effect.Effect<void> {
-    const { token, tokenFingerprint: fp, includePureFeed, onAuthError } = params;
+    const { token, tokenFingerprint: fp, onAuthError } = params;
+    const includePureFeed = params.includePureFeed ?? false;
     const secrets = buildTokenSecrets(token);
     let settled = false;
 
@@ -1506,10 +1509,14 @@ export class ReadwiseCatalogDriver implements SourceCatalogDriver {
         return;
       }
 
+      const includePureFeed = params.includePureFeed ?? false;
+      const updatedAfterUsed = params.updatedAfterUsed ?? null;
+      const maxRemoteUpdatedAt = params.maxRemoteUpdatedAt ?? null;
+
       if (coverage === 'full_all') {
         const { docsMap, highlightsByDocId } = buildFullSnapshotFromRawItems(
           rawItems,
-          params.includePureFeed,
+          includePureFeed,
         );
         const nowMs = yield* Clock.currentTimeMillis;
         const nowIso = new Date(nowMs).toISOString();
@@ -1519,7 +1526,7 @@ export class ReadwiseCatalogDriver implements SourceCatalogDriver {
           applyCatalogPatch(s, {
             docsById: docsMap,
             completeness: 'complete',
-            includesPureFeed: params.includePureFeed,
+            includesPureFeed: includePureFeed,
             lastUpdatedAfter: params.scanStartedAt,
             lastSyncedAt: nowIso,
             lastRefreshCompletedAtMs: nowMs,
@@ -1630,7 +1637,7 @@ export class ReadwiseCatalogDriver implements SourceCatalogDriver {
 
       if (existingHighlights !== null) {
         const contiguousHighlights = isContiguousWindow(
-          params.updatedAfterUsed,
+          updatedAfterUsed,
           existingHighlights.highlightsSyncedThrough,
         );
         if (hasAnnotationItems || contiguousHighlights) {
@@ -1640,7 +1647,7 @@ export class ReadwiseCatalogDriver implements SourceCatalogDriver {
           const nextHighlightsWatermark = contiguousHighlights
             ? maxIsoTimestamp(
                 existingHighlights.highlightsSyncedThrough,
-                maxIsoTimestamp(params.scanStartedAt, params.maxRemoteUpdatedAt),
+                maxIsoTimestamp(params.scanStartedAt, maxRemoteUpdatedAt),
               )
             : existingHighlights.highlightsSyncedThrough;
           this.highlightsCache = {
@@ -1664,10 +1671,10 @@ export class ReadwiseCatalogDriver implements SourceCatalogDriver {
             mergedHighlightsByDocId,
             s.includesPureFeed,
           );
-          const nextWatermark = isContiguousWindow(params.updatedAfterUsed, s.lastUpdatedAfter)
+          const nextWatermark = isContiguousWindow(updatedAfterUsed, s.lastUpdatedAfter)
             ? maxIsoTimestamp(
                 s.lastUpdatedAfter,
-                maxIsoTimestamp(params.scanStartedAt, params.maxRemoteUpdatedAt),
+                maxIsoTimestamp(params.scanStartedAt, maxRemoteUpdatedAt),
               )
             : s.lastUpdatedAfter;
           return applyCatalogPatch(s, {

@@ -802,7 +802,7 @@ describe('ReaderHttpClient', () => {
         SourceRegistry.layer([adapter]),
       );
 
-      expect(verified).toBe(true);
+      expect(verified).toEqual({ ok: true });
       expect(bundle.doc.remoteDocId).toBe('doc_1');
       expect(bundle.doc.title).toBe('Loopback Article');
       expect(Exit.isFailure(missingExit)).toBe(true);

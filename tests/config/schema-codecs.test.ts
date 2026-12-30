@@ -7,7 +7,7 @@ import {
   computeTokenFingerprint,
   parseCatalogDocsCache,
 } from '../../src/catalog/storage';
-import type { CatalogDocsCacheV1, CatalogStoragePort } from '../../src/catalog/types';
+import type { CatalogDocsCacheV2, CatalogStoragePort } from '../../src/catalog/types';
 import {
   catalogHighlightsFileKey,
   parseCatalogHighlightsCache,
@@ -17,12 +17,14 @@ import {
   createDefaultGraphConfig,
   parseGraphSharedConfig,
   serializeGraphSharedConfig,
-  type GraphSharedConfigV2,
+  type GraphSharedConfigV3,
 } from '../../src/config/graph-config';
 import {
   DEFAULT_POLL_INTERVAL_MINUTES,
   DEFAULT_STARTUP_DELAY_SECONDS,
   MIN_POLL_INTERVAL_MINUTES,
+  createDefaultReadwiseLocalState,
+  createDefaultZoteroLocalState,
   parseLocalPluginSettings,
 } from '../../src/config/local-config';
 import { runEffect, runEffectScoped, runWithTestClock } from '../helpers/effect-test';
@@ -46,17 +48,18 @@ function createMemoryPort(): {
   return { port, files };
 }
 
-describe('GraphSharedConfigV2 Schema codec', () => {
+describe('GraphSharedConfigV3 Schema codec', () => {
   it('round-trips serialized config through parseGraphSharedConfig', () => {
     const base = createDefaultGraphConfig('2026-12-16T08:00:00.000Z');
-    const customized: GraphSharedConfigV2 = {
+    const customized: GraphSharedConfigV3 = {
       ...base,
       titleSanitization: {
         slashReplacement: '_',
         hashReplacement: '',
+        preserveTaxonomyHierarchy: false,
       },
       sources: {
-        readwiseReader: {
+        'readwise-reader': {
           admission: {
             excludePureFeed: false,
             includeWithHighlights: true,
@@ -67,6 +70,14 @@ describe('GraphSharedConfigV2 Schema codec', () => {
             includePureFeed: true,
           },
         },
+        zotero: {
+          admission: {
+            includeWithHighlights: true,
+            includeWithDocumentNote: false,
+            syncTags: ['  CaseTag  ', '', 'lower'],
+            syncCollectionKeys: ['  COL1  ', '', 'COL2'],
+          },
+        },
       },
       bindings: {
         ...base.bindings,
@@ -75,8 +86,20 @@ describe('GraphSharedConfigV2 Schema codec', () => {
           reference: { enabled: true, target: { mode: 'default', resolvedIdent: ':tag/Ref' } },
           highlight: { enabled: false, target: { mode: 'existing', ident: ':tag/CustomHl' } },
         },
+        props: {
+          ...base.bindings.props,
+          zoteroCollections: {
+            enabled: true,
+            target: { mode: 'default', defaultKey: 'tags', resolvedIdent: ':prop/Tags' },
+          },
+        },
         multiClassDefaultTagIdents: {
           author: ':tag/Person',
+          zoteroCollections: ':tag/Folder',
+        },
+        propOptions: {
+          author: { includeAllCreatorRoles: true },
+          zoteroTags: { excludeAutoTags: false },
         },
       },
     };
@@ -85,7 +108,10 @@ describe('GraphSharedConfigV2 Schema codec', () => {
     const parsed = parseGraphSharedConfig(json);
     expect(parsed.ok).toBe(true);
     if (parsed.ok) {
-      expect(parsed.value.sources.readwiseReader.admission.syncTags).toEqual(['alpha', 'beta']);
+      expect(parsed.value.titleSanitization.preserveTaxonomyHierarchy).toBe(false);
+      expect(parsed.value.sources['readwise-reader'].admission.syncTags).toEqual(['alpha', 'beta']);
+      expect(parsed.value.sources.zotero.admission.syncTags).toEqual(['CaseTag', 'lower']);
+      expect(parsed.value.sources.zotero.admission.syncCollectionKeys).toEqual(['COL1', 'COL2']);
       expect(parsed.value.bindings.tags.reference.target).toEqual({
         mode: 'default',
         resolvedIdent: ':tag/Ref',
@@ -94,8 +120,18 @@ describe('GraphSharedConfigV2 Schema codec', () => {
         mode: 'existing',
         ident: ':tag/CustomHl',
       });
+      expect(parsed.value.bindings.props.zoteroCollections.target).toEqual({
+        mode: 'default',
+        defaultKey: 'tags',
+        resolvedIdent: ':prop/Tags',
+      });
       expect(parsed.value.bindings.multiClassDefaultTagIdents).toEqual({
         author: ':tag/Person',
+        zoteroCollections: ':tag/Folder',
+      });
+      expect(parsed.value.bindings.propOptions).toEqual({
+        author: { includeAllCreatorRoles: true },
+        zoteroTags: { excludeAutoTags: false },
       });
       expect(serializeGraphSharedConfig(parsed.value)).toBe(json);
     }
@@ -104,11 +140,11 @@ describe('GraphSharedConfigV2 Schema codec', () => {
   it('rejects wrong schemaVersion, invalid binding targets, and unsafe title replacements', () => {
     const base = createDefaultGraphConfig('2026-12-16T08:00:00.000Z');
 
-    const v1 = parseGraphSharedConfig({ ...base, schemaVersion: 1 });
-    expect(v1).toEqual({ ok: false, error: 'Unsupported schemaVersion: 1' });
+    const v2 = parseGraphSharedConfig({ ...base, schemaVersion: 2 });
+    expect(v2).toEqual({ ok: false, error: 'Unsupported schemaVersion: 2' });
 
-    const v3 = parseGraphSharedConfig(JSON.stringify({ ...base, schemaVersion: 3 }));
-    expect(v3).toEqual({ ok: false, error: 'Unsupported schemaVersion: 3' });
+    const v4 = parseGraphSharedConfig(JSON.stringify({ ...base, schemaVersion: 4 }));
+    expect(v4).toEqual({ ok: false, error: 'Unsupported schemaVersion: 4' });
 
     expect(parseGraphSharedConfig('not-json').ok).toBe(false);
     expect(parseGraphSharedConfig([]).ok).toBe(false);
@@ -117,13 +153,21 @@ describe('GraphSharedConfigV2 Schema codec', () => {
       expect(
         parseGraphSharedConfig({
           ...base,
-          titleSanitization: { slashReplacement: badChar, hashReplacement: '＃' },
+          titleSanitization: {
+            slashReplacement: badChar,
+            hashReplacement: '＃',
+            preserveTaxonomyHierarchy: true,
+          },
         }).ok,
       ).toBe(false);
       expect(
         parseGraphSharedConfig({
           ...base,
-          titleSanitization: { slashReplacement: '／', hashReplacement: badChar },
+          titleSanitization: {
+            slashReplacement: '／',
+            hashReplacement: badChar,
+            preserveTaxonomyHierarchy: true,
+          },
         }).ok,
       ).toBe(false);
     }
@@ -154,6 +198,19 @@ describe('GraphSharedConfigV2 Schema codec', () => {
       }).ok,
     ).toBe(false);
 
+    expect(
+      parseGraphSharedConfig({
+        ...base,
+        bindings: {
+          ...base.bindings,
+          props: {
+            ...base.bindings.props,
+            title: { enabled: true, target: { mode: 'default', defaultKey: 'not-a-key' } },
+          },
+        },
+      }).ok,
+    ).toBe(false);
+
     const withUndefinedResolved = parseGraphSharedConfig({
       ...base,
       bindings: {
@@ -176,65 +233,136 @@ describe('GraphSharedConfigV2 Schema codec', () => {
   });
 });
 
-describe('LocalPluginSettings Schema codec', () => {
-  it('clamps intervals, skips malformed byGraphKey entries, and dedupes pendingRetryDocIds', () => {
-    expect(parseLocalPluginSettings([])).toEqual({ byGraphKey: {} });
-    expect(parseLocalPluginSettings({ byGraphKey: [] })).toEqual({ byGraphKey: {} });
+describe('LocalPluginSettingsV2 Schema codec', () => {
+  it('clamps intervals, skips malformed byConfigPageUuid entries, and dedupes pendingRetryDocIds', () => {
+    expect(parseLocalPluginSettings([])).toEqual({ version: 2, byConfigPageUuid: {} });
+    expect(parseLocalPluginSettings({ version: 1, byConfigPageUuid: {} })).toEqual({
+      version: 2,
+      byConfigPageUuid: {},
+    });
+    expect(parseLocalPluginSettings({ version: 2, byConfigPageUuid: [] })).toEqual({
+      version: 2,
+      byConfigPageUuid: {},
+    });
+    expect(parseLocalPluginSettings({ byGraphKey: { 'graph-a': {} } })).toEqual({
+      version: 2,
+      byConfigPageUuid: {},
+    });
 
     const parsed = parseLocalPluginSettings({
-      byGraphKey: {
-        '': { enabled: true },
-        '   ': { enabled: true },
+      version: 2,
+      byConfigPageUuid: {
+        '': { sources: {} },
+        '   ': { sources: {} },
         invalidPrimitive: 42,
         invalidArray: [],
-        'graph-a': {
-          readwiseAccessToken: 999,
-          enabled: 'true',
+        'cfg-uuid-a': {
+          sources: {
+            'readwise-reader': {
+              accessToken: 999,
+              connected: 'true',
+              autoSyncEnabled: true,
+              pollIntervalMinutes: 2.9,
+              startupDelaySeconds: -5,
+              cursor: {
+                kind: 'readwise-reader',
+                lastUpdatedAfter: '   ',
+                lastAdmissionRuleHash: 'v1:abcd',
+                pendingRetryDocIds: ['doc-1', '', '  ', 'doc-2', 'doc-1', 123],
+                lastSuccessAt: null,
+              },
+            },
+            zotero: {
+              apiKey: 'z_key_123',
+              keyInfo: {
+                userId: '12345',
+                username: 'alice',
+                libraryRead: true,
+                notesRead: false,
+              },
+              connected: true,
+              autoSyncEnabled: false,
+              pollIntervalMinutes: 15,
+              startupDelaySeconds: 10,
+              cursor: {
+                kind: 'zotero',
+                userId: '12345',
+                lastLibraryVersion: 42,
+                lastAdmissionRuleHash: 'v1:zot',
+                pendingRetryDocIds: ['K1', 'K1', 'K2'],
+                lastSuccessAt: '2026-12-16T00:00:00.000Z',
+              },
+            },
+          },
+        },
+        'cfg-uuid-b': {
+          sources: {
+            'readwise-reader': {
+              pollIntervalMinutes: Number.NaN,
+              startupDelaySeconds: Number.POSITIVE_INFINITY,
+              cursor: 'bad-cursor',
+            },
+            zotero: {
+              keyInfo: { userId: '   ' },
+              cursor: {
+                lastLibraryVersion: -1,
+              },
+            },
+          },
+        },
+      },
+    });
+
+    expect(Object.keys(parsed.byConfigPageUuid)).toEqual(['cfg-uuid-a', 'cfg-uuid-b']);
+
+    expect(parsed.byConfigPageUuid['cfg-uuid-a']).toEqual({
+      sources: {
+        'readwise-reader': {
+          accessToken: '',
+          connected: false,
           autoSyncEnabled: true,
-          pollIntervalMinutes: 2.9,
-          startupDelaySeconds: -5,
-          readwiseCursor: {
-            lastUpdatedAfter: '   ',
+          pollIntervalMinutes: MIN_POLL_INTERVAL_MINUTES,
+          startupDelaySeconds: 0,
+          cursor: {
+            kind: 'readwise-reader',
+            lastUpdatedAfter: null,
             lastAdmissionRuleHash: 'v1:abcd',
-            pendingRetryDocIds: ['doc-1', '', '  ', 'doc-2', 'doc-1', 123],
+            pendingRetryDocIds: ['doc-1', 'doc-2'],
             lastSuccessAt: null,
           },
         },
-        'graph-b': {
-          pollIntervalMinutes: Number.NaN,
-          startupDelaySeconds: Number.POSITIVE_INFINITY,
-          readwiseCursor: 'bad-cursor',
+        zotero: {
+          apiKey: 'z_key_123',
+          keyInfo: {
+            userId: '12345',
+            username: 'alice',
+            libraryRead: true,
+            notesRead: false,
+          },
+          connected: true,
+          autoSyncEnabled: false,
+          pollIntervalMinutes: 15,
+          startupDelaySeconds: 10,
+          cursor: {
+            kind: 'zotero',
+            userId: '12345',
+            lastLibraryVersion: 42,
+            lastAdmissionRuleHash: 'v1:zot',
+            pendingRetryDocIds: ['K1', 'K2'],
+            lastSuccessAt: '2026-12-16T00:00:00.000Z',
+          },
         },
       },
     });
 
-    expect(Object.keys(parsed.byGraphKey)).toEqual(['graph-a', 'graph-b']);
-
-    expect(parsed.byGraphKey['graph-a']).toEqual({
-      readwiseAccessToken: '',
-      enabled: false,
-      autoSyncEnabled: true,
-      pollIntervalMinutes: MIN_POLL_INTERVAL_MINUTES,
-      startupDelaySeconds: 0,
-      readwiseCursor: {
-        lastUpdatedAfter: null,
-        lastAdmissionRuleHash: 'v1:abcd',
-        pendingRetryDocIds: ['doc-1', 'doc-2'],
-        lastSuccessAt: null,
-      },
-    });
-
-    expect(parsed.byGraphKey['graph-b']).toEqual({
-      readwiseAccessToken: '',
-      enabled: false,
-      autoSyncEnabled: false,
-      pollIntervalMinutes: DEFAULT_POLL_INTERVAL_MINUTES,
-      startupDelaySeconds: DEFAULT_STARTUP_DELAY_SECONDS,
-      readwiseCursor: {
-        lastUpdatedAfter: null,
-        lastAdmissionRuleHash: null,
-        pendingRetryDocIds: [],
-        lastSuccessAt: null,
+    expect(parsed.byConfigPageUuid['cfg-uuid-b']).toEqual({
+      sources: {
+        'readwise-reader': {
+          ...createDefaultReadwiseLocalState(),
+          pollIntervalMinutes: DEFAULT_POLL_INTERVAL_MINUTES,
+          startupDelaySeconds: DEFAULT_STARTUP_DELAY_SECONDS,
+        },
+        zotero: createDefaultZoteroLocalState(),
       },
     });
   });
@@ -252,12 +380,14 @@ describe('CatalogStorage Schema codecs, Semaphore serialization, and Effect test
   });
 
   it('decodes valid and rejects corrupted docs and highlights cache payloads', () => {
-    const validDocs: CatalogDocsCacheV1 = {
-      version: 1,
+    const validDocs: CatalogDocsCacheV2 = {
+      version: 2,
+      sourceId: 'readwise-reader',
       tokenFingerprint: '0123456789abcdef',
       includesPureFeed: false,
       completeness: 'phase1_library_only',
       lastUpdatedAfter: null,
+      lastVersion: null,
       lastSyncedAt: '2026-12-16T08:00:00.000Z',
       entries: [
         {
@@ -280,7 +410,7 @@ describe('CatalogStorage Schema codecs, Semaphore serialization, and Effect test
     };
     expect(parseCatalogDocsCache(JSON.stringify(validDocs))).toEqual(validDocs);
     expect(parseCatalogDocsCache('{bad json')).toBeNull();
-    expect(parseCatalogDocsCache(JSON.stringify({ ...validDocs, version: 2 }))).toBeNull();
+    expect(parseCatalogDocsCache(JSON.stringify({ ...validDocs, version: 1 }))).toBeNull();
     expect(
       parseCatalogDocsCache(
         JSON.stringify({
@@ -345,12 +475,14 @@ describe('CatalogStorage Schema codecs, Semaphore serialization, and Effect test
       },
     };
 
-    const makeDocs = (docId: string): CatalogDocsCacheV1 => ({
-      version: 1,
+    const makeDocs = (docId: string): CatalogDocsCacheV2 => ({
+      version: 2,
+      sourceId: 'readwise-reader',
       tokenFingerprint: '0123456789abcdef',
       includesPureFeed: false,
       completeness: 'complete',
       lastUpdatedAfter: null,
+      lastVersion: null,
       lastSyncedAt: '2026-12-16T08:00:00.000Z',
       entries: [
         {
@@ -420,23 +552,11 @@ describe('CatalogStorage Schema codecs, Semaphore serialization, and Effect test
     expect(hlRead.afterRemove).toBeNull();
   });
 
-  it('adapts Logseq FileStorage via CatalogStorage.layerFromLogseqFileStorage and runs scoped / TestClock helpers cleanly', async () => {
-    const store = new Map<string, string>();
-    const fsLayer = CatalogStorage.layerFromLogseqFileStorage({
-      FileStorage: {
-        hasItem: async (k: string) => store.has(k),
-        getItem: async (k: string) => store.get(k),
-        setItem: async (k: string, v: string) => {
-          store.set(k, v);
-        },
-        removeItem: async (k: string) => {
-          store.delete(k);
-        },
-      } as never,
-    });
+  it('provides default storage via CatalogStorage.layerDefault and runs scoped / TestClock helpers cleanly', async () => {
+    const defaultLayer = CatalogStorage.layerDefault({ indexedDB: undefined });
 
     const key = catalogHighlightsFileKey('cfg-1');
-    const fsOps = await runEffect(
+    const ops = await runEffect(
       Effect.gen(function* () {
         const storage = yield* CatalogStorage;
         const initial = yield* storage.readText(key);
@@ -446,11 +566,11 @@ describe('CatalogStorage Schema codecs, Semaphore serialization, and Effect test
         const afterRemove = yield* storage.readText(key);
         return { initial, written, afterRemove };
       }),
-      fsLayer,
+      defaultLayer,
     );
-    expect(fsOps.initial).toBeNull();
-    expect(fsOps.written).toBe('{"ok":true}');
-    expect(fsOps.afterRemove).toBeNull();
+    expect(ops.initial).toBeNull();
+    expect(ops.written).toBe('{"ok":true}');
+    expect(ops.afterRemove).toBeNull();
 
     let finalized = false;
     const scopedValue = await runEffectScoped(

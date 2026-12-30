@@ -8,11 +8,12 @@ import type {
 import * as Clock from 'effect/Clock';
 import * as Effect from 'effect/Effect';
 import { describe, expect, it } from 'vitest';
-import { createDefaultGraphConfig, type GraphSharedConfigV2 } from '../../src/config/graph-config';
-import type { LocalPluginSettings } from '../../src/config/local-config';
+import { createDefaultGraphConfig, type GraphSharedConfigV3 } from '../../src/config/graph-config';
+import type { LocalPluginSettingsV2 } from '../../src/config/local-config';
 import { makeAnchorKey, makeContainerMapKey } from '../../src/domain/anchors';
 import {
   BUILTIN_CLASS_IDENTS,
+  DEFAULT_PROP_TARGETS,
   INTERNAL_PROPS,
   PROP_SPECS,
   PUBLIC_PROP_SLOTS,
@@ -761,7 +762,7 @@ async function setupControllerWithDocs(
     }
   }
 
-  let storedSettings: LocalPluginSettings = { byGraphKey: {} };
+  let storedSettings: LocalPluginSettingsV2 = { version: 2, byConfigPageUuid: {} };
   const settingsAdapter: LocalSettingsAdapter = {
     read: () => storedSettings,
     write: async (next) => {
@@ -794,12 +795,14 @@ async function setupControllerWithDocs(
   });
 
   await controller.boot();
-  const initRes = await controller.initializeAndEnable(createDefaultGraphConfig(baseTs), {
-    readwiseAccessToken: 'rw_bench_token',
+  const initRes = await controller.initializeSchema(createDefaultGraphConfig(baseTs));
+  expect(initRes.ok).toBe(true);
+  const saveRes = await controller.saveSourceSettings('readwise-reader', {
+    token: 'rw_bench_token',
     pollIntervalMinutes: 30,
   });
-  expect(initRes.ok).toBe(true);
-  const initialSync = await controller.triggerSync('manual');
+  expect(saveRes.ok).toBe(true);
+  const initialSync = await controller.triggerSync('readwise-reader', 'manual');
   expect(initialSync?.kind).toBe('completed');
   return { db, reader, controller };
 }
@@ -809,7 +812,7 @@ function buildScaleFixture(docCount: number, highlightsPerDoc: number): {
   readonly snapshot: GraphSnapshot;
   readonly bindings: ResolvedBindings;
 } {
-  const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+  const enabledProps = { ...createAllEnabledPropsMap(), readwiseTags: false };
   const propertiesByIdent = new Map<string, GraphSchemaCatalog['propertiesByIdent'] extends ReadonlyMap<string, infer V> ? V : never>();
   const tagsByIdent = new Map<string, GraphSchemaCatalog['tagsByIdent'] extends ReadonlyMap<string, infer V> ? V : never>();
 
@@ -817,28 +820,30 @@ function buildScaleFixture(docCount: number, highlightsPerDoc: number): {
   const boundProps = {} as Record<(typeof PUBLIC_PROP_SLOTS)[number], ResolvedBindings['props'][keyof ResolvedBindings['props']]>;
   for (const slot of PUBLIC_PROP_SLOTS) {
     const spec = PROP_SPECS[slot];
+    const targetSpec = DEFAULT_PROP_TARGETS[spec.defaultKey];
     if (!enabledProps[slot]) {
       boundProps[slot] = { slot, enabled: false };
       continue;
     }
-    if (!propertiesByIdent.has(spec.defaultIdent)) {
+    if (!propertiesByIdent.has(targetSpec.ident)) {
       const entityId = nextId++;
-      propertiesByIdent.set(spec.defaultIdent, {
+      propertiesByIdent.set(targetSpec.ident, {
         entityId,
-        uuid: `prop-${slot}`,
-        ident: spec.defaultIdent,
-        title: spec.defaultDisplayName,
+        uuid: `prop-${targetSpec.key}`,
+        ident: targetSpec.ident,
+        title: targetSpec.displayName,
         type: spec.type,
         cardinality: spec.cardinality,
         classes: [],
       });
     }
-    const prop = propertiesByIdent.get(spec.defaultIdent)!;
+    const prop = propertiesByIdent.get(targetSpec.ident)!;
     boundProps[slot] = {
       slot,
       enabled: true,
       ident: prop.ident,
       mode: 'default',
+      defaultKey: spec.defaultKey,
       existsInGraph: true,
       entityId: prop.entityId,
       uuid: prop.uuid,
@@ -878,7 +883,7 @@ function buildScaleFixture(docCount: number, highlightsPerDoc: number): {
     nodeBindings: {
       author: {
         slot: 'author',
-        propIdent: PROP_SPECS.author.defaultIdent,
+        propIdent: DEFAULT_PROP_TARGETS.author.ident,
         allowedBusinessTagIdents: [],
         effectiveAllowedTagIdents: new Set(),
         defaultNewTagIdent: null,
@@ -932,14 +937,14 @@ function buildScaleFixture(docCount: number, highlightsPerDoc: number): {
       new Map([['readwise-reader', computeDocFingerprint(docMeta, enabledProps)]]),
     );
     const publicProps = new Map<string, unknown>([
-      [PROP_SPECS.title.defaultIdent, docMeta.title],
-      [PROP_SPECS.author.defaultIdent, [authorPageId]],
-      [PROP_SPECS.sourceUrl.defaultIdent, docMeta.sourceUrl],
-      [PROP_SPECS.publication.defaultIdent, docMeta.publication],
-      [PROP_SPECS.summary.defaultIdent, docMeta.summary],
-      [PROP_SPECS.publishedDate.defaultIdent, docMeta.publishedDate],
-      [PROP_SPECS.savedAt.defaultIdent, Date.parse(savedAt)],
-      [PROP_SPECS.docReaderUrl.defaultIdent, docMeta.sourceItemUrl],
+      [DEFAULT_PROP_TARGETS.title.ident, docMeta.title],
+      [DEFAULT_PROP_TARGETS.author.ident, [authorPageId]],
+      [DEFAULT_PROP_TARGETS['source-url'].ident, docMeta.sourceUrl],
+      [DEFAULT_PROP_TARGETS.publication.ident, docMeta.publication],
+      [DEFAULT_PROP_TARGETS.summary.ident, docMeta.summary],
+      [DEFAULT_PROP_TARGETS['published-date'].ident, docMeta.publishedDate],
+      [DEFAULT_PROP_TARGETS['saved-at'].ident, Date.parse(savedAt)],
+      [DEFAULT_PROP_TARGETS['reader-url'].ident, docMeta.sourceItemUrl],
     ]);
 
     pagesBySourceAnchor.set(docAnchor, {
@@ -1003,7 +1008,7 @@ function buildScaleFixture(docCount: number, highlightsPerDoc: number): {
         tagIdents: [TAG_SPECS.highlight.defaultIdent],
         syncFingerprint: computeHighlightFingerprint(hl, enabledProps),
         publicProps: new Map<string, unknown>([
-          [PROP_SPECS.highlightReaderUrl.defaultIdent, hl.sourceItemUrl],
+          [DEFAULT_PROP_TARGETS['reader-url'].ident, hl.sourceItemUrl],
         ]),
       });
     }
@@ -1038,7 +1043,7 @@ describe('write-amplification and scale regression suite', () => {
     db.resetCounters();
 
     const start = performance.now();
-    const outcome = await controller.triggerSync('manual');
+    const outcome = await controller.triggerSync('readwise-reader', 'manual');
     const elapsedMs = performance.now() - start;
 
     expect(outcome?.kind).toBe('completed');
@@ -1071,7 +1076,7 @@ describe('write-amplification and scale regression suite', () => {
     });
 
     db.resetCounters();
-    const outcome = await controller.triggerSync('manual');
+    const outcome = await controller.triggerSync('readwise-reader', 'manual');
 
     expect(outcome?.kind).toBe('completed');
     if (outcome?.kind === 'completed') {
@@ -1097,7 +1102,7 @@ describe('write-amplification and scale regression suite', () => {
     db.createUserProperty(':user.property/custom-publication', 'Custom Publication', 'default');
 
     const cfg = controller.getSnapshot().graphConfig!;
-    const reboundConfig: GraphSharedConfigV2 = {
+    const reboundConfig: GraphSharedConfigV3 = {
       ...cfg,
       bindings: {
         ...cfg.bindings,
@@ -1110,7 +1115,7 @@ describe('write-amplification and scale regression suite', () => {
         },
       },
     };
-    const saveRes = await controller.saveConfig(reboundConfig);
+    const saveRes = await controller.saveSchemaConfig(reboundConfig);
     expect(saveRes.ok).toBe(true);
 
     const targetPage = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_001'))!;
@@ -1134,7 +1139,7 @@ describe('write-amplification and scale regression suite', () => {
     });
 
     db.resetCounters();
-    const outcome = await controller.triggerSync('manual');
+    const outcome = await controller.triggerSync('readwise-reader', 'manual');
 
     expect(outcome?.kind).toBe('completed');
     if (outcome?.kind === 'completed') {

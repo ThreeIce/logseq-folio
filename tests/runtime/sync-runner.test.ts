@@ -12,21 +12,22 @@ import {
   createDefaultGraphConfig,
   extractPropEnablement,
   serializeGraphSharedConfig,
-  type GraphSharedConfigV2,
+  type GraphSharedConfigV3,
 } from '../../src/config/graph-config';
 import {
   createDefaultGraphLocalState,
   type PerGraphLocalState,
+  type ReadwiseLocalState,
 } from '../../src/config/local-config';
 import { makeAnchorKey } from '../../src/domain/anchors';
 import {
   BUILTIN_CLASS_IDENTS,
+  DEFAULT_PROP_TARGETS,
   INTERNAL_PROPS,
   PROP_SPECS,
   PUBLIC_PROP_SLOTS,
   PUBLIC_TAG_SLOTS,
   TAG_SPECS,
-  getUniqueDefaultPropSpecs,
 } from '../../src/domain/schema-specs';
 import type { GraphSnapshot, RemoteDocumentMeta } from '../../src/domain/types';
 import type { ReadwiseSyncCatalogPayload } from '../../src/sources/readwise/catalog-driver';
@@ -122,7 +123,7 @@ interface MockGraphState {
   failOnInsertBatchBlock?: boolean;
 }
 
-function buildDefaultProvisionedConfig(): GraphSharedConfigV2 {
+function buildDefaultProvisionedConfig(): GraphSharedConfigV3 {
   const base = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
   const tags = { ...base.bindings.tags };
   for (const slot of PUBLIC_TAG_SLOTS) {
@@ -130,7 +131,11 @@ function buildDefaultProvisionedConfig(): GraphSharedConfigV2 {
   }
   const props = { ...base.bindings.props };
   for (const slot of PUBLIC_PROP_SLOTS) {
-    props[slot] = { enabled: true, target: { mode: 'default', resolvedIdent: PROP_SPECS[slot].defaultIdent } };
+    const defaultKey = PROP_SPECS[slot].defaultKey;
+    props[slot] = {
+      enabled: true,
+      target: { mode: 'default', defaultKey, resolvedIdent: DEFAULT_PROP_TARGETS[defaultKey].ident },
+    };
   }
   return {
     ...base,
@@ -144,14 +149,14 @@ function buildDefaultProvisionedConfig(): GraphSharedConfigV2 {
 
 function createMockRuntimeSdk(state: MockGraphState) {
   let nextEntityId = 1000;
-  const uniqueProps = getUniqueDefaultPropSpecs(Object.values(PROP_SPECS));
+  const uniqueProps = Object.values(DEFAULT_PROP_TARGETS);
 
   const propEntities: PageEntity[] = uniqueProps.map((spec, idx) => ({
     id: 100 + idx,
-    uuid: `prop-uuid-${spec.defaultKey}`,
-    ident: spec.defaultIdent,
-    title: spec.defaultDisplayName,
-    name: spec.defaultKey,
+    uuid: `prop-uuid-${spec.key}`,
+    ident: spec.ident,
+    title: spec.displayName,
+    name: spec.key,
     ':logseq.property/type': spec.type,
     cardinality: spec.cardinality === 'many' ? ':db.cardinality/many' : ':db.cardinality/one',
   })) as unknown as PageEntity[];
@@ -363,13 +368,18 @@ function makeRawDoc(overrides: Partial<RawReaderItem> & { id: string; title: str
   };
 }
 
-function makeLocalState(overrides: Partial<PerGraphLocalState> = {}): PerGraphLocalState {
-  const base = createDefaultGraphLocalState('fresh_init');
+function makeLocalState(overrides: Partial<ReadwiseLocalState> = {}): PerGraphLocalState {
+  const base = createDefaultGraphLocalState();
   return {
-    ...base,
-    readwiseAccessToken: 'rw_secret_abc123456789',
-    enabled: true,
-    ...overrides,
+    sources: {
+      ...base.sources,
+      'readwise-reader': {
+        ...base.sources['readwise-reader'],
+        accessToken: 'rw_secret_abc123456789',
+        connected: true,
+        ...overrides,
+      },
+    },
   };
 }
 
@@ -448,14 +458,15 @@ describe('runtime/sync-runner', () => {
         let capturedOutcome: SyncExecutionOutcome | null = null;
         const syncFiber = yield* Effect.forkChild(
           lane
-            .runSync('sync-cancel', 'manual', (control) =>
+            .runSync('readwise-reader', 'sync-cancel', 'manual', (control) =>
               Effect.gen(function* () {
                 capturedOutcome = yield* executeSyncRunEffect({
                   sourceAdapter,
                   localState: makeLocalState({
-                    readwiseCursor: {
+                    cursor: {
+          kind: 'readwise-reader',
                       lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
-                      lastAdmissionRuleHash: computeAdmissionRuleHash(config),
+                      lastAdmissionRuleHash: computeAdmissionRuleHash('readwise-reader', config),
                       pendingRetryDocIds: [],
                       lastSuccessAt: '2026-12-05T09:00:00.000Z',
                     },
@@ -472,13 +483,13 @@ describe('runtime/sync-runner', () => {
         );
 
         yield* Effect.yieldNow;
-        const coalesced = yield* lane.runSync('sync-dup', 'poll', () =>
+        const coalesced = yield* lane.runSync('readwise-reader', 'sync-dup', 'poll', () =>
           Effect.succeed('completed' as const),
         );
         expect(coalesced).toBe('coalesced');
 
         yield* Effect.promise(() => fetchStarted);
-        expect(yield* lane.cancelActiveSync('user')).toBe(true);
+        expect(yield* lane.cancelActiveSync('readwise-reader', 'user')).toBe(true);
         releaseFetch();
 
         const settlement = yield* Fiber.join(syncFiber);
@@ -487,7 +498,7 @@ describe('runtime/sync-runner', () => {
         expect(capturedOutcome).not.toBeNull();
         const outcome = capturedOutcome!;
         expect(outcome.kind).toBe('completed');
-        if (outcome.kind === 'completed') {
+        if (outcome.kind === 'completed' && outcome.nextCursor.kind === 'readwise-reader') {
           expect(outcome.report.status).toBe('cancelled');
           expect(outcome.preempted).toBe(false);
           expect(outcome.catalogIngest).toBeUndefined();
@@ -499,7 +510,7 @@ describe('runtime/sync-runner', () => {
 
   it('preempts at document boundary: finishes active doc atomically through commit-fingerprint, skips next doc, preserves cursor, and returns catalogIngest', async () => {
     const config = buildDefaultProvisionedConfig();
-    const ruleHash = computeAdmissionRuleHash(config);
+    const ruleHash = computeAdmissionRuleHash('readwise-reader', config);
     const { sdk, writeCalls } = createMockRuntimeSdk({
       isDbGraph: true,
       configPage: {
@@ -557,7 +568,8 @@ describe('runtime/sync-runner', () => {
       sdk,
       readerClient: { listPage },
       localState: makeLocalState({
-        readwiseCursor: {
+        cursor: {
+          kind: 'readwise-reader',
           lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
           lastAdmissionRuleHash: ruleHash,
           pendingRetryDocIds: ['doc-1', 'doc-keep'],
@@ -570,7 +582,7 @@ describe('runtime/sync-runner', () => {
     });
 
     expect(outcome.kind).toBe('completed');
-    if (outcome.kind !== 'completed') {
+    if (outcome.kind !== 'completed' || outcome.nextCursor.kind !== 'readwise-reader') {
       return;
     }
 
@@ -603,7 +615,7 @@ describe('runtime/sync-runner', () => {
 
   it('completes normally with preempted=false when preemption arrives during the final document', async () => {
     const config = buildDefaultProvisionedConfig();
-    const ruleHash = computeAdmissionRuleHash(config);
+    const ruleHash = computeAdmissionRuleHash('readwise-reader', config);
     const { sdk } = createMockRuntimeSdk({
       isDbGraph: true,
       configPage: {
@@ -655,7 +667,8 @@ describe('runtime/sync-runner', () => {
       sdk,
       readerClient: { listPage },
       localState: makeLocalState({
-        readwiseCursor: {
+        cursor: {
+          kind: 'readwise-reader',
           lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
           lastAdmissionRuleHash: ruleHash,
           pendingRetryDocIds: [],
@@ -667,7 +680,7 @@ describe('runtime/sync-runner', () => {
     });
 
     expect(outcome.kind).toBe('completed');
-    if (outcome.kind === 'completed') {
+    if (outcome.kind === 'completed' && outcome.nextCursor.kind === 'readwise-reader') {
       expect(outcome.preempted).toBe(false);
       expect(outcome.report.status).toBe('success');
       expect(outcome.nextCursor.lastUpdatedAfter).toBe('2026-12-05T10:05:00.000Z');
@@ -703,12 +716,13 @@ describe('runtime/sync-runner', () => {
       return { count: 0, nextPageCursor: null, results: [] };
     });
 
-    const ruleHash = computeAdmissionRuleHash(config);
+    const ruleHash = computeAdmissionRuleHash('readwise-reader', config);
     const outcome = await executeSyncRun({
       sdk,
       readerClient: { listPage },
       localState: makeLocalState({
-        readwiseCursor: {
+        cursor: {
+          kind: 'readwise-reader',
           lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
           lastAdmissionRuleHash: ruleHash,
           pendingRetryDocIds: ['doc-1'],
@@ -720,7 +734,7 @@ describe('runtime/sync-runner', () => {
     });
 
     expect(outcome.kind).toBe('completed');
-    if (outcome.kind !== 'completed') {
+    if (outcome.kind !== 'completed' || outcome.nextCursor.kind !== 'readwise-reader') {
       return;
     }
 
@@ -770,7 +784,8 @@ describe('runtime/sync-runner', () => {
       sdk,
       readerClient: { listPage },
       localState: makeLocalState({
-        readwiseCursor: {
+        cursor: {
+          kind: 'readwise-reader',
           lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
           lastAdmissionRuleHash: 'v1:old_hash_from_other_device',
           pendingRetryDocIds: [],
@@ -784,7 +799,7 @@ describe('runtime/sync-runner', () => {
     expect(outcome.kind).toBe('completed');
     if (outcome.kind === 'completed') {
       expect(outcome.report.fullRescan).toBe(true);
-      expect(outcome.nextCursor.lastAdmissionRuleHash).toBe(computeAdmissionRuleHash(config));
+      expect(outcome.nextCursor.lastAdmissionRuleHash).toBe(computeAdmissionRuleHash('readwise-reader', config));
     }
     expect(receivedParams.every((p) => p.updatedAfter === undefined)).toBe(true);
     expect(receivedParams.some((p) => p.location === 'later')).toBe(true);
@@ -792,9 +807,10 @@ describe('runtime/sync-runner', () => {
 
   it('returns token_invalidated on HTTP 401 and keeps plugin enabled (failed report) on HTTP 403', async () => {
     const config = buildDefaultProvisionedConfig();
-    const ruleHash = computeAdmissionRuleHash(config);
+    const ruleHash = computeAdmissionRuleHash('readwise-reader', config);
     const localState = makeLocalState({
-      readwiseCursor: {
+      cursor: {
+          kind: 'readwise-reader',
         lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
         lastAdmissionRuleHash: ruleHash,
         pendingRetryDocIds: [],
@@ -830,6 +846,7 @@ describe('runtime/sync-runner', () => {
 
     expect(outcome401.kind).toBe('token_invalidated');
     if (outcome401.kind === 'token_invalidated') {
+      expect(outcome401.sourceId).toBe('readwise-reader');
       expect(outcome401.error.descriptor).toEqual({ kind: 'token_invalid' });
       expect(outcome401.error.rawDetail).not.toContain('rw_secret_abc123456789');
     }
@@ -865,7 +882,7 @@ describe('runtime/sync-runner', () => {
     if (outcome403.kind === 'completed') {
       expect(outcome403.report.status).toBe('failed');
       expect(outcome403.report.fatalError?.code).toBe('READER_HTTP_403');
-      expect(outcome403.nextCursor).toEqual(localState.readwiseCursor);
+      expect(outcome403.nextCursor).toEqual(localState.sources['readwise-reader'].cursor);
     }
     expect(writes403).toHaveLength(0);
   });
@@ -913,13 +930,13 @@ describe('runtime/sync-runner', () => {
           ],
           [INTERNAL_PROPS.sourceAnchors.ident]: [docAnchor],
           [INTERNAL_PROPS.syncFingerprint.ident]: docFp,
-          [PROP_SPECS.title.defaultIdent]: docMeta.title,
-          [PROP_SPECS.author.defaultIdent]: [{ ':db/id': 601 }],
-          [PROP_SPECS.sourceUrl.defaultIdent]: docMeta.sourceUrl,
-          [PROP_SPECS.publication.defaultIdent]: docMeta.publication,
-          [PROP_SPECS.summary.defaultIdent]: docMeta.summary,
-          [PROP_SPECS.savedAt.defaultIdent]: Date.parse(docMeta.savedAt!),
-          [PROP_SPECS.docReaderUrl.defaultIdent]: docMeta.sourceItemUrl,
+          [DEFAULT_PROP_TARGETS.title.ident]: docMeta.title,
+          [DEFAULT_PROP_TARGETS.author.ident]: [{ ':db/id': 601 }],
+          [DEFAULT_PROP_TARGETS['source-url'].ident]: docMeta.sourceUrl,
+          [DEFAULT_PROP_TARGETS.publication.ident]: docMeta.publication,
+          [DEFAULT_PROP_TARGETS.summary.ident]: docMeta.summary,
+          [DEFAULT_PROP_TARGETS['saved-at'].ident]: Date.parse(docMeta.savedAt!),
+          [DEFAULT_PROP_TARGETS['reader-url'].ident]: docMeta.sourceItemUrl,
         },
         {
           ':db/id': 502,
@@ -967,9 +984,10 @@ describe('runtime/sync-runner', () => {
       sdk,
       readerClient: { listPage },
       localState: makeLocalState({
-        readwiseCursor: {
+        cursor: {
+          kind: 'readwise-reader',
           lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
-          lastAdmissionRuleHash: computeAdmissionRuleHash(config),
+          lastAdmissionRuleHash: computeAdmissionRuleHash('readwise-reader', config),
           pendingRetryDocIds: [],
           lastSuccessAt: '2026-12-05T09:00:00.000Z',
         },
@@ -1039,9 +1057,10 @@ describe('runtime/sync-runner', () => {
         sdk,
         readerClient: { listPage },
         localState: makeLocalState({
-          readwiseCursor: {
+          cursor: {
+          kind: 'readwise-reader',
             lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
-            lastAdmissionRuleHash: computeAdmissionRuleHash(config),
+            lastAdmissionRuleHash: computeAdmissionRuleHash('readwise-reader', config),
             pendingRetryDocIds: [],
             lastSuccessAt: '2026-12-05T09:00:00.000Z',
           },
@@ -1129,9 +1148,10 @@ describe('runtime/sync-runner', () => {
       sdk,
       readerClient: { listPage },
       localState: makeLocalState({
-        readwiseCursor: {
+        cursor: {
+          kind: 'readwise-reader',
           lastUpdatedAfter: '2026-12-06T12:00:00.000Z',
-          lastAdmissionRuleHash: computeAdmissionRuleHash(config),
+          lastAdmissionRuleHash: computeAdmissionRuleHash('readwise-reader', config),
           pendingRetryDocIds: ['doc-old-retry', 'doc-deleted-retry'],
           lastSuccessAt: '2026-12-06T12:00:00.000Z',
         },
@@ -1140,7 +1160,7 @@ describe('runtime/sync-runner', () => {
     });
 
     expect(outcome.kind).toBe('completed');
-    if (outcome.kind === 'completed') {
+    if (outcome.kind === 'completed' && outcome.nextCursor.kind === 'readwise-reader') {
       expect(outcome.report.status).toBe('success');
       expect(outcome.nextCursor.lastUpdatedAfter).toBe('2026-12-06T12:00:00.000Z');
       expect(outcome.nextCursor.pendingRetryDocIds).toEqual([]);
@@ -1197,9 +1217,10 @@ describe('runtime/sync-runner', () => {
         sdk,
         readerClient: { listPage },
         localState: makeLocalState({
-          readwiseCursor: {
+          cursor: {
+          kind: 'readwise-reader',
             lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
-            lastAdmissionRuleHash: computeAdmissionRuleHash(config),
+            lastAdmissionRuleHash: computeAdmissionRuleHash('readwise-reader', config),
             pendingRetryDocIds: [],
             lastSuccessAt: '2026-12-05T09:00:00.000Z',
           },
@@ -1317,7 +1338,7 @@ describe('runtime/sync-runner', () => {
       pagesByLowerAlias: new Map(),
     };
 
-    const evidence = extractLocalSyncEvidence(snapshot);
+    const evidence = extractLocalSyncEvidence(snapshot, 'readwise-reader');
     expect(Array.from(evidence.anchoredDocIds).sort()).toEqual([
       'doc-manual',
       'doc-note-only',
@@ -1328,7 +1349,7 @@ describe('runtime/sync-runner', () => {
 
   it('skips disabled tags and properties during batch Sync while still writing enabled properties', async () => {
     const base = buildDefaultProvisionedConfig();
-    const config: GraphSharedConfigV2 = {
+    const config: GraphSharedConfigV3 = {
       ...base,
       bindings: {
         ...base.bindings,
@@ -1339,8 +1360,8 @@ describe('runtime/sync-runner', () => {
         },
         props: {
           ...base.bindings.props,
-          summary: { enabled: false, target: { mode: 'default' } },
-          highlightReaderUrl: { enabled: false, target: { mode: 'default' } },
+          summary: { enabled: false, target: { mode: 'default', defaultKey: 'summary' } },
+          readerUrl: { enabled: false, target: { mode: 'default', defaultKey: 'reader-url' } },
         },
       },
     };
@@ -1401,11 +1422,11 @@ describe('runtime/sync-runner', () => {
 
     const upsertedPropWrites = writeCalls.filter((c) => c.method === 'upsertBlockProperty');
     const upsertedPropKeys = upsertedPropWrites.map((c) => c.args[1]);
-    expect(upsertedPropKeys).toContain(PROP_SPECS.title.defaultIdent);
-    expect(upsertedPropKeys).not.toContain(PROP_SPECS.summary.defaultIdent);
+    expect(upsertedPropKeys).toContain(DEFAULT_PROP_TARGETS.title.ident);
+    expect(upsertedPropKeys).not.toContain(DEFAULT_PROP_TARGETS.summary.ident);
     const readerUrlWrites = upsertedPropWrites.filter(
-      (c) => c.args[1] === PROP_SPECS.docReaderUrl.defaultIdent,
+      (c) => c.args[1] === DEFAULT_PROP_TARGETS['reader-url'].ident,
     );
-    expect(readerUrlWrites).toHaveLength(1);
+    expect(readerUrlWrites).toHaveLength(0);
   });
 });

@@ -3,12 +3,14 @@ import * as Clock from 'effect/Clock';
 import * as Effect from 'effect/Effect';
 import * as Exit from 'effect/Exit';
 import * as Option from 'effect/Option';
+import type { CatalogCoordinator } from '../catalog/catalog-coordinator';
 import type { CatalogIngestSyncParams } from '../catalog/types';
 import { computeAdmissionRuleHash } from '../config/graph-config';
-import type { PerGraphLocalState, ReadwiseCursorState } from '../config/local-config';
+import type { PerGraphLocalState, SourceCursor } from '../config/local-config';
 import { redactError, redactText, redactValue } from '../dev/redact';
 import type {
   DocumentSyncError,
+  SourceId,
   SyncReport,
   SyncRunPhase,
   SyncTrigger,
@@ -28,6 +30,7 @@ import {
   SourceRateLimitError,
   SourceTransientError,
   type SourceAdapter,
+  type SourceCredentials,
 } from '../sources/types';
 import type { SyncControl } from './write-lane';
 import {
@@ -36,6 +39,7 @@ import {
   collectActiveBoundPropIdents,
   createRedactedUserError,
   extractLocalSyncEvidence,
+  mapSourceAuthDescriptor,
   prepareGraphWriteSession,
   type GraphJobTerminalFailure,
 } from './write-session';
@@ -53,11 +57,12 @@ export interface SyncProgressUpdate {
 }
 
 export interface ExecuteSyncRunParams {
-  readonly sourceAdapter: Pick<SourceAdapter, 'sourceId' | 'fetchSyncBatch'>;
+  readonly sourceAdapter: Pick<SourceAdapter, 'sourceId' | 'fetchSyncBatch' | 'advanceCursor'>;
   readonly localState: PerGraphLocalState;
   readonly trigger: SyncTrigger;
   readonly runId?: string;
   readonly control?: SyncControl;
+  readonly catalogCoordinator?: CatalogCoordinator;
   readonly onProgress?: (progress: SyncProgressUpdate) => void;
 }
 
@@ -65,9 +70,10 @@ export type SyncExecutionOutcome =
   | {
       readonly kind: 'completed';
       readonly report: SyncReport;
-      readonly nextCursor: ReadwiseCursorState;
+      readonly nextCursor: SourceCursor;
       readonly preempted: boolean;
       readonly catalogIngest?: CatalogIngestSyncParams;
+      readonly evictedDocIds?: readonly string[];
     }
   | GraphJobTerminalFailure;
 
@@ -87,22 +93,42 @@ function createDefaultSyncControl(): SyncControl {
   };
 }
 
-function subtractSeconds(iso: string, seconds: number): string {
-  const parsed = Date.parse(iso);
-  if (Number.isNaN(parsed)) {
-    return iso;
+function getSourceCredentialsAndCursor(
+  localState: PerGraphLocalState,
+  sourceId: SourceId,
+): { readonly credentials: SourceCredentials; readonly cursor: SourceCursor } {
+  if (sourceId === 'zotero') {
+    const zotero = localState.sources.zotero;
+    return {
+      credentials: {
+        token: zotero.apiKey,
+        userId: zotero.keyInfo?.userId ?? zotero.cursor.userId ?? null,
+      },
+      cursor: zotero.cursor,
+    };
   }
-  return new Date(parsed - seconds * 1000).toISOString();
+  const readwise = localState.sources['readwise-reader'];
+  return {
+    credentials: { token: readwise.accessToken },
+    cursor: readwise.cursor,
+  };
 }
 
-function maxIsoTimestamp(a: string | null, b: string | null): string | null {
-  if (a === null) {
-    return b;
+function isCursorUninitialized(cursor: SourceCursor): boolean {
+  return cursor.kind === 'readwise-reader'
+    ? cursor.lastUpdatedAfter === null
+    : cursor.lastLibraryVersion === null;
+}
+
+function extractUpdatedAfterUsed(payload: unknown): string | null | undefined {
+  if (payload === null || typeof payload !== 'object' || !('updatedAfterUsed' in payload)) {
+    return undefined;
   }
-  if (b === null) {
-    return a;
+  const value = (payload as { readonly updatedAfterUsed?: unknown }).updatedAfterUsed;
+  if (typeof value === 'string' || value === null) {
+    return value;
   }
-  return a >= b ? a : b;
+  return undefined;
 }
 
 function mergePendingRetryDocIds(
@@ -173,18 +199,23 @@ export function executeSyncRun(
   params: ExecuteSyncRunParams,
 ): Effect.Effect<SyncExecutionOutcome, never, LogseqSdk> {
   return Effect.gen(function* () {
+    const sourceId = params.sourceAdapter.sourceId;
     const startMs = yield* Clock.currentTimeMillis;
     const startedAt = new Date(startMs).toISOString();
     const runId = params.runId ?? generateRunId(startMs);
     const control = params.control ?? createDefaultSyncControl();
-    const prevCursor = params.localState.readwiseCursor;
-    const secrets = buildTokenSecrets(params.localState.readwiseAccessToken);
+    const { credentials, cursor: prevCursor } = getSourceCredentialsAndCursor(
+      params.localState,
+      sourceId,
+    );
+    const secrets = buildTokenSecrets(credentials.token);
 
     const isPreempted = (): Effect.Effect<boolean> =>
       Effect.map(control.getAbortReason, (reason) => reason === 'preempted_by_import');
 
     let fullRescan = false;
     let catalogIngest: CatalogIngestSyncParams | undefined;
+    let evictedDocIds: readonly string[] | undefined;
 
     const cancelledOutcome = (extras?: {
       readonly fetchedDocCount?: number;
@@ -208,6 +239,7 @@ export function executeSyncRun(
           nextCursor: prevCursor,
           preempted,
           ...(catalogIngest !== undefined ? { catalogIngest } : {}),
+          ...(evictedDocIds !== undefined ? { evictedDocIds } : {}),
         };
       });
 
@@ -236,6 +268,7 @@ export function executeSyncRun(
           nextCursor: prevCursor,
           preempted: false,
           ...(catalogIngest !== undefined ? { catalogIngest } : {}),
+          ...(evictedDocIds !== undefined ? { evictedDocIds } : {}),
         };
       });
 
@@ -247,11 +280,12 @@ export function executeSyncRun(
     const sessionExit = yield* Effect.exit(
       control.runInterruptiblePhase(
         prepareGraphWriteSession({
-          token: params.localState.readwiseAccessToken,
+          sourceId,
+          token: credentials.token,
           onConfigLoaded: (config) => {
-            admissionRuleHash = computeAdmissionRuleHash(config);
+            admissionRuleHash = computeAdmissionRuleHash(sourceId, config);
             fullRescan =
-              prevCursor.lastUpdatedAfter === null ||
+              isCursorUninitialized(prevCursor) ||
               prevCursor.lastAdmissionRuleHash !== admissionRuleHash;
             params.onProgress?.({ phase: 'loading_snapshot', cancellable: true });
           },
@@ -277,7 +311,6 @@ export function executeSyncRun(
 
     const { sharedConfig, snapshot, bindings } = sessionResult.session;
     const warnings: SyncWarning[] = [...sessionResult.session.warnings];
-    const updatedAfter = fullRescan ? null : prevCursor.lastUpdatedAfter;
 
     if (yield* control.shouldStopBeforeNextDoc) {
       return yield* cancelledOutcome({ warnings });
@@ -285,19 +318,19 @@ export function executeSyncRun(
 
     const { anchoredDocIds, anchoredHighlightDocIds } = extractLocalSyncEvidence(
       snapshot,
-      params.sourceAdapter.sourceId,
+      sourceId,
     );
 
     const batchExit = yield* Effect.exit(
       control.runInterruptiblePhase(
         params.sourceAdapter.fetchSyncBatch({
-          credentials: { token: params.localState.readwiseAccessToken },
+          credentials,
           cursor: prevCursor,
-          updatedAfter,
-          admissionRules: sharedConfig.sources.readwiseReader.admission,
+          configPageUuid: sessionResult.session.configPageUuid,
+          isFullRescan: fullRescan,
+          admissionRules: sharedConfig.sources[sourceId].admission,
           anchoredDocIds,
           anchoredHighlightDocIds,
-          pendingRetryDocIds: prevCursor.pendingRetryDocIds,
           overlapSeconds: DEFAULT_OVERLAP_SECONDS,
           onPhaseChange: (phase) => {
             params.onProgress?.({ phase, cancellable: true });
@@ -318,9 +351,10 @@ export function executeSyncRun(
       if (error instanceof SourceAuthError) {
         return {
           kind: 'token_invalidated' as const,
+          sourceId,
           error: createRedactedUserError(
             error.code,
-            { kind: 'token_invalid' },
+            mapSourceAuthDescriptor(sourceId, error),
             true,
             nowMs,
             secrets,
@@ -389,7 +423,7 @@ export function executeSyncRun(
           fullRescan,
           warnings,
           fatalError: createRedactedUserError(
-            'READER_SYNC_ERROR',
+            'SOURCE_SYNC_ERROR',
             { kind: 'raw', detail: unexpectedDetail },
             true,
             nowMs,
@@ -408,19 +442,57 @@ export function executeSyncRun(
 
     const batch = batchExit.value.value;
 
-    const updatedAfterUsed =
-      updatedAfter === null || updatedAfter.trim().length === 0
-        ? null
-        : subtractSeconds(updatedAfter, DEFAULT_OVERLAP_SECONDS);
+    if (batch.evictedDocIds && batch.evictedDocIds.length > 0) {
+      evictedDocIds = batch.evictedDocIds;
+      if (params.catalogCoordinator && batch.catalogPayload === undefined) {
+        yield* params.catalogCoordinator.evictDocs(batch.evictedDocIds).pipe(
+          Effect.catchDefect((error) =>
+            Effect.sync(() => {
+              console.error(
+                '[logseq-folio] failed to evict docs from catalog cache',
+                redactError(error, secrets),
+              );
+            }),
+          ),
+        );
+      }
+    }
+
     if (batch.catalogPayload !== undefined) {
+      const updatedAfterUsed =
+        batch.watermark.kind === 'readwise-reader'
+          ? extractUpdatedAfterUsed(batch.catalogPayload)
+          : undefined;
       catalogIngest = {
         payload: batch.catalogPayload,
         scanStartedAt: batch.scanStartedAt,
-        maxRemoteUpdatedAt: batch.maxRemoteUpdatedAt,
-        updatedAfterUsed,
-        includePureFeed: sharedConfig.sources.readwiseReader.importRules.includePureFeed,
-        token: params.localState.readwiseAccessToken,
+        ...(batch.watermark.kind === 'readwise-reader'
+          ? {
+              maxRemoteUpdatedAt: batch.watermark.maxRemoteUpdatedAt,
+              ...(updatedAfterUsed !== undefined ? { updatedAfterUsed } : {}),
+            }
+          : {
+              lastVersion: batch.watermark.libraryVersion,
+            }),
+        ...(sourceId === 'readwise-reader'
+          ? { includePureFeed: sharedConfig.sources['readwise-reader'].importRules.includePureFeed }
+          : {}),
+        ...(batch.evictedDocIds !== undefined ? { evictedDocIds: batch.evictedDocIds } : {}),
+        ...(credentials.userId !== undefined ? { userId: credentials.userId } : {}),
+        token: credentials.token,
       };
+      if (params.catalogCoordinator) {
+        yield* params.catalogCoordinator.ingestFromSync(catalogIngest).pipe(
+          Effect.catchDefect((error) =>
+            Effect.sync(() => {
+              console.error(
+                '[logseq-folio] failed to ingest sync data into catalog cache',
+                redactError(error, secrets),
+              );
+            }),
+          ),
+        );
+      }
     }
 
     const admittedDocCount = batch.bundles.length;
@@ -450,6 +522,7 @@ export function executeSyncRun(
             snapshot,
             bindings,
             titleSanitization: sharedConfig.titleSanitization,
+            propOptions: sharedConfig.bindings.propOptions,
           }),
         ),
       ),
@@ -605,6 +678,7 @@ export function executeSyncRun(
         },
         preempted,
         ...(catalogIngest !== undefined ? { catalogIngest } : {}),
+        ...(evictedDocIds !== undefined ? { evictedDocIds } : {}),
       };
     }
 
@@ -613,16 +687,15 @@ export function executeSyncRun(
     const status: SyncReport['status'] =
       failedCount === 0 ? 'success' : shouldAdvanceCursor ? 'partial_failure' : 'failed';
 
-    const nextCursor: ReadwiseCursorState = shouldAdvanceCursor
-      ? {
-          lastUpdatedAfter: fullRescan
-            ? (batch.maxRemoteUpdatedAt ?? prevCursor.lastUpdatedAfter ?? finishedAt)
-            : (maxIsoTimestamp(batch.maxRemoteUpdatedAt, prevCursor.lastUpdatedAfter) ??
-              finishedAt),
-          lastAdmissionRuleHash: admissionRuleHash,
+    const nextCursor: SourceCursor = shouldAdvanceCursor
+      ? params.sourceAdapter.advanceCursor({
+          prev: prevCursor,
+          batch,
+          admissionRuleHash,
+          finishedAt,
           pendingRetryDocIds: nextPendingRetryDocIds,
-          lastSuccessAt: finishedAt,
-        }
+          fullRescan,
+        })
       : {
           ...prevCursor,
           pendingRetryDocIds: nextPendingRetryDocIds,
@@ -651,6 +724,7 @@ export function executeSyncRun(
       nextCursor,
       preempted: false,
       ...(catalogIngest !== undefined ? { catalogIngest } : {}),
+      ...(evictedDocIds !== undefined ? { evictedDocIds } : {}),
     };
   });
 }

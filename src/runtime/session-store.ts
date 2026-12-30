@@ -7,37 +7,49 @@ import * as Scope from 'effect/Scope';
 import * as SubscriptionRef from 'effect/SubscriptionRef';
 import { createInitialCatalogState, projectCatalogView } from '../catalog/catalog-reducer';
 import type { CatalogSnapshotView } from '../catalog/types';
-import type { GraphSharedConfigV2 } from '../config/graph-config';
+import type { GraphSharedConfigV3 } from '../config/graph-config';
 import type { PerGraphLocalState } from '../config/local-config';
-import type {
-  GraphSchemaCatalog,
-  PluginLifecycleState,
-  SyncReport,
-  UserFacingError,
+import { redactText } from '../dev/redact';
+import {
+  SOURCE_IDS,
+  type GraphLifecycleState,
+  type GraphSchemaCatalog,
+  type SourceId,
+  type SourceLifecycleState,
+  type UserFacingError,
 } from '../domain/types';
 import { redactDescriptor, type ErrorDescriptor } from '../i18n/descriptors';
 import { DEFAULT_LOCALE, resolveLocale, type SupportedLocale } from '../i18n/locale';
 import type { CapturedEditorContext } from '../logseq/reference-inserter';
-import { redactText } from '../dev/redact';
-import { createInitialLifecycleState, reduceLifecycleState, type LifecycleEvent } from './fsm';
+import {
+  createInitialGraphLifecycleState,
+  createInitialSourceLifecycleState,
+  reduceGraphLifecycle,
+  reduceSourceLifecycle,
+  type GraphLifecycleEvent,
+  type SourceLifecycleEvent,
+} from './fsm';
 
-export type SettingsTabId = 'sync' | 'readwise' | 'schema';
+export type SettingsTabId = 'sync' | 'readwise' | 'zotero' | 'schema';
 
 export type UiSurfaceState =
   | { readonly kind: 'closed' }
   | { readonly kind: 'panel'; readonly initialTab: SettingsTabId }
-  | { readonly kind: 'import_picker'; readonly editorContext: CapturedEditorContext | null };
+  | {
+      readonly kind: 'import_picker';
+      readonly sourceId: SourceId;
+      readonly editorContext: CapturedEditorContext | null;
+    };
 
 export interface ControllerSnapshot {
-  readonly lifecycle: PluginLifecycleState;
+  readonly graph: GraphLifecycleState;
+  readonly sources: Readonly<Record<SourceId, SourceLifecycleState>>;
   readonly locale: SupportedLocale;
-  readonly graphKey: string | null;
-  readonly graphConfig: GraphSharedConfigV2 | null;
+  readonly graphConfig: GraphSharedConfigV3 | null;
   readonly configPageUuid: string | null;
   readonly localState: PerGraphLocalState | null;
   readonly schemaCatalog: GraphSchemaCatalog | null;
-  readonly lastReport: SyncReport | null;
-  readonly catalog: CatalogSnapshotView;
+  readonly catalogs: Readonly<Record<SourceId, CatalogSnapshotView>>;
   readonly uiSurface: UiSurfaceState;
 }
 
@@ -46,13 +58,7 @@ export type ControllerListener = (snapshot: ControllerSnapshot) => void;
 export type GraphStatePatch = Partial<
   Pick<
     ControllerSnapshot,
-    | 'graphKey'
-    | 'graphConfig'
-    | 'configPageUuid'
-    | 'localState'
-    | 'schemaCatalog'
-    | 'catalog'
-    | 'uiSurface'
+    'graphConfig' | 'configPageUuid' | 'localState' | 'schemaCatalog' | 'catalogs' | 'uiSurface'
   >
 >;
 
@@ -60,12 +66,14 @@ export interface SessionStoreShape {
   readonly snapshotRef: SubscriptionRef.SubscriptionRef<ControllerSnapshot>;
   readonly getSnapshot: () => ControllerSnapshot;
   readonly subscribe: (listener: ControllerListener) => () => void;
-  readonly dispatch: (event: LifecycleEvent) => ControllerSnapshot;
+  readonly dispatchGraph: (event: GraphLifecycleEvent) => ControllerSnapshot;
+  readonly dispatchSource: (sourceId: SourceId, event: SourceLifecycleEvent) => ControllerSnapshot;
+  readonly resetAllSources: () => ControllerSnapshot;
   readonly patch: (partial: GraphStatePatch) => ControllerSnapshot;
   readonly setUiSurface: (uiSurface: UiSurfaceState) => ControllerSnapshot;
-  readonly setCatalogView: (catalog: CatalogSnapshotView) => ControllerSnapshot;
+  readonly setCatalogView: (sourceId: SourceId, catalog: CatalogSnapshotView) => ControllerSnapshot;
   readonly resetForBoot: (
-    catalog: CatalogSnapshotView,
+    catalogs: Readonly<Record<SourceId, CatalogSnapshotView>>,
     isGraphChanged: boolean,
   ) => ControllerSnapshot;
   readonly refreshLocale: () => Effect.Effect<SupportedLocale>;
@@ -80,12 +88,24 @@ export interface SessionStoreShape {
   readonly dispose: () => void;
 }
 
-export function createEmptyCatalogView(): CatalogSnapshotView {
+function createEmptyCatalogView(): CatalogSnapshotView {
   return projectCatalogView(createInitialCatalogState(false));
 }
 
-function deriveLastReport(lifecycle: PluginLifecycleState): SyncReport | null {
-  return 'lastReport' in lifecycle ? lifecycle.lastReport : null;
+function createInitialSourcesMap(): Readonly<Record<SourceId, SourceLifecycleState>> {
+  const map = {} as Record<SourceId, SourceLifecycleState>;
+  for (const sourceId of SOURCE_IDS) {
+    map[sourceId] = createInitialSourceLifecycleState();
+  }
+  return map;
+}
+
+export function createEmptyCatalogsMap(): Readonly<Record<SourceId, CatalogSnapshotView>> {
+  const map = {} as Record<SourceId, CatalogSnapshotView>;
+  for (const sourceId of SOURCE_IDS) {
+    map[sourceId] = createEmptyCatalogView();
+  }
+  return map;
 }
 
 export function makeSessionStore(
@@ -94,17 +114,15 @@ export function makeSessionStore(
   return Effect.gen(function* () {
     const scope = yield* Effect.scope;
     const localeHandle = yield* FiberHandle.make<SupportedLocale, never>();
-    const initialLifecycle = createInitialLifecycleState();
     const initialSnapshot: ControllerSnapshot = {
-      lifecycle: initialLifecycle,
+      graph: createInitialGraphLifecycleState(),
+      sources: createInitialSourcesMap(),
       locale: DEFAULT_LOCALE,
-      graphKey: null,
       graphConfig: null,
       configPageUuid: null,
       localState: null,
       schemaCatalog: null,
-      lastReport: deriveLastReport(initialLifecycle),
-      catalog: createEmptyCatalogView(),
+      catalogs: createEmptyCatalogsMap(),
       uiSurface: { kind: 'closed' },
     };
 
@@ -119,11 +137,7 @@ export function makeSessionStore(
       if (disposed) {
         return currentSnapshot;
       }
-      const raw = updater(currentSnapshot);
-      const next: ControllerSnapshot = {
-        ...raw,
-        lastReport: deriveLastReport(raw.lifecycle),
-      };
+      const next = updater(currentSnapshot);
       currentSnapshot = next;
       Effect.runSync(SubscriptionRef.set(snapshotRef, next));
       for (const listener of listeners) {
@@ -162,10 +176,35 @@ export function makeSessionStore(
       };
     };
 
-    const dispatch = (event: LifecycleEvent): ControllerSnapshot =>
+    const dispatchGraph = (event: GraphLifecycleEvent): ControllerSnapshot =>
       commit((prev) => ({
         ...prev,
-        lifecycle: reduceLifecycleState(prev.lifecycle, event),
+        graph: reduceGraphLifecycle(prev.graph, event),
+      }));
+
+    const dispatchSource = (
+      sourceId: SourceId,
+      event: SourceLifecycleEvent,
+    ): ControllerSnapshot =>
+      commit((prev) => {
+        const prevSource = prev.sources[sourceId];
+        const nextSource = reduceSourceLifecycle(prevSource, event);
+        if (nextSource === prevSource) {
+          return prev;
+        }
+        return {
+          ...prev,
+          sources: {
+            ...prev.sources,
+            [sourceId]: nextSource,
+          },
+        };
+      });
+
+    const resetAllSources = (): ControllerSnapshot =>
+      commit((prev) => ({
+        ...prev,
+        sources: createInitialSourcesMap(),
       }));
 
     const patch = (partial: GraphStatePatch): ControllerSnapshot =>
@@ -180,26 +219,32 @@ export function makeSessionStore(
         uiSurface,
       }));
 
-    const setCatalogView = (catalog: CatalogSnapshotView): ControllerSnapshot =>
+    const setCatalogView = (
+      sourceId: SourceId,
+      catalog: CatalogSnapshotView,
+    ): ControllerSnapshot =>
       commit((prev) => ({
         ...prev,
-        catalog,
+        catalogs: {
+          ...prev.catalogs,
+          [sourceId]: catalog,
+        },
       }));
 
     const resetForBoot = (
-      catalog: CatalogSnapshotView,
+      catalogs: Readonly<Record<SourceId, CatalogSnapshotView>>,
       isGraphChanged: boolean,
     ): ControllerSnapshot => {
       const resetWith = (type: 'GRAPH_CHANGED' | 'BOOT_START') =>
         commit((prev) => ({
           ...prev,
-          lifecycle: reduceLifecycleState(prev.lifecycle, { type, graphKey: null }),
-          graphKey: null,
+          graph: reduceGraphLifecycle(prev.graph, { type, graphKey: null }),
+          sources: createInitialSourcesMap(),
           graphConfig: null,
           configPageUuid: null,
           localState: null,
           schemaCatalog: null,
-          catalog,
+          catalogs,
           uiSurface: { kind: 'closed' },
         }));
       if (isGraphChanged) {
@@ -251,7 +296,9 @@ export function makeSessionStore(
       snapshotRef,
       getSnapshot,
       subscribe,
-      dispatch,
+      dispatchGraph,
+      dispatchSource,
+      resetAllSources,
       patch,
       setUiSurface,
       setCatalogView,

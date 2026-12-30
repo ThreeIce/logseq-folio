@@ -102,9 +102,8 @@ describe('plugin shell', () => {
     expect(beforeunload).toHaveBeenCalledTimes(1);
     expect(registerSlashCommand).toHaveBeenCalledWith('import from readwise', expect.any(Function));
     expect(writeTrap).not.toHaveBeenCalled();
-    expect(mod.getActiveController()?.getSnapshot().lifecycle).toMatchObject({
-      status: 'disabled',
-      reason: 'fresh_install',
+    expect(mod.getActiveController()?.getSnapshot().graph).toMatchObject({
+      status: 'uninitialized',
     });
     await mod.getActiveController()?.dispose();
   });

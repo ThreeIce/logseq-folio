@@ -1,4 +1,6 @@
 import type { BlockEntity, ILSPluginUser, PageEntity } from '@logseq/libs/dist/LSPlugin';
+import { makeIndexedDbCatalogStoragePort } from '../catalog/storage';
+import { Q3_ALL_PAGES_QUERY } from '../logseq/snapshot-parser';
 
 export interface AssumptionProbeResult {
   assumption: string;
@@ -1218,28 +1220,21 @@ export async function runV2ImportContractProbe(
     await runProbe('A13', async () => {
       const storageKey = `FolioV2Probe-${runId}-a13-payload.json`;
       const indexedDbAvailable =
-        typeof globalThis.indexedDB !== 'undefined' && globalThis.indexedDB !== null;
-      const storage = sdk.FileStorage;
-      const fileStorageAvailable = Boolean(
-        storage &&
-          typeof storage.setItem === 'function' &&
-          typeof storage.hasItem === 'function' &&
-          typeof storage.getItem === 'function' &&
-          typeof storage.removeItem === 'function',
-      );
+        typeof globalThis.indexedDB !== 'undefined' &&
+        globalThis.indexedDB !== null &&
+        typeof globalThis.indexedDB.open === 'function';
 
-      if (!fileStorageAvailable) {
+      if (!indexedDbAvailable) {
         return {
           storageKey,
-          fileStorageAvailable,
           indexedDbAvailable,
-          error: 'sdk.FileStorage methods are unavailable',
+          error: 'globalThis.indexedDB is unavailable',
         };
       }
 
+      const storage = makeIndexedDbCatalogStoragePort();
       const { payload, entryCount, byteLength } = buildOneMegabyteCatalogPayload(runId);
       let writeMs: number | null = null;
-      let hasItemAfterWrite: boolean | null = null;
       let readMs: number | null = null;
       let readBackType: string | null = null;
       let readBackCharLength: number | null = null;
@@ -1248,21 +1243,18 @@ export async function runV2ImportContractProbe(
       let byteLengthEqual = false;
       let exactStringEqual = false;
       let removeMs: number | null = null;
-      let hasItemAfterRemove: boolean | null = null;
-      let getAfterRemoveReturnedValue = false;
+      let readAfterRemoveReturnedValue = false;
       let cleanupError: string | null = null;
 
       let wroteItem = false;
       try {
         const writeStart = performance.now();
-        await storage.setItem(storageKey, payload);
+        await storage.writeText(storageKey, payload);
         writeMs = roundMs(performance.now() - writeStart);
         wroteItem = true;
 
-        hasItemAfterWrite = Boolean(await storage.hasItem(storageKey));
-
         const readStart = performance.now();
-        const readBackRaw: unknown = await storage.getItem(storageKey);
+        const readBackRaw = await storage.readText(storageKey);
         readMs = roundMs(performance.now() - readStart);
 
         readBackType = readBackRaw === null ? 'null' : typeof readBackRaw;
@@ -1277,15 +1269,10 @@ export async function runV2ImportContractProbe(
         if (wroteItem) {
           try {
             const removeStart = performance.now();
-            await storage.removeItem(storageKey);
+            await storage.remove(storageKey);
             removeMs = roundMs(performance.now() - removeStart);
-            hasItemAfterRemove = Boolean(await storage.hasItem(storageKey));
-            try {
-              const afterRemove: unknown = await storage.getItem(storageKey);
-              getAfterRemoveReturnedValue = afterRemove !== undefined && afterRemove !== null;
-            } catch {
-              getAfterRemoveReturnedValue = false;
-            }
+            const afterRemove = await storage.readText(storageKey);
+            readAfterRemoveReturnedValue = afterRemove !== null;
           } catch (e) {
             cleanupError = formatError(e);
           }
@@ -1294,13 +1281,11 @@ export async function runV2ImportContractProbe(
 
       return {
         storageKey,
-        fileStorageAvailable,
         indexedDbAvailable,
         payloadEntryCount: entryCount,
         payloadCharLength: payload.length,
         payloadByteLength: byteLength,
         writeMs,
-        hasItemAfterWrite,
         readMs,
         readBackType,
         readBackCharLength,
@@ -1309,10 +1294,8 @@ export async function runV2ImportContractProbe(
         byteLengthEqual,
         exactStringEqual,
         removeMs,
-        hasItemAfterRemove,
-        getAfterRemoveReturnedValue,
-        cleanupVerified:
-          hasItemAfterRemove === false && !getAfterRemoveReturnedValue && cleanupError === null,
+        readAfterRemoveReturnedValue,
+        cleanupVerified: !readAfterRemoveReturnedValue && cleanupError === null,
         cleanupError,
       };
     }),
@@ -1386,6 +1369,538 @@ export async function runV2ImportContractProbe(
   await sdk.UI.showMsg(
     `Logseq Folio v2 Contract Probe finished: ${passed}/${results.length} probes executed (${failed} errors). ${where}`,
     failed > 0 ? 'warning' : 'success',
+  );
+
+  return report;
+}
+
+export interface NamespaceCreateAttempt {
+  title: string;
+  returnedNull: boolean;
+  page: Record<string, unknown> | null;
+  pulled: Record<string, unknown> | null;
+  pullError: string | null;
+  error: string | null;
+}
+
+export interface NamespaceGetPageAttempt {
+  queryTitle: string;
+  resolved: boolean;
+  page: Record<string, unknown> | null;
+  error: string | null;
+}
+
+export interface PulledNamespaceEntitySummary {
+  id: number;
+  uuid: string | null;
+  blockTitle: unknown;
+  blockName: unknown;
+  blockNamespace: unknown;
+  dbIdent: unknown;
+  blockTags: unknown;
+  raw: Record<string, unknown>;
+}
+
+export interface V4NamespaceProbeReport {
+  generatedAt: string;
+  runId: string;
+  prefix: string;
+  isDbGraph: boolean;
+  graphInfo: Record<string, unknown> | null;
+  nestedTitle: string;
+  fullWidthSlashTitle: string;
+  inferredBranch: 'A' | 'B' | 'C' | 'unknown';
+  nestedCreate1: NamespaceCreateAttempt;
+  fullWidthCreate: NamespaceCreateAttempt;
+  nestedCreate2: NamespaceCreateAttempt;
+  idempotency: {
+    firstId: number | null;
+    secondId: number | null;
+    firstUuid: string | null;
+    secondUuid: string | null;
+    sameId: boolean;
+    sameUuid: boolean;
+    duplicateCreated: boolean;
+    matchingLeafCount: number;
+  };
+  getPageChecks: {
+    nested: NamespaceGetPageAttempt;
+    fullWidth: NamespaceGetPageAttempt;
+    ancestors: Record<string, NamespaceGetPageAttempt>;
+  };
+  getPagesFromNamespace: {
+    supported: boolean;
+    pages: Array<Record<string, unknown>>;
+    error: string | null;
+  };
+  ancestorsAutoCreated: Record<
+    string,
+    {
+      foundInGetPage: boolean;
+      foundInQ3OrPulled: boolean;
+      entityId: number | null;
+    }
+  >;
+  q3Query: string;
+  q3TotalPageCount: number;
+  q3MatchedPages: Array<Record<string, unknown>>;
+  q3Error: string | null;
+  downwardNamespaceQueryErrors: string[];
+  pulledEntities: PulledNamespaceEntitySummary[];
+  error?: string;
+}
+
+function summarizePageEntity(page: PageEntity | null | undefined): Record<string, unknown> | null {
+  if (!page) {
+    return null;
+  }
+  return {
+    id: page.id,
+    uuid: page.uuid,
+    name: page.name ?? null,
+    title: page.title ?? null,
+    originalName: page.originalName ?? null,
+    namespace: page.namespace ?? null,
+    ident: page.ident ?? null,
+    type: page.type ?? null,
+  };
+}
+
+function readPulledField(record: Record<string, unknown>, ...keys: readonly string[]): unknown {
+  for (const key of keys) {
+    if (key in record && record[key] !== undefined) {
+      return record[key];
+    }
+  }
+  return undefined;
+}
+
+function stringContainsPrefix(value: unknown, prefix: string): boolean {
+  return typeof value === 'string' && value.includes(prefix);
+}
+
+function recordMatchesPrefix(record: Record<string, unknown>, prefix: string): boolean {
+  return (
+    stringContainsPrefix(readPulledField(record, ':block/title', 'block/title', 'title'), prefix) ||
+    stringContainsPrefix(readPulledField(record, ':block/name', 'block/name', 'name'), prefix) ||
+    stringContainsPrefix(readPulledField(record, ':db/ident', 'db/ident', 'ident'), prefix) ||
+    stringContainsPrefix(
+      readPulledField(record, ':block/original-name', 'block/original-name', 'originalName'),
+      prefix,
+    )
+  );
+}
+
+async function tryCreateNamespacePage(
+  sdk: ILSPluginUser,
+  title: string,
+): Promise<NamespaceCreateAttempt> {
+  let created: PageEntity | null = null;
+  let error: string | null = null;
+  try {
+    created = await sdk.Editor.createPage(title, undefined, { redirect: false });
+  } catch (err) {
+    error = formatError(err);
+  }
+
+  let pulled: Record<string, unknown> | null = null;
+  let pullError: string | null = null;
+  if (created && typeof created.id === 'number') {
+    try {
+      pulled = await pullEntityById(sdk, created.id);
+    } catch (err) {
+      pullError = formatError(err);
+    }
+  }
+
+  return {
+    title,
+    returnedNull: created === null || created === undefined,
+    page: summarizePageEntity(created),
+    pulled,
+    pullError,
+    error,
+  };
+}
+
+async function tryGetNamespacePage(
+  sdk: ILSPluginUser,
+  queryTitle: string,
+): Promise<NamespaceGetPageAttempt> {
+  try {
+    const page = await sdk.Editor.getPage(queryTitle);
+    return {
+      queryTitle,
+      resolved: page !== null && page !== undefined,
+      page: summarizePageEntity(page),
+      error: null,
+    };
+  } catch (err) {
+    return {
+      queryTitle,
+      resolved: false,
+      page: null,
+      error: formatError(err),
+    };
+  }
+}
+
+function storeV4NamespaceReport(report: V4NamespaceProbeReport): void {
+  (
+    globalThis as { __folioLastV4NamespaceProbe?: V4NamespaceProbeReport }
+  ).__folioLastV4NamespaceProbe = report;
+  console.log('[logseq-folio] v4 namespace probe', JSON.stringify(report));
+}
+
+function buildResolvedPath(
+  entity: PulledNamespaceEntitySummary,
+  byId: ReadonlyMap<number, PulledNamespaceEntitySummary>,
+): string | null {
+  const seen = new Set<number>();
+  const segments: string[] = [];
+  let current: PulledNamespaceEntitySummary | undefined = entity;
+  while (current && !seen.has(current.id)) {
+    seen.add(current.id);
+    const title = current.blockTitle;
+    if (typeof title === 'string' && title.length > 0) {
+      segments.unshift(title);
+    }
+    const parentId = extractEntityId(current.blockNamespace);
+    current = parentId !== null ? byId.get(parentId) : undefined;
+  }
+  return segments.length > 0 ? segments.join('/') : null;
+}
+
+export async function runV4NamespaceProbe(
+  sdk: ILSPluginUser = logseq,
+): Promise<V4NamespaceProbeReport> {
+  const isDbGraph = Boolean(await sdk.App.checkCurrentIsDbGraph());
+  const rawGraph = await sdk.App.getCurrentGraph();
+  const graphInfo = rawGraph ? { ...rawGraph } : null;
+  const runId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  const prefix = `FolioNsProbe${runId}`;
+  const nestedTitle = `${prefix}/AI/Agents`;
+  const fullWidthSlashTitle = `${prefix}/Design/UI／UX`;
+  const ancestorTitles = [prefix, `${prefix}/AI`, `${prefix}/Design`] as const;
+
+  if (!isDbGraph) {
+    const abortedReport: V4NamespaceProbeReport = {
+      generatedAt: new Date().toISOString(),
+      runId,
+      prefix,
+      isDbGraph,
+      graphInfo,
+      nestedTitle,
+      fullWidthSlashTitle,
+      inferredBranch: 'unknown',
+      nestedCreate1: {
+        title: nestedTitle,
+        returnedNull: true,
+        page: null,
+        pulled: null,
+        pullError: null,
+        error: 'Aborted: not a DB graph',
+      },
+      fullWidthCreate: {
+        title: fullWidthSlashTitle,
+        returnedNull: true,
+        page: null,
+        pulled: null,
+        pullError: null,
+        error: 'Aborted: not a DB graph',
+      },
+      nestedCreate2: {
+        title: nestedTitle,
+        returnedNull: true,
+        page: null,
+        pulled: null,
+        pullError: null,
+        error: 'Aborted: not a DB graph',
+      },
+      idempotency: {
+        firstId: null,
+        secondId: null,
+        firstUuid: null,
+        secondUuid: null,
+        sameId: false,
+        sameUuid: false,
+        duplicateCreated: false,
+        matchingLeafCount: 0,
+      },
+      getPageChecks: {
+        nested: { queryTitle: nestedTitle, resolved: false, page: null, error: null },
+        fullWidth: { queryTitle: fullWidthSlashTitle, resolved: false, page: null, error: null },
+        ancestors: {},
+      },
+      getPagesFromNamespace: {
+        supported: typeof sdk.Editor?.getPagesFromNamespace === 'function',
+        pages: [],
+        error: null,
+      },
+      ancestorsAutoCreated: {},
+      q3Query: Q3_ALL_PAGES_QUERY,
+      q3TotalPageCount: 0,
+      q3MatchedPages: [],
+      q3Error: null,
+      downwardNamespaceQueryErrors: [],
+      pulledEntities: [],
+      error: 'Current graph is not a Logseq DB graph. Aborting v4 namespace probe with zero writes.',
+    };
+    storeV4NamespaceReport(abortedReport);
+    await sdk.UI.showMsg(
+      'Logseq Folio v4 Namespace Probe aborted: current graph is not a DB graph.',
+      'warning',
+    );
+    return abortedReport;
+  }
+
+  const nestedCreate1 = await tryCreateNamespacePage(sdk, nestedTitle);
+  const fullWidthCreate = await tryCreateNamespacePage(sdk, fullWidthSlashTitle);
+  const nestedCreate2 = await tryCreateNamespacePage(sdk, nestedTitle);
+
+  const getPageNested = await tryGetNamespacePage(sdk, nestedTitle);
+  const getPageFullWidth = await tryGetNamespacePage(sdk, fullWidthSlashTitle);
+  const ancestorGetPageChecks: Record<string, NamespaceGetPageAttempt> = {};
+  for (const ancestorTitle of ancestorTitles) {
+    ancestorGetPageChecks[ancestorTitle] = await tryGetNamespacePage(sdk, ancestorTitle);
+  }
+
+  const getPagesFromNamespaceResult: V4NamespaceProbeReport['getPagesFromNamespace'] = {
+    supported: typeof sdk.Editor?.getPagesFromNamespace === 'function',
+    pages: [],
+    error: null,
+  };
+  if (getPagesFromNamespaceResult.supported) {
+    try {
+      const nsPages = await sdk.Editor.getPagesFromNamespace(prefix);
+      if (Array.isArray(nsPages)) {
+        for (const page of nsPages) {
+          const summary = summarizePageEntity(page);
+          if (summary) {
+            getPagesFromNamespaceResult.pages.push(summary);
+          }
+        }
+      }
+    } catch (err) {
+      getPagesFromNamespaceResult.error = formatError(err);
+    }
+  }
+
+  const knownIds = new Set<number>();
+  const addKnownId = (raw: unknown): void => {
+    const id = extractEntityId(raw);
+    if (id !== null) {
+      knownIds.add(id);
+    }
+  };
+
+  addKnownId(nestedCreate1.page);
+  addKnownId(fullWidthCreate.page);
+  addKnownId(nestedCreate2.page);
+  addKnownId(getPageNested.page);
+  addKnownId(getPageFullWidth.page);
+  for (const attempt of Object.values(ancestorGetPageChecks)) {
+    addKnownId(attempt.page);
+  }
+  for (const page of getPagesFromNamespaceResult.pages) {
+    addKnownId(page);
+  }
+
+  let q3RawRows: unknown = null;
+  let q3Error: string | null = null;
+  try {
+    q3RawRows = await sdk.DB.datascriptQuery<unknown>(Q3_ALL_PAGES_QUERY);
+  } catch (err) {
+    q3Error = formatError(err);
+  }
+
+  const q3RowRecords: Array<Record<string, unknown>> = [];
+  if (Array.isArray(q3RawRows)) {
+    for (const row of q3RawRows) {
+      const entity = Array.isArray(row) ? row[0] : row;
+      if (entity !== null && typeof entity === 'object' && !Array.isArray(entity)) {
+        const rec = entity as Record<string, unknown>;
+        q3RowRecords.push(rec);
+        if (recordMatchesPrefix(rec, prefix)) {
+          addKnownId(rec);
+        }
+      }
+    }
+  }
+
+  const pulledById = new Map<number, Record<string, unknown>>();
+  const downwardQueriedIds = new Set<number>();
+  const downwardNamespaceQueryErrors: string[] = [];
+
+  let frontier = Array.from(knownIds);
+  while (frontier.length > 0) {
+    const nextFrontier: number[] = [];
+    for (const id of frontier) {
+      if (!pulledById.has(id)) {
+        try {
+          const pulled = await pullEntityById(sdk, id);
+          if (pulled) {
+            pulledById.set(id, pulled);
+            const parentNsId = extractEntityId(
+              readPulledField(pulled, ':block/namespace', 'block/namespace', 'namespace'),
+            );
+            if (parentNsId !== null && !knownIds.has(parentNsId)) {
+              knownIds.add(parentNsId);
+              nextFrontier.push(parentNsId);
+            }
+          }
+        } catch (err) {
+          downwardNamespaceQueryErrors.push(formatError(err));
+        }
+      }
+
+      if (!downwardQueriedIds.has(id)) {
+        downwardQueriedIds.add(id);
+        try {
+          const childrenRows = await sdk.DB.datascriptQuery<Array<[Record<string, unknown>]>>(
+            '[:find (pull ?p [*]) :in $ ?ns :where [?p :block/namespace ?ns]]',
+            id,
+          );
+          if (Array.isArray(childrenRows)) {
+            for (const row of childrenRows) {
+              const child = Array.isArray(row) ? row[0] : row;
+              if (child !== null && typeof child === 'object' && !Array.isArray(child)) {
+                const childRec = child as Record<string, unknown>;
+                const childId = extractEntityId(childRec);
+                if (childId !== null) {
+                  pulledById.set(childId, childRec);
+                  if (!knownIds.has(childId)) {
+                    knownIds.add(childId);
+                    nextFrontier.push(childId);
+                  }
+                }
+              }
+            }
+          }
+        } catch (err) {
+          downwardNamespaceQueryErrors.push(formatError(err));
+        }
+      }
+    }
+    frontier = nextFrontier;
+  }
+
+  const pulledEntities: PulledNamespaceEntitySummary[] = Array.from(pulledById.entries())
+    .sort(([a], [b]) => a - b)
+    .map(([id, raw]) => ({
+      id,
+      uuid:
+        typeof readPulledField(raw, ':block/uuid', 'block/uuid', 'uuid') === 'string'
+          ? String(readPulledField(raw, ':block/uuid', 'block/uuid', 'uuid'))
+          : null,
+      blockTitle: readPulledField(raw, ':block/title', 'block/title', 'title') ?? null,
+      blockName: readPulledField(raw, ':block/name', 'block/name', 'name') ?? null,
+      blockNamespace:
+        readPulledField(raw, ':block/namespace', 'block/namespace', 'namespace') ?? null,
+      dbIdent: readPulledField(raw, ':db/ident', 'db/ident', 'ident') ?? null,
+      blockTags: readPulledField(raw, ':block/tags', 'block/tags', 'tags') ?? null,
+      raw,
+    }));
+
+  const summaryById = new Map<number, PulledNamespaceEntitySummary>(
+    pulledEntities.map((entry) => [entry.id, entry]),
+  );
+
+  const q3MatchedPages = q3RowRecords.filter((rec) => {
+    const id = extractEntityId(rec);
+    return (id !== null && knownIds.has(id)) || recordMatchesPrefix(rec, prefix);
+  });
+
+  const matchingLeafEntities = pulledEntities.filter((entity) => {
+    const resolved = buildResolvedPath(entity, summaryById);
+    return entity.blockTitle === nestedTitle || resolved === nestedTitle;
+  });
+
+  const firstId = extractEntityId(nestedCreate1.page);
+  const secondId = extractEntityId(nestedCreate2.page);
+  const firstUuid =
+    typeof nestedCreate1.page?.uuid === 'string' ? nestedCreate1.page.uuid : null;
+  const secondUuid =
+    typeof nestedCreate2.page?.uuid === 'string' ? nestedCreate2.page.uuid : null;
+  const sameId = firstId !== null && firstId === secondId;
+  const sameUuid = firstUuid !== null && firstUuid === secondUuid;
+  const duplicateCreated =
+    (firstId !== null && secondId !== null && firstId !== secondId) ||
+    matchingLeafEntities.length > 1;
+
+  const ancestorsAutoCreated: V4NamespaceProbeReport['ancestorsAutoCreated'] = {};
+  for (const ancestorTitle of ancestorTitles) {
+    const getAttempt = ancestorGetPageChecks[ancestorTitle];
+    const matchedPulled = pulledEntities.find((entity) => {
+      const resolved = buildResolvedPath(entity, summaryById);
+      return entity.blockTitle === ancestorTitle || resolved === ancestorTitle;
+    });
+    const matchedQ3 = q3MatchedPages.find(
+      (rec) => readPulledField(rec, ':block/title', 'block/title', 'title') === ancestorTitle,
+    );
+    const entityId =
+      extractEntityId(getAttempt?.page) ??
+      matchedPulled?.id ??
+      extractEntityId(matchedQ3) ??
+      null;
+    ancestorsAutoCreated[ancestorTitle] = {
+      foundInGetPage: Boolean(getAttempt?.resolved),
+      foundInQ3OrPulled: Boolean(matchedPulled || matchedQ3),
+      entityId,
+    };
+  }
+
+  let inferredBranch: V4NamespaceProbeReport['inferredBranch'] = 'unknown';
+  const firstPulled = firstId !== null ? summaryById.get(firstId) : undefined;
+  if (nestedCreate1.returnedNull || nestedCreate1.error !== null || !firstPulled) {
+    inferredBranch = 'C';
+  } else if (firstPulled.blockTitle === nestedTitle) {
+    inferredBranch = 'A';
+  } else if (firstPulled.blockTitle === 'Agents' && firstPulled.blockNamespace !== null) {
+    inferredBranch = 'B';
+  }
+
+  const report: V4NamespaceProbeReport = {
+    generatedAt: new Date().toISOString(),
+    runId,
+    prefix,
+    isDbGraph,
+    graphInfo,
+    nestedTitle,
+    fullWidthSlashTitle,
+    inferredBranch,
+    nestedCreate1,
+    fullWidthCreate,
+    nestedCreate2,
+    idempotency: {
+      firstId,
+      secondId,
+      firstUuid,
+      secondUuid,
+      sameId,
+      sameUuid,
+      duplicateCreated,
+      matchingLeafCount: matchingLeafEntities.length,
+    },
+    getPageChecks: {
+      nested: getPageNested,
+      fullWidth: getPageFullWidth,
+      ancestors: ancestorGetPageChecks,
+    },
+    getPagesFromNamespace: getPagesFromNamespaceResult,
+    ancestorsAutoCreated,
+    q3Query: Q3_ALL_PAGES_QUERY,
+    q3TotalPageCount: q3RowRecords.length,
+    q3MatchedPages,
+    q3Error,
+    downwardNamespaceQueryErrors,
+    pulledEntities,
+  };
+
+  storeV4NamespaceReport(report);
+  await sdk.UI.showMsg(
+    `v4 Namespace Probe (${runId}): branch=${inferredBranch}, nested=${!nestedCreate1.returnedNull}, fullWidth=${!fullWidthCreate.returnedNull}, idempotent=${sameId && sameUuid}, getPage=${getPageNested.resolved}, entities=${pulledEntities.length}`,
+    nestedCreate1.error || fullWidthCreate.error || q3Error ? 'warning' : 'success',
   );
 
   return report;

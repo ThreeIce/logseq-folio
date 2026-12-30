@@ -4,7 +4,7 @@ import * as Effect from 'effect/Effect';
 import * as Exit from 'effect/Exit';
 import * as Fiber from 'effect/Fiber';
 import { describe, expect, it, vi } from 'vitest';
-import { INTERNAL_PROPS, PROP_SPECS, TAG_SPECS } from '../../src/domain/schema-specs';
+import { DEFAULT_PROP_TARGETS, INTERNAL_PROPS, TAG_SPECS } from '../../src/domain/schema-specs';
 import type { DocumentMutationPlan, PlannedBlockNode } from '../../src/domain/types';
 import { JournalDateResolver } from '../../src/logseq/codecs';
 import { LogseqSdk } from '../../src/logseq/logseq-sdk';
@@ -18,11 +18,11 @@ import { runEffect } from '../helpers/effect-test';
 function createContext(batchThreshold?: number): MutationExecutionContext {
   return {
     propTypesByIdent: new Map([
-      [PROP_SPECS.title.defaultIdent, 'default'],
-      [PROP_SPECS.author.defaultIdent, 'node'],
-      [PROP_SPECS.publishedDate.defaultIdent, 'date'],
-      [PROP_SPECS.savedAt.defaultIdent, 'datetime'],
-      [PROP_SPECS.highlightReaderUrl.defaultIdent, 'url'],
+      [DEFAULT_PROP_TARGETS.title.ident, 'default'],
+      [DEFAULT_PROP_TARGETS.author.ident, 'node'],
+      [DEFAULT_PROP_TARGETS['published-date'].ident, 'date'],
+      [DEFAULT_PROP_TARGETS['saved-at'].ident, 'datetime'],
+      [DEFAULT_PROP_TARGETS['reader-url'].ident, 'url'],
     ]),
     tagUuidByIdent: new Map([
       [TAG_SPECS.reference.defaultIdent, 'tag-ref-uuid'],
@@ -137,7 +137,7 @@ describe('mutation-executor', () => {
           kind: 'create-node-page',
           tempId: 'node-author-1',
           title: 'Ada Lovelace',
-          tagIdent: ':user.class/Author',
+          tagIdents: [':user.class/Author'],
         },
         {
           kind: 'create-reference-page',
@@ -148,24 +148,24 @@ describe('mutation-executor', () => {
           tagIdents: [TAG_SPECS.reference.defaultIdent],
           propertyWrites: [
             {
-              propIdent: PROP_SPECS.title.defaultIdent,
+              propIdent: DEFAULT_PROP_TARGETS.title.ident,
               value: 'Notes on the Analytical Engine',
               mode: 'scalar',
             },
             {
-              propIdent: PROP_SPECS.author.defaultIdent,
+              propIdent: DEFAULT_PROP_TARGETS.author.ident,
               value: [],
               mode: 'node-entity-ids',
               nodeRefs: [{ kind: 'temp', tempId: 'node-author-1' }],
               reset: true,
             },
             {
-              propIdent: PROP_SPECS.publishedDate.defaultIdent,
+              propIdent: DEFAULT_PROP_TARGETS['published-date'].ident,
               value: '2026-12-05',
               mode: 'scalar',
             },
             {
-              propIdent: PROP_SPECS.savedAt.defaultIdent,
+              propIdent: DEFAULT_PROP_TARGETS['saved-at'].ident,
               value: '2026-12-05T10:20:30.000Z',
               mode: 'scalar',
             },
@@ -190,14 +190,14 @@ describe('mutation-executor', () => {
     );
     expect(refCalls[2]).toBe('addBlockTag:11111111-1111-5111-8111-111111111111:tag-ref-uuid');
     expect(refCalls[4]).toBe(
-      `upsertProp:11111111-1111-5111-8111-111111111111:${PROP_SPECS.author.defaultIdent}:[101]:{"entityId":true,"reset":true}`,
+      `upsertProp:11111111-1111-5111-8111-111111111111:${DEFAULT_PROP_TARGETS.author.ident}:[101]:{"entityId":true,"reset":true}`,
     );
     expect(refCalls[5]).toBe('createJournalPage:2026-12-05');
     expect(refCalls[6]).toBe(
-      `upsertProp:11111111-1111-5111-8111-111111111111:${PROP_SPECS.publishedDate.defaultIdent}:901:{"entityId":true}`,
+      `upsertProp:11111111-1111-5111-8111-111111111111:${DEFAULT_PROP_TARGETS['published-date'].ident}:901:{"entityId":true}`,
     );
     expect(refCalls[7]).toBe(
-      `upsertProp:11111111-1111-5111-8111-111111111111:${PROP_SPECS.savedAt.defaultIdent}:${Date.parse('2026-12-05T10:20:30.000Z')}:null`,
+      `upsertProp:11111111-1111-5111-8111-111111111111:${DEFAULT_PROP_TARGETS['saved-at'].ident}:${Date.parse('2026-12-05T10:20:30.000Z')}:null`,
     );
     expect(refCalls[refCalls.length - 1]).toBe(
       `upsertProp:11111111-1111-5111-8111-111111111111:${INTERNAL_PROPS.syncFingerprint.ident}:"readwise-reader=v1:abcd1234:1f":null`,
@@ -216,7 +216,7 @@ describe('mutation-executor', () => {
         addBlockTag: vi.fn(async () => undefined),
         upsertBlockProperty: vi.fn(async (_uuid: string, key: string) => {
           writtenKeys.push(key);
-          if (key === PROP_SPECS.title.defaultIdent) {
+          if (key === DEFAULT_PROP_TARGETS.title.ident) {
             throw new Error('Simulated DB failure');
           }
         }),
@@ -240,7 +240,7 @@ describe('mutation-executor', () => {
           sourceAnchor: 'readwise-reader:doc:doc-fail',
           tagIdents: [TAG_SPECS.reference.defaultIdent],
           propertyWrites: [
-            { propIdent: PROP_SPECS.title.defaultIdent, value: 'Failing Doc', mode: 'scalar' },
+            { propIdent: DEFAULT_PROP_TARGETS.title.ident, value: 'Failing Doc', mode: 'scalar' },
           ],
           syncFingerprint: 'readwise-reader=v1:ffff:1',
         },
@@ -310,7 +310,7 @@ describe('mutation-executor', () => {
         {
           kind: 'remove-properties',
           target: { kind: 'existing', entityId: 200, uuid: 'ref-existing-uuid' },
-          propIdents: [PROP_SPECS.summary.defaultIdent],
+          propIdents: [DEFAULT_PROP_TARGETS.summary.ident],
         },
         {
           kind: 'commit-fingerprint',
@@ -329,7 +329,7 @@ describe('mutation-executor', () => {
     expect(updateBlock).toHaveBeenCalledWith('dn-existing-uuid', '');
     expect(removeBlockProperty).toHaveBeenCalledWith(
       'ref-existing-uuid',
-      PROP_SPECS.summary.defaultIdent,
+      DEFAULT_PROP_TARGETS.summary.ident,
     );
     expect(result.createdBlocks).toBe(1);
     expect(result.writeCalls).toBe(6);
@@ -392,7 +392,7 @@ describe('mutation-executor', () => {
       tagIdents: [TAG_SPECS.highlight.defaultIdent],
       propertyWrites: [
         {
-          propIdent: PROP_SPECS.highlightReaderUrl.defaultIdent,
+          propIdent: DEFAULT_PROP_TARGETS['reader-url'].ident,
           value: `https://read.readwise.io/read/h${idx}`,
           mode: 'scalar',
         },
@@ -503,7 +503,7 @@ describe('mutation-executor', () => {
           sourceAnchor: 'readwise-reader:doc:doc-hijack-1',
           tagIdents: [TAG_SPECS.reference.defaultIdent],
           propertyWrites: [
-            { propIdent: PROP_SPECS.title.defaultIdent, value: 'AIGC Weekly #88', mode: 'scalar' },
+            { propIdent: DEFAULT_PROP_TARGETS.title.ident, value: 'AIGC Weekly #88', mode: 'scalar' },
           ],
           syncFingerprint: 'readwise-reader=v1:aaaa:1',
         },
@@ -558,7 +558,7 @@ describe('mutation-executor', () => {
           kind: 'create-node-page',
           tempId: 'node-author-aigc',
           title: 'AIGC Weekly',
-          tagIdent: ':user.class/Author',
+          tagIdents: [':user.class/Author'],
         },
         {
           kind: 'create-reference-page',
@@ -568,7 +568,7 @@ describe('mutation-executor', () => {
           sourceAnchor: 'readwise-reader:doc:doc-hijack-2',
           tagIdents: [TAG_SPECS.reference.defaultIdent],
           propertyWrites: [
-            { propIdent: PROP_SPECS.title.defaultIdent, value: 'AIGC Weekly #88', mode: 'scalar' },
+            { propIdent: DEFAULT_PROP_TARGETS.title.ident, value: 'AIGC Weekly #88', mode: 'scalar' },
           ],
           syncFingerprint: 'readwise-reader=v1:bbbb:1',
         },
@@ -607,7 +607,7 @@ describe('mutation-executor', () => {
           target: { kind: 'existing', entityId: 900, uuid: 'ref-prop-err-uuid' },
           writes: [
             {
-              propIdent: PROP_SPECS.sourceUrl.defaultIdent,
+              propIdent: DEFAULT_PROP_TARGETS['source-url'].ident,
               value: longUrl,
               mode: 'scalar',
             },
@@ -620,11 +620,11 @@ describe('mutation-executor', () => {
 
     expect(err).toBeInstanceOf(MutationStepError);
     expect(err._tag).toBe('MutationStepError');
-    expect(err.step).toBe(`upsert-property(${PROP_SPECS.sourceUrl.defaultIdent})`);
+    expect(err.step).toBe(`upsert-property(${DEFAULT_PROP_TARGETS['source-url'].ident})`);
     expect(err.message).toBe(
-      `[upsert-property(${PROP_SPECS.sourceUrl.defaultIdent})] Error: DB write failed with invalid data`,
+      `[upsert-property(${DEFAULT_PROP_TARGETS['source-url'].ident})] Error: DB write failed with invalid data`,
     );
-    expect(err.detail.propIdent).toBe(PROP_SPECS.sourceUrl.defaultIdent);
+    expect(err.detail.propIdent).toBe(DEFAULT_PROP_TARGETS['source-url'].ident);
     expect(typeof err.detail.valuePreview).toBe('string');
     expect((err.detail.valuePreview as string).length).toBeLessThanOrEqual(160);
     expect(err.detail.valuePreview).toBe(`${longUrl.slice(0, 159)}…`);
@@ -809,7 +809,7 @@ describe('mutation-executor', () => {
           sourceAnchor: 'readwise-reader:doc:doc-tagless',
           tagIdents: [],
           propertyWrites: [
-            { propIdent: PROP_SPECS.title.defaultIdent, value: 'Tagless Ref', mode: 'scalar' },
+            { propIdent: DEFAULT_PROP_TARGETS.title.ident, value: 'Tagless Ref', mode: 'scalar' },
           ],
           syncFingerprint: 'readwise-reader=v1:1234567890abcdef:1',
         },
@@ -827,7 +827,7 @@ describe('mutation-executor', () => {
               tagIdents: [],
               propertyWrites: [
                 {
-                  propIdent: PROP_SPECS.highlightReaderUrl.defaultIdent,
+                  propIdent: DEFAULT_PROP_TARGETS['reader-url'].ident,
                   value: 'https://read.readwise.io/read/hl-tagless',
                   mode: 'scalar',
                 },
@@ -847,12 +847,12 @@ describe('mutation-executor', () => {
     expect(addBlockTag).not.toHaveBeenCalled();
     expect(upsertBlockProperty).toHaveBeenCalledWith(
       'bbbbbbbb-bbbb-5bbb-8bbb-000000000001',
-      PROP_SPECS.title.defaultIdent,
+      DEFAULT_PROP_TARGETS.title.ident,
       'Tagless Ref',
     );
     expect(upsertBlockProperty).toHaveBeenCalledWith(
       'bbbbbbbb-bbbb-5bbb-8bbb-000000000002',
-      PROP_SPECS.highlightReaderUrl.defaultIdent,
+      DEFAULT_PROP_TARGETS['reader-url'].ident,
       'https://read.readwise.io/read/hl-tagless',
     );
   });
@@ -887,7 +887,7 @@ describe('mutation-executor', () => {
           kind: 'create-node-page',
           tempId: 'node-page:1',
           title: 'Author Abort',
-          tagIdent: null,
+          tagIdents: [],
         },
         {
           kind: 'create-reference-page',
@@ -948,7 +948,7 @@ describe('mutation-executor', () => {
           kind: 'create-node-page',
           tempId: 'node-page:1',
           title: 'Rust',
-          tagIdent: ':user.class/Topic',
+          tagIdents: [':user.class/Topic'],
         },
       ],
     };
@@ -964,6 +964,72 @@ describe('mutation-executor', () => {
     expect(result.resolvedTempRefs.get('node-page:1')).toEqual({
       entityId: 500,
       uuid: 'existing-ref-page-uuid',
+      alreadyKnown: true,
     });
+  });
+
+  it('attaches all deduplicated tagIdents on create-node-page and deduplicates resolved entityIds on node-entity-ids writes', async () => {
+    let nextId = 700;
+    const createPage = vi.fn(async (title: string) => {
+      nextId += 1;
+      return { id: nextId, uuid: `node-uuid-${nextId}`, title } as unknown as PageEntity;
+    });
+    const addBlockTag = vi.fn(async () => undefined);
+    const upsertBlockProperty = vi.fn(async () => undefined);
+    const sdk = {
+      Editor: {
+        createPage,
+        addBlockTag,
+        upsertBlockProperty,
+        createJournalPage: vi.fn(),
+      },
+    } as unknown as ILSPluginUser;
+
+    const plan: DocumentMutationPlan = {
+      sourceId: 'zotero',
+      remoteDocId: 'DOC1',
+      docAnchor: 'zotero:doc:DOC1',
+      targetPage: { kind: 'existing', entityId: 900, uuid: 'ref-zot-uuid', title: 'Zotero Item' },
+      isNoOp: false,
+      warnings: [],
+      ops: [
+        {
+          kind: 'create-node-page',
+          tempId: 'node-ai',
+          title: 'AI',
+          tagIdents: [':user.class/Topic', ':user.class/Folder', ':user.class/Topic'],
+        },
+        {
+          kind: 'upsert-properties',
+          target: { kind: 'existing', entityId: 900, uuid: 'ref-zot-uuid' },
+          writes: [
+            {
+              propIdent: DEFAULT_PROP_TARGETS.tags.ident,
+              value: [],
+              mode: 'node-entity-ids',
+              nodeRefs: [
+                { kind: 'temp', tempId: 'node-ai' },
+                { kind: 'existing', entityId: 42, uuid: 'tag-42' },
+                { kind: 'temp', tempId: 'node-ai' },
+                { kind: 'existing', entityId: 42, uuid: 'tag-42' },
+              ],
+              reset: true,
+            },
+          ],
+        },
+      ],
+    };
+
+    const result = await runPlan(sdk, plan);
+    expect(result.createdPages).toBe(1);
+    expect(addBlockTag).toHaveBeenCalledTimes(2);
+    expect(addBlockTag).toHaveBeenNthCalledWith(1, 'node-uuid-701', ':user.class/Topic');
+    expect(addBlockTag).toHaveBeenNthCalledWith(2, 'node-uuid-701', ':user.class/Folder');
+    expect(upsertBlockProperty).toHaveBeenCalledWith(
+      'ref-zot-uuid',
+      DEFAULT_PROP_TARGETS.tags.ident,
+      [701, 42],
+      { entityId: true, reset: true },
+    );
   });
 });

@@ -7,6 +7,8 @@ import {
   makeContainerUuidSeed,
 } from '../../src/domain/anchors';
 import {
+  DEFAULT_PROP_TARGETS,
+  NODE_PROP_SLOTS,
   PROP_SPECS,
   PUBLIC_PROP_SLOTS,
   PUBLIC_TAG_SLOTS,
@@ -34,6 +36,7 @@ import type {
 } from '../../src/domain/types';
 import {
   computeDocFingerprint,
+  computeDocumentNoteFingerprint,
   computeHighlightFingerprint,
   computeTextBlockFingerprint,
   formatPageFingerprints,
@@ -57,6 +60,7 @@ function makeDefaultBindings(
     tags?: Partial<Record<PublicTagSlot, string>>;
     props?: Partial<Record<PublicPropSlot, string>>;
     authorClasses?: readonly string[];
+    nodeDefaultTags?: Partial<Record<NodePropSlot, { classes: readonly string[]; defaultTag: string }>>;
   } = {},
 ): ResolvedBindings {
   const tagEnablement: TagEnablementMap = {
@@ -95,52 +99,78 @@ function makeDefaultBindings(
       continue;
     }
     const spec = PROP_SPECS[slot];
-    const ident = overrides.props?.[slot] ?? spec.defaultIdent;
-    props[slot] = {
-      slot,
-      enabled: true,
-      ident,
-      mode: overrides.props?.[slot] ? 'existing' : 'default',
-      existsInGraph: true,
-      entityId: 2000,
-      uuid: `prop-${slot}`,
-      displayName: spec.defaultDisplayName,
-      type: spec.type,
-      cardinality: spec.cardinality,
-    };
+    const defaultTarget = DEFAULT_PROP_TARGETS[spec.defaultKey];
+    const existingIdent = overrides.props?.[slot];
+    props[slot] = existingIdent
+      ? {
+          slot,
+          enabled: true,
+          ident: existingIdent,
+          mode: 'existing',
+          existsInGraph: true,
+          entityId: 2000,
+          uuid: `prop-${slot}`,
+          displayName: defaultTarget.displayName,
+          type: spec.type,
+          cardinality: spec.cardinality,
+        }
+      : {
+          slot,
+          enabled: true,
+          ident: defaultTarget.ident,
+          mode: 'default',
+          defaultKey: spec.defaultKey,
+          existsInGraph: true,
+          entityId: 2000,
+          uuid: `prop-${slot}`,
+          displayName: defaultTarget.displayName,
+          type: spec.type,
+          cardinality: spec.cardinality,
+        };
   }
 
   const authorClasses = overrides.authorClasses ?? [];
   const nodeBindings: Partial<Record<NodePropSlot, ResolvedBindings['nodeBindings'][NodePropSlot]>> = {};
-  if (props.author.enabled) {
-    nodeBindings.author = {
-      slot: 'author',
-      propIdent: props.author.ident,
-      allowedBusinessTagIdents: authorClasses,
-      effectiveAllowedTagIdents: new Set<string>(authorClasses),
-      defaultNewTagIdent: authorClasses[0] ?? null,
-    };
-  }
-  if (props.docTags.enabled) {
-    nodeBindings.docTags = {
-      slot: 'docTags',
-      propIdent: props.docTags.ident,
-      allowedBusinessTagIdents: [],
-      effectiveAllowedTagIdents: new Set<string>(),
-      defaultNewTagIdent: null,
-    };
-  }
-  if (props.highlightTags.enabled) {
-    nodeBindings.highlightTags = {
-      slot: 'highlightTags',
-      propIdent: props.highlightTags.ident,
-      allowedBusinessTagIdents: [],
-      effectiveAllowedTagIdents: new Set<string>(),
-      defaultNewTagIdent: null,
+  for (const slot of NODE_PROP_SLOTS) {
+    const propBinding = props[slot];
+    if (!propBinding.enabled) {
+      continue;
+    }
+    const custom = overrides.nodeDefaultTags?.[slot];
+    const classes = custom ? custom.classes : slot === 'author' ? authorClasses : [];
+    const defaultTag = custom ? custom.defaultTag : classes[0] ?? null;
+    nodeBindings[slot] = {
+      slot,
+      propIdent: propBinding.ident,
+      allowedBusinessTagIdents: classes,
+      effectiveAllowedTagIdents: new Set<string>(classes),
+      defaultNewTagIdent: defaultTag,
     };
   }
 
   return { tags, props, nodeBindings };
+}
+
+function defaultIdentOf(slot: PublicPropSlot): string {
+  return DEFAULT_PROP_TARGETS[PROP_SPECS[slot].defaultKey].ident;
+}
+
+function docNoteFp(
+  text: string,
+  enabledProps: PropEnablementMap,
+  sourceId: 'readwise-reader' | 'zotero' = 'readwise-reader',
+  sourceItemUrl: string | null = null,
+): string {
+  return computeDocumentNoteFingerprint(
+    {
+      sourceId,
+      remoteNoteId: 'doc-100',
+      text,
+      sourceItemUrl,
+      updatedAt: '',
+    },
+    enabledProps,
+  );
 }
 
 function propEnablementFromBindings(bindings: ResolvedBindings): PropEnablementMap {
@@ -152,7 +182,7 @@ function propEnablementFromBindings(bindings: ResolvedBindings): PropEnablementM
 }
 
 function identOfProp(binding: ResolvedPropBinding): string {
-  return binding.enabled ? binding.ident : PROP_SPECS[binding.slot].defaultIdent;
+  return binding.enabled ? binding.ident : defaultIdentOf(binding.slot);
 }
 
 function identOfTag(binding: ResolvedTagBinding): string {
@@ -240,11 +270,11 @@ function makeSyncedPage(
       [identOfProp(bindings.props.summary), doc.summary],
       [identOfProp(bindings.props.publishedDate), doc.publishedDate],
       [identOfProp(bindings.props.savedAt), doc.savedAt ? Date.parse(doc.savedAt) : null],
-      [identOfProp(bindings.props.docReaderUrl), doc.sourceItemUrl],
+      [identOfProp(bindings.props.readerUrl), doc.sourceItemUrl],
     ]);
 
-  if (bindings.props.docTags.enabled && doc.tags.length > 0 && !opts.overridePublicProps) {
-    publicProps.set(bindings.props.docTags.ident, opts.tagIds ?? [601]);
+  if (bindings.props.readwiseTags.enabled && doc.tags.length > 0 && !opts.overridePublicProps) {
+    publicProps.set(bindings.props.readwiseTags.ident, opts.tagIds ?? [601]);
   }
   for (const [k, v] of Array.from(publicProps.entries())) {
     if (v === null || v === undefined || (Array.isArray(v) && v.length === 0)) {
@@ -270,7 +300,7 @@ function makeSyncedPage(
 
 describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () => {
   it('Row 1: Remote unchanged -> strict No-op (0 ops)', async () => {
-    const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const enabledProps = { ...createAllEnabledPropsMap(), readwiseTags: false };
     const bindings = makeDefaultBindings({ enabledProps });
     const doc = makeDocMeta();
     const hl = makeHighlight({ note: 'Note line 1\nline 2' });
@@ -293,7 +323,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
             title: 'Doc note text',
             sourceAnchors: [docNoteAnchor],
             tagIdents: [identOfTag(bindings.tags.documentNote)],
-            syncFingerprint: computeTextBlockFingerprint('Doc note text'),
+            syncFingerprint: docNoteFp('Doc note text', enabledProps),
             publicProps: new Map(),
           },
         ],
@@ -308,7 +338,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
             sourceAnchors: [hlAnchor],
             tagIdents: [identOfTag(bindings.tags.highlight)],
             syncFingerprint: computeHighlightFingerprint(hl, enabledProps),
-            publicProps: new Map([[identOfProp(bindings.props.highlightReaderUrl), hl.sourceItemUrl]]),
+            publicProps: new Map([[identOfProp(bindings.props.readerUrl), hl.sourceItemUrl]]),
           },
         ],
         [
@@ -349,7 +379,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
 
   it('Row 2: New Document Note and new Highlight (with Highlight Note) inserted into containers', async () => {
     const bindings = makeDefaultBindings({
-      enabledProps: { docTags: false, highlightTags: false },
+      enabledProps: { readwiseTags: false },
     });
     const doc = makeDocMeta();
     const hl = makeHighlight({ note: 'First thought\nSecond line' });
@@ -378,7 +408,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
       kind: 'create-node-page',
       tempId: 'node-page:1',
       title: 'Martin Kleppmann',
-      tagIdent: null,
+      tagIdents: [],
     });
     expect(plan.ops[1]?.kind).toBe('create-reference-page');
     if (plan.ops[1]?.kind === 'create-reference-page') {
@@ -412,7 +442,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
   });
 
   it('Row 3: Remote adds Highlight Note to existing Highlight -> insert-block-tree position="first" above Local Blocks', async () => {
-    const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const enabledProps = { ...createAllEnabledPropsMap(), readwiseTags: false };
     const bindings = makeDefaultBindings({ enabledProps });
     const doc = makeDocMeta();
     const hl = makeHighlight({ note: 'New annotation\nline 2' });
@@ -434,7 +464,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
             sourceAnchors: [hlAnchor],
             tagIdents: [identOfTag(bindings.tags.highlight)],
             syncFingerprint: computeHighlightFingerprint(hl, enabledProps),
-            publicProps: new Map([[identOfProp(bindings.props.highlightReaderUrl), hl.sourceItemUrl]]),
+            publicProps: new Map([[identOfProp(bindings.props.readerUrl), hl.sourceItemUrl]]),
           },
         ],
       ]),
@@ -460,7 +490,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
   });
 
   it('Row 4: Remote edits Document Note, Highlight, and Highlight Note -> in-place update preserving newlines', async () => {
-    const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const enabledProps = { ...createAllEnabledPropsMap(), readwiseTags: false };
     const bindings = makeDefaultBindings({ enabledProps });
     const doc = makeDocMeta();
     const oldHl = makeHighlight({ text: 'Old highlight', note: 'Old note' });
@@ -484,7 +514,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
             title: 'Old doc note',
             sourceAnchors: [docNoteAnchor],
             tagIdents: [identOfTag(bindings.tags.documentNote)],
-            syncFingerprint: computeTextBlockFingerprint('Old doc note'),
+            syncFingerprint: docNoteFp('Old doc note', enabledProps),
             publicProps: new Map(),
           },
         ],
@@ -499,7 +529,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
             sourceAnchors: [hlAnchor],
             tagIdents: [identOfTag(bindings.tags.highlight)],
             syncFingerprint: computeHighlightFingerprint(oldHl, enabledProps),
-            publicProps: new Map([[identOfProp(bindings.props.highlightReaderUrl), oldHl.sourceItemUrl]]),
+            publicProps: new Map([[identOfProp(bindings.props.readerUrl), oldHl.sourceItemUrl]]),
           },
         ],
         [
@@ -545,7 +575,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
       {
         kind: 'commit-fingerprint',
         target: { kind: 'existing', entityId: 201, uuid: 'dn-201' },
-        fingerprint: computeTextBlockFingerprint('New doc note\nline 2'),
+        fingerprint: docNoteFp('New doc note\nline 2', enabledProps),
       },
       {
         kind: 'update-block-title',
@@ -571,7 +601,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
   });
 
   it('Row 5: Remote clears Document Note and Highlight Note -> updates title to "" without deleting blocks', async () => {
-    const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const enabledProps = { ...createAllEnabledPropsMap(), readwiseTags: false };
     const bindings = makeDefaultBindings({ enabledProps });
     const doc = makeDocMeta();
     const hl = makeHighlight({ note: '' });
@@ -594,7 +624,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
             title: 'Had doc note',
             sourceAnchors: [docNoteAnchor],
             tagIdents: [identOfTag(bindings.tags.documentNote)],
-            syncFingerprint: computeTextBlockFingerprint('Had doc note'),
+            syncFingerprint: docNoteFp('Had doc note', enabledProps),
             publicProps: new Map(),
           },
         ],
@@ -609,7 +639,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
             sourceAnchors: [hlAnchor],
             tagIdents: [identOfTag(bindings.tags.highlight)],
             syncFingerprint: computeHighlightFingerprint(hl, enabledProps),
-            publicProps: new Map([[identOfProp(bindings.props.highlightReaderUrl), hl.sourceItemUrl]]),
+            publicProps: new Map([[identOfProp(bindings.props.readerUrl), hl.sourceItemUrl]]),
           },
         ],
         [
@@ -643,7 +673,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
       {
         kind: 'commit-fingerprint',
         target: { kind: 'existing', entityId: 201, uuid: 'dn-201' },
-        fingerprint: computeTextBlockFingerprint(''),
+        fingerprint: docNoteFp('', enabledProps),
       },
       {
         kind: 'update-block-title',
@@ -659,7 +689,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
   });
 
   it('Row 6: User renames #Reference page locally -> never renames page title, only updates Title property', async () => {
-    const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const enabledProps = { ...createAllEnabledPropsMap(), readwiseTags: false };
     const bindings = makeDefaultBindings({ enabledProps });
     const oldDoc = makeDocMeta({ title: 'Original Title' });
     const newDoc = makeDocMeta({ title: 'Remote Updated Title' });
@@ -713,7 +743,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
 
   it('Row 7: User renames, collapses, or moves Container Block within page -> reuses container by role', async () => {
     const bindings = makeDefaultBindings({
-      enabledProps: { docTags: false, highlightTags: false },
+      enabledProps: { readwiseTags: false },
     });
     const doc = makeDocMeta();
     const newHl = makeHighlight({ remoteHighlightId: 'hl-new', text: 'Brand new highlight' });
@@ -753,7 +783,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
   });
 
   it('Row 8: User moves Highlight across pages -> updates moved Highlight & adds Highlight Note in place, new items go to #Reference container', async () => {
-    const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const enabledProps = { ...createAllEnabledPropsMap(), readwiseTags: false };
     const bindings = makeDefaultBindings({ enabledProps });
     const doc = makeDocMeta();
     const movedHlOld = makeHighlight({ remoteHighlightId: 'hl-moved', text: 'Old moved text', note: '' });
@@ -792,7 +822,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
             sourceAnchors: [movedAnchor],
             tagIdents: [identOfTag(bindings.tags.highlight)],
             syncFingerprint: computeHighlightFingerprint(movedHlOld, enabledProps),
-            publicProps: new Map([[identOfProp(bindings.props.highlightReaderUrl), movedHlOld.sourceItemUrl]]),
+            publicProps: new Map([[identOfProp(bindings.props.readerUrl), movedHlOld.sourceItemUrl]]),
           },
         ],
       ]),
@@ -825,7 +855,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
   });
 
   it('Row 9: Container deleted or moved out of page -> self-heals container for deleted items while updating surviving moved items in place', async () => {
-    const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const enabledProps = { ...createAllEnabledPropsMap(), readwiseTags: false };
     const bindings = makeDefaultBindings({ enabledProps });
     const doc = makeDocMeta();
     const survivingHlOld = makeHighlight({ remoteHighlightId: 'hl-kept', text: 'Kept old' });
@@ -862,7 +892,7 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
             sourceAnchors: [keptAnchor],
             tagIdents: [identOfTag(bindings.tags.highlight)],
             syncFingerprint: computeHighlightFingerprint(survivingHlOld, enabledProps),
-            publicProps: new Map([[identOfProp(bindings.props.highlightReaderUrl), survivingHlOld.sourceItemUrl]]),
+            publicProps: new Map([[identOfProp(bindings.props.readerUrl), survivingHlOld.sourceItemUrl]]),
           },
         ],
       ]),
@@ -903,9 +933,9 @@ describe('reconcileDocument — INTENT.md Section 3 9-row behavior matrix', () =
 
 describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask guards', () => {
   it('Rebind-on-touch: backfills only missing new tag and missing new prop without rewriting fingerprint or touching old props', async () => {
-    const oldBindings = makeDefaultBindings({ enabledProps: { docTags: false, highlightTags: false } });
+    const oldBindings = makeDefaultBindings({ enabledProps: { readwiseTags: false } });
     const newBindings = makeDefaultBindings({
-      enabledProps: { docTags: false, highlightTags: false },
+      enabledProps: { readwiseTags: false },
       tags: { reference: ':user.class/Literature' },
       props: { summary: ':user.property/abstract' },
     });
@@ -942,7 +972,7 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
   });
 
   it('Toggling docTags / highlightTags produces 0 ops for tagless documents and tagless highlights', async () => {
-    const propsOff = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const propsOff = { ...createAllEnabledPropsMap(), readwiseTags: false };
     const bindingsOff = makeDefaultBindings({ enabledProps: propsOff });
     const bindingsOn = makeDefaultBindings();
 
@@ -965,7 +995,7 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
             sourceAnchors: [hlAnchor],
             tagIdents: [identOfTag(bindingsOff.tags.highlight)],
             syncFingerprint: computeHighlightFingerprint(hl, propsOff),
-            publicProps: new Map([[identOfProp(bindingsOff.props.highlightReaderUrl), hl.sourceItemUrl]]),
+            publicProps: new Map([[identOfProp(bindingsOff.props.readerUrl), hl.sourceItemUrl]]),
           },
         ],
       ]),
@@ -982,7 +1012,7 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
 
   it('1->0 guard: removes cleared prop on single-source page, preserves user-entered value on 0->0, and preserves shared prop on multi-source page', async () => {
     const bindings = makeDefaultBindings({
-      enabledProps: { docTags: false, highlightTags: false },
+      enabledProps: { readwiseTags: false },
     });
     const authorPage: SnapshotPageCandidate = {
       entityId: 501,
@@ -1004,7 +1034,7 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
       [identOfProp(bindings.props.summary), prevDoc.summary],
       [identOfProp(bindings.props.publishedDate), prevDoc.publishedDate],
       [identOfProp(bindings.props.savedAt), Date.parse(prevDoc.savedAt!)],
-      [identOfProp(bindings.props.docReaderUrl), prevDoc.sourceItemUrl],
+      [identOfProp(bindings.props.readerUrl), prevDoc.sourceItemUrl],
     ]);
 
     const singleSourcePage = makeSyncedPage(prevDoc, bindings, {
@@ -1063,7 +1093,7 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
         highlight: ':user.class/MyHighlight',
       },
       props: {
-        highlightReaderUrl: ':user.property/my-hl-url',
+        readerUrl: ':user.property/my-hl-url',
       },
     });
 
@@ -1086,7 +1116,7 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
             title: 'Note body',
             sourceAnchors: [docNoteAnchor],
             tagIdents: [identOfTag(oldBindings.tags.documentNote)],
-            syncFingerprint: computeTextBlockFingerprint('Note body'),
+            syncFingerprint: docNoteFp('Note body', enabledProps),
             publicProps: new Map(),
           },
         ],
@@ -1102,8 +1132,8 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
             tagIdents: [identOfTag(oldBindings.tags.highlight)],
             syncFingerprint: computeHighlightFingerprint(hl, enabledProps),
             publicProps: new Map<string, unknown>([
-              [identOfProp(oldBindings.props.highlightTags), [{ id: 601 }]],
-              [identOfProp(oldBindings.props.highlightReaderUrl), hl.sourceItemUrl],
+              [identOfProp(oldBindings.props.readwiseTags), [{ id: 601 }]],
+              [identOfProp(oldBindings.props.readerUrl), hl.sourceItemUrl],
             ]),
           },
         ],
@@ -1154,7 +1184,7 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
 
   it('compares Datascript node ref objects and numeric journal-day dates without redundant writes on Path 3', async () => {
     const bindings = makeDefaultBindings({
-      enabledProps: { docTags: false, highlightTags: false },
+      enabledProps: { readwiseTags: false },
     });
     const authorPage: SnapshotPageCandidate = {
       entityId: 501,
@@ -1176,7 +1206,7 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
         [identOfProp(bindings.props.summary), prevDoc.summary],
         [identOfProp(bindings.props.publishedDate), 20261201],
         [identOfProp(bindings.props.savedAt), Date.parse(prevDoc.savedAt!)],
-        [identOfProp(bindings.props.docReaderUrl), prevDoc.sourceItemUrl],
+        [identOfProp(bindings.props.readerUrl), prevDoc.sourceItemUrl],
       ]),
     });
 
@@ -1232,8 +1262,8 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
             tagIdents: [identOfTag(bindings.tags.highlight)],
             syncFingerprint: computeHighlightFingerprint(existingHlPrev, enabledProps),
             publicProps: new Map<string, unknown>([
-              [identOfProp(bindings.props.highlightTags), [701]],
-              [identOfProp(bindings.props.highlightReaderUrl), existingHlPrev.sourceItemUrl],
+              [identOfProp(bindings.props.readwiseTags), [701]],
+              [identOfProp(bindings.props.readerUrl), existingHlPrev.sourceItemUrl],
             ]),
           },
         ],
@@ -1253,13 +1283,13 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
     expect(plan.ops[0]).toEqual({
       kind: 'create-node-page',
       tempId: 'node-page:1',
-      title: 'New／Tag',
-      tagIdent: null,
+      title: 'New/Tag',
+      tagIdents: [],
     });
     expect(plan.ops[1]).toEqual({
       kind: 'remove-properties',
       target: { kind: 'existing', entityId: 310, uuid: 'hl-310' },
-      propIdents: [identOfProp(bindings.props.highlightTags)],
+      propIdents: [identOfProp(bindings.props.readwiseTags)],
     });
     expect(plan.ops[2]).toEqual({
       kind: 'commit-fingerprint',
@@ -1306,9 +1336,9 @@ describe('reconcileBatch — cross-document deduplication and performance', () =
 
     expect(result.plans).toHaveLength(2);
     expect(result.nodePageOps).toEqual([
-      { kind: 'create-node-page', tempId: 'node-page:1', title: 'Shared Author', tagIdent: ':user.class/Person' },
-      { kind: 'create-node-page', tempId: 'node-page:2', title: 'systems', tagIdent: null },
-      { kind: 'create-node-page', tempId: 'node-page:3', title: 'Second Author', tagIdent: ':user.class/Person' },
+      { kind: 'create-node-page', tempId: 'node-page:1', title: 'Shared Author', tagIdents: [':user.class/Person'] },
+      { kind: 'create-node-page', tempId: 'node-page:2', title: 'systems', tagIdents: [] },
+      { kind: 'create-node-page', tempId: 'node-page:3', title: 'Second Author', tagIdents: [':user.class/Person'] },
     ]);
 
     const allCreateNodeOps = result.plans.flatMap((p) =>
@@ -1326,7 +1356,7 @@ describe('reconcileBatch — cross-document deduplication and performance', () =
   });
 
   it('perf: reconciles 500 synced docs + 2,500 highlights in strict No-op under 150ms with 0 ops', async () => {
-    const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const enabledProps = { ...createAllEnabledPropsMap(), readwiseTags: false };
     const bindings = makeDefaultBindings({ enabledProps });
 
     const pagesBySourceAnchor = new Map<AnchorKey, SnapshotAnchoredPage>();
@@ -1365,7 +1395,7 @@ describe('reconcileBatch — cross-document deduplication and performance', () =
           sourceAnchors: [hlAnchor],
           tagIdents: [identOfTag(bindings.tags.highlight)],
           syncFingerprint: computeHighlightFingerprint(hl, enabledProps),
-          publicProps: new Map([[identOfProp(bindings.props.highlightReaderUrl), hl.sourceItemUrl]]),
+          publicProps: new Map([[identOfProp(bindings.props.readerUrl), hl.sourceItemUrl]]),
         });
 
         if (hl.note.length > 0) {
@@ -1419,7 +1449,7 @@ describe('reconcileBatch — cross-document deduplication and performance', () =
 
 describe('reconcileDocument — block content escaping and raw-text fingerprints', () => {
   it('escapes new Document Notes, Highlights, and Highlight Notes while keeping raw-text fingerprints and 0-write No-op on matching fingerprint', async () => {
-    const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const enabledProps = { ...createAllEnabledPropsMap(), readwiseTags: false };
     const bindings = makeDefaultBindings({ enabledProps });
     const doc = makeDocMeta();
     const rawDocNote = 'Author:: Tiago Forte\nSee [[prefix/page/test]]';
@@ -1451,7 +1481,7 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
 
     const docNoteNode = insertOps[0]!.nodes[0]!.children[0]!;
     expect(docNoteNode.title).toBe('Author:\\: Tiago Forte\nSee \\[[prefix/page/test]]');
-    expect(docNoteNode.syncFingerprint).toBe(computeTextBlockFingerprint(rawDocNote));
+    expect(docNoteNode.syncFingerprint).toBe(docNoteFp(rawDocNote, enabledProps));
 
     const hlNode = insertOps[1]!.nodes[0]!.children[0]!;
     expect(hlNode.title).toBe('Principle \\#1: Collapse \\[[prefix/page/test]] -> \\[[../test]]');
@@ -1479,7 +1509,7 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
             title: docNoteNode.title,
             sourceAnchors: [docNoteAnchor],
             tagIdents: [identOfTag(bindings.tags.documentNote)],
-            syncFingerprint: computeTextBlockFingerprint(rawDocNote),
+            syncFingerprint: docNoteFp(rawDocNote, enabledProps),
             publicProps: new Map(),
           },
         ],
@@ -1494,7 +1524,7 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
             sourceAnchors: [hlAnchor],
             tagIdents: [identOfTag(bindings.tags.highlight)],
             syncFingerprint: computeHighlightFingerprint(hl, enabledProps),
-            publicProps: new Map([[identOfProp(bindings.props.highlightReaderUrl), hl.sourceItemUrl]]),
+            publicProps: new Map([[identOfProp(bindings.props.readerUrl), hl.sourceItemUrl]]),
           },
         ],
         [
@@ -1523,7 +1553,7 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
   });
 
   it('compares existing block titles against escaped content on updates and skips redundant update-block-title when already escaped', async () => {
-    const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const enabledProps = { ...createAllEnabledPropsMap(), readwiseTags: false };
     const bindings = makeDefaultBindings({ enabledProps });
     const doc = makeDocMeta();
     const page = makeSyncedPage(doc, bindings);
@@ -1559,7 +1589,7 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
             title: 'Old note',
             sourceAnchors: [docNoteAnchor],
             tagIdents: [identOfTag(bindings.tags.documentNote)],
-            syncFingerprint: computeTextBlockFingerprint('Old note'),
+            syncFingerprint: docNoteFp('Old note', enabledProps),
             publicProps: new Map(),
           },
         ],
@@ -1577,7 +1607,7 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
               makeHighlight({ remoteHighlightId: 'hl-edit', text: 'Old highlight' }),
               enabledProps,
             ),
-            publicProps: new Map([[identOfProp(bindings.props.highlightReaderUrl), hlEdited.sourceItemUrl]]),
+            publicProps: new Map([[identOfProp(bindings.props.readerUrl), hlEdited.sourceItemUrl]]),
           },
         ],
         [
@@ -1613,7 +1643,7 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
               enabledProps,
             ),
             publicProps: new Map([
-              [identOfProp(bindings.props.highlightReaderUrl), 'https://read.readwise.io/read/hl-same-escaped-old-url'],
+              [identOfProp(bindings.props.readerUrl), 'https://read.readwise.io/read/hl-same-escaped-old-url'],
             ]),
           },
         ],
@@ -1708,7 +1738,7 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
   });
 
   it('populates targetPage for both newly created and existing anchored Reference pages', async () => {
-    const enabledProps = { ...createAllEnabledPropsMap(), docTags: false, highlightTags: false };
+    const enabledProps = { ...createAllEnabledPropsMap(), readwiseTags: false };
     const bindings = makeDefaultBindings({ enabledProps });
     const createdBundle: RemoteDocBundle = {
       doc: makeDocMeta({
@@ -1749,7 +1779,7 @@ describe('reconcileDocument — block content escaping and raw-text fingerprints
         ]),
       ),
       publicProps: new Map<string, unknown>([
-        [PROP_SPECS.title.defaultIdent, 'Remote Title'],
+        [defaultIdentOf('title'), 'Remote Title'],
       ]),
     };
 
@@ -1806,7 +1836,7 @@ describe('reconcileDocument — independent Tag and Property enablement', () => 
     if (createRefOp?.kind === 'create-reference-page') {
       expect(createRefOp.tagIdents).toEqual([]);
       expect(createRefOp.propertyWrites.length).toBeGreaterThan(0);
-      expect(createRefOp.propertyWrites.some((w) => w.propIdent === PROP_SPECS.title.defaultIdent)).toBe(true);
+      expect(createRefOp.propertyWrites.some((w) => w.propIdent === defaultIdentOf('title'))).toBe(true);
     }
 
     const insertOps = plan.ops.filter((op) => op.kind === 'insert-block-tree');
@@ -1816,14 +1846,14 @@ describe('reconcileDocument — independent Tag and Property enablement', () => 
 
     const hlNode = insertOps[1]!.nodes[0]!.children[0]!;
     expect(hlNode.tagIdents).toEqual([]);
-    expect(hlNode.propertyWrites.some((w) => w.propIdent === PROP_SPECS.highlightReaderUrl.defaultIdent)).toBe(true);
-    expect(hlNode.propertyWrites.some((w) => w.propIdent === PROP_SPECS.highlightTags.defaultIdent)).toBe(true);
+    expect(hlNode.propertyWrites.some((w) => w.propIdent === defaultIdentOf('readerUrl'))).toBe(true);
+    expect(hlNode.propertyWrites.some((w) => w.propIdent === defaultIdentOf('readwiseTags'))).toBe(true);
   });
 
   it('skips disabled properties (never writes or removes historical values) and keeps remote-only edits to disabled props as No-op', async () => {
     const disabledSummaryProps: Partial<Record<PublicPropSlot, boolean>> = {
       summary: false,
-      highlightReaderUrl: false,
+      readerUrl: false,
     };
     const bindings = makeDefaultBindings({ enabledProps: disabledSummaryProps });
     const enabledProps = propEnablementFromBindings(bindings);
@@ -1832,14 +1862,14 @@ describe('reconcileDocument — independent Tag and Property enablement', () => 
 
     const page = makeSyncedPage(doc, bindings, {
       overridePublicProps: new Map<string, unknown>([
-        [PROP_SPECS.title.defaultIdent, doc.title],
-        [PROP_SPECS.author.defaultIdent, [501]],
-        [PROP_SPECS.sourceUrl.defaultIdent, doc.sourceUrl],
-        [PROP_SPECS.publication.defaultIdent, doc.publication],
-        [PROP_SPECS.summary.defaultIdent, 'Historical local summary'],
-        [PROP_SPECS.publishedDate.defaultIdent, doc.publishedDate],
-        [PROP_SPECS.savedAt.defaultIdent, Date.parse(doc.savedAt!)],
-        [PROP_SPECS.docReaderUrl.defaultIdent, doc.sourceItemUrl],
+        [defaultIdentOf('title'), doc.title],
+        [defaultIdentOf('author'), [501]],
+        [defaultIdentOf('sourceUrl'), doc.sourceUrl],
+        [defaultIdentOf('publication'), doc.publication],
+        [defaultIdentOf('summary'), 'Historical local summary'],
+        [defaultIdentOf('publishedDate'), doc.publishedDate],
+        [defaultIdentOf('savedAt'), Date.parse(doc.savedAt!)],
+        [defaultIdentOf('readerUrl'), doc.sourceItemUrl],
       ]),
     });
 
@@ -1869,7 +1899,7 @@ describe('reconcileDocument — independent Tag and Property enablement', () => 
             tagIdents: [TAG_SPECS.highlight.defaultIdent],
             syncFingerprint: computeHighlightFingerprint(hl, enabledProps),
             publicProps: new Map([
-              [PROP_SPECS.highlightReaderUrl.defaultIdent, 'https://read.readwise.io/read/historical-url'],
+              [defaultIdentOf('readerUrl'), 'https://read.readwise.io/read/historical-url'],
             ]),
           },
         ],
@@ -1897,7 +1927,7 @@ describe('reconcileDocument — independent Tag and Property enablement', () => 
     const upsertOp = updatePlan.ops.find((op) => op.kind === 'upsert-properties');
     expect(upsertOp?.kind === 'upsert-properties' && upsertOp.writes).toEqual([
       {
-        propIdent: PROP_SPECS.publication.defaultIdent,
+        propIdent: defaultIdentOf('publication'),
         value: 'Updated Pub',
         mode: 'scalar',
       },
@@ -1907,7 +1937,7 @@ describe('reconcileDocument — independent Tag and Property enablement', () => 
   it('lazily backfills re-enabled tags and properties on next document hit', async () => {
     const disabledBindings = makeDefaultBindings({
       enabledTags: { reference: false, documentNote: false, highlight: false },
-      enabledProps: { summary: false, highlightReaderUrl: false },
+      enabledProps: { summary: false, readerUrl: false },
     });
     const reenabledBindings = makeDefaultBindings();
     const disabledPropMap = propEnablementFromBindings(disabledBindings);
@@ -1917,13 +1947,13 @@ describe('reconcileDocument — independent Tag and Property enablement', () => 
     const page = makeSyncedPage(doc, disabledBindings, {
       overrideTagIdents: [],
       overridePublicProps: new Map<string, unknown>([
-        [PROP_SPECS.title.defaultIdent, doc.title],
-        [PROP_SPECS.author.defaultIdent, [501]],
-        [PROP_SPECS.sourceUrl.defaultIdent, doc.sourceUrl],
-        [PROP_SPECS.publication.defaultIdent, doc.publication],
-        [PROP_SPECS.publishedDate.defaultIdent, doc.publishedDate],
-        [PROP_SPECS.savedAt.defaultIdent, Date.parse(doc.savedAt!)],
-        [PROP_SPECS.docReaderUrl.defaultIdent, doc.sourceItemUrl],
+        [defaultIdentOf('title'), doc.title],
+        [defaultIdentOf('author'), [501]],
+        [defaultIdentOf('sourceUrl'), doc.sourceUrl],
+        [defaultIdentOf('publication'), doc.publication],
+        [defaultIdentOf('publishedDate'), doc.publishedDate],
+        [defaultIdentOf('savedAt'), Date.parse(doc.savedAt!)],
+        [defaultIdentOf('readerUrl'), doc.sourceItemUrl],
       ]),
     });
 
@@ -1952,7 +1982,7 @@ describe('reconcileDocument — independent Tag and Property enablement', () => 
             title: 'Note body',
             sourceAnchors: [docNoteAnchor],
             tagIdents: [],
-            syncFingerprint: computeTextBlockFingerprint('Note body'),
+            syncFingerprint: docNoteFp('Note body', disabledPropMap),
             publicProps: new Map(),
           },
         ],
@@ -2010,7 +2040,7 @@ describe('reconcileDocument — independent Tag and Property enablement', () => 
       target: { kind: 'existing', entityId: 100, uuid: 'page-uuid-100' },
       writes: [
         {
-          propIdent: PROP_SPECS.summary.defaultIdent,
+          propIdent: defaultIdentOf('summary'),
           value: 'Now wanted summary',
           mode: 'scalar',
         },
@@ -2021,7 +2051,7 @@ describe('reconcileDocument — independent Tag and Property enablement', () => 
       target: { kind: 'existing', entityId: 202, uuid: 'hl-202' },
       writes: [
         {
-          propIdent: PROP_SPECS.highlightReaderUrl.defaultIdent,
+          propIdent: defaultIdentOf('readerUrl'),
           value: 'https://read.readwise.io/read/hl-wanted',
           mode: 'scalar',
         },
@@ -2038,10 +2068,14 @@ describe('reconcileDocument — independent Tag and Property enablement', () => 
       summary: false,
       publishedDate: false,
       savedAt: false,
-      docTags: false,
-      docReaderUrl: false,
-      highlightTags: false,
-      highlightReaderUrl: false,
+      doi: false,
+      isbn: false,
+      citationKey: false,
+      readwiseTags: false,
+      readerUrl: false,
+      zoteroTags: false,
+      zoteroCollections: false,
+      zoteroUrl: false,
     };
     const bindings = makeDefaultBindings({
       enabledTags: { reference: false, documentNote: false, highlight: false },
@@ -2084,5 +2118,359 @@ describe('reconcileDocument — independent Tag and Property enablement', () => 
     expect(insertOps[1]!.nodes[0]!.children[0]!.title).toBe(hl.text);
     expect(insertOps[1]!.nodes[0]!.children[0]!.tagIdents).toEqual([]);
     expect(insertOps[1]!.nodes[0]!.children[0]!.propertyWrites).toEqual([]);
+  });
+});
+
+describe('reconcileDocument — U3 multi-slot union, default tag merge, and #DocumentNote props', () => {
+  it('deduplicates multi-slot node·many union, merges default Tags on same-title new page, handles partial and full-empty removal', async () => {
+    const sharedTagsIdent = defaultIdentOf('zoteroTags');
+    const bindings = makeDefaultBindings({
+      props: {
+        zoteroCollections: sharedTagsIdent,
+      },
+      nodeDefaultTags: {
+        zoteroTags: { classes: [':user.class/Topic', ':user.class/Folder'], defaultTag: ':user.class/Topic' },
+        zoteroCollections: { classes: [':user.class/Topic', ':user.class/Folder'], defaultTag: ':user.class/Folder' },
+      },
+    });
+    const enabledProps = propEnablementFromBindings(bindings);
+    const existingShared: SnapshotPageCandidate = {
+      entityId: 801,
+      uuid: 'page-a',
+      title: 'Shared',
+      aliases: [],
+      tagIdents: [':user.class/Topic'],
+      effectiveTagIdents: new Set([':user.class/Topic']),
+    };
+
+    const docInitial = makeDocMeta({
+      sourceId: 'zotero',
+      remoteDocId: 'Z1',
+      authors: [],
+      tags: ['Shared', 'AI'],
+      collections: [{ segments: ['Shared'] }, { segments: ['AI'] }],
+      sourceItemUrl: 'zotero://select/library/items/Z1',
+    });
+
+    const createPlan = await reconcileDocument(
+      { doc: docInitial, documentNotes: [], highlights: [], isCompleteChildrenSnapshot: true },
+      {
+        snapshot: makeEmptySnapshot({
+          allPages: [existingShared],
+          pagesByLowerTitle: new Map([['shared', [existingShared]]]),
+        }),
+        bindings,
+      },
+    );
+
+    const createNodeOps = createPlan.ops.filter((op) => op.kind === 'create-node-page');
+    expect(createNodeOps).toEqual([
+      {
+        kind: 'create-node-page',
+        tempId: 'node-page:1',
+        title: 'AI',
+        tagIdents: [':user.class/Topic', ':user.class/Folder'],
+      },
+    ]);
+    expect(createPlan.ops.some((op) => op.kind === 'add-tags')).toBe(false);
+
+    const createRefOp = createPlan.ops.find((op) => op.kind === 'create-reference-page');
+    expect(createRefOp?.kind).toBe('create-reference-page');
+    if (createRefOp?.kind === 'create-reference-page') {
+      const tagWrites = createRefOp.propertyWrites.filter((w) => w.propIdent === sharedTagsIdent);
+      expect(tagWrites).toHaveLength(1);
+      expect(tagWrites[0]?.nodeRefs).toEqual([
+        { kind: 'existing', entityId: 801, uuid: 'page-a' },
+        { kind: 'temp', tempId: 'node-page:1' },
+      ]);
+      expect(tagWrites[0]?.reset).toBe(true);
+    }
+
+    const existingAi: SnapshotPageCandidate = {
+      entityId: 802,
+      uuid: 'page-ai',
+      title: 'AI',
+      aliases: [],
+      tagIdents: [':user.class/Topic', ':user.class/Folder'],
+      effectiveTagIdents: new Set([':user.class/Topic', ':user.class/Folder']),
+    };
+    const docAnchor = makeAnchorKey('zotero', 'doc', 'Z1');
+    const syncedPage: SnapshotAnchoredPage = {
+      entityId: 100,
+      uuid: 'page-z1',
+      title: docInitial.title,
+      sourceAnchors: [docAnchor],
+      tagIdents: [TAG_SPECS.reference.defaultIdent],
+      syncFingerprint: formatPageFingerprints(
+        new Map([['zotero', computeDocFingerprint(docInitial, enabledProps)]]),
+      ),
+      publicProps: new Map<string, unknown>([
+        [defaultIdentOf('title'), docInitial.title],
+        [defaultIdentOf('sourceUrl'), docInitial.sourceUrl],
+        [defaultIdentOf('publication'), docInitial.publication],
+        [defaultIdentOf('summary'), docInitial.summary],
+        [defaultIdentOf('publishedDate'), docInitial.publishedDate],
+        [defaultIdentOf('savedAt'), Date.parse(docInitial.savedAt!)],
+        [defaultIdentOf('zoteroUrl'), docInitial.sourceItemUrl],
+        [sharedTagsIdent, [801, 802]],
+      ]),
+    };
+
+    const docPartialRemoved = makeDocMeta({
+      ...docInitial,
+      tags: [],
+      collections: [{ segments: ['Shared'] }, { segments: ['AI'] }],
+    });
+    const partialPlan = await reconcileDocument(
+      { doc: docPartialRemoved, documentNotes: [], highlights: [], isCompleteChildrenSnapshot: true },
+      {
+        snapshot: makeEmptySnapshot({
+          pagesBySourceAnchor: new Map([[docAnchor, syncedPage]]),
+          allPages: [existingShared, existingAi],
+          pagesByLowerTitle: new Map([
+            ['shared', [existingShared]],
+            ['ai', [existingAi]],
+          ]),
+        }),
+        bindings,
+      },
+    );
+    expect(partialPlan.ops.some((op) => op.kind === 'upsert-properties')).toBe(false);
+    expect(partialPlan.ops.some((op) => op.kind === 'remove-properties')).toBe(false);
+
+    const docAllRemoved = makeDocMeta({
+      ...docInitial,
+      tags: [],
+      collections: [],
+    });
+    const fullRemovePlan = await reconcileDocument(
+      { doc: docAllRemoved, documentNotes: [], highlights: [], isCompleteChildrenSnapshot: true },
+      {
+        snapshot: makeEmptySnapshot({
+          pagesBySourceAnchor: new Map([[docAnchor, syncedPage]]),
+          allPages: [existingShared, existingAi],
+          pagesByLowerTitle: new Map([
+            ['shared', [existingShared]],
+            ['ai', [existingAi]],
+          ]),
+        }),
+        bindings,
+      },
+    );
+    expect(fullRemovePlan.ops.find((op) => op.kind === 'remove-properties')).toEqual({
+      kind: 'remove-properties',
+      target: { kind: 'existing', entityId: 100, uuid: 'page-z1' },
+      propIdents: [sharedTagsIdent],
+    });
+  });
+
+  it('emits add-tags in a later batch document when another slot adds a second default Tag to an already-planned node page', async () => {
+    const sharedTagsIdent = defaultIdentOf('zoteroTags');
+    const bindings = makeDefaultBindings({
+      props: { zoteroCollections: sharedTagsIdent },
+      nodeDefaultTags: {
+        zoteroTags: { classes: [':user.class/Topic', ':user.class/Folder'], defaultTag: ':user.class/Topic' },
+        zoteroCollections: { classes: [':user.class/Topic', ':user.class/Folder'], defaultTag: ':user.class/Folder' },
+      },
+    });
+    const doc1 = makeDocMeta({
+      sourceId: 'zotero',
+      remoteDocId: 'Z1',
+      authors: [],
+      tags: ['AI'],
+      collections: [],
+    });
+    const doc2 = makeDocMeta({
+      sourceId: 'zotero',
+      remoteDocId: 'Z2',
+      authors: [],
+      tags: [],
+      collections: [{ segments: ['AI'] }],
+    });
+
+    const batch = await reconcileBatch(
+      [
+        { doc: doc1, documentNotes: [], highlights: [], isCompleteChildrenSnapshot: true },
+        { doc: doc2, documentNotes: [], highlights: [], isCompleteChildrenSnapshot: true },
+      ],
+      { snapshot: makeEmptySnapshot(), bindings },
+    );
+
+    expect(batch.nodePageOps).toEqual([
+      {
+        kind: 'create-node-page',
+        tempId: 'node-page:1',
+        title: 'AI',
+        tagIdents: [':user.class/Topic', ':user.class/Folder'],
+      },
+    ]);
+    expect(batch.plans[0]!.ops[0]).toEqual({
+      kind: 'create-node-page',
+      tempId: 'node-page:1',
+      title: 'AI',
+      tagIdents: [':user.class/Topic'],
+    });
+    expect(batch.plans[1]!.ops).toContainEqual({
+      kind: 'add-tags',
+      target: { kind: 'temp', tempId: 'node-page:1' },
+      tagIdents: [':user.class/Folder'],
+    });
+  });
+
+  it('writes and updates Zotero URL on #DocumentNote and does not run Readwise fallback doc-note clear for Zotero', async () => {
+    const bindings = makeDefaultBindings();
+    const enabledProps = propEnablementFromBindings(bindings);
+    const zoteroUrlIdent = defaultIdentOf('zoteroUrl');
+    const doc = makeDocMeta({
+      sourceId: 'zotero',
+      remoteDocId: 'Z10',
+      authors: [],
+      sourceItemUrl: 'zotero://select/library/items/Z10',
+    });
+
+    const noteAnchor = makeAnchorKey('zotero', 'doc-note', 'NOTE1');
+    const createPlan = await reconcileDocument(
+      {
+        doc,
+        documentNotes: [
+          {
+            sourceId: 'zotero',
+            remoteNoteId: 'NOTE1',
+            text: 'Zotero note body',
+            sourceItemUrl: 'zotero://select/library/items/NOTE1',
+            updatedAt: '2026-12-18T00:00:00Z',
+          },
+        ],
+        highlights: [],
+        isCompleteChildrenSnapshot: true,
+      },
+      { snapshot: makeEmptySnapshot(), bindings },
+    );
+    const insertOp = createPlan.ops.find((op) => op.kind === 'insert-block-tree');
+    expect(insertOp?.kind).toBe('insert-block-tree');
+    if (insertOp?.kind === 'insert-block-tree') {
+      const noteNode = insertOp.nodes[0]!.children[0]!;
+      expect(noteNode.propertyWrites).toEqual([
+        {
+          propIdent: zoteroUrlIdent,
+          value: 'zotero://select/library/items/NOTE1',
+          mode: 'scalar',
+        },
+      ]);
+      expect(noteNode.syncFingerprint).toBe(
+        docNoteFp('Zotero note body', enabledProps, 'zotero', 'zotero://select/library/items/NOTE1'),
+      );
+    }
+
+    const docAnchor = makeAnchorKey('zotero', 'doc', 'Z10');
+    const fallbackAnchor = makeAnchorKey('zotero', 'doc-note', 'Z10');
+    const page: SnapshotAnchoredPage = {
+      entityId: 100,
+      uuid: 'page-z10',
+      title: doc.title,
+      sourceAnchors: [docAnchor],
+      tagIdents: [TAG_SPECS.reference.defaultIdent],
+      syncFingerprint: formatPageFingerprints(
+        new Map([['zotero', computeDocFingerprint(doc, enabledProps)]]),
+      ),
+      publicProps: new Map<string, unknown>([
+        [defaultIdentOf('title'), doc.title],
+        [defaultIdentOf('sourceUrl'), doc.sourceUrl],
+        [defaultIdentOf('publication'), doc.publication],
+        [defaultIdentOf('summary'), doc.summary],
+        [defaultIdentOf('publishedDate'), doc.publishedDate],
+        [defaultIdentOf('savedAt'), Date.parse(doc.savedAt!)],
+        [zoteroUrlIdent, doc.sourceItemUrl],
+      ]),
+    };
+
+    const updatePlan = await reconcileDocument(
+      {
+        doc,
+        documentNotes: [
+          {
+            sourceId: 'zotero',
+            remoteNoteId: 'NOTE1',
+            text: 'Zotero note body',
+            sourceItemUrl: 'zotero://select/library/items/NOTE1-UPDATED',
+            updatedAt: '2026-12-18T01:00:00Z',
+          },
+        ],
+        highlights: [],
+        isCompleteChildrenSnapshot: true,
+      },
+      {
+        snapshot: makeEmptySnapshot({
+          pagesBySourceAnchor: new Map([[docAnchor, page]]),
+          managedBlocksBySourceAnchor: new Map<AnchorKey, SnapshotManagedBlock>([
+            [
+              noteAnchor,
+              {
+                entityId: 201,
+                uuid: 'note-z1',
+                pageEntityId: 100,
+                parentEntityId: 150,
+                title: 'Zotero note body',
+                sourceAnchors: [noteAnchor],
+                tagIdents: [TAG_SPECS.documentNote.defaultIdent],
+                syncFingerprint: docNoteFp(
+                  'Zotero note body',
+                  enabledProps,
+                  'zotero',
+                  'zotero://select/library/items/NOTE1',
+                ),
+                publicProps: new Map([[zoteroUrlIdent, 'zotero://select/library/items/NOTE1']]),
+              },
+            ],
+            [
+              fallbackAnchor,
+              {
+                entityId: 202,
+                uuid: 'note-fallback',
+                pageEntityId: 100,
+                parentEntityId: 150,
+                title: 'Unrelated Zotero note',
+                sourceAnchors: [fallbackAnchor],
+                tagIdents: [TAG_SPECS.documentNote.defaultIdent],
+                syncFingerprint: docNoteFp('Unrelated Zotero note', enabledProps, 'zotero', null),
+                publicProps: new Map(),
+              },
+            ],
+          ]),
+        }),
+        bindings,
+      },
+    );
+
+    expect(updatePlan.ops).toContainEqual({
+      kind: 'upsert-properties',
+      target: { kind: 'existing', entityId: 201, uuid: 'note-z1' },
+      writes: [
+        {
+          propIdent: zoteroUrlIdent,
+          value: 'zotero://select/library/items/NOTE1-UPDATED',
+          mode: 'scalar',
+        },
+      ],
+    });
+    expect(updatePlan.ops.some((op) => op.kind === 'update-block-title')).toBe(false);
+  });
+
+  it('reserves auto-created ancestor namespace page titles before resolving new Reference page title', async () => {
+    const bindings = makeDefaultBindings({
+      enabledProps: { readwiseTags: true },
+    });
+    const doc = makeDocMeta({
+      remoteDocId: 'doc-anc-1',
+      title: 'Research',
+      tags: ['Research/AI'],
+    });
+    const plan = await reconcileDocument(
+      { doc, documentNotes: [], highlights: [], isCompleteChildrenSnapshot: true },
+      { snapshot: makeEmptySnapshot(), bindings },
+    );
+    const refCreate = plan.ops.find((op) => op.kind === 'create-reference-page');
+    expect(refCreate).toBeDefined();
+    expect(refCreate?.kind === 'create-reference-page' && refCreate.title).not.toBe('Research');
   });
 });

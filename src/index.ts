@@ -1,9 +1,10 @@
 import '@logseq/libs';
 import type { ILSPluginUser } from '@logseq/libs/dist/LSPlugin';
+import { makeDefaultCatalogStorage } from './catalog/storage';
 import { redactError } from './dev/redact';
+import { SOURCE_IDS } from './domain/types';
 import { getMessages } from './i18n/dictionary';
 import {
-  createCatalogStorageForSdk,
   createPluginController,
   type ControllerSnapshot,
   type FolioController,
@@ -37,8 +38,14 @@ export async function initializePlugin(sdk: ILSPluginUser = logseq): Promise<Plu
     await activeController.dispose();
   }
 
-  const catalogStorage = createCatalogStorageForSdk(sdk);
-  const readerClient = new ReaderHttpClient();
+  const catalogStorage = makeDefaultCatalogStorage();
+  const configuredReadwiseBaseUrl =
+    import.meta.env.DEV || import.meta.env.VITE_FOLIO_DEV_PROBE === 'true'
+      ? (import.meta.env.VITE_FOLIO_READWISE_BASE_URL as string | undefined)?.trim()
+      : undefined;
+  const readerClient = new ReaderHttpClient(
+    configuredReadwiseBaseUrl ? { baseUrl: configuredReadwiseBaseUrl } : undefined,
+  );
   const catalogDriver = createReadwiseCatalogDriver(readerClient, catalogStorage);
   const readwiseAdapter = createReadwiseSourceAdapter(readerClient, {
     catalog: catalogDriver,
@@ -58,7 +65,12 @@ export async function initializePlugin(sdk: ILSPluginUser = logseq): Promise<Plu
     'logseq-folio-sync-now',
     (locale) => getMessages(locale).commands.syncNow,
     async () => {
-      await controller.triggerSync('manual');
+      const current = controller.getSnapshot();
+      for (const sourceId of SOURCE_IDS) {
+        if (current.sources[sourceId].status !== 'disconnected') {
+          await controller.triggerSync(sourceId, 'manual');
+        }
+      }
     },
   );
   const disposeAllUi = () => {
@@ -68,21 +80,29 @@ export async function initializePlugin(sdk: ILSPluginUser = logseq): Promise<Plu
   activeUiDispose = disposeAllUi;
 
   if (typeof sdk.Editor?.registerSlashCommand === 'function') {
-    sdk.Editor.registerSlashCommand('import from readwise', async (event) => {
-      const result = await controller.openImportPicker(
-        typeof event?.uuid === 'string' ? event.uuid : undefined,
-      );
-      if (!result.ok) {
-        if (typeof sdk.UI?.showMsg === 'function') {
-          await Promise.resolve(sdk.UI.showMsg(result.message, 'warning')).catch(() => undefined);
+    const registerImportSlashCommand = (
+      command: string,
+      sourceId: 'readwise-reader' | 'zotero',
+      settingsTab: 'readwise' | 'zotero',
+    ) => {
+      sdk.Editor.registerSlashCommand(command, async (event) => {
+        const result = await controller.openImportPicker(
+          sourceId,
+          typeof event?.uuid === 'string' ? event.uuid : undefined,
+        );
+        if (!result.ok) {
+          if (typeof sdk.UI?.showMsg === 'function') {
+            await Promise.resolve(sdk.UI.showMsg(result.message, 'warning')).catch(() => undefined);
+          }
+          if (result.reason === 'not_initialized' || result.reason === 'invalid_config') {
+            controller.openSettingsPanel('schema');
+          } else if (result.reason === 'token_invalidated' || result.reason === 'not_configured') {
+            controller.openSettingsPanel(settingsTab);
+          }
         }
-        if (result.reason === 'token_invalidated' || result.reason === 'not_initialized') {
-          controller.openSettingsPanel('readwise');
-        } else if (result.reason === 'invalid_config') {
-          controller.openSettingsPanel('sync');
-        }
-      }
-    });
+      });
+    };
+    registerImportSlashCommand('import from readwise', 'readwise-reader', 'readwise');
   }
 
   let devProbeRegistered = false;
@@ -105,6 +125,16 @@ export async function initializePlugin(sdk: ILSPluginUser = logseq): Promise<Plu
       async () => {
         const { runV2ImportContractProbe } = await import('./dev/smoke-probe');
         await runV2ImportContractProbe(sdk);
+      },
+    );
+    sdk.App.registerCommandPalette(
+      {
+        key: 'logseq-folio-dev-v4-namespace-probe',
+        label: 'Logseq Folio [Dev]: Run v4 Namespace Probe',
+      },
+      async () => {
+        const { runV4NamespaceProbe } = await import('./dev/smoke-probe');
+        await runV4NamespaceProbe(sdk);
       },
     );
     devProbeRegistered = true;
@@ -134,7 +164,7 @@ export async function initializePlugin(sdk: ILSPluginUser = logseq): Promise<Plu
   }
 
   const snapshot = await controller.boot();
-  const isDbGraph = snapshot.lifecycle.status !== 'unsupported_graph';
+  const isDbGraph = snapshot.graph.status !== 'unsupported_graph';
 
   return { isDbGraph, devProbeRegistered, controller, snapshot };
 }

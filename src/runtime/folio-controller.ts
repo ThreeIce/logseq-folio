@@ -9,12 +9,12 @@ import * as ManagedRuntime from 'effect/ManagedRuntime';
 import * as Scope from 'effect/Scope';
 import * as Semaphore from 'effect/Semaphore';
 import {
-  makeCatalogStorageFromLogseqFileStorage,
   makeCatalogStorageFromPort,
+  makeDefaultCatalogStorage,
   type CatalogStorageShape,
 } from '../catalog/storage';
 import type { CatalogStoragePort } from '../catalog/types';
-import type { GraphSharedConfigV2 } from '../config/graph-config';
+import type { GraphSharedConfigV3 } from '../config/graph-config';
 import { redactError } from '../dev/redact';
 import type {
   GraphSchemaCatalog,
@@ -22,19 +22,30 @@ import type {
   SourceId,
   SyncTrigger,
 } from '../domain/types';
+import { SOURCE_ERROR_CODES } from '../i18n/descriptors';
 import type { SupportedLocale } from '../i18n/locale';
 import { LogseqSdk } from '../logseq/logseq-sdk';
 import { loadAnchoredReferenceIndex, loadSchemaCatalog } from '../logseq/snapshot-loader';
-import type { SourceRegistryShape } from '../sources/registry';
-import type { SourceAdapter } from '../sources/types';
+import { createSourceRegistry, type SourceRegistryShape } from '../sources/registry';
+import {
+  SourceAuthError,
+  type SourceAdapter,
+  type SourceCollectionOption,
+} from '../sources/types';
 import type {
-  InitializeAndEnableResult,
-  LocalPrefsInput,
-  SaveConfigResult,
+  SaveReadwiseSourceSettingsInput,
+  SaveSchemaResult,
+  SaveSourceSettingsInput,
+  SaveSourceSettingsResult,
+  SaveZoteroSourceSettingsInput,
+  SourceCredentialTestResult,
 } from './config-actions';
 import {
   buildCancelledSyncOutcome,
+  createDefaultCursorForSource,
   createLogseqSettingsAdapter,
+  getSourceLocalCursor,
+  getSourceLocalToken,
   makeConfirmImportError,
   makeGraphSession,
   makePickerError,
@@ -42,10 +53,9 @@ import {
   type GraphSessionShape,
   type LocalSettingsAdapter,
   type OpenImportPickerResult,
-  type TokenTestResult,
 } from './graph-session';
 import {
-  createEmptyCatalogView,
+  createEmptyCatalogsMap,
   makeSessionStore,
   type ControllerListener,
   type ControllerSnapshot,
@@ -54,19 +64,21 @@ import {
   type UiSurfaceState,
 } from './session-store';
 import type { SyncExecutionOutcome } from './sync-runner';
-import { buildTokenSecrets } from './write-session';
+import { buildTokenSecrets, mapSourceAuthDescriptor } from './write-session';
 
 export type {
   ConfirmImportResult,
   ControllerListener,
   ControllerSnapshot,
-  InitializeAndEnableResult,
-  LocalPrefsInput,
   LocalSettingsAdapter,
   OpenImportPickerResult,
-  SaveConfigResult,
+  SaveReadwiseSourceSettingsInput,
+  SaveSchemaResult,
+  SaveSourceSettingsInput,
+  SaveSourceSettingsResult,
+  SaveZoteroSourceSettingsInput,
   SettingsTabId,
-  TokenTestResult,
+  SourceCredentialTestResult,
   UiSurfaceState,
 };
 export { createLogseqSettingsAdapter };
@@ -78,26 +90,30 @@ export interface FolioController {
   handleGraphChanged(): Promise<ControllerSnapshot>;
   refreshLocale(): Promise<SupportedLocale>;
   refreshSchemaCatalog(): Promise<GraphSchemaCatalog>;
-  testToken(token: string): Promise<TokenTestResult>;
-  initializeAndEnable(
-    draftConfig: GraphSharedConfigV2,
-    localPrefs: LocalPrefsInput,
-  ): Promise<InitializeAndEnableResult>;
-  saveConfig(
-    nextConfig: GraphSharedConfigV2,
-    localPrefs?: Partial<LocalPrefsInput>,
-  ): Promise<SaveConfigResult>;
-  enableAutoSync(): Promise<SyncExecutionOutcome | null>;
-  disableAutoSync(): Promise<void>;
-  disableForCurrentGraph(): Promise<void>;
-  triggerSync(trigger?: SyncTrigger): Promise<SyncExecutionOutcome | null>;
-  cancelSync(): boolean;
+  initializeSchema(draftConfig: GraphSharedConfigV3): Promise<SaveSchemaResult>;
+  saveSchemaConfig(nextConfig: GraphSharedConfigV3): Promise<SaveSchemaResult>;
+  testSourceCredentials(sourceId: SourceId, token: string): Promise<SourceCredentialTestResult>;
+  saveSourceSettings(
+    sourceId: SourceId,
+    input: SaveSourceSettingsInput,
+  ): Promise<SaveSourceSettingsResult>;
+  enableAutoSync(sourceId: SourceId): Promise<SyncExecutionOutcome | null>;
+  disableAutoSync(sourceId: SourceId): Promise<void>;
+  triggerSync(sourceId: SourceId, trigger?: SyncTrigger): Promise<SyncExecutionOutcome | null>;
+  cancelSync(sourceId: SourceId): boolean;
   openSettingsPanel(initialTab?: SettingsTabId): void;
   closeUiSurface(): void;
-  openImportPicker(slashEventUuid?: string): Promise<OpenImportPickerResult>;
-  loadLocalAnchoredReferences(): Promise<ReadonlyMap<string, ReferencePageIdentity>>;
-  confirmImport(remoteDocId: string, titleHint?: string): Promise<ConfirmImportResult>;
-  rebuildCatalogCache(): Promise<void>;
+  openImportPicker(sourceId: SourceId, slashEventUuid?: string): Promise<OpenImportPickerResult>;
+  loadLocalAnchoredReferences(
+    sourceId: SourceId,
+  ): Promise<ReadonlyMap<string, ReferencePageIdentity>>;
+  confirmImport(
+    sourceId: SourceId,
+    remoteDocId: string,
+    titleHint?: string,
+  ): Promise<ConfirmImportResult>;
+  rebuildCatalogCache(sourceId: SourceId): Promise<void>;
+  loadSourceCollections(sourceId: SourceId): Promise<readonly SourceCollectionOption[]>;
   dispose(): Promise<void>;
 }
 
@@ -105,34 +121,12 @@ export interface PluginControllerOptions {
   readonly sdk: ILSPluginUser;
   readonly sourceAdapter?: SourceAdapter;
   readonly sourceRegistry?: SourceRegistryShape;
-  readonly sourceId?: SourceId;
   readonly settingsAdapter?: LocalSettingsAdapter;
   readonly clock?: Clock.Clock;
   readonly catalogStorage?: CatalogStoragePort;
   readonly catalogStorageShape?: CatalogStorageShape;
   readonly settleInsert?: () => Promise<void>;
   readonly now?: () => number;
-}
-
-function createInMemoryCatalogStoragePort(): CatalogStoragePort {
-  const store = new Map<string, string>();
-  return {
-    async readText(key: string): Promise<string | null> {
-      return store.get(key) ?? null;
-    },
-    async writeText(key: string, content: string): Promise<void> {
-      store.set(key, content);
-    },
-    async remove(key: string): Promise<void> {
-      store.delete(key);
-    },
-  };
-}
-
-export function createCatalogStorageForSdk(sdk: ILSPluginUser): CatalogStorageShape {
-  return typeof sdk.FileStorage?.hasItem === 'function'
-    ? makeCatalogStorageFromLogseqFileStorage(sdk)
-    : makeCatalogStorageFromPort(createInMemoryCatalogStoragePort());
 }
 
 function resolveCatalogStorage(options: PluginControllerOptions): CatalogStorageShape {
@@ -142,19 +136,17 @@ function resolveCatalogStorage(options: PluginControllerOptions): CatalogStorage
   if (options.catalogStorage) {
     return makeCatalogStorageFromPort(options.catalogStorage);
   }
-  return createCatalogStorageForSdk(options.sdk);
+  return makeDefaultCatalogStorage();
 }
 
-function resolveSourceAdapter(options: PluginControllerOptions): SourceAdapter {
-  const adapter =
-    (options.sourceId ? options.sourceRegistry?.get(options.sourceId) : undefined) ??
-    options.sourceRegistry?.get('readwise-reader') ??
-    options.sourceRegistry?.list()[0] ??
-    options.sourceAdapter;
-  if (!adapter) {
-    throw new Error('Missing SourceAdapter');
+function resolveSourceRegistry(options: PluginControllerOptions): SourceRegistryShape {
+  if (options.sourceRegistry) {
+    return options.sourceRegistry;
   }
-  return adapter;
+  if (options.sourceAdapter) {
+    return createSourceRegistry([options.sourceAdapter]);
+  }
+  throw new Error('Missing SourceRegistry or SourceAdapter');
 }
 
 function resolveClock(options: PluginControllerOptions): {
@@ -187,15 +179,17 @@ function resolveClock(options: PluginControllerOptions): {
 
 interface AppControllerShape {
   readonly store: SessionStoreShape;
-  readonly sourceAdapter: SourceAdapter;
+  readonly sourceRegistry: SourceRegistryShape;
   readonly nowMs: () => number;
   readonly getSession: () => GraphSessionShape | null;
-  readonly switchSession: (isGraphChanged: boolean) => Effect.Effect<ControllerSnapshot, never, LogseqSdk>;
+  readonly switchSession: (
+    isGraphChanged: boolean,
+  ) => Effect.Effect<ControllerSnapshot, never, LogseqSdk>;
 }
 
 function makeAppController(params: {
   readonly sdk: ILSPluginUser;
-  readonly sourceAdapter: SourceAdapter;
+  readonly sourceRegistry: SourceRegistryShape;
   readonly settingsAdapter: LocalSettingsAdapter;
   readonly catalogStorage: CatalogStorageShape;
   readonly settleInsert?: () => Promise<void>;
@@ -247,11 +241,11 @@ function makeAppController(params: {
                     return null;
                   }
                   yield* closeCurrentSession('graph_changed');
-                  store.resetForBoot(createEmptyCatalogView(), isGraphChanged);
+                  store.resetForBoot(createEmptyCatalogsMap(), isGraphChanged);
                   const session = yield* makeGraphSession({
                     sdk: params.sdk,
                     store,
-                    sourceAdapter: params.sourceAdapter,
+                    sourceRegistry: params.sourceRegistry,
                     settingsAdapter: params.settingsAdapter,
                     catalogStorage: params.catalogStorage,
                     ...(params.settleInsert ? { settleInsert: params.settleInsert } : {}),
@@ -277,7 +271,7 @@ function makeAppController(params: {
 
     return {
       store,
-      sourceAdapter: params.sourceAdapter,
+      sourceRegistry: params.sourceRegistry,
       nowMs: params.nowMs,
       getSession: () => currentSession,
       switchSession,
@@ -293,7 +287,7 @@ function buildEmptySchemaCatalog(): GraphSchemaCatalog {
 }
 
 export function createPluginController(options: PluginControllerOptions): FolioController {
-  const adapter = resolveSourceAdapter(options);
+  const sourceRegistry = resolveSourceRegistry(options);
   const settingsAdapter = options.settingsAdapter ?? createLogseqSettingsAdapter(options.sdk);
   const catalogStorage = resolveCatalogStorage(options);
   const { customClock, nowMs } = resolveClock(options);
@@ -306,7 +300,7 @@ export function createPluginController(options: PluginControllerOptions): FolioC
     withClock(
       makeAppController({
         sdk: options.sdk,
-        sourceAdapter: adapter,
+        sourceRegistry,
         settingsAdapter,
         catalogStorage,
         ...(options.settleInsert ? { settleInsert: options.settleInsert } : {}),
@@ -320,15 +314,13 @@ export function createPluginController(options: PluginControllerOptions): FolioC
   const runExit = <A, E>(effect: Effect.Effect<A, E, LogseqSdk>) =>
     runtime.runPromiseExit(withClock(effect));
 
-  const makeGraphChangedError = (operation: 'initialize' | 'save_config') => ({
-    ok: false as const,
-    error: app.store.makeError(
+  const makeGraphChangedError = (operation: 'initialize' | 'save_config') =>
+    app.store.makeError(
       'GRAPH_CHANGED',
       { kind: 'graph_changed_during_operation', operation },
       true,
       nowMs(),
-    ),
-  });
+    );
 
   const makePickerInterruptedError = () =>
     makePickerError(app.store.getSnapshot().locale, 'booting', {
@@ -354,7 +346,9 @@ export function createPluginController(options: PluginControllerOptions): FolioC
     throw Cause.squash(exit.cause);
   };
 
-  const runSessionVoid = (fn: (session: GraphSessionShape) => Effect.Effect<void>): Promise<void> => {
+  const runSessionVoid = (
+    fn: (session: GraphSessionShape) => Effect.Effect<void>,
+  ): Promise<void> => {
     const session = disposed ? null : app.getSession();
     return session ? runOrThrow(fn(session), () => undefined) : Promise.resolve();
   };
@@ -367,14 +361,13 @@ export function createPluginController(options: PluginControllerOptions): FolioC
     return Exit.isSuccess(exit) ? exit.value : app.store.getSnapshot();
   };
 
-  const runConfigMutation = async (
+  const runSchemaMutation = async (
     operation: 'initialize' | 'save_config',
     errorCode: 'INIT_PROVISION_FAILED' | 'SAVE_CONFIG_FAILED',
-    token: string,
-    run: (session: GraphSessionShape) => Effect.Effect<InitializeAndEnableResult>,
-  ): Promise<InitializeAndEnableResult> => {
+    run: (session: GraphSessionShape) => Effect.Effect<SaveSchemaResult>,
+  ): Promise<SaveSchemaResult> => {
     if (disposed) {
-      return makeGraphChangedError(operation);
+      return { ok: false, error: makeGraphChangedError(operation) };
     }
     const session = app.getSession();
     if (!session) {
@@ -385,7 +378,7 @@ export function createPluginController(options: PluginControllerOptions): FolioC
           {
             kind: 'invalid_lifecycle_state',
             operation,
-            status: app.store.getSnapshot().lifecycle.status,
+            status: app.store.getSnapshot().graph.status,
           },
           true,
           nowMs(),
@@ -397,13 +390,12 @@ export function createPluginController(options: PluginControllerOptions): FolioC
       return exit.value;
     }
     if (Exit.hasInterrupts(exit)) {
-      return makeGraphChangedError(operation);
+      return { ok: false, error: makeGraphChangedError(operation) };
     }
-    const secrets = buildTokenSecrets(token);
-    const detail = redactError(Cause.squash(exit.cause), secrets);
+    const detail = redactError(Cause.squash(exit.cause));
     return {
       ok: false,
-      error: app.store.makeError(errorCode, { kind: 'raw', detail }, true, nowMs(), secrets, detail),
+      error: app.store.makeError(errorCode, { kind: 'raw', detail }, true, nowMs(), [], detail),
     };
   };
 
@@ -442,74 +434,145 @@ export function createPluginController(options: PluginControllerOptions): FolioC
       return runOrThrow(effect, fallback);
     },
 
-    async testToken(token) {
+    initializeSchema: (draftConfig) =>
+      runSchemaMutation('initialize', 'INIT_PROVISION_FAILED', (session) =>
+        session.initializeSchema(draftConfig),
+      ),
+
+    saveSchemaConfig: (nextConfig) =>
+      runSchemaMutation('save_config', 'SAVE_CONFIG_FAILED', (session) =>
+        session.saveSchemaConfig(nextConfig),
+      ),
+
+    async testSourceCredentials(sourceId, token) {
       if (disposed) {
         return { ok: false, message: 'Disposed' };
       }
+      const adapter = app.sourceRegistry.get(sourceId);
+      if (!adapter) {
+        return {
+          ok: false,
+          code: SOURCE_ERROR_CODES.sourceNotConfigured,
+          message: `Source adapter not registered: ${sourceId}`,
+        };
+      }
+      const trimmed = token.trim();
       const secrets = buildTokenSecrets(token);
-      const exit = await runExit(app.sourceAdapter.verifyCredentials({ token }));
-      return Exit.isSuccess(exit)
-        ? { ok: true }
-        : { ok: false, message: redactError(Cause.squash(exit.cause), secrets) };
+      if (trimmed.length === 0) {
+        return {
+          ok: false,
+          code:
+            sourceId === 'zotero' ? SOURCE_ERROR_CODES.zoteroKeyInvalid : 'READER_AUTH_INVALID',
+          message: 'Missing credentials',
+        };
+      }
+      const exit = await runExit(adapter.verifyCredentials({ token: trimmed }));
+      if (Exit.isSuccess(exit)) {
+        return exit.value;
+      }
+      const error = Cause.squash(exit.cause);
+      const message = redactError(error, secrets);
+      if (error instanceof SourceAuthError) {
+        const userError = app.store.makeError(
+          error.code,
+          mapSourceAuthDescriptor(sourceId, error),
+          true,
+          nowMs(),
+          secrets,
+          error.message,
+        );
+        return { ok: false, code: error.code, message, error: userError };
+      }
+      return { ok: false, message };
     },
 
-    initializeAndEnable: (draftConfig, localPrefs) =>
-      runConfigMutation(
-        'initialize',
-        'INIT_PROVISION_FAILED',
-        localPrefs.readwiseAccessToken,
-        (session) => session.initializeAndEnable(draftConfig, localPrefs),
-      ),
+    async saveSourceSettings(sourceId, input) {
+      if (disposed) {
+        return { ok: false, sourceId, error: makeGraphChangedError('save_config') };
+      }
+      const session = app.getSession();
+      if (!session) {
+        return {
+          ok: false,
+          sourceId,
+          error: app.store.makeError(
+            'INVALID_LIFECYCLE_STATE',
+            {
+              kind: 'invalid_lifecycle_state',
+              operation: 'save_config',
+              status: app.store.getSnapshot().graph.status,
+            },
+            true,
+            nowMs(),
+          ),
+        };
+      }
+      const exit = await runExit(session.saveSourceSettings(sourceId, input));
+      if (Exit.isSuccess(exit)) {
+        return exit.value;
+      }
+      if (Exit.hasInterrupts(exit)) {
+        return { ok: false, sourceId, error: makeGraphChangedError('save_config') };
+      }
+      const fallbackToken =
+        input.token ??
+        (app.store.getSnapshot().localState
+          ? getSourceLocalToken(app.store.getSnapshot().localState!, sourceId)
+          : '');
+      const secrets = buildTokenSecrets(fallbackToken);
+      const detail = redactError(Cause.squash(exit.cause), secrets);
+      return {
+        ok: false,
+        sourceId,
+        error: app.store.makeError(
+          'SAVE_SOURCE_SETTINGS_FAILED',
+          { kind: 'raw', detail },
+          true,
+          nowMs(),
+          secrets,
+          detail,
+        ),
+      };
+    },
 
-    saveConfig: (nextConfig, localPrefs) =>
-      runConfigMutation(
-        'save_config',
-        'SAVE_CONFIG_FAILED',
-        localPrefs?.readwiseAccessToken ??
-          app.store.getSnapshot().localState?.readwiseAccessToken ??
-          '',
-        (session) => session.saveConfig(nextConfig, localPrefs),
-      ),
-
-    enableAutoSync() {
+    enableAutoSync(sourceId) {
       const session = disposed ? null : app.getSession();
-      return session ? runOrThrow(session.enableAutoSync(), () => null) : Promise.resolve(null);
+      return session
+        ? runOrThrow(session.enableAutoSync(sourceId), () => null)
+        : Promise.resolve(null);
     },
 
-    disableAutoSync: () => runSessionVoid((s) => s.disableAutoSync()),
+    disableAutoSync: (sourceId) => runSessionVoid((s) => s.disableAutoSync(sourceId)),
 
-    disableForCurrentGraph: () => runSessionVoid((s) => s.disableForCurrentGraph()),
-
-    async triggerSync(trigger = 'manual') {
+    async triggerSync(sourceId, trigger = 'manual') {
       const session = disposed ? null : app.getSession();
       if (!session) {
         return null;
       }
-      const exit = await runExit(session.triggerSync(trigger));
+      const exit = await runExit(session.triggerSync(sourceId, trigger));
       if (Exit.isSuccess(exit)) {
         return exit.value;
       }
       if (Exit.hasInterrupts(exit)) {
         const now = nowMs();
+        const local = app.store.getSnapshot().localState;
+        const cursor = local
+          ? getSourceLocalCursor(local, sourceId)
+          : createDefaultCursorForSource(sourceId);
         return buildCancelledSyncOutcome(
           `sync-cancelled-${now.toString(36)}`,
           trigger,
           now,
           now,
-          app.store.getSnapshot().localState?.readwiseCursor ?? {
-            lastUpdatedAfter: null,
-            lastAdmissionRuleHash: null,
-            pendingRetryDocIds: [],
-            lastSuccessAt: null,
-          },
+          cursor,
         );
       }
       return null;
     },
 
-    cancelSync: () => {
+    cancelSync: (sourceId) => {
       const session = disposed ? null : app.getSession();
-      return session ? session.cancelSync() : false;
+      return session ? session.cancelSync(sourceId) : false;
     },
 
     openSettingsPanel(initialTab = 'sync') {
@@ -530,43 +593,43 @@ export function createPluginController(options: PluginControllerOptions): FolioC
       }
       const session = app.getSession();
       if (currentSurface.kind === 'import_picker' && session) {
-        runtime.runFork(withClock(session.cancelPickerScanIfNeeded()));
+        runtime.runFork(withClock(session.cancelPickerScanIfNeeded(currentSurface.sourceId)));
       }
       app.store.setUiSurface({ kind: 'closed' });
     },
 
-    async openImportPicker(slashEventUuid) {
+    async openImportPicker(sourceId, slashEventUuid) {
       if (disposed) {
         return makePickerInterruptedError();
       }
       const session = app.getSession();
       if (!session) {
         const snap = app.store.getSnapshot();
-        const isUnsupported = snap.lifecycle.status === 'unsupported_graph';
+        const isUnsupported = snap.graph.status === 'unsupported_graph';
         return makePickerError(
           snap.locale,
           isUnsupported ? 'unsupported_graph' : 'booting',
           isUnsupported ? { kind: 'picker_unsupported_graph' } : { kind: 'picker_booting' },
         );
       }
-      const exit = await runExit(session.openImportPicker(slashEventUuid));
+      const exit = await runExit(session.openImportPicker(sourceId, slashEventUuid));
       return Exit.isSuccess(exit) ? exit.value : makePickerInterruptedError();
     },
 
-    loadLocalAnchoredReferences() {
+    loadLocalAnchoredReferences(sourceId) {
       if (disposed) {
         return Promise.resolve(new Map());
       }
       const session = app.getSession();
       return runOrThrow(
         session
-          ? session.loadLocalAnchoredReferences()
-          : loadAnchoredReferenceIndex().pipe(Effect.orDie),
+          ? session.loadLocalAnchoredReferences(sourceId)
+          : loadAnchoredReferenceIndex(sourceId).pipe(Effect.orDie),
         () => new Map(),
       );
     },
 
-    async confirmImport(remoteDocId, titleHint) {
+    async confirmImport(sourceId, remoteDocId, titleHint) {
       if (disposed) {
         return makeConfirmInterruptedError();
       }
@@ -576,11 +639,18 @@ export function createPluginController(options: PluginControllerOptions): FolioC
           kind: 'import_unavailable_not_ready',
         });
       }
-      const exit = await runExit(session.confirmImport(remoteDocId, titleHint));
+      const exit = await runExit(session.confirmImport(sourceId, remoteDocId, titleHint));
       return Exit.isSuccess(exit) ? exit.value : makeConfirmInterruptedError();
     },
 
-    rebuildCatalogCache: () => runSessionVoid((s) => s.rebuildCatalogCache()),
+    rebuildCatalogCache: (sourceId) => runSessionVoid((s) => s.rebuildCatalogCache(sourceId)),
+
+    loadSourceCollections(sourceId) {
+      const session = disposed ? null : app.getSession();
+      return session
+        ? runOrThrow(session.loadSourceCollections(sourceId), () => [])
+        : Promise.resolve([]);
+    },
 
     dispose() {
       if (disposePromise !== null) {

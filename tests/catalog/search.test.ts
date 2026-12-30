@@ -212,4 +212,64 @@ describe('filterAndRankCatalog', () => {
     expect(filterAndRankCatalog([entryWithExtra], new Map(), 'secret')).toEqual([]);
     expect(filterAndRankCatalog([entryWithExtra], new Map(), 'clean')).toHaveLength(1);
   });
+
+  it('indexes Zotero collections, DOI, ISBN (with and without hyphens), citationKey, and sourceItemUrl with exact identifier tier >= 2', () => {
+    const entries: CatalogEntry[] = [
+      makeEntry({
+        remoteDocId: 'z-1',
+        title: 'Effective Java',
+        sourceItemUrl: 'zotero://select/library/items/Z1ITEM',
+        collections: ['Programming/Java', 'Favorites'],
+        doi: '10.1000/ABC-123',
+        isbn: '978-0-13-468599-1',
+        citationKey: 'Bloch2018',
+        sortTimestampMs: 100,
+      }),
+      makeEntry({
+        remoteDocId: 'z-sub',
+        title: 'Citation Index Notes',
+        doi: '10.1000/abc-123-extended',
+        tags: ['bloch2018-ref', '9780134685991-copy'],
+        sortTimestampMs: 9000,
+      }),
+      makeEntry({
+        remoteDocId: 'z-title-prefix',
+        title: 'Bloch2018 Summary',
+        sortTimestampMs: 50,
+      }),
+    ];
+
+    expect(
+      filterAndRankCatalog(entries, new Map(), 'programming/java').map((r) => r.entry.remoteDocId),
+    ).toEqual(['z-1']);
+    expect(
+      filterAndRankCatalog(entries, new Map(), 'z1item').map((r) => r.entry.remoteDocId),
+    ).toEqual(['z-1']);
+
+    expect(
+      filterAndRankCatalog(entries, new Map(), '10.1000/abc-123').map((r) => r.entry.remoteDocId),
+    ).toEqual(['z-1', 'z-sub']);
+
+    expect(
+      filterAndRankCatalog(entries, new Map(), '9780134685991').map((r) => r.entry.remoteDocId),
+    ).toEqual(['z-1', 'z-sub']);
+    expect(
+      filterAndRankCatalog(entries, new Map(), '978-0-13-468599-1').map((r) => r.entry.remoteDocId),
+    ).toEqual(['z-1']);
+    const hyphenlessEntry = makeEntry({
+      remoteDocId: 'z-plain-isbn',
+      title: 'Clean Code',
+      isbn: '9780132350884',
+      sortTimestampMs: 100,
+    });
+    expect(
+      filterAndRankCatalog([hyphenlessEntry], new Map(), '978-0-13-235088-4').map(
+        (r) => r.entry.remoteDocId,
+      ),
+    ).toEqual(['z-plain-isbn']);
+
+    expect(
+      filterAndRankCatalog(entries, new Map(), 'bloch2018').map((r) => r.entry.remoteDocId),
+    ).toEqual(['z-title-prefix', 'z-1', 'z-sub']);
+  });
 });

@@ -2,7 +2,12 @@ import * as Cause from 'effect/Cause';
 import * as Clock from 'effect/Clock';
 import * as Effect from 'effect/Effect';
 import * as Exit from 'effect/Exit';
-import type { GraphSharedConfigV2 } from '../config/graph-config';
+import type {
+  GraphSharedConfigV3,
+  ReadwiseAdmissionRules,
+  ReadwiseImportRules,
+  ZoteroAdmissionRules,
+} from '../config/graph-config';
 import {
   DEFAULT_STARTUP_DELAY_SECONDS,
   MIN_POLL_INTERVAL_MINUTES,
@@ -10,27 +15,46 @@ import {
 } from '../config/local-config';
 import { validateAndResolveConfig, type ValidationIssue } from '../config/validator';
 import { redactError } from '../dev/redact';
-import type { GraphSchemaCatalog, UserFacingError } from '../domain/types';
-import type { ErrorDescriptor } from '../i18n/descriptors';
+import type { GraphSchemaCatalog, SourceId, UserFacingError } from '../domain/types';
+import { SOURCE_ERROR_CODES, type ErrorDescriptor } from '../i18n/descriptors';
 import type { SupportedLocale } from '../i18n/locale';
 import { saveSharedConfig } from '../logseq/config-page-repo';
 import type { LogseqSdk } from '../logseq/logseq-sdk';
 import { provisionSchemaAndMounts } from '../logseq/schema-manager';
 import { loadSchemaCatalog } from '../logseq/snapshot-loader';
-import { SourceAuthError, type SourceAdapter } from '../sources/types';
-import { buildTokenSecrets } from './write-session';
+import {
+  SourceAuthError,
+  type SourceAdapter,
+  type SourceCredentials,
+  type VerifyCredentialsResult,
+} from '../sources/types';
+import { buildTokenSecrets, mapSourceAuthDescriptor } from './write-session';
 
-export interface LocalPrefsInput {
-  readonly readwiseAccessToken: string;
+export interface SaveReadwiseSourceSettingsInput {
+  readonly token?: string;
   readonly autoSyncEnabled?: boolean;
-  readonly pollIntervalMinutes: number;
+  readonly pollIntervalMinutes?: number;
   readonly startupDelaySeconds?: number;
+  readonly admission?: ReadwiseAdmissionRules;
+  readonly importRules?: ReadwiseImportRules;
 }
 
-export type InitializeAndEnableResult =
+export interface SaveZoteroSourceSettingsInput {
+  readonly token?: string;
+  readonly autoSyncEnabled?: boolean;
+  readonly pollIntervalMinutes?: number;
+  readonly startupDelaySeconds?: number;
+  readonly admission?: ZoteroAdmissionRules;
+}
+
+export type SaveSourceSettingsInput =
+  | SaveReadwiseSourceSettingsInput
+  | SaveZoteroSourceSettingsInput;
+
+export type SaveSchemaResult =
   | {
       readonly ok: true;
-      readonly config: GraphSharedConfigV2;
+      readonly config: GraphSharedConfigV3;
       readonly configPageUuid: string;
     }
   | {
@@ -39,17 +63,37 @@ export type InitializeAndEnableResult =
       readonly issues?: readonly ValidationIssue[];
     };
 
-export type SaveConfigResult =
+export type SaveSourceSettingsResult =
   | {
       readonly ok: true;
-      readonly config: GraphSharedConfigV2;
-      readonly configPageUuid: string;
+      readonly sourceId: SourceId;
+      readonly config: GraphSharedConfigV3;
+      readonly localState: PerGraphLocalState;
+      readonly verified: VerifyCredentialsResult | null;
     }
   | {
       readonly ok: false;
+      readonly sourceId: SourceId;
       readonly error: UserFacingError;
-      readonly issues?: readonly ValidationIssue[];
     };
+
+export type SourceCredentialTestResult =
+  | VerifyCredentialsResult
+  | {
+      readonly ok: false;
+      readonly code?: string;
+      readonly message: string;
+      readonly error?: UserFacingError;
+    };
+
+export type MakeUserErrorFn = (
+  code: string,
+  descriptor: ErrorDescriptor,
+  recoverable: boolean,
+  nowMs: number,
+  secrets?: readonly string[],
+  rawDetail?: string,
+) => UserFacingError;
 
 export function clampPollIntervalMinutes(minutes: number): number {
   if (!Number.isFinite(minutes)) {
@@ -65,93 +109,45 @@ export function clampStartupDelaySeconds(seconds: number): number {
   return Math.max(0, Math.floor(seconds));
 }
 
-export interface ConfigSavePipelineParams {
+export interface SchemaSavePipelineParams {
   readonly mode: 'initialize' | 'save_config';
-  readonly sourceAdapter: Pick<SourceAdapter, 'verifyCredentials'>;
-  readonly draftConfig: GraphSharedConfigV2;
-  readonly verifyToken: boolean;
-  readonly nextToken: string;
+  readonly draftConfig: GraphSharedConfigV3;
   readonly existingConfigPageUuid: string | null;
   readonly locale: SupportedLocale;
-  readonly nextLocalState: PerGraphLocalState;
-  readonly persistLocalState: (
-    configPageUuid: string,
-    nextState: PerGraphLocalState,
-  ) => Effect.Effect<void, unknown>;
   readonly onSchemaCatalogLoaded: (catalog: GraphSchemaCatalog) => void;
-  readonly makeError: (
-    code: string,
-    descriptor: ErrorDescriptor,
-    recoverable: boolean,
-    nowMs: number,
-    secrets?: readonly string[],
-    rawDetail?: string,
-  ) => UserFacingError;
+  readonly makeError: MakeUserErrorFn;
 }
 
-export type ConfigSavePipelineResult =
+export type SchemaSavePipelineResult =
   | {
       readonly ok: true;
-      readonly config: GraphSharedConfigV2;
+      readonly config: GraphSharedConfigV3;
       readonly configPageUuid: string;
-      readonly localState: PerGraphLocalState;
       readonly schemaCatalog: GraphSchemaCatalog;
     }
   | {
       readonly ok: false;
-      readonly stage: 'auth' | 'validation' | 'provision';
-      readonly isAuthFailure: boolean;
+      readonly stage: 'validation' | 'provision';
       readonly error: UserFacingError;
       readonly issues?: readonly ValidationIssue[];
     };
 
-export function executeConfigSavePipeline(
-  params: ConfigSavePipelineParams,
-): Effect.Effect<ConfigSavePipelineResult, never, LogseqSdk> {
+export function executeSchemaSavePipeline(
+  params: SchemaSavePipelineParams,
+): Effect.Effect<SchemaSavePipelineResult, never, LogseqSdk> {
   return Effect.gen(function* () {
-    const secrets = buildTokenSecrets(params.nextToken);
-
-    if (params.verifyToken) {
-      const authExit = yield* Effect.exit(
-        params.sourceAdapter.verifyCredentials({ token: params.nextToken }),
-      );
-      if (Exit.isFailure(authExit)) {
-        if (Exit.hasInterrupts(authExit)) {
-          return yield* Effect.interrupt;
-        }
-        const error = Cause.squash(authExit.cause);
-        const isAuthFailure = error instanceof SourceAuthError;
-        const detail = redactError(error, secrets);
-        const nowMs = yield* Clock.currentTimeMillis;
-        return {
-          ok: false as const,
-          stage: 'auth' as const,
-          isAuthFailure,
-          error: params.makeError(
-            isAuthFailure ? error.code : 'TOKEN_VERIFY_FAILED',
-            isAuthFailure ? { kind: 'token_invalid' } : { kind: 'raw', detail },
-            true,
-            nowMs,
-            secrets,
-            detail,
-          ),
-        };
-      }
-    }
-
-    const provisionFailure = (error: unknown): Effect.Effect<ConfigSavePipelineResult> =>
+    const provisionFailure = (error: unknown): Effect.Effect<SchemaSavePipelineResult> =>
       Effect.map(Clock.currentTimeMillis, (nowMs) => {
-        const detail = redactError(error, secrets);
+        const detail = redactError(error);
         return {
           ok: false as const,
           stage: 'provision' as const,
-          isAuthFailure: false,
           error: params.makeError(
             params.mode === 'initialize' ? 'INIT_PROVISION_FAILED' : 'SAVE_CONFIG_FAILED',
             { kind: 'raw', detail },
             true,
             nowMs,
-            secrets,
+            [],
             detail,
           ),
         };
@@ -177,13 +173,11 @@ export function executeConfigSavePipeline(
       return {
         ok: false as const,
         stage: 'validation' as const,
-        isAuthFailure: false,
         error: params.makeError(
           'INVALID_CONFIG_BINDINGS',
           { kind: 'config_bindings_invalid', issues: validation.issues },
           true,
           nowMs,
-          secrets,
         ),
         issues: validation.issues,
       };
@@ -193,7 +187,7 @@ export function executeConfigSavePipeline(
       Effect.gen(function* () {
         const provisioned = yield* provisionSchemaAndMounts(params.draftConfig, catalog);
         const nowMs = yield* Clock.currentTimeMillis;
-        const configToSave: GraphSharedConfigV2 = {
+        const configToSave: GraphSharedConfigV3 = {
           ...provisioned.updatedConfig,
           updatedAt: new Date(nowMs).toISOString(),
         };
@@ -203,11 +197,9 @@ export function executeConfigSavePipeline(
           { locale: params.locale },
         );
         const refreshedCatalog = yield* loadSchemaCatalog();
-        yield* params.persistLocalState(saved.pageUuid, params.nextLocalState);
         return {
           config: configToSave,
           configPageUuid: saved.pageUuid,
-          localState: params.nextLocalState,
           schemaCatalog: refreshedCatalog,
         };
       }),
@@ -223,6 +215,122 @@ export function executeConfigSavePipeline(
     return {
       ok: true as const,
       ...provisionExit.value,
+    };
+  });
+}
+
+export interface SourceSavePersistResult {
+  readonly config: GraphSharedConfigV3;
+  readonly localState: PerGraphLocalState;
+}
+
+export interface SourceSavePipelineParams {
+  readonly sourceId: SourceId;
+  readonly sourceAdapter: Pick<SourceAdapter, 'verifyCredentials'> | undefined;
+  readonly verifyCredentials: boolean;
+  readonly credentials: SourceCredentials;
+  readonly persist: (
+    verified: VerifyCredentialsResult | null,
+  ) => Effect.Effect<SourceSavePersistResult, unknown, LogseqSdk>;
+  readonly makeError: MakeUserErrorFn;
+}
+
+export type SourceSavePipelineResult =
+  | {
+      readonly ok: true;
+      readonly config: GraphSharedConfigV3;
+      readonly localState: PerGraphLocalState;
+      readonly verified: VerifyCredentialsResult | null;
+    }
+  | {
+      readonly ok: false;
+      readonly stage: 'auth' | 'persist';
+      readonly isAuthFailure: boolean;
+      readonly error: UserFacingError;
+    };
+
+export function executeSourceSavePipeline(
+  params: SourceSavePipelineParams,
+): Effect.Effect<SourceSavePipelineResult, never, LogseqSdk> {
+  return Effect.gen(function* () {
+    const secrets = buildTokenSecrets(params.credentials.token);
+    let verified: VerifyCredentialsResult | null = null;
+
+    if (params.verifyCredentials) {
+      if (!params.sourceAdapter) {
+        const nowMs = yield* Clock.currentTimeMillis;
+        return {
+          ok: false as const,
+          stage: 'auth' as const,
+          isAuthFailure: false,
+          error: params.makeError(
+            SOURCE_ERROR_CODES.sourceNotConfigured,
+            { kind: 'source_not_configured', sourceId: params.sourceId },
+            true,
+            nowMs,
+            secrets,
+          ),
+        };
+      }
+
+      const authExit = yield* Effect.exit(
+        params.sourceAdapter.verifyCredentials(params.credentials),
+      );
+      if (Exit.isFailure(authExit)) {
+        if (Exit.hasInterrupts(authExit)) {
+          return yield* Effect.interrupt;
+        }
+        const error = Cause.squash(authExit.cause);
+        const isAuthFailure = error instanceof SourceAuthError;
+        const detail = redactError(error, secrets);
+        const nowMs = yield* Clock.currentTimeMillis;
+        return {
+          ok: false as const,
+          stage: 'auth' as const,
+          isAuthFailure,
+          error: params.makeError(
+            isAuthFailure ? error.code : 'TOKEN_VERIFY_FAILED',
+            isAuthFailure
+              ? mapSourceAuthDescriptor(params.sourceId, error)
+              : { kind: 'raw', detail },
+            true,
+            nowMs,
+            secrets,
+            detail,
+          ),
+        };
+      }
+      verified = authExit.value;
+    }
+
+    const persistExit = yield* Effect.exit(params.persist(verified));
+    if (Exit.isFailure(persistExit)) {
+      if (Exit.hasInterrupts(persistExit)) {
+        return yield* Effect.interrupt;
+      }
+      const error = Cause.squash(persistExit.cause);
+      const detail = redactError(error, secrets);
+      const nowMs = yield* Clock.currentTimeMillis;
+      return {
+        ok: false as const,
+        stage: 'persist' as const,
+        isAuthFailure: false,
+        error: params.makeError(
+          'SAVE_SOURCE_SETTINGS_FAILED',
+          { kind: 'raw', detail },
+          true,
+          nowMs,
+          secrets,
+          detail,
+        ),
+      };
+    }
+
+    return {
+      ok: true as const,
+      config: persistExit.value.config,
+      localState: persistExit.value.localState,
+      verified,
     };
   });
 }

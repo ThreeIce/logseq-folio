@@ -1,7 +1,7 @@
 import type { ILSPluginUser, PageEntity } from '@logseq/libs/dist/LSPlugin';
 import { describe, expect, it, vi } from 'vitest';
 import { makeContainerMapKey } from '../../src/domain/anchors';
-import { BUILTIN_CLASS_IDENTS, INTERNAL_PROPS, PROP_SPECS, TAG_SPECS } from '../../src/domain/schema-specs';
+import { BUILTIN_CLASS_IDENTS, DEFAULT_PROP_TARGETS, INTERNAL_PROPS, TAG_SPECS } from '../../src/domain/schema-specs';
 import { LogseqSdk } from '../../src/logseq/logseq-sdk';
 import {
   loadAnchoredReferenceIndex,
@@ -18,7 +18,7 @@ describe('snapshot-loader', () => {
       {
         id: 101,
         uuid: 'prop-author-uuid',
-        ident: PROP_SPECS.author.defaultIdent,
+        ident: DEFAULT_PROP_TARGETS.author.ident,
         title: 'Author',
         ':logseq.property/type': ':node',
         cardinality: ':db.cardinality/many',
@@ -27,7 +27,7 @@ describe('snapshot-loader', () => {
       {
         id: 102,
         uuid: 'prop-pubdate-uuid',
-        ident: PROP_SPECS.publishedDate.defaultIdent,
+        ident: DEFAULT_PROP_TARGETS['published-date'].ident,
         title: 'Published Date',
         ':logseq.property/type': ':date',
         cardinality: ':db.cardinality/one',
@@ -35,7 +35,7 @@ describe('snapshot-loader', () => {
       {
         id: 103,
         uuid: 'prop-savedat-uuid',
-        ident: PROP_SPECS.savedAt.defaultIdent,
+        ident: DEFAULT_PROP_TARGETS['saved-at'].ident,
         title: 'Saved At',
         ':logseq.property/type': ':datetime',
         cardinality: ':db.cardinality/one',
@@ -67,7 +67,7 @@ describe('snapshot-loader', () => {
       [
         {
           ':db/id': 101,
-          ':db/ident': PROP_SPECS.author.defaultIdent,
+          ':db/ident': DEFAULT_PROP_TARGETS.author.ident,
           ':logseq.property/hide-empty-value': true,
           ':logseq.property/classes': [{ ':db/id': 200, ':db/ident': ':user.class/Person' }],
         },
@@ -75,7 +75,7 @@ describe('snapshot-loader', () => {
       [
         {
           ':db/id': 102,
-          ':db/ident': PROP_SPECS.publishedDate.defaultIdent,
+          ':db/ident': DEFAULT_PROP_TARGETS['published-date'].ident,
           ':logseq.property/hide-empty-value': true,
         },
       ],
@@ -125,9 +125,9 @@ describe('snapshot-loader', () => {
           ':block/tags': [{ id: 202 }],
           [INTERNAL_PROPS.sourceAnchors.ident]: ['readwise-reader:doc:doc-1'],
           [INTERNAL_PROPS.syncFingerprint.ident]: 'readwise-reader=v1:aaaa:7',
-          [PROP_SPECS.author.defaultIdent]: [{ id: 501 }],
-          [PROP_SPECS.publishedDate.defaultIdent]: { id: 601 },
-          [PROP_SPECS.savedAt.defaultIdent]: 1796466030000,
+          [DEFAULT_PROP_TARGETS.author.ident]: [{ id: 501 }],
+          [DEFAULT_PROP_TARGETS['published-date'].ident]: { id: 601 },
+          [DEFAULT_PROP_TARGETS['saved-at'].ident]: 1796466030000,
         },
       ],
       [
@@ -237,9 +237,9 @@ describe('snapshot-loader', () => {
 
     const snapshot = await runEffect(
       loadGraphSnapshot([
-        PROP_SPECS.author.defaultIdent,
-        PROP_SPECS.publishedDate.defaultIdent,
-        PROP_SPECS.savedAt.defaultIdent,
+        DEFAULT_PROP_TARGETS.author.ident,
+        DEFAULT_PROP_TARGETS['published-date'].ident,
+        DEFAULT_PROP_TARGETS['saved-at'].ident,
       ]),
       LogseqSdk.layer(sdk),
     );
@@ -255,20 +255,20 @@ describe('snapshot-loader', () => {
     expect(queries[2]).toContain(BUILTIN_CLASS_IDENTS.page);
     expect(queries[3]).toContain(BUILTIN_CLASS_IDENTS.page);
 
-    const authorProp = snapshot.schema.propertiesByIdent.get(PROP_SPECS.author.defaultIdent);
+    const authorProp = snapshot.schema.propertiesByIdent.get(DEFAULT_PROP_TARGETS.author.ident);
     expect(authorProp?.cardinality).toBe('many');
     expect(authorProp?.classes).toEqual([':user.class/Person']);
     expect(authorProp?.hideEmptyValue).toBe(true);
 
-    const pubDateProp = snapshot.schema.propertiesByIdent.get(PROP_SPECS.publishedDate.defaultIdent);
+    const pubDateProp = snapshot.schema.propertiesByIdent.get(DEFAULT_PROP_TARGETS['published-date'].ident);
     expect(pubDateProp?.cardinality).toBe('one');
 
     const authorTag = snapshot.schema.tagsByIdent.get(':user.class/Author');
     expect(authorTag?.extendsIdents).toEqual([':user.class/Person']);
     const refTag = snapshot.schema.tagsByIdent.get(TAG_SPECS.reference.defaultIdent);
     expect(refTag?.propertyIdents).toEqual([
-      PROP_SPECS.author.defaultIdent,
-      PROP_SPECS.publishedDate.defaultIdent,
+      DEFAULT_PROP_TARGETS.author.ident,
+      DEFAULT_PROP_TARGETS['published-date'].ident,
     ]);
 
     expect(snapshot.configPage?.uuid).toBe('cfg-uuid');
@@ -277,9 +277,9 @@ describe('snapshot-loader', () => {
     const winningPage = snapshot.pagesBySourceAnchor.get('readwise-reader:doc:doc-1');
     expect(winningPage?.entityId).toBe(401);
     expect(winningPage?.uuid).toBe('ref-page-earlier-uuid');
-    expect(winningPage?.publicProps.get(PROP_SPECS.publishedDate.defaultIdent)).toBe('2026-12-05');
-    expect(winningPage?.publicProps.get(PROP_SPECS.savedAt.defaultIdent)).toBe(1796466030000);
-    expect(winningPage?.publicProps.get(PROP_SPECS.author.defaultIdent)).toEqual([501]);
+    expect(winningPage?.publicProps.get(DEFAULT_PROP_TARGETS['published-date'].ident)).toBe('2026-12-05');
+    expect(winningPage?.publicProps.get(DEFAULT_PROP_TARGETS['saved-at'].ident)).toBe(1796466030000);
+    expect(winningPage?.publicProps.get(DEFAULT_PROP_TARGETS.author.ident)).toEqual([501]);
 
     const winningContainer = snapshot.containersByPageAndRole.get(
       makeContainerMapKey(401, 'highlights'),
@@ -398,7 +398,7 @@ describe('snapshot-loader', () => {
           {
             id: 322,
             uuid: 'p-title',
-            ident: PROP_SPECS.title.defaultIdent,
+            ident: DEFAULT_PROP_TARGETS.title.ident,
             title: 'Title',
             ':logseq.property/type': 'default',
             cardinality: ':db.cardinality/one',
@@ -407,7 +407,7 @@ describe('snapshot-loader', () => {
           {
             id: 328,
             uuid: 'p-reader-url',
-            ident: PROP_SPECS.docReaderUrl.defaultIdent,
+            ident: DEFAULT_PROP_TARGETS['reader-url'].ident,
             title: 'Reader URL',
             ':logseq.property/type': 'url',
             cardinality: ':db.cardinality/one',
@@ -433,10 +433,10 @@ describe('snapshot-loader', () => {
               `{${INTERNAL_PROPS.syncFingerprint.ident} [:db/id :block/title :block/content]}`,
             );
             const usesNestedTitle = query.includes(
-              `{${PROP_SPECS.title.defaultIdent} [:db/id :block/title :block/content]}`,
+              `{${DEFAULT_PROP_TARGETS.title.ident} [:db/id :block/title :block/content]}`,
             );
             const usesNestedUrl = query.includes(
-              `{${PROP_SPECS.docReaderUrl.defaultIdent} [:db/id :block/title :block/content]}`,
+              `{${DEFAULT_PROP_TARGETS['reader-url'].ident} [:db/id :block/title :block/content]}`,
             );
             return [
               [
@@ -482,8 +482,8 @@ describe('snapshot-loader', () => {
 
     const snapshot = await runEffect(
       loadGraphSnapshot([
-        PROP_SPECS.title.defaultIdent,
-        PROP_SPECS.docReaderUrl.defaultIdent,
+        DEFAULT_PROP_TARGETS.title.ident,
+        DEFAULT_PROP_TARGETS['reader-url'].ident,
       ]),
       LogseqSdk.layer(sdk),
     );
@@ -492,10 +492,10 @@ describe('snapshot-loader', () => {
     expect(page?.entityId).toBe(335);
     expect(page?.sourceAnchors).toEqual(['readwise-reader:doc:01h5v2jjz2v106yfyy3t3wg2hv']);
     expect(page?.syncFingerprint).toBe('readwise-reader=v1:efbdf49ed7c91d93:17f');
-    expect(page?.publicProps.get(PROP_SPECS.title.defaultIdent)).toBe(
+    expect(page?.publicProps.get(DEFAULT_PROP_TARGETS.title.ident)).toBe(
       'The 4 Levels of Personal Knowledge Management',
     );
-    expect(page?.publicProps.get(PROP_SPECS.docReaderUrl.defaultIdent)).toBe(
+    expect(page?.publicProps.get(DEFAULT_PROP_TARGETS['reader-url'].ident)).toBe(
       'https://read.readwise.io/read/01h5v2jjz2v106yfyy3t3wg2hv',
     );
 
@@ -564,5 +564,44 @@ describe('snapshot-loader', () => {
       uuid: 'ref-plain-uuid',
       title: 'Plain Anchor Page',
     });
+  });
+
+  it('reconstructs canonical namespace paths from :block/parent chain stopping at built-in roots, guarding cycles, and avoiding bare leaf collisions', async () => {
+    const sdk = {
+      Editor: {
+        getAllProperties: vi.fn(async () => []),
+        getAllTags: vi.fn(async () => []),
+      },
+      DB: {
+        datascriptQuery: vi.fn(async (query: string) => {
+          if (query.includes(':block/journal-day')) {
+            expect(query).toContain(':block/parent');
+            expect(query).toContain(':logseq.property/built-in?');
+            return [
+              [{ ':db/id': 186, ':block/uuid': 'u-lib', ':block/title': 'Library', ':logseq.property/built-in?': true }],
+              [{ ':db/id': 194, ':block/uuid': 'u-res', ':block/title': 'Research', ':block/parent': { id: 186 } }],
+              [{ ':db/id': 195, ':block/uuid': 'u-ai', ':block/title': 'AI', ':block/parent': { id: 194 } }],
+              [{ ':db/id': 196, ':block/uuid': 'u-agents', ':block/title': 'Agents', ':block/parent': { id: 195 } }],
+              [{ ':db/id': 197, ':block/uuid': 'u-design', ':block/title': 'Design', ':block/parent': { id: 186 } }],
+              [{ ':db/id': 198, ':block/uuid': 'u-uiux', ':block/title': 'UI／UX', ':block/parent': { id: 197 } }],
+              [{ ':db/id': 200, ':block/uuid': 'u-top-agents', ':block/title': 'Agents' }],
+              [{ ':db/id': 201, ':block/uuid': 'u-cyc-a', ':block/title': 'CycleA', ':block/parent': { id: 202 } }],
+              [{ ':db/id': 202, ':block/uuid': 'u-cyc-b', ':block/title': 'CycleB', ':block/parent': { id: 201 } }],
+            ];
+          }
+          return [];
+        }),
+      },
+    } as unknown as ILSPluginUser;
+
+    const snapshot = await runEffect(loadGraphSnapshot([]), LogseqSdk.layer(sdk));
+
+    expect(snapshot.pagesByLowerTitle.get('research')?.map((p) => p.entityId)).toEqual([194]);
+    expect(snapshot.pagesByLowerTitle.get('research/ai')?.map((p) => p.entityId)).toEqual([195]);
+    expect(snapshot.pagesByLowerTitle.get('research/ai/agents')?.map((p) => p.entityId)).toEqual([196]);
+    expect(snapshot.pagesByLowerTitle.get('design/ui／ux')?.map((p) => p.entityId)).toEqual([198]);
+    expect(snapshot.pagesByLowerTitle.get('agents')?.map((p) => p.entityId)).toEqual([200]);
+    expect(snapshot.pagesByLowerTitle.get('library/research')).toBeUndefined();
+    expect(snapshot.pagesByLowerTitle.get('cycleb/cyclea')?.map((p) => p.entityId)).toEqual([201]);
   });
 });

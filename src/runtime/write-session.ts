@@ -1,10 +1,10 @@
 import * as Clock from 'effect/Clock';
 import * as Effect from 'effect/Effect';
-import { extractPropEnablement, type GraphSharedConfigV2 } from '../config/graph-config';
+import type { GraphSharedConfigV3 } from '../config/graph-config';
 import { validateAndResolveConfig } from '../config/validator';
 import { redactText } from '../dev/redact';
 import { parseAnchorKey } from '../domain/anchors';
-import { getEnabledPropSpecs } from '../domain/schema-specs';
+import { DEFAULT_PROP_TARGETS, PUBLIC_PROP_SLOTS } from '../domain/schema-specs';
 import type {
   GraphSnapshot,
   PropValueType,
@@ -15,6 +15,7 @@ import type {
 import {
   redactDescriptor,
   redactWarning,
+  SOURCE_ERROR_CODES,
   type ErrorDescriptor,
   type SyncWarning,
   type UnsupportedGraphReason,
@@ -24,10 +25,12 @@ import { loadSharedConfig } from '../logseq/config-page-repo';
 import { checkDbGraph, type LogseqSdk, type LogseqSdkError } from '../logseq/logseq-sdk';
 import type { MutationExecutionContext, ResolvedTempRef } from '../logseq/mutation-executor';
 import { loadGraphSnapshot } from '../logseq/snapshot-loader';
+import type { SourceAuthError } from '../sources/types';
 
 export type GraphJobTerminalFailure =
   | {
       readonly kind: 'token_invalidated';
+      readonly sourceId: SourceId;
       readonly error: UserFacingError;
     }
   | {
@@ -36,6 +39,7 @@ export type GraphJobTerminalFailure =
     }
   | {
       readonly kind: 'invalid_config';
+      readonly configPageUuid: string;
       readonly error: UserFacingError;
     }
   | {
@@ -44,7 +48,8 @@ export type GraphJobTerminalFailure =
     };
 
 export interface PreparedGraphWriteSession {
-  readonly sharedConfig: GraphSharedConfigV2;
+  readonly sharedConfig: GraphSharedConfigV3;
+  readonly configPageUuid: string;
   readonly snapshot: GraphSnapshot;
   readonly bindings: ResolvedBindings;
   readonly warnings: readonly SyncWarning[];
@@ -53,8 +58,9 @@ export interface PreparedGraphWriteSession {
 }
 
 export interface PrepareGraphWriteSessionParams {
+  readonly sourceId: SourceId;
   readonly token: string;
-  readonly onConfigLoaded?: (config: GraphSharedConfigV2) => void;
+  readonly onConfigLoaded?: (config: GraphSharedConfigV3) => void;
 }
 
 export type PrepareGraphWriteSessionResult =
@@ -78,6 +84,19 @@ export function buildTokenSecrets(token: string): readonly string[] {
   return secrets;
 }
 
+export function mapSourceAuthDescriptor(
+  sourceId: SourceId,
+  error: Pick<SourceAuthError, 'code'>,
+): ErrorDescriptor {
+  if (error.code === SOURCE_ERROR_CODES.zoteroPermissionLibraryDenied) {
+    return { kind: 'zotero_permission_library_denied' };
+  }
+  if (sourceId === 'zotero' || error.code === SOURCE_ERROR_CODES.zoteroKeyInvalid) {
+    return { kind: 'zotero_key_invalid' };
+  }
+  return { kind: 'token_invalid' };
+}
+
 export function createRedactedUserError(
   code: string,
   descriptor: ErrorDescriptor,
@@ -95,14 +114,19 @@ export function createRedactedUserError(
   };
 }
 
-export function collectActiveBoundPropIdents(config: GraphSharedConfigV2): readonly string[] {
-  const activeSpecs = getEnabledPropSpecs(extractPropEnablement(config));
+export function collectActiveBoundPropIdents(config: GraphSharedConfigV3): readonly string[] {
   const idents: string[] = [];
   const seen = new Set<string>();
-  for (const spec of activeSpecs) {
-    const target = config.bindings.props[spec.slot].target;
+  for (const slot of PUBLIC_PROP_SLOTS) {
+    const slotCfg = config.bindings.props[slot];
+    if (!slotCfg.enabled) {
+      continue;
+    }
+    const target = slotCfg.target;
     const ident =
-      target.mode === 'existing' ? target.ident : (target.resolvedIdent ?? spec.defaultIdent);
+      target.mode === 'existing'
+        ? target.ident
+        : (target.resolvedIdent ?? DEFAULT_PROP_TARGETS[target.defaultKey].ident);
     if (ident.length > 0 && !seen.has(ident)) {
       seen.add(ident);
       idents.push(ident);
@@ -113,7 +137,7 @@ export function collectActiveBoundPropIdents(config: GraphSharedConfigV2): reado
 
 export function extractLocalSyncEvidence(
   snapshot: GraphSnapshot,
-  sourceId: SourceId = 'readwise-reader',
+  sourceId: SourceId,
 ): LocalSyncEvidence {
   const anchoredDocIds = new Set<string>();
   const docIdsByPageEntityId = new Map<number, Set<string>>();
@@ -240,6 +264,7 @@ export function prepareGraphWriteSession(
         ok: false as const,
         failure: {
           kind: 'invalid_config' as const,
+          configPageUuid: loadedConfig.pageUuid,
           error: createRedactedUserError(
             'INVALID_GRAPH_CONFIG',
             {
@@ -272,6 +297,7 @@ export function prepareGraphWriteSession(
         ok: false as const,
         failure: {
           kind: 'invalid_config' as const,
+          configPageUuid: loadedConfig.pageUuid,
           error: createRedactedUserError(
             'INVALID_CONFIG_BINDINGS',
             { kind: 'config_bindings_invalid', issues: validation.issues },
@@ -289,9 +315,12 @@ export function prepareGraphWriteSession(
         ok: false as const,
         failure: {
           kind: 'token_invalidated' as const,
+          sourceId: params.sourceId,
           error: createRedactedUserError(
-            'READER_AUTH_INVALID',
-            { kind: 'token_missing' },
+            params.sourceId === 'zotero'
+              ? SOURCE_ERROR_CODES.zoteroKeyInvalid
+              : 'READER_AUTH_INVALID',
+            { kind: 'token_missing', sourceId: params.sourceId },
             true,
             nowMs,
             secrets,
@@ -304,6 +333,7 @@ export function prepareGraphWriteSession(
       ok: true as const,
       session: {
         sharedConfig,
+        configPageUuid: loadedConfig.pageUuid,
         snapshot,
         bindings: validation.resolved,
         warnings: validation.warnings.map((warning) => redactWarning(warning, secrets)),

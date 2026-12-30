@@ -1,170 +1,46 @@
-import { useEffect, useState } from 'preact/hooks';
-import type { CatalogFreshnessState, CatalogSnapshotView } from '../catalog/types';
-import type {
-  ReadwiseAdmissionRules,
-  ReadwiseImportRules,
-} from '../config/graph-config';
+import { useEffect, useRef, useState } from 'preact/hooks';
+import type { CatalogSnapshotView } from '../catalog/types';
+import type { ReadwiseSourceConfig } from '../config/graph-config';
 import { MIN_POLL_INTERVAL_MINUTES } from '../config/local-config';
-import { formatProgress, formatUserError, type I18nDictionary } from '../i18n/dictionary';
-import type { SupportedLocale } from '../i18n/locale';
-import type { TokenTestResult } from '../runtime/folio-controller';
+import type { GraphLifecycleState, SourceLifecycleState } from '../domain/types';
+import { formatUserError } from '../i18n/dictionary';
+import type { SourceCredentialTestResult } from '../runtime/folio-controller';
 import { useI18n } from './i18n';
+import { FlatSwitch, formatCacheTime, summarizeCatalogFreshness } from './source-controls';
 import { getProgressResumeAtMs, useCountdownNow } from './useCountdownNow';
 
 const READWISE_ACCESS_TOKEN_URL = 'https://readwise.io/access_token';
 
 export interface ReadwiseTabProps {
   readonly graphKey: string | null;
+  readonly graphStatus: GraphLifecycleState['status'];
   readonly token: string;
   readonly pollIntervalMinutes: number;
-  readonly admission: ReadwiseAdmissionRules;
-  readonly importRules: ReadwiseImportRules;
+  readonly admission: ReadwiseSourceConfig['admission'];
+  readonly importRules: ReadwiseSourceConfig['importRules'];
+  readonly sourceState: SourceLifecycleState;
   readonly catalog: CatalogSnapshotView;
   readonly disabled?: boolean;
   readonly canRebuildCatalog: boolean;
   readonly onTokenChange: (next: string) => void;
   readonly onPollIntervalChange: (next: number) => void;
-  readonly onTestToken: (token: string) => Promise<TokenTestResult>;
-  readonly onAdmissionChange: (next: ReadwiseAdmissionRules) => void;
-  readonly onImportRulesChange: (next: ReadwiseImportRules) => void;
+  readonly onTestToken: (token: string) => Promise<SourceCredentialTestResult>;
+  readonly onAdmissionChange: (next: ReadwiseSourceConfig['admission']) => void;
+  readonly onImportRulesChange: (next: ReadwiseSourceConfig['importRules']) => void;
   readonly onRebuildCatalogCache: () => Promise<void>;
+  readonly onGoToSchema: () => void;
   readonly onOpenExternalLink?: (url: string) => void;
-}
-
-interface CacheStatusSummary {
-  readonly dotClass: string | null;
-  readonly label: string;
-  readonly detail: string | null;
-  readonly docCount: number;
-  readonly isEmpty: boolean;
-  readonly isActiveScan: boolean;
-  readonly isRebuilding: boolean;
-  readonly errorMessage: string | null;
-}
-
-function formatCacheTime(iso: string | null | undefined): string {
-  if (!iso) {
-    return '—';
-  }
-  const timestamp = Date.parse(iso);
-  if (Number.isNaN(timestamp)) {
-    return iso;
-  }
-  const d = new Date(timestamp);
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mi = String(d.getMinutes()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd} ${hh}:${mi}`;
-}
-
-function summarizeCatalogFreshness(
-  freshness: CatalogFreshnessState,
-  entryCount: number,
-  locale: SupportedLocale,
-  cacheFreshness: I18nDictionary['readwise']['cacheFreshness'],
-  nowMs?: number,
-): CacheStatusSummary {
-  switch (freshness.kind) {
-    case 'empty':
-      return {
-        dotClass: null,
-        label: cacheFreshness.empty,
-        detail: null,
-        docCount: entryCount,
-        isEmpty: true,
-        isActiveScan: false,
-        isRebuilding: false,
-        errorMessage: null,
-      };
-    case 'cold_phase1_library':
-    case 'cold_phase2_annotations':
-    case 'cold_full_all':
-    case 'expanding_feed':
-      return {
-        dotClass: 'folio-dot--run',
-        label: cacheFreshness.fetching,
-        detail: formatProgress(locale, freshness.detail, nowMs),
-        docCount: Math.max(entryCount, freshness.loadedCount),
-        isEmpty: false,
-        isActiveScan: true,
-        isRebuilding: false,
-        errorMessage: null,
-      };
-    case 'refreshing_incremental':
-      return {
-        dotClass: 'folio-dot--run',
-        label: cacheFreshness.refreshing,
-        detail: null,
-        docCount: Math.max(entryCount, freshness.loadedCount),
-        isEmpty: false,
-        isActiveScan: false,
-        isRebuilding: false,
-        errorMessage: null,
-      };
-    case 'rebuilding':
-      return {
-        dotClass: 'folio-dot--run',
-        label: cacheFreshness.rebuilding,
-        detail: formatProgress(locale, freshness.detail, nowMs),
-        docCount: freshness.loadedCount,
-        isEmpty: false,
-        isActiveScan: true,
-        isRebuilding: true,
-        errorMessage: null,
-      };
-    case 'ready':
-      return {
-        dotClass: freshness.lastError ? 'folio-dot--err' : 'folio-dot--ok',
-        label:
-          freshness.completeness === 'complete'
-            ? cacheFreshness.readyComplete
-            : cacheFreshness.readyPartial,
-        detail:
-          freshness.completeness === 'phase1_library_only'
-            ? cacheFreshness.readyPartialDetail
-            : null,
-        docCount: Math.max(entryCount, freshness.loadedCount),
-        isEmpty: false,
-        isActiveScan: false,
-        isRebuilding: false,
-        errorMessage: freshness.lastError ? formatUserError(locale, freshness.lastError) : null,
-      };
-  }
-}
-
-interface FlatSwitchProps {
-  readonly label: string;
-  readonly checked: boolean;
-  readonly disabled: boolean;
-  readonly onChange: (checked: boolean) => void;
-}
-
-function FlatSwitch(props: FlatSwitchProps) {
-  const { label, checked, disabled, onChange } = props;
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      class="folio-switch"
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-    >
-      <span class="folio-switch-knob" />
-    </button>
-  );
 }
 
 export function ReadwiseTab(props: ReadwiseTabProps) {
   const {
     graphKey,
+    graphStatus,
     token,
     pollIntervalMinutes,
     admission,
     importRules,
+    sourceState,
     catalog,
     disabled = false,
     canRebuildCatalog,
@@ -174,6 +50,7 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
     onAdmissionChange,
     onImportRulesChange,
     onRebuildCatalogCache,
+    onGoToSchema,
     onOpenExternalLink,
   } = props;
   const { locale, t } = useI18n();
@@ -193,6 +70,12 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
     | { readonly status: 'error'; readonly detail: string }
   >({ status: 'idle' });
 
+  const testSeqRef = useRef(0);
+  const latestTokenRef = useRef(token);
+  latestTokenRef.current = token;
+  const latestGraphKeyRef = useRef(graphKey);
+  latestGraphKeyRef.current = graphKey;
+
   useEffect(() => {
     setTokenTest({ status: 'idle' });
   }, [token, graphKey]);
@@ -202,12 +85,24 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
   }, [graphKey]);
 
   const handleTestClick = async () => {
+    const seq = testSeqRef.current + 1;
+    testSeqRef.current = seq;
+    const requestedToken = token;
+    const requestedGraphKey = graphKey;
     setTokenTest({ status: 'testing' });
-    const result = await onTestToken(token);
+    const result = await onTestToken(requestedToken);
+    if (
+      testSeqRef.current !== seq ||
+      latestTokenRef.current !== requestedToken ||
+      latestGraphKeyRef.current !== requestedGraphKey
+    ) {
+      return;
+    }
     if (result.ok) {
       setTokenTest({ status: 'ok' });
     } else {
-      setTokenTest({ status: 'error', message: result.message });
+      const message = result.error ? formatUserError(locale, result.error) : result.message;
+      setTokenTest({ status: 'error', message });
     }
   };
 
@@ -270,8 +165,19 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
     ? t.readwise.importSettings.scopeIncludesPureFeed
     : t.readwise.importSettings.scopeExcludesPureFeed;
 
+  const showSchemaBanner = graphStatus !== 'ready' && graphStatus !== 'unsupported_graph';
+
   return (
     <div class="folio-groups">
+      {showSchemaBanner && (
+        <div class="folio-notice folio-schema-banner" role="status">
+          <span>{t.schema.schemaNotInitializedHint}</span>
+          <button type="button" class="folio-btn folio-btn--sm" onClick={onGoToSchema}>
+            {t.schema.goToSchema}
+          </button>
+        </div>
+      )}
+
       <section class="folio-group" aria-label={t.readwise.connection.sectionTitle}>
         <div class="folio-group-head">
           <span class="folio-group-title">{t.readwise.connection.sectionTitle}</span>
@@ -339,6 +245,14 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
               {t.readwise.connection.testError(tokenTest.message)}
             </div>
           )}
+          {tokenTest.status === 'idle' &&
+            sourceState.status === 'disconnected' &&
+            sourceState.reason === 'token_invalidated' &&
+            sourceState.lastError && (
+              <div class="folio-notice folio-notice--err" role="alert">
+                {formatUserError(locale, sourceState.lastError)}
+              </div>
+            )}
         </div>
       </section>
 

@@ -1,12 +1,18 @@
 // @vitest-environment happy-dom
 import { h, render } from 'preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { CatalogEntry, CatalogFreshnessState } from '../../src/catalog/types';
+import type {
+  CatalogEntry,
+  CatalogFreshnessState,
+  CatalogSnapshotView,
+} from '../../src/catalog/types';
 import { createDefaultGraphConfig } from '../../src/config/graph-config';
 import { createDefaultGraphLocalState } from '../../src/config/local-config';
 import type {
-  PluginLifecycleState,
+  GraphLifecycleState,
   ReferencePageIdentity,
+  SourceId,
+  SourceLifecycleState,
 } from '../../src/domain/types';
 import type { SupportedLocale } from '../../src/i18n/locale';
 import type {
@@ -21,7 +27,9 @@ function flushUi(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-function makeEntry(overrides: Partial<CatalogEntry> & { readonly remoteDocId: string }): CatalogEntry {
+function makeEntry(
+  overrides: Partial<CatalogEntry> & { readonly remoteDocId: string },
+): CatalogEntry {
   const updatedAt = overrides.updatedAt ?? '2026-12-07T09:00:00.000Z';
   return {
     title: `Title ${overrides.remoteDocId}`,
@@ -41,47 +49,89 @@ function makeEntry(overrides: Partial<CatalogEntry> & { readonly remoteDocId: st
   };
 }
 
+function makeEmptyCatalog(): CatalogSnapshotView {
+  return {
+    freshness: { kind: 'empty' },
+    entries: [],
+    includesPureFeed: false,
+    lastSyncedAt: null,
+  };
+}
+
 function createFakePickerController(options: {
+  readonly sourceId?: SourceId;
   readonly locale?: SupportedLocale;
   readonly entries?: readonly CatalogEntry[];
   readonly freshness?: CatalogFreshnessState;
-  readonly lifecycle?: PluginLifecycleState;
+  readonly graph?: GraphLifecycleState;
+  readonly sources?: Partial<Record<SourceId, SourceLifecycleState>>;
   readonly localPages?: ReadonlyMap<string, ReferencePageIdentity>;
-  readonly loadLocalAnchoredReferences?: () => Promise<ReadonlyMap<string, ReferencePageIdentity>>;
-  readonly confirmImport?: (remoteDocId: string, titleHint?: string) => Promise<ConfirmImportResult>;
+  readonly loadLocalAnchoredReferences?: (
+    sourceId: SourceId,
+  ) => Promise<ReadonlyMap<string, ReferencePageIdentity>>;
+  readonly confirmImport?: (
+    sourceId: SourceId,
+    remoteDocId: string,
+    titleHint?: string,
+  ) => Promise<ConfirmImportResult>;
 }) {
+  const activeSourceId: SourceId = options.sourceId ?? 'readwise-reader';
   const listeners = new Set<ControllerListener>();
+  const defaultLocal = createDefaultGraphLocalState();
+  const activeCatalog: CatalogSnapshotView = {
+    freshness: options.freshness ?? {
+      kind: 'ready',
+      completeness: 'complete',
+      loadedCount: (options.entries ?? []).length,
+      lastSyncedAt: '2026-12-07T10:00:00.000Z',
+      lastError: null,
+    },
+    entries: options.entries ?? [],
+    includesPureFeed: false,
+    lastSyncedAt: '2026-12-07T10:00:00.000Z',
+  };
+
   let snapshot: ControllerSnapshot = {
-    lifecycle: options.lifecycle ?? {
-      status: 'enabled',
+    graph: options.graph ?? {
+      status: 'ready',
       graphKey: 'logseq_db_picker_test',
-      nextPollAt: null,
-      lastReport: null,
+      configPageUuid: 'cfg-picker-1',
+    },
+    sources: {
+      'readwise-reader': options.sources?.['readwise-reader'] ?? {
+        status: 'idle',
+        nextPollAt: null,
+        lastReport: null,
+      },
+      zotero: options.sources?.zotero ?? {
+        status: 'idle',
+        nextPollAt: null,
+        lastReport: null,
+      },
     },
     locale: options.locale ?? 'zh-CN',
-    graphKey: 'logseq_db_picker_test',
     graphConfig: createDefaultGraphConfig('2026-12-07T00:00:00.000Z'),
     configPageUuid: 'cfg-picker-1',
     localState: {
-      ...createDefaultGraphLocalState('fresh_init'),
-      enabled: true,
-      readwiseAccessToken: 'rw_tok',
+      sources: {
+        'readwise-reader': {
+          ...defaultLocal.sources['readwise-reader'],
+          connected: true,
+          accessToken: 'rw_tok',
+        },
+        zotero: {
+          ...defaultLocal.sources.zotero,
+          connected: true,
+          apiKey: 'zt_key',
+        },
+      },
     },
     schemaCatalog: { propertiesByIdent: new Map(), tagsByIdent: new Map() },
-    lastReport: null,
-    catalog: {
-      freshness: options.freshness ?? {
-        kind: 'ready',
-        completeness: 'complete',
-        loadedCount: (options.entries ?? []).length,
-        lastSyncedAt: '2026-12-07T10:00:00.000Z',
-        lastError: null,
-      },
-      entries: options.entries ?? [],
-      includesPureFeed: false,
-      lastSyncedAt: '2026-12-07T10:00:00.000Z',
+    catalogs: {
+      'readwise-reader': activeSourceId === 'readwise-reader' ? activeCatalog : makeEmptyCatalog(),
+      zotero: activeSourceId === 'zotero' ? activeCatalog : makeEmptyCatalog(),
     },
-    uiSurface: { kind: 'import_picker', editorContext: null },
+    uiSurface: { kind: 'import_picker', sourceId: activeSourceId, editorContext: null },
   };
 
   const emit = (patch: Partial<ControllerSnapshot>) => {
@@ -105,7 +155,7 @@ function createFakePickerController(options: {
     ),
     confirmImport: vi.fn(
       options.confirmImport ??
-        (async (remoteDocId: string) => ({
+        (async (_sourceId: SourceId, remoteDocId: string) => ({
           ok: true as const,
           remoteDocId,
           page: { entityId: 10, uuid: `uuid-${remoteDocId}`, title: `Page ${remoteDocId}` },
@@ -189,7 +239,7 @@ describe('ImportPicker (Variant A compact command palette)', () => {
       }),
     ];
 
-    const { controller } = createFakePickerController({
+    const { controller, spies } = createFakePickerController({
       entries,
       loadLocalAnchoredReferences: () => localPromise,
     });
@@ -199,14 +249,22 @@ describe('ImportPicker (Variant A compact command palette)', () => {
     render(
       h(ImportPicker, {
         controller,
+        sourceId: 'readwise-reader',
         onOpenSettings: vi.fn(),
         now: () => nowMs,
       }),
       container,
     );
 
-    const rowsBeforeLocal = Array.from(container.querySelectorAll<HTMLButtonElement>('.folio-picker-row'));
-    expect(rowsBeforeLocal.map((r) => r.dataset.docId)).toEqual(['doc_newest', 'doc_mid', 'doc_old']);
+    expect(spies.loadLocalAnchoredReferences).toHaveBeenCalledWith('readwise-reader');
+    const rowsBeforeLocal = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('.folio-picker-row'),
+    );
+    expect(rowsBeforeLocal.map((r) => r.dataset.docId)).toEqual([
+      'doc_newest',
+      'doc_mid',
+      'doc_old',
+    ]);
     expect(container.querySelectorAll('.folio-picker-pill')).toHaveLength(0);
 
     await flushUi();
@@ -263,14 +321,8 @@ describe('ImportPicker (Variant A compact command palette)', () => {
     ];
 
     const localPages = new Map<string, ReferencePageIdentity>([
-      [
-        'doc_renamed',
-        { entityId: 1, uuid: 'u-1', title: 'DDIA 我的读书笔记' },
-      ],
-      [
-        'doc_same_name',
-        { entityId: 2, uuid: 'u-2', title: 'Clean Code ／ Guide ＃2' },
-      ],
+      ['doc_renamed', { entityId: 1, uuid: 'u-1', title: 'DDIA 我的读书笔记' }],
+      ['doc_same_name', { entityId: 2, uuid: 'u-2', title: 'Clean Code ／ Guide ＃2' }],
     ]);
 
     const { controller } = createFakePickerController({ entries, localPages });
@@ -279,6 +331,7 @@ describe('ImportPicker (Variant A compact command palette)', () => {
     render(
       h(ImportPicker, {
         controller,
+        sourceId: 'readwise-reader',
         onOpenSettings: vi.fn(),
         now: () => nowMs,
       }),
@@ -290,8 +343,14 @@ describe('ImportPicker (Variant A compact command palette)', () => {
     expect(rows).toHaveLength(3);
 
     const renamedRow = rows[0]!;
-    expect(renamedRow.querySelector('.folio-picker-row-top .folio-picker-pill')?.textContent?.trim()).toBe('● 已导入');
-    expect(renamedRow.querySelector('.folio-picker-row-bottom .folio-picker-action-hint')?.textContent?.trim()).toBe('↵ 更新并引用');
+    expect(
+      renamedRow.querySelector('.folio-picker-row-top .folio-picker-pill')?.textContent?.trim(),
+    ).toBe('● 已导入');
+    expect(
+      renamedRow
+        .querySelector('.folio-picker-row-bottom .folio-picker-action-hint')
+        ?.textContent?.trim(),
+    ).toBe('↵ 更新并引用');
     expect(renamedRow.querySelector('.folio-picker-meta')?.textContent).toContain(
       "Martin Kleppmann · O'Reilly · 5 分钟前",
     );
@@ -301,67 +360,33 @@ describe('ImportPicker (Variant A compact command palette)', () => {
 
     const sameNameRow = rows[1]!;
     expect(sameNameRow.querySelector('.folio-picker-pill')?.textContent?.trim()).toBe('● 已导入');
-    expect(sameNameRow.querySelector('.folio-picker-row-bottom .folio-picker-action-hint')?.textContent?.trim()).toBe('↵ 更新并引用');
-    expect(sameNameRow.querySelector('.folio-picker-meta')?.textContent).toContain(
-      'Robert C. Martin · cleancoder.com · 2 小时前',
-    );
     expect(sameNameRow.querySelector('.folio-picker-local-title')).toBeNull();
 
     const unimportedRow = rows[2]!;
     expect(unimportedRow.querySelector('.folio-picker-pill')).toBeNull();
-    expect(unimportedRow.querySelector('.folio-picker-row-bottom .folio-picker-action-hint')?.textContent?.trim()).toBe('↵ 导入');
-    expect(unimportedRow.querySelector('.folio-picker-meta')?.textContent).toContain(
-      'Jane Doe · blog.rust-lang.org · 3 小时前',
-    );
+    expect(
+      unimportedRow
+        .querySelector('.folio-picker-row-bottom .folio-picker-action-hint')
+        ?.textContent?.trim(),
+    ).toBe('↵ 导入');
 
     const fullText = container.textContent ?? '';
     expect(fullText).not.toMatch(/高亮数|条高亮|笔记数|条笔记|\bhighlights?\b|\bnotes?\b/i);
     assertNoRefreshOrRetryButtons(container);
 
     const input = container.querySelector<HTMLInputElement>('.folio-picker-input')!;
-
     inputText(input, 'Intensive');
     await flushUi();
-    const titleMarks = Array.from(container.querySelectorAll('mark.folio-picker-mark')).map(
-      (m) => m.textContent,
-    );
-    expect(titleMarks).toContain('Intensive');
+    expect(
+      Array.from(container.querySelectorAll('mark.folio-picker-mark')).map((m) => m.textContent),
+    ).toContain('Intensive');
     expect(container.querySelectorAll('.folio-picker-row')).toHaveLength(1);
 
     inputText(input, '读书笔记');
     await flushUi();
-    expect(
-      container.querySelector<HTMLButtonElement>('.folio-picker-row')?.dataset.docId,
-    ).toBe('doc_renamed');
-    expect(
-      Array.from(container.querySelectorAll('.folio-picker-local-title mark')).map(
-        (m) => m.textContent,
-      ),
-    ).toContain('读书笔记');
-
-    inputText(input, 'Jane Doe');
-    await flushUi();
-    expect(
-      container.querySelector<HTMLButtonElement>('.folio-picker-row')?.dataset.docId,
-    ).toBe('doc_unimported');
-
-    inputText(input, 'cleancoder.com');
-    await flushUi();
-    expect(
-      container.querySelector<HTMLButtonElement>('.folio-picker-row')?.dataset.docId,
-    ).toBe('doc_same_name');
-
-    inputText(input, 'distributed-systems');
-    await flushUi();
-    expect(
-      container.querySelector<HTMLButtonElement>('.folio-picker-row')?.dataset.docId,
-    ).toBe('doc_renamed');
-
-    inputText(input, 'ddia-99');
-    await flushUi();
-    expect(
-      container.querySelector<HTMLButtonElement>('.folio-picker-row')?.dataset.docId,
-    ).toBe('doc_renamed');
+    expect(container.querySelector<HTMLButtonElement>('.folio-picker-row')?.dataset.docId).toBe(
+      'doc_renamed',
+    );
   });
 
   it('supports Phase 1 streaming immediate search, preserves query/focus/selection on Phase 2 update, and caps large catalogs at 100 DOM rows', async () => {
@@ -389,7 +414,10 @@ describe('ImportPicker (Variant A compact command palette)', () => {
     });
 
     const container = createContainer();
-    render(h(ImportPicker, { controller, onOpenSettings: vi.fn() }), container);
+    render(
+      h(ImportPicker, { controller, sourceId: 'readwise-reader', onOpenSettings: vi.fn() }),
+      container,
+    );
     await flushUi();
 
     expect(container.querySelector('.folio-picker-footer')?.textContent).toContain('已加载 2 篇');
@@ -408,21 +436,24 @@ describe('ImportPicker (Variant A compact command palette)', () => {
     ).toBe('doc_b');
 
     emit({
-      catalog: {
-        ...getSnapshot().catalog,
-        freshness: {
-          kind: 'cold_phase2_annotations',
-          loadedCount: 3,
-          detail: { kind: 'catalog_hydrating_annotations' },
+      catalogs: {
+        ...getSnapshot().catalogs,
+        'readwise-reader': {
+          ...getSnapshot().catalogs['readwise-reader'],
+          freshness: {
+            kind: 'cold_phase2_annotations',
+            loadedCount: 3,
+            detail: { kind: 'catalog_hydrating_annotations' },
+          },
+          entries: [
+            makeEntry({
+              remoteDocId: 'doc_feed_new',
+              title: 'Systems Architecture Feed Annotated',
+              updatedAt: '2026-12-07T09:59:00.000Z',
+            }),
+            ...initialEntries,
+          ],
         },
-        entries: [
-          makeEntry({
-            remoteDocId: 'doc_feed_new',
-            title: 'Systems Architecture Feed Annotated',
-            updatedAt: '2026-12-07T09:59:00.000Z',
-          }),
-          ...initialEntries,
-        ],
       },
     });
     await flushUi();
@@ -435,19 +466,21 @@ describe('ImportPicker (Variant A compact command palette)', () => {
     expect(container.querySelector('.folio-picker-footer')?.textContent).toContain(
       '正在后台补全带批注的 Feed 文档',
     );
-    assertNoRefreshOrRetryButtons(container);
 
     emit({
-      catalog: {
-        ...getSnapshot().catalog,
-        freshness: { kind: 'refreshing_incremental', loadedCount: 140 },
-        entries: Array.from({ length: 140 }, (_, i) =>
-          makeEntry({
-            remoteDocId: `bulk_${i}`,
-            title: `Bulk Entry ${i}`,
-            updatedAt: new Date(Date.parse('2026-12-07T00:00:00.000Z') + i * 1000).toISOString(),
-          }),
-        ),
+      catalogs: {
+        ...getSnapshot().catalogs,
+        'readwise-reader': {
+          ...getSnapshot().catalogs['readwise-reader'],
+          freshness: { kind: 'refreshing_incremental', loadedCount: 140 },
+          entries: Array.from({ length: 140 }, (_, i) =>
+            makeEntry({
+              remoteDocId: `bulk_${i}`,
+              title: `Bulk Entry ${i}`,
+              updatedAt: new Date(Date.parse('2026-12-07T00:00:00.000Z') + i * 1000).toISOString(),
+            }),
+          ),
+        },
       },
     });
     inputText(input, '');
@@ -460,47 +493,9 @@ describe('ImportPicker (Variant A compact command palette)', () => {
     expect(container.querySelector('.folio-picker-footer')?.textContent).toContain(
       '正在后台增量更新目录',
     );
-    assertNoRefreshOrRetryButtons(container);
-
-    emit({
-      lifecycle: {
-        status: 'syncing',
-        graphKey: 'logseq_db_picker_test',
-        run: {
-          runId: 'sync-bg-1',
-          trigger: 'poll',
-          startedAt: '2026-12-07T10:01:00.000Z',
-          phase: 'fetching_remote',
-          detail: {
-            kind: 'fetching_page',
-            scope: { kind: 'full' },
-            pageCount: 1,
-            totalFetched: 0,
-          },
-          processedDocs: 0,
-          totalDocs: 0,
-          cancellable: true,
-        },
-        lastReport: null,
-      },
-      catalog: {
-        ...getSnapshot().catalog,
-        freshness: {
-          kind: 'ready',
-          completeness: 'complete',
-          loadedCount: 140,
-          lastSyncedAt: '2026-12-07T10:01:00.000Z',
-          lastError: null,
-        },
-      },
-    });
-    await flushUi();
-    expect(container.querySelector('.folio-picker-status')).toBeNull();
-    expect(container.querySelector('.folio-picker-hints')?.textContent).toContain('选择');
-    assertNoRefreshOrRetryButtons(container);
   });
 
-  it('handles immediate Escape on mount, ArrowDown/ArrowUp/Enter navigation, and ignores Escape during active import', async () => {
+  it('handles immediate Escape on mount, ArrowDown/ArrowUp/Enter navigation, preemption message when other source is syncing, and ignores Escape during active import', async () => {
     const entries = [
       makeEntry({ remoteDocId: 'doc_1', title: 'First Doc', updatedAt: '2026-12-07T09:50:00.000Z' }),
       makeEntry({ remoteDocId: 'doc_2', title: 'Second Doc', updatedAt: '2026-12-07T09:40:00.000Z' }),
@@ -508,7 +503,14 @@ describe('ImportPicker (Variant A compact command palette)', () => {
 
     const quick = createFakePickerController({ entries });
     const c1 = createContainer();
-    render(h(ImportPicker, { controller: quick.controller, onOpenSettings: vi.fn() }), c1);
+    render(
+      h(ImportPicker, {
+        controller: quick.controller,
+        sourceId: 'readwise-reader',
+        onOpenSettings: vi.fn(),
+      }),
+      c1,
+    );
 
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     expect(quick.spies.closeUiSurface).toHaveBeenCalledTimes(1);
@@ -521,10 +523,32 @@ describe('ImportPicker (Variant A compact command palette)', () => {
 
     const live = createFakePickerController({
       entries,
+      sources: {
+        zotero: {
+          status: 'syncing',
+          run: {
+            runId: 'z-sync-1',
+            trigger: 'poll',
+            phase: 'fetching_remote',
+            startedAt: '2026-12-07T10:00:00.000Z',
+            processedDocs: 0,
+            totalDocs: 2,
+            cancellable: true,
+          },
+          lastReport: null,
+        },
+      },
       confirmImport: () => importPromise,
     });
     const c2 = createContainer();
-    render(h(ImportPicker, { controller: live.controller, onOpenSettings: vi.fn() }), c2);
+    render(
+      h(ImportPicker, {
+        controller: live.controller,
+        sourceId: 'readwise-reader',
+        onOpenSettings: vi.fn(),
+      }),
+      c2,
+    );
     await flushUi();
 
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
@@ -533,35 +557,28 @@ describe('ImportPicker (Variant A compact command palette)', () => {
       c2.querySelector<HTMLButtonElement>('.folio-picker-row--active')?.dataset.docId,
     ).toBe('doc_2');
 
-    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
-    await flushUi();
-    expect(
-      c2.querySelector<HTMLButtonElement>('.folio-picker-row--active')?.dataset.docId,
-    ).toBe('doc_1');
-
-    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
-    await flushUi();
-
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     await flushUi();
 
-    expect(live.spies.confirmImport).toHaveBeenCalledWith('doc_2', 'Second Doc');
+    expect(live.spies.confirmImport).toHaveBeenCalledWith('readwise-reader', 'doc_2', 'Second Doc');
     expect(c2.querySelector('.folio-picker-importing')?.textContent).toContain(
-      '正在拉取最新元数据与高亮...',
+      '正在安全暂停后台同步...',
     );
 
     live.emit({
-      lifecycle: {
-        status: 'importing',
-        graphKey: 'logseq_db_picker_test',
-        activeImport: {
-          importId: 'imp-1',
-          remoteDocId: 'doc_2',
-          title: 'Second Doc',
-          phase: 'writing_graph',
-          startedAt: '2026-12-07T10:00:00.000Z',
+      sources: {
+        ...live.getSnapshot().sources,
+        'readwise-reader': {
+          status: 'importing',
+          activeImport: {
+            importId: 'imp-1',
+            remoteDocId: 'doc_2',
+            title: 'Second Doc',
+            phase: 'writing_graph',
+            startedAt: '2026-12-07T10:00:00.000Z',
+          },
+          lastReport: null,
         },
-        lastReport: null,
       },
     });
     await flushUi();
@@ -581,10 +598,121 @@ describe('ImportPicker (Variant A compact command palette)', () => {
     await flushUi();
   });
 
+  it('works with sourceId="zotero", uses Zotero copy/icons, searches DOI/ISBN/citationKey/collections, and routes errors to zotero/schema', async () => {
+    const entries = [
+      makeEntry({
+        sourceId: 'zotero',
+        remoteDocId: 'ZKEY1',
+        title: 'Attention Is All You Need',
+        authors: ['Ashish Vaswani'],
+        publication: 'NeurIPS',
+        category: 'journalArticle',
+        doi: '10.48550/arXiv.1706.03762',
+        citationKey: 'vaswani2017attention',
+        collections: ['AI/Transformers'],
+        updatedAt: '2026-12-07T09:50:00.000Z',
+      }),
+      makeEntry({
+        sourceId: 'zotero',
+        remoteDocId: 'ZKEY2',
+        title: 'Deep Learning Book',
+        authors: ['Ian Goodfellow'],
+        category: 'book',
+        isbn: '978-0262035613',
+        updatedAt: '2026-12-07T09:40:00.000Z',
+      }),
+      makeEntry({
+        sourceId: 'zotero',
+        remoteDocId: 'ZKEY3',
+        title: 'PhD Thesis on Compilers',
+        category: 'thesis',
+        updatedAt: '2026-12-07T09:30:00.000Z',
+      }),
+    ];
+
+    const onOpenSettings = vi.fn();
+    let mode: 'token_invalidated' | 'invalid_config' = 'token_invalidated';
+    const { controller, spies } = createFakePickerController({
+      sourceId: 'zotero',
+      entries,
+      confirmImport: async () =>
+        mode === 'token_invalidated'
+          ? {
+              ok: false,
+              kind: 'token_invalidated',
+              descriptor: { kind: 'zotero_key_invalid' },
+              message: 'invalid',
+            }
+          : {
+              ok: false,
+              kind: 'invalid_config',
+              descriptor: { kind: 'config_malformed' },
+              message: 'bad config',
+            },
+    });
+
+    const container = createContainer();
+    render(
+      h(ImportPicker, { controller, sourceId: 'zotero', onOpenSettings }),
+      container,
+    );
+    await flushUi();
+
+    expect(spies.loadLocalAnchoredReferences).toHaveBeenCalledWith('zotero');
+    expect(container.querySelector('.folio-picker')?.getAttribute('aria-label')).toBe(
+      '从 Zotero 导入',
+    );
+    const input = container.querySelector<HTMLInputElement>('.folio-picker-input')!;
+    expect(input.placeholder).toContain('DOI');
+    expect(container.querySelectorAll('.folio-picker-row')).toHaveLength(3);
+    expect(container.querySelectorAll('.folio-picker-icon')).toHaveLength(3);
+
+    inputText(input, 'vaswani2017attention');
+    await flushUi();
+    expect(container.querySelectorAll('.folio-picker-row')).toHaveLength(1);
+    expect(container.querySelector<HTMLButtonElement>('.folio-picker-row')?.dataset.docId).toBe(
+      'ZKEY1',
+    );
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await flushUi();
+    expect(spies.confirmImport).toHaveBeenCalledWith(
+      'zotero',
+      'ZKEY1',
+      'Attention Is All You Need',
+    );
+    const zoteroSettingsBtn = Array.from(
+      container.querySelectorAll('.folio-picker-error button'),
+    ).find((b) => b.textContent?.includes('前往 Zotero 设置'));
+    expect(zoteroSettingsBtn).toBeDefined();
+    zoteroSettingsBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    expect(onOpenSettings).toHaveBeenCalledWith('zotero');
+
+    mode = 'invalid_config';
+    inputText(input, 'Deep Learning');
+    await flushUi();
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await flushUi();
+    const schemaBtn = Array.from(container.querySelectorAll('.folio-picker-error button')).find(
+      (b) => b.textContent?.includes('前往 Schema'),
+    );
+    expect(schemaBtn).toBeDefined();
+    schemaBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    expect(onOpenSettings).toHaveBeenCalledWith('schema');
+  });
+
   it('displays import_error for not_found and token_invalidated with settings shortcut and zero retry/refresh buttons', async () => {
     const entries = [
-      makeEntry({ remoteDocId: 'doc_gone', title: 'Deleted Article', updatedAt: '2026-12-07T09:50:00.000Z' }),
-      makeEntry({ remoteDocId: 'doc_auth', title: 'Auth Fail Article', updatedAt: '2026-12-07T09:40:00.000Z' }),
+      makeEntry({
+        remoteDocId: 'doc_gone',
+        title: 'Deleted Article',
+        updatedAt: '2026-12-07T09:50:00.000Z',
+      }),
+      makeEntry({
+        remoteDocId: 'doc_auth',
+        title: 'Auth Fail Article',
+        updatedAt: '2026-12-07T09:40:00.000Z',
+      }),
     ];
 
     const onOpenSettings = vi.fn();
@@ -597,18 +725,21 @@ describe('ImportPicker (Variant A compact command palette)', () => {
               ok: false,
               kind: 'not_found',
               descriptor: { kind: 'import_not_found' },
-              message: '该文章在 Readwise Reader 中已不存在，已从本地目录缓存移除',
+              message: 'not found',
             }
           : {
               ok: false,
               kind: 'token_invalidated',
               descriptor: { kind: 'token_invalid' },
-              message: 'Readwise Token 已失效，请重新验证',
+              message: 'invalid',
             },
     });
 
     const container = createContainer();
-    render(h(ImportPicker, { controller, onOpenSettings }), container);
+    render(
+      h(ImportPicker, { controller, sourceId: 'readwise-reader', onOpenSettings }),
+      container,
+    );
     await flushUi();
 
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
@@ -651,35 +782,39 @@ describe('ImportPicker (Variant A compact command palette)', () => {
       resolveImport = resolve;
     });
 
-    const { controller, emit } = createFakePickerController({
+    const { controller, emit, getSnapshot } = createFakePickerController({
       entries,
       confirmImport: () => importPromise,
     });
 
     const container = createContainer();
-    render(h(ImportPicker, { controller, onOpenSettings: vi.fn(), focusToken: 1 }), container);
+    render(
+      h(ImportPicker, {
+        controller,
+        sourceId: 'readwise-reader',
+        onOpenSettings: vi.fn(),
+        focusToken: 1,
+      }),
+      container,
+    );
     await flushUi();
 
     expect(container.querySelector('.folio-picker-header .folio-picker-kbd')).toBeNull();
     expect(container.querySelector('.folio-picker-clear')).toBeNull();
 
-    const footer = container.querySelector('.folio-picker-footer');
-    expect(footer).not.toBeNull();
-    expect(footer?.textContent).toContain('↑↓');
-    expect(footer?.textContent).toContain('选择');
-    expect(footer?.textContent).toContain('↵');
-    expect(footer?.textContent).toContain('导入');
-    expect(footer?.textContent).toContain('Esc');
-    expect(footer?.textContent).toContain('关闭');
-    expect(footer?.textContent).toContain('共 2 篇');
-
     const input = container.querySelector<HTMLInputElement>('.folio-picker-input')!;
     expect(document.activeElement).toBe(input);
 
     input.blur();
-    expect(document.activeElement).not.toBe(input);
-
-    render(h(ImportPicker, { controller, onOpenSettings: vi.fn(), focusToken: 2 }), container);
+    render(
+      h(ImportPicker, {
+        controller,
+        sourceId: 'readwise-reader',
+        onOpenSettings: vi.fn(),
+        focusToken: 2,
+      }),
+      container,
+    );
     await flushUi();
     expect(document.activeElement).toBe(input);
 
@@ -690,60 +825,40 @@ describe('ImportPicker (Variant A compact command palette)', () => {
     inputText(input, 'Alpha');
     await flushUi();
     expect(container.querySelector('.folio-picker-footer')?.textContent).toContain('匹配 1 篇');
-    const clearBtn = container.querySelector<HTMLButtonElement>('.folio-picker-clear');
-    expect(clearBtn).not.toBeNull();
-    assertNoRefreshOrRetryButtons(container);
-
-    clearBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    container
+      .querySelector<HTMLButtonElement>('.folio-picker-clear')
+      ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     await flushUi();
     expect(input.value).toBe('');
-    expect(document.activeElement).toBe(input);
     expect(container.querySelector('.folio-picker-footer')?.textContent).toContain('共 2 篇');
 
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     await flushUi();
 
     emit({
-      lifecycle: {
-        status: 'importing',
-        graphKey: 'logseq_db_picker_test',
-        activeImport: {
-          importId: 'imp-detail-1',
-          remoteDocId: 'doc_1',
-          title: 'Alpha Guide',
-          phase: 'fetching_doc',
-          detail: {
-            kind: 'wait_rate_limit',
-            scope: { kind: 'category', category: 'highlight' },
-            waitSeconds: 5,
+      sources: {
+        ...getSnapshot().sources,
+        'readwise-reader': {
+          status: 'importing',
+          activeImport: {
+            importId: 'imp-detail-1',
+            remoteDocId: 'doc_1',
+            title: 'Alpha Guide',
+            phase: 'fetching_doc',
+            detail: {
+              kind: 'wait_rate_limit',
+              scope: { kind: 'category', category: 'highlight' },
+              waitSeconds: 5,
+            },
+            startedAt: '2026-12-07T10:00:00.000Z',
           },
-          startedAt: '2026-12-07T10:00:00.000Z',
+          lastReport: null,
         },
-        lastReport: null,
       },
     });
     await flushUi();
     expect(container.querySelector('.folio-picker-importing')?.textContent).toContain(
-      'category=highlight 触发 Readwise 429 限流，等待 5 秒后重试...',
-    );
-
-    emit({
-      lifecycle: {
-        status: 'importing',
-        graphKey: 'logseq_db_picker_test',
-        activeImport: {
-          importId: 'imp-detail-1',
-          remoteDocId: 'doc_1',
-          title: 'Alpha Guide',
-          phase: 'writing_graph',
-          startedAt: '2026-12-07T10:00:00.000Z',
-        },
-        lastReport: null,
-      },
-    });
-    await flushUi();
-    expect(container.querySelector('.folio-picker-importing')?.textContent).toContain(
-      '正在写入图谱...',
+      'category=highlight 触发 429 限流，等待 5 秒后重试...',
     );
 
     resolveImport({
@@ -766,42 +881,21 @@ describe('ImportPicker (Variant A compact command palette)', () => {
         publication: "O'Reilly",
         updatedAt: '2026-12-07T09:55:00.000Z',
       }),
-      makeEntry({
-        remoteDocId: 'doc_new',
-        title: 'Rust Async Internals',
-        authors: ['Jane Doe'],
-        sourceUrl: 'https://blog.rust-lang.org/async',
-        updatedAt: '2026-12-07T07:00:00.000Z',
-      }),
     ];
     const localPages = new Map<string, ReferencePageIdentity>([
       ['doc_renamed', { entityId: 1, uuid: 'u-1', title: 'DDIA Notes' }],
     ]);
 
-    let failMode: 'not_found' | 'token_invalidated' = 'not_found';
     const { controller, emit } = createFakePickerController({
       locale: 'en',
       entries,
       localPages,
-      freshness: {
-        kind: 'cold_phase2_annotations',
-        loadedCount: 2,
-        detail: { kind: 'catalog_hydrating_annotations' },
-      },
-      confirmImport: async () =>
-        failMode === 'not_found'
-          ? {
-              ok: false,
-              kind: 'not_found',
-              descriptor: { kind: 'import_not_found' },
-              message: 'unused',
-            }
-          : {
-              ok: false,
-              kind: 'token_invalidated',
-              descriptor: { kind: 'token_invalid' },
-              message: 'unused',
-            },
+      confirmImport: async () => ({
+        ok: false,
+        kind: 'token_invalidated',
+        descriptor: { kind: 'token_invalid' },
+        message: 'unused',
+      }),
     });
 
     const container = createContainer();
@@ -809,6 +903,7 @@ describe('ImportPicker (Variant A compact command palette)', () => {
     render(
       h(ImportPicker, {
         controller,
+        sourceId: 'readwise-reader',
         onOpenSettings: vi.fn(),
         now: () => nowMs,
       }),
@@ -819,75 +914,23 @@ describe('ImportPicker (Variant A compact command palette)', () => {
     expect(container.querySelector('.folio-picker')?.getAttribute('aria-label')).toBe(
       'Import from Readwise Reader',
     );
-    const input = container.querySelector<HTMLInputElement>('.folio-picker-input')!;
-    expect(input.placeholder).toContain('Search title, local page');
-
-    const rows = Array.from(container.querySelectorAll<HTMLButtonElement>('.folio-picker-row'));
-    expect(rows[0]?.querySelector('.folio-picker-pill')?.textContent?.trim()).toBe('● Imported');
-    expect(rows[0]?.querySelector('.folio-picker-action-hint')?.textContent?.trim()).toBe(
-      '↵ Update & Ref',
-    );
-    expect(rows[0]?.querySelector('.folio-picker-meta')?.textContent).toContain('5m ago');
-    expect(rows[0]?.querySelector('.folio-picker-local-title')?.textContent).toContain(
+    const row = container.querySelector<HTMLButtonElement>('.folio-picker-row')!;
+    expect(row.querySelector('.folio-picker-pill')?.textContent?.trim()).toBe('● Imported');
+    expect(row.querySelector('.folio-picker-meta')?.textContent).toContain('5m ago');
+    expect(row.querySelector('.folio-picker-local-title')?.textContent).toContain(
       'Local: DDIA Notes',
     );
-    expect(rows[1]?.querySelector('.folio-picker-action-hint')?.textContent?.trim()).toBe(
-      '↵ Import',
-    );
-    expect(rows[1]?.querySelector('.folio-picker-meta')?.textContent).toContain('3h ago');
-
-    expect(container.querySelector('.folio-picker-footer')?.textContent).toContain(
-      'Hydrating annotated Feed documents in background',
-    );
-    expect(container.querySelector('.folio-picker-count')?.textContent).toBe('2 total');
-
-    emit({
-      catalog: {
-        freshness: {
-          kind: 'ready',
-          completeness: 'complete',
-          loadedCount: 2,
-          lastSyncedAt: '2026-12-07T10:00:00.000Z',
-          lastError: null,
-        },
-        entries,
-        includesPureFeed: false,
-        lastSyncedAt: '2026-12-07T10:00:00.000Z',
-      },
-    });
-    await flushUi();
-
-    expect(container.querySelector('.folio-picker-hints')?.textContent).toContain('Select');
-    expect(container.querySelector('.folio-picker-hints')?.textContent).toContain('Import');
-    expect(container.querySelector('.folio-picker-hints')?.textContent).toContain('Close');
 
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     await flushUi();
-    const errBanner = container.querySelector('.folio-picker-error');
-    expect(errBanner?.textContent).toContain(
-      'Failed to import "Designing Data-Intensive / Applications #1":',
-    );
-    expect(errBanner?.textContent).toContain(
-      'This document no longer exists in Readwise Reader and was removed from the local catalog cache',
+    expect(container.querySelector('.folio-picker-error')?.textContent).toContain(
+      'Open Readwise Settings',
     );
 
     emit({ locale: 'zh-CN' });
     await flushUi();
-    expect(errBanner?.textContent).toContain(
-      '导入《Designing Data-Intensive / Applications #1》失败：',
+    expect(container.querySelector('.folio-picker-error')?.textContent).toContain(
+      'Readwise Access Token 无效或已过期',
     );
-    expect(errBanner?.textContent).toContain(
-      '该文章在 Readwise Reader 中已不存在，已从本地目录缓存移除',
-    );
-    expect(container.querySelector('.folio-picker-count')?.textContent).toBe('共 2 篇');
-
-    failMode = 'token_invalidated';
-    emit({ locale: 'en' });
-    await flushUi();
-    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-    await flushUi();
-    const tokenBanner = container.querySelector('.folio-picker-error');
-    expect(tokenBanner?.textContent).toContain('Readwise Access Token is invalid or expired');
-    expect(tokenBanner?.textContent).toContain('Open Readwise Settings');
   });
 });

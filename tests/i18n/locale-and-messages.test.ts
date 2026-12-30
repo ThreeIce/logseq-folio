@@ -8,8 +8,10 @@ import {
   redactDescriptor,
   redactWarning,
   type ErrorDescriptor,
+  type LifecycleStatusName,
   type ProgressDescriptor,
-  type ReaderListScope,
+  type SourceFetchScope,
+  type SourceLifecycleStatusName,
   type SyncWarning,
   type UnsupportedGraphReason,
   type ValidationIssue,
@@ -17,9 +19,13 @@ import {
 } from '../../src/i18n/descriptors';
 import {
   formatErrorDescriptor,
+  formatLifecycleStatus,
   formatProgress,
+  formatProgressDescriptor,
   formatReaderListScope,
   formatRelativeTimeText,
+  formatSourceFetchScope,
+  formatSourceStatus,
   formatSyncWarning,
   formatUnsupportedGraphReason,
   formatValidationIssue,
@@ -75,15 +81,42 @@ describe('resolveLocale', () => {
 });
 
 describe('i18n dictionaries and formatters', () => {
-  const scopes: readonly ReaderListScope[] = [
+  const scopes: readonly SourceFetchScope[] = [
     { kind: 'location', location: 'new' },
     { kind: 'category', category: 'highlight' },
     { kind: 'incremental' },
     { kind: 'full' },
     { kind: 'fetch_doc' },
+    { kind: 'collections' },
+    { kind: 'deleted' },
     { kind: 'hydrate_parents' },
+    { kind: 'hydrate_children' },
     { kind: 'hydrate_annotation_parents' },
     { kind: 'hydrate_incremental_parents' },
+  ];
+
+  const lifecycleStatuses: readonly LifecycleStatusName[] = [
+    'booting',
+    'unsupported_graph',
+    'uninitialized',
+    'initializing',
+    'invalid_config',
+    'ready',
+    'disconnected',
+    'idle',
+    'queued',
+    'syncing',
+    'importing',
+    'disabled',
+    'enabled',
+  ];
+
+  const sourceStatuses: readonly SourceLifecycleStatusName[] = [
+    'disconnected',
+    'idle',
+    'queued',
+    'syncing',
+    'importing',
   ];
 
   const progressSamples: readonly ProgressDescriptor[] = [
@@ -137,7 +170,7 @@ describe('i18n dictionaries and formatters', () => {
     },
     {
       code: 'INCOMPATIBLE_PROPERTY_CARDINALITY',
-      slot: 'docTags',
+      slot: 'readwiseTags',
       ident: ':user.property/tag',
       actualCardinality: 'one',
       expectedCardinality: 'many',
@@ -149,7 +182,7 @@ describe('i18n dictionaries and formatters', () => {
     },
     {
       code: 'INVALID_MULTI_CLASS_DEFAULT',
-      slot: 'docTags',
+      slot: 'zoteroTags',
       ident: ':user.property/tags',
       configuredDefault: ':user.class/OldTag',
       allowedClasses: [':user.class/Topic', ':user.class/Area'],
@@ -165,7 +198,7 @@ describe('i18n dictionaries and formatters', () => {
     },
     {
       code: 'INVALID_MULTI_CLASS_DEFAULT_FALLBACK',
-      slot: 'docTags',
+      slot: 'zoteroCollections',
       configuredDefault: ':user.class/OldTag',
       fallbackTagIdent: ':user.class/Topic',
     },
@@ -193,6 +226,13 @@ describe('i18n dictionaries and formatters', () => {
     { kind: 'catalog_error' },
     { kind: 'invalid_lifecycle_state', operation: 'initialize', status: 'enabled' },
     { kind: 'invalid_lifecycle_state', operation: 'save_config', status: 'disabled' },
+    { kind: 'invalid_lifecycle_state', operation: 'initialize', status: 'uninitialized' },
+    { kind: 'invalid_lifecycle_state', operation: 'save_config', status: 'ready' },
+    { kind: 'invalid_lifecycle_state', operation: 'save_config', status: 'disconnected' },
+    { kind: 'invalid_lifecycle_state', operation: 'save_config', status: 'idle' },
+    { kind: 'invalid_lifecycle_state', operation: 'save_config', status: 'queued' },
+    { kind: 'invalid_lifecycle_state', operation: 'save_config', status: 'syncing' },
+    { kind: 'invalid_lifecycle_state', operation: 'save_config', status: 'importing' },
     { kind: 'graph_changed_during_operation', operation: 'initialize' },
     { kind: 'graph_changed_during_operation', operation: 'save_config' },
     { kind: 'import_page_unresolved', tempId: 'temp-page-1' },
@@ -214,6 +254,12 @@ describe('i18n dictionaries and formatters', () => {
     { kind: 'import_cancelled' },
     { kind: 'import_not_found' },
     { kind: 'token_required_before_init' },
+    { kind: 'schema_not_initialized' },
+    { kind: 'source_not_configured' },
+    { kind: 'source_not_configured', sourceId: 'readwise-reader' },
+    { kind: 'source_not_configured', sourceId: 'zotero' },
+    { kind: 'zotero_key_invalid' },
+    { kind: 'zotero_permission_library_denied' },
     { kind: 'raw', detail: 'Network timeout' },
   ];
 
@@ -226,10 +272,20 @@ describe('i18n dictionaries and formatters', () => {
     const messages = getMessages(locale);
 
     for (const scope of scopes) {
-      expect(formatReaderListScope(locale, scope).trim().length).toBeGreaterThan(0);
+      const formatted = formatSourceFetchScope(locale, scope);
+      expect(formatted.trim().length).toBeGreaterThan(0);
+      expect(formatReaderListScope(locale, scope)).toBe(formatted);
+    }
+    for (const status of lifecycleStatuses) {
+      expect(formatLifecycleStatus(locale, status).trim().length).toBeGreaterThan(0);
+    }
+    for (const status of sourceStatuses) {
+      expect(formatSourceStatus(locale, status)).toBe(formatLifecycleStatus(locale, status));
     }
     for (const progress of progressSamples) {
-      expect(formatProgress(locale, progress).trim().length).toBeGreaterThan(0);
+      const formatted = formatProgress(locale, progress);
+      expect(formatted.trim().length).toBeGreaterThan(0);
+      expect(formatProgressDescriptor(locale, progress)).toBe(formatted);
     }
     for (const issue of validationIssues) {
       expect(formatValidationIssue(locale, issue).trim().length).toBeGreaterThan(0);
@@ -245,6 +301,28 @@ describe('i18n dictionaries and formatters', () => {
       expect(body.trim().length).toBeGreaterThan(0);
       expect(body).not.toBe(messages.app.unsupportedGraphTitle);
     }
+
+    const zoteroDescriptors: readonly ErrorDescriptor[] = [
+      { kind: 'token_missing', sourceId: 'zotero' },
+      { kind: 'token_invalid', sourceId: 'zotero' },
+      { kind: 'picker_token_invalidated', sourceId: 'zotero' },
+      { kind: 'import_not_found', sourceId: 'zotero' },
+      { kind: 'rate_limited' },
+      { kind: 'picker_not_initialized' },
+      { kind: 'catalog_refresh_failed' },
+      { kind: 'catalog_error' },
+    ];
+    for (const descriptor of zoteroDescriptors) {
+      expect(formatErrorDescriptor(locale, descriptor)).not.toMatch(/readwise/i);
+    }
+    expect(
+      formatProgress(locale, {
+        kind: 'wait_rate_limit',
+        scope: { kind: 'incremental' },
+        waitSeconds: 3,
+      }),
+    ).not.toMatch(/readwise/i);
+    expect(formatProgress(locale, { kind: 'catalog_fetching_all' })).not.toMatch(/readwise/i);
   });
 
   it.each(LOCALES)('formats relativeTime units deterministically in %s', (locale) => {
@@ -278,6 +356,116 @@ describe('i18n dictionaries and formatters', () => {
     expect(en.readwise.syncSettings.includeDocNoteTitle).toContain('Document Note');
     expect(en.readwise.importSettings.includePureFeedDesc).toContain('Catalog Cache');
     expect(en.readwise.importSettings.includePureFeedDesc).toContain('Sync Scope');
+  });
+
+  it('maintains full key and type parity between en and zh-CN dictionaries', () => {
+    const en = getMessages('en');
+    const zh = getMessages('zh-CN');
+
+    const checkParity = (a: unknown, b: unknown, path: string): void => {
+      expect(typeof a, `type mismatch at ${path}`).toBe(typeof b);
+      if (typeof a === 'string') {
+        expect(a.trim().length, `empty en string at ${path}`).toBeGreaterThan(0);
+        expect((b as string).trim().length, `empty zh string at ${path}`).toBeGreaterThan(0);
+        return;
+      }
+      if (typeof a === 'object' && a !== null && typeof b === 'object' && b !== null) {
+        const aKeys = Object.keys(a).sort();
+        const bKeys = Object.keys(b).sort();
+        expect(aKeys, `key mismatch at ${path}`).toEqual(bKeys);
+        for (const key of aKeys) {
+          checkParity(
+            (a as Record<string, unknown>)[key],
+            (b as Record<string, unknown>)[key],
+            path ? `${path}.${key}` : key,
+          );
+        }
+      }
+    };
+
+    checkParity(en, zh, '');
+  });
+
+  it('exposes exact multi-source, Schema, Zotero, SyncStatus, and ImportPicker labels', () => {
+    const en = getMessages('en');
+    const zh = getMessages('zh-CN');
+
+    expect(zh.app.tabs).toEqual({
+      sync: '同步状态',
+      readwise: 'Readwise',
+      zotero: 'Zotero',
+      schema: 'Schema',
+    });
+    expect(en.app.tabs).toEqual({
+      sync: 'Sync Status',
+      readwise: 'Readwise',
+      zotero: 'Zotero',
+      schema: 'Schema',
+    });
+
+    expect(zh.commands.importFromZotero).toBe('import from zotero');
+    expect(en.commands.importFromZotero).toBe('import from zotero');
+
+    expect(zh.schema.preserveTaxonomyHierarchy).toBe('标签与目录保留 / 层级');
+    expect(en.schema.preserveTaxonomyHierarchy).toBe('Preserve / hierarchy for tags & collections');
+    expect(zh.schema.sections.common).toBe('通用属性');
+    expect(en.schema.sections.common).toBe('Common properties');
+    expect(zh.schema.sections.readwise).toBe('Readwise');
+    expect(zh.schema.sections.zotero).toBe('Zotero');
+    expect(Object.keys(zh.schema.props)).toHaveLength(15);
+    expect(zh.schema.props).toEqual({
+      title: 'Title',
+      author: 'Author',
+      sourceUrl: 'Source URL',
+      publication: 'Publication',
+      summary: 'Summary',
+      publishedDate: 'Published Date',
+      savedAt: 'Saved At',
+      doi: 'DOI',
+      isbn: 'ISBN',
+      citationKey: 'Citation Key',
+      readwiseTags: 'Readwise Tags',
+      readerUrl: 'Reader URL',
+      zoteroTags: 'Zotero Tags',
+      zoteroCollections: 'Zotero Collections',
+      zoteroUrl: 'Zotero URL',
+    });
+    expect(zh.schema.authorIncludeAllRoles).toBe('包含所有创作者角色');
+    expect(en.schema.authorIncludeAllRoles).toBe('Include all creator roles');
+    expect(zh.schema.zoteroTagsExcludeAuto).toBe('排除自动标签');
+    expect(en.schema.zoteroTagsExcludeAuto).toBe('Exclude automatic tags');
+    expect(zh.schema.defaultSharedTags).toBe('→ 默认 Tags');
+    expect(en.schema.defaultSharedTags).toBe('→ Default Tags');
+    expect(zh.schema.defaultSharedCollections).toBe('→ 默认 Collections');
+    expect(en.schema.defaultSharedCollections).toBe('→ Default Collections');
+    expect(zh.schema.initSchema).toBe('初始化 Schema');
+    expect(zh.schema.saveSchema).toBe('保存 Schema');
+
+    expect(zh.zotero.connection.notesPermissionWarning).toBe(
+      '未授予笔记读取权限，HTML 子笔记将无法同步',
+    );
+    expect(zh.zotero.connection.connectedAs('alice', '12345')).toContain('alice');
+    expect(zh.zotero.connection.connectedAs(null, '12345')).toContain('12345');
+    expect(zh.zotero.syncSettings.syncTags).toBe('同步标签（仅填写后生效，字面匹配）');
+    expect(zh.zotero.syncSettings.syncCollections).toBe(
+      '同步 Collection（仅选择后生效，含子目录）',
+    );
+    expect(zh.zotero.importSettings.rebuildCache).toBe('重建本地缓存');
+
+    expect(zh.syncStatus.queued).toBe('排队中');
+    expect(zh.syncStatus.disconnected).toBe('未连接');
+    expect(zh.syncStatus.configureSource).toBe('前往配置');
+    expect(zh.syncStatus.autoSync).toBe('自动同步');
+    expect(zh.syncStatus.cancelSync).toBe('取消');
+
+    expect(zh.importPicker.bySource.zotero.searchPlaceholder).toBe(
+      '搜索 Zotero 文献（标题、作者、DOI、ISBN、Citation Key、Collection、标签）...',
+    );
+    expect(en.importPicker.bySource.zotero.searchPlaceholder).toBe(
+      'Search Zotero items (title, author, DOI, ISBN, citation key, collection, tags)...',
+    );
+    expect(zh.importPicker.goToZotero).toBe('前往 Zotero 设置');
+    expect(en.importPicker.goToZotero).toBe('Open Zotero settings');
   });
 });
 

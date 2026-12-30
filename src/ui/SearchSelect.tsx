@@ -1,6 +1,6 @@
 import type { RefObject } from 'preact';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import type { BindingTarget } from '../config/graph-config';
+import type { DefaultPropKey } from '../domain/types';
 import { useI18n } from './i18n';
 
 export interface SearchSelectDefaultOption {
@@ -8,7 +8,23 @@ export interface SearchSelectDefaultOption {
   readonly ident: string;
   readonly existsInGraph: boolean;
   readonly metaText?: string;
+  readonly defaultKey?: DefaultPropKey;
 }
+
+export interface SearchSelectSharedDefaultOption {
+  readonly defaultKey: DefaultPropKey;
+  readonly label: string;
+  readonly ident: string;
+  readonly metaText?: string;
+}
+
+export type SearchSelectValue =
+  | {
+      readonly mode: 'default';
+      readonly defaultKey?: DefaultPropKey;
+      readonly resolvedIdent?: string;
+    }
+  | { readonly mode: 'existing'; readonly ident: string };
 
 export interface SearchSelectOption {
   readonly ident: string;
@@ -23,10 +39,12 @@ export interface SearchSelectProps {
   readonly id?: string;
   readonly ariaLabel: string;
   readonly defaultOption: SearchSelectDefaultOption;
+  readonly sharedDefaultOptions?: readonly SearchSelectSharedDefaultOption[];
+  readonly defaultTriggerLabel?: string;
   readonly options: readonly SearchSelectOption[];
-  readonly value: BindingTarget;
+  readonly value: SearchSelectValue;
   readonly disabled?: boolean;
-  readonly onChange: (next: BindingTarget) => void;
+  readonly onChange: (next: SearchSelectValue) => void;
 }
 
 export interface TagPickerOption {
@@ -182,7 +200,17 @@ function handleDropdownKeyDown(
 }
 
 export function SearchSelect(props: SearchSelectProps) {
-  const { id, ariaLabel, defaultOption, options, value, disabled = false, onChange } = props;
+  const {
+    id,
+    ariaLabel,
+    defaultOption,
+    sharedDefaultOptions = [],
+    defaultTriggerLabel,
+    options,
+    value,
+    disabled = false,
+    onChange,
+  } = props;
   const { t } = useI18n();
   const [isOpen, setIsOpen] = useState(false);
   const [placement, setPlacement] = useState<DropdownPlacement | null>(null);
@@ -192,6 +220,7 @@ export function SearchSelect(props: SearchSelectProps) {
 
   const closeOnly = () => {
     setIsOpen(false);
+    setQuery('');
   };
 
   useDropdownDismiss(
@@ -213,11 +242,33 @@ export function SearchSelect(props: SearchSelectProps) {
     }
   }, [isOpen]);
 
+  const dedupedSharedDefaults = useMemo(() => {
+    if (sharedDefaultOptions.length === 0) {
+      return [];
+    }
+    const existingIdents = new Set(options.map((opt) => opt.ident));
+    return sharedDefaultOptions.filter((opt) => !existingIdents.has(opt.ident));
+  }, [sharedDefaultOptions, options]);
+
+  const isDefaultCoveredByShared = useMemo(
+    () =>
+      dedupedSharedDefaults.some(
+        (opt) =>
+          opt.ident === defaultOption.ident ||
+          (defaultOption.defaultKey !== undefined && opt.defaultKey === defaultOption.defaultKey),
+      ),
+    [dedupedSharedDefaults, defaultOption],
+  );
+
   const selectedSummary = useMemo(() => {
     if (value.mode === 'default') {
+      const isDifferentDefaultKey =
+        value.defaultKey !== undefined &&
+        defaultOption.defaultKey !== undefined &&
+        value.defaultKey !== defaultOption.defaultKey;
       return {
-        label: t.searchSelect.defaultLabel,
-        isCustom: false,
+        label: defaultTriggerLabel ?? t.searchSelect.defaultLabel,
+        isCustom: isDifferentDefaultKey,
         warningText: null as string | null,
       };
     }
@@ -238,18 +289,35 @@ export function SearchSelect(props: SearchSelectProps) {
         ? null
         : (matched.incompatibilityReason ?? t.searchSelect.incompatibleFallback),
     };
-  }, [value, options, t.searchSelect]);
+  }, [value, defaultOption.defaultKey, defaultTriggerLabel, options, t.searchSelect]);
 
   const trimmedQuery = query.trim().toLowerCase();
 
   const showDefaultOption = useMemo(() => {
+    if (isDefaultCoveredByShared) {
+      return false;
+    }
     if (trimmedQuery.length === 0) {
       return true;
     }
     const text =
       `${t.searchSelect.defaultLabel} default 默认 ${defaultOption.label} ${defaultOption.ident}`.toLowerCase();
     return text.includes(trimmedQuery);
-  }, [trimmedQuery, defaultOption, t.searchSelect.defaultLabel]);
+  }, [isDefaultCoveredByShared, trimmedQuery, defaultOption, t.searchSelect.defaultLabel]);
+
+  const filteredSharedDefaults = useMemo(() => {
+    if (!isOpen || dedupedSharedDefaults.length === 0) {
+      return [];
+    }
+    if (trimmedQuery.length === 0) {
+      return dedupedSharedDefaults;
+    }
+    return dedupedSharedDefaults.filter((opt) => {
+      const text =
+        `${t.searchSelect.defaultLabel} default 默认 ${opt.label} ${opt.defaultKey} ${opt.ident}`.toLowerCase();
+      return text.includes(trimmedQuery);
+    });
+  }, [isOpen, dedupedSharedDefaults, trimmedQuery, t.searchSelect.defaultLabel]);
 
   const filteredOptions = useMemo(() => {
     if (!isOpen) {
@@ -270,11 +338,20 @@ export function SearchSelect(props: SearchSelectProps) {
     if (disabled) {
       return;
     }
-    onChange(
-      defaultOption.existsInGraph
-        ? { mode: 'default', resolvedIdent: defaultOption.ident }
-        : { mode: 'default' },
-    );
+    onChange({
+      mode: 'default',
+      ...(defaultOption.defaultKey !== undefined ? { defaultKey: defaultOption.defaultKey } : {}),
+      ...(defaultOption.existsInGraph ? { resolvedIdent: defaultOption.ident } : {}),
+    });
+    setIsOpen(false);
+    setQuery('');
+  };
+
+  const handleSelectSharedDefault = (option: SearchSelectSharedDefaultOption) => {
+    if (disabled) {
+      return;
+    }
+    onChange({ mode: 'default', defaultKey: option.defaultKey });
     setIsOpen(false);
     setQuery('');
   };
@@ -355,36 +432,81 @@ export function SearchSelect(props: SearchSelectProps) {
               placement ? { maxHeight: `${placement.optionsMaxHeight}px` } : undefined
             }
           >
-            {showDefaultOption && (
-              <button
-                type="button"
-                role="option"
-                aria-selected={value.mode === 'default'}
-                class={`folio-ss-opt ${value.mode === 'default' ? 'folio-ss-opt--selected' : ''}`}
-                onClick={handleSelectDefault}
-              >
-                <span class="folio-ss-opt-left">
-                  <span class="folio-ss-check" aria-hidden="true">
-                    {value.mode === 'default' ? '✓' : ''}
-                  </span>
-                  <span
-                    class="folio-ss-opt-title"
-                    title={t.searchSelect.defaultOptionTitle(defaultOption.label)}
+            {showDefaultOption &&
+              (() => {
+                const isDefaultSelected =
+                  value.mode === 'default' &&
+                  (value.defaultKey === undefined ||
+                    defaultOption.defaultKey === undefined ||
+                    value.defaultKey === defaultOption.defaultKey);
+                return (
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={isDefaultSelected}
+                    class={`folio-ss-opt ${isDefaultSelected ? 'folio-ss-opt--selected' : ''}`}
+                    onClick={handleSelectDefault}
                   >
-                    {t.searchSelect.defaultOptionTitle(defaultOption.label)}
+                    <span class="folio-ss-opt-left">
+                      <span class="folio-ss-check" aria-hidden="true">
+                        {isDefaultSelected ? '✓' : ''}
+                      </span>
+                      <span
+                        class="folio-ss-opt-title"
+                        title={t.searchSelect.defaultOptionTitle(defaultOption.label)}
+                      >
+                        {t.searchSelect.defaultOptionTitle(defaultOption.label)}
+                      </span>
+                    </span>
+                    <span class="folio-ss-opt-right">
+                      <span class="folio-mono">{defaultOption.ident}</span>
+                      {defaultOption.metaText && (
+                        <span class="folio-ss-reason">{defaultOption.metaText}</span>
+                      )}
+                    </span>
+                  </button>
+                );
+              })()}
+
+            {filteredSharedDefaults.map((option) => {
+              const isSelected = value.mode === 'default' && value.defaultKey === option.defaultKey;
+              return (
+                <button
+                  key={`shared-default:${option.defaultKey}`}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  class={`folio-ss-opt ${isSelected ? 'folio-ss-opt--selected' : ''}`}
+                  onClick={() => handleSelectSharedDefault(option)}
+                >
+                  <span class="folio-ss-opt-left">
+                    <span class="folio-ss-check" aria-hidden="true">
+                      {isSelected ? '✓' : ''}
+                    </span>
+                    <span class="folio-ss-opt-title" title={option.label}>
+                      {option.label}
+                    </span>
                   </span>
-                </span>
-                <span class="folio-ss-opt-right">
-                  <span class="folio-mono">{defaultOption.ident}</span>
-                  {defaultOption.metaText && (
-                    <span class="folio-ss-reason">{defaultOption.metaText}</span>
-                  )}
-                </span>
-              </button>
-            )}
+                  <span class="folio-ss-opt-right">
+                    <span class="folio-mono">{option.ident}</span>
+                    {option.metaText && <span class="folio-ss-reason">{option.metaText}</span>}
+                  </span>
+                </button>
+              );
+            })}
 
             {visibleOptions.map((option) => {
-              const isSelected = value.mode === 'existing' && value.ident === option.ident;
+              const hasMatchingSharedDefault =
+                value.mode === 'default' &&
+                dedupedSharedDefaults.some((shared) => shared.defaultKey === value.defaultKey);
+              const isSelected =
+                (value.mode === 'existing' && value.ident === option.ident) ||
+                (value.mode === 'default' &&
+                  !hasMatchingSharedDefault &&
+                  value.defaultKey !== undefined &&
+                  defaultOption.defaultKey !== undefined &&
+                  value.defaultKey !== defaultOption.defaultKey &&
+                  value.resolvedIdent === option.ident);
               return (
                 <button
                   key={option.ident}
@@ -419,9 +541,11 @@ export function SearchSelect(props: SearchSelectProps) {
               );
             })}
 
-            {!showDefaultOption && visibleOptions.length === 0 && (
-              <div class="folio-ss-empty">{t.searchSelect.noMatchingItems}</div>
-            )}
+            {!showDefaultOption &&
+              filteredSharedDefaults.length === 0 &&
+              visibleOptions.length === 0 && (
+                <div class="folio-ss-empty">{t.searchSelect.noMatchingItems}</div>
+              )}
           </div>
 
           {filteredOptions.length > MAX_RENDERED_OPTIONS && (

@@ -8,7 +8,12 @@ import {
 } from '../catalog/search';
 import type { CatalogFreshnessState } from '../catalog/types';
 import { DEFAULT_TITLE_SANITIZATION } from '../config/graph-config';
-import type { ImportRunPhase, ReferencePageIdentity } from '../domain/types';
+import {
+  SOURCE_IDS,
+  type ImportRunPhase,
+  type ReferencePageIdentity,
+  type SourceId,
+} from '../domain/types';
 import type { ErrorDescriptor } from '../i18n/descriptors';
 import {
   formatErrorDescriptor,
@@ -45,6 +50,7 @@ export type PickerSessionState =
 
 export interface ImportPickerProps {
   readonly controller: FolioController;
+  readonly sourceId: SourceId;
   readonly onOpenSettings: (tab: SettingsTabId) => void;
   readonly focusToken?: number;
   readonly now?: () => number;
@@ -111,6 +117,10 @@ function CategoryIcon(props: { readonly category: string | null }) {
         </svg>
       );
     case 'epub':
+    case 'book':
+    case 'booksection':
+    case 'dictionaryentry':
+    case 'encyclopediaarticle':
       return (
         <svg
           class="folio-picker-icon"
@@ -128,7 +138,64 @@ function CategoryIcon(props: { readonly category: string | null }) {
           <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
         </svg>
       );
+    case 'thesis':
+      return (
+        <svg
+          class="folio-picker-icon"
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <polygon points="12 3 2 8.5 12 14 22 8.5 12 3" />
+          <path d="M6 11v5.5c0 1.4 2.7 2.5 6 2.5s6-1.1 6-2.5V11" />
+        </svg>
+      );
+    case 'webpage':
+    case 'blogpost':
+    case 'forumpost':
+      return (
+        <svg
+          class="folio-picker-icon"
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <circle cx="12" cy="12" r="9" />
+          <line x1="3" y1="12" x2="21" y2="12" />
+          <path d="M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18z" />
+        </svg>
+      );
+    case 'attachment':
+      return (
+        <svg
+          class="folio-picker-icon"
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M21.44 11.05l-8.49 8.49a5.5 5.5 0 0 1-7.78-7.78l8.49-8.49a3.5 3.5 0 0 1 4.95 4.95l-8.49 8.49a1.5 1.5 0 0 1-2.12-2.12l7.78-7.78" />
+        </svg>
+      );
     case 'tweet':
+    case 'instantmessage':
       return (
         <svg
           class="folio-picker-icon"
@@ -146,6 +213,9 @@ function CategoryIcon(props: { readonly category: string | null }) {
         </svg>
       );
     case 'video':
+    case 'videorecording':
+    case 'tvbroadcast':
+    case 'film':
       return (
         <svg
           class="folio-picker-icon"
@@ -163,6 +233,7 @@ function CategoryIcon(props: { readonly category: string | null }) {
         </svg>
       );
     case 'email':
+    case 'letter':
       return (
         <svg
           class="folio-picker-icon"
@@ -205,19 +276,21 @@ function CategoryIcon(props: { readonly category: string | null }) {
 
 function getFreshnessStatusText(
   freshness: CatalogFreshnessState,
+  sourceId: SourceId,
   locale: SupportedLocale,
   copy: I18nDictionary['importPicker']['freshness'],
   nowMs?: number,
 ): string | null {
+  const sourceCopy = copy.bySource[sourceId];
   switch (freshness.kind) {
     case 'cold_phase1_library':
       return copy.fetchingWithCount(
-        formatProgress(locale, freshness.detail, nowMs) || copy.fetchingLibrary,
+        formatProgress(locale, freshness.detail, nowMs) || sourceCopy.fetchingLibrary,
         freshness.loadedCount,
       );
     case 'cold_full_all':
       return copy.fetchingWithCount(
-        formatProgress(locale, freshness.detail, nowMs) || copy.fetchingAll,
+        formatProgress(locale, freshness.detail, nowMs) || sourceCopy.fetchingAll,
         freshness.loadedCount,
       );
     case 'cold_phase2_annotations':
@@ -236,23 +309,25 @@ function getFreshnessStatusText(
 
 function getEmptyMessage(
   freshness: CatalogFreshnessState,
+  sourceId: SourceId,
   query: string,
   copy: I18nDictionary['importPicker']['empty'],
 ): string {
+  const sourceCopy = copy.bySource[sourceId];
   if (query.trim().length > 0) {
-    return copy.noMatches;
+    return sourceCopy.noMatches;
   }
   if (freshness.kind === 'cold_phase1_library' || freshness.kind === 'cold_full_all') {
-    return copy.fetching(freshness.loadedCount);
+    return sourceCopy.fetching(freshness.loadedCount);
   }
   if (freshness.kind === 'empty') {
-    return copy.preparing;
+    return sourceCopy.preparing;
   }
-  return copy.noneAvailable;
+  return sourceCopy.noneAvailable;
 }
 
 export function ImportPicker(props: ImportPickerProps) {
-  const { controller, onOpenSettings, focusToken = 0, now = () => Date.now() } = props;
+  const { controller, sourceId, onOpenSettings, focusToken = 0, now = () => Date.now() } = props;
   const [snapshot, setSnapshot] = useState<ControllerSnapshot>(() => controller.getSnapshot());
 
   useEffect(() => {
@@ -264,6 +339,7 @@ export function ImportPicker(props: ImportPickerProps) {
     <I18nProvider locale={snapshot.locale}>
       <ImportPickerContent
         controller={controller}
+        sourceId={sourceId}
         snapshot={snapshot}
         onOpenSettings={onOpenSettings}
         focusToken={focusToken}
@@ -275,13 +351,17 @@ export function ImportPicker(props: ImportPickerProps) {
 
 function ImportPickerContent(props: {
   readonly controller: FolioController;
+  readonly sourceId: SourceId;
   readonly snapshot: ControllerSnapshot;
   readonly onOpenSettings: (tab: SettingsTabId) => void;
   readonly focusToken: number;
   readonly now: () => number;
 }) {
-  const { controller, snapshot, onOpenSettings, focusToken, now } = props;
+  const { controller, sourceId, snapshot, onOpenSettings, focusToken, now } = props;
   const { locale, t } = useI18n();
+  const sourceCopy = t.importPicker.bySource[sourceId];
+  const catalog = snapshot.catalogs[sourceId];
+  const sourceState = snapshot.sources[sourceId];
   const [localPagesByDocId, setLocalPagesByDocId] = useState<
     ReadonlyMap<string, ReferencePageIdentity>
   >(() => new Map());
@@ -313,10 +393,19 @@ function ImportPickerContent(props: {
     };
   }, []);
 
+  const prevSourceIdRef = useRef(sourceId);
+
   useLayoutEffect(() => {
+    if (prevSourceIdRef.current !== sourceId) {
+      prevSourceIdRef.current = sourceId;
+      setQuery('');
+      setSelectedDocId(null);
+      setSession({ kind: 'browsing' });
+      setLocalPagesByDocId(new Map());
+    }
     let cancelled = false;
     void controller
-      .loadLocalAnchoredReferences()
+      .loadLocalAnchoredReferences(sourceId)
       .then((index) => {
         if (!cancelled) {
           setLocalPagesByDocId(index);
@@ -326,19 +415,14 @@ function ImportPickerContent(props: {
     return () => {
       cancelled = true;
     };
-  }, [controller]);
+  }, [controller, sourceId]);
 
   const titleSanitization =
     snapshot.graphConfig?.titleSanitization ?? DEFAULT_TITLE_SANITIZATION;
 
   const allMatchedItems = useMemo(
-    () =>
-      filterAndRankCatalog(
-        snapshot.catalog.entries,
-        localPagesByDocId,
-        query,
-      ),
-    [snapshot.catalog.entries, localPagesByDocId, query],
+    () => filterAndRankCatalog(catalog.entries, localPagesByDocId, query),
+    [catalog.entries, localPagesByDocId, query],
   );
 
   const items = useMemo(
@@ -380,7 +464,7 @@ function ImportPickerContent(props: {
       phase: 'fetching_doc',
     });
 
-    const result = await controller.confirmImport(remoteDocId, title);
+    const result = await controller.confirmImport(sourceId, remoteDocId, title);
     if (!mountedRef.current) {
       return;
     }
@@ -495,22 +579,23 @@ function ImportPickerContent(props: {
   }, []);
 
   const isImporting = session.kind === 'importing';
+  const anySourceSyncing = SOURCE_IDS.some((id) => snapshot.sources[id].status === 'syncing');
   const liveImportPhase: ImportRunPhase | null =
     session.kind === 'importing'
-      ? snapshot.lifecycle.status === 'importing'
-        ? snapshot.lifecycle.activeImport.phase
-        : snapshot.lifecycle.status === 'syncing'
+      ? sourceState.status === 'importing'
+        ? sourceState.activeImport.phase
+        : anySourceSyncing
           ? 'preempting_sync'
           : session.phase
       : null;
   const activeImportDetail =
-    session.kind === 'importing' && snapshot.lifecycle.status === 'importing'
-      ? snapshot.lifecycle.activeImport.detail
+    session.kind === 'importing' && sourceState.status === 'importing'
+      ? sourceState.activeImport.detail
       : undefined;
   const freshnessDetail =
-    snapshot.catalog.freshness.kind === 'cold_phase1_library' ||
-    snapshot.catalog.freshness.kind === 'cold_full_all'
-      ? snapshot.catalog.freshness.detail
+    catalog.freshness.kind === 'cold_phase1_library' ||
+    catalog.freshness.kind === 'cold_full_all'
+      ? catalog.freshness.detail
       : undefined;
   const countdownNowMs = useCountdownNow(
     getProgressResumeAtMs(activeImportDetail) ?? getProgressResumeAtMs(freshnessDetail),
@@ -521,14 +606,15 @@ function ImportPickerContent(props: {
     : null;
 
   const statusText = getFreshnessStatusText(
-    snapshot.catalog.freshness,
+    catalog.freshness,
+    sourceId,
     locale,
     t.importPicker.freshness,
     countdownNowMs,
   );
   const nowMs = now();
   const hasQuery = query.trim().length > 0;
-  const totalCount = hasQuery ? allMatchedItems.length : snapshot.catalog.entries.length;
+  const totalCount = hasQuery ? allMatchedItems.length : catalog.entries.length;
   const countText =
     totalCount > MAX_PICKER_RESULTS
       ? t.importPicker.count.showingOf(MAX_PICKER_RESULTS, totalCount)
@@ -556,7 +642,7 @@ function ImportPickerContent(props: {
         class="folio-picker"
         role="dialog"
         aria-modal="true"
-        aria-label={t.importPicker.dialogAriaLabel}
+        aria-label={sourceCopy.dialogAriaLabel}
       >
         <div class="folio-picker-header">
           <svg
@@ -578,8 +664,8 @@ function ImportPickerContent(props: {
             ref={inputRef}
             type="text"
             class="folio-picker-input"
-            aria-label={t.importPicker.searchAriaLabel}
-            placeholder={t.importPicker.searchPlaceholder}
+            aria-label={sourceCopy.searchAriaLabel}
+            placeholder={sourceCopy.searchPlaceholder}
             value={query}
             disabled={isImporting}
             onInput={(e) => {
@@ -630,28 +716,29 @@ function ImportPickerContent(props: {
               <button
                 type="button"
                 class="folio-btn"
-                onClick={() => onOpenSettings('readwise')}
+                onClick={() => onOpenSettings(sourceId === 'zotero' ? 'zotero' : 'readwise')}
               >
-                {t.importPicker.openReadwiseSettings}
+                {sourceCopy.openSourceSettings}
               </button>
             )}
-            {(session.kindCode === 'config_missing' ||
+            {(session.kindCode === 'not_initialized' ||
+              session.kindCode === 'config_missing' ||
               session.kindCode === 'invalid_config') && (
               <button
                 type="button"
                 class="folio-btn"
-                onClick={() => onOpenSettings('sync')}
+                onClick={() => onOpenSettings('schema')}
               >
-                {t.importPicker.openSettings}
+                {t.schema.goToSchema}
               </button>
             )}
           </div>
         )}
 
-        <div class="folio-picker-list" role="listbox" aria-label={t.importPicker.listAriaLabel}>
+        <div class="folio-picker-list" role="listbox" aria-label={sourceCopy.listAriaLabel}>
           {items.length === 0 ? (
             <div class="folio-picker-empty" role="status">
-              {getEmptyMessage(snapshot.catalog.freshness, query, t.importPicker.empty)}
+              {getEmptyMessage(catalog.freshness, sourceId, query, t.importPicker.empty)}
             </div>
           ) : (
             items.map((item, index) => {
