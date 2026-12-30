@@ -101,6 +101,7 @@ describe('plugin shell', () => {
     expect(onCurrentGraphChanged).toHaveBeenCalledTimes(1);
     expect(beforeunload).toHaveBeenCalledTimes(1);
     expect(registerSlashCommand).toHaveBeenCalledWith('import from readwise', expect.any(Function));
+    expect(registerSlashCommand).toHaveBeenCalledWith('import from zotero', expect.any(Function));
     expect(writeTrap).not.toHaveBeenCalled();
     expect(mod.getActiveController()?.getSnapshot().graph).toMatchObject({
       status: 'uninitialized',

@@ -13,6 +13,9 @@ import { createReadwiseSourceAdapter } from './sources/readwise/adapter';
 import { createReadwiseCatalogDriver } from './sources/readwise/catalog-driver';
 import { ReaderHttpClient } from './sources/readwise/http-client';
 import { createSourceRegistry } from './sources/registry';
+import { createZoteroSourceAdapter } from './sources/zotero/adapter';
+import { createZoteroCatalogDriver } from './sources/zotero/catalog-driver';
+import { ZoteroHttpClient } from './sources/zotero/http-client';
 import { mountPluginUI, registerLocalizedCommandPalette } from './ui/bridge';
 
 export interface PluginInitResult {
@@ -50,7 +53,18 @@ export async function initializePlugin(sdk: ILSPluginUser = logseq): Promise<Plu
   const readwiseAdapter = createReadwiseSourceAdapter(readerClient, {
     catalog: catalogDriver,
   });
-  const sourceRegistry = createSourceRegistry([readwiseAdapter]);
+  const configuredZoteroBaseUrl =
+    import.meta.env.DEV || import.meta.env.VITE_FOLIO_DEV_PROBE === 'true'
+      ? (import.meta.env.VITE_FOLIO_ZOTERO_BASE_URL as string | undefined)?.trim()
+      : undefined;
+  const zoteroClient = new ZoteroHttpClient(
+    configuredZoteroBaseUrl ? { baseUrl: configuredZoteroBaseUrl } : undefined,
+  );
+  const zoteroCatalogDriver = createZoteroCatalogDriver(zoteroClient, catalogStorage);
+  const zoteroAdapter = createZoteroSourceAdapter(zoteroClient, {
+    catalog: zoteroCatalogDriver,
+  });
+  const sourceRegistry = createSourceRegistry([readwiseAdapter, zoteroAdapter]);
 
   const controller = createPluginController({
     sdk,
@@ -103,6 +117,7 @@ export async function initializePlugin(sdk: ILSPluginUser = logseq): Promise<Plu
       });
     };
     registerImportSlashCommand('import from readwise', 'readwise-reader', 'readwise');
+    registerImportSlashCommand('import from zotero', 'zotero', 'zotero');
   }
 
   let devProbeRegistered = false;
