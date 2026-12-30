@@ -1,5 +1,7 @@
 docs/agents/plan/
 node_modules/
 dist/
+artifacts/verify/
+.cache/
 .env
 .env.*

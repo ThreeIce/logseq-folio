@@ -17,7 +17,7 @@ A top-level reading item in an external `Source`, mapped and anchored to one `Re
 _Avoid_: Item, Source file
 
 **Document Note**:
-A standalone managed note attached to a `Document` as a whole (0..1 per document in Readwise Reader, 0..N in sources such as Zotero); synced exclusively with its owning source and never merged across sources.
+A standalone managed note without a source-text excerpt attached to a `Document`—including whole-document notes and standalone reader annotations such as PDF sticky notes or free text (0..1 per document in Readwise Reader, 0..N in sources such as Zotero); synced exclusively with its owning source and never merged across sources.
 _Avoid_: Page note, Book note, Summary
 
 **Highlight**:
@@ -27,6 +27,10 @@ _Avoid_: Clipping, Quote, Excerpt
 **Highlight Note**:
 A single (0..1) managed annotation child block attached to a specific `Highlight`, synced along with that highlight's owning source.
 _Avoid_: Annotation, Comment
+
+**Taxonomy Term**:
+A lightweight classification value from an external `Source` (such as a Readwise tag, Zotero tag, or Zotero collection) used to organize a `Document` or `Highlight` and mapped to a referenced Logseq page (optionally preserving `/` as nested pages).
+_Avoid_: Category, Folder, Tag (when referring to the cross-source abstraction rather than a Logseq class)
 
 **Sync**:
 A batch process that fetches new and updated documents matching the configured `Sync Scope` from an external `Source` and incrementally reflects them in Logseq DB, triggered either automatically on a schedule or manually via Sync Now.
