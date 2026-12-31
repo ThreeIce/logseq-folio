@@ -120,6 +120,8 @@ export type ValidationIssueCode =
   | 'INCOMPATIBLE_PROPERTY_CARDINALITY'
   | 'MISSING_MULTI_CLASS_DEFAULT'
   | 'INVALID_MULTI_CLASS_DEFAULT'
+  | 'DEFAULT_PROPERTY_NAME_CONFLICT'
+  | 'DEFAULT_TAG_NAME_CONFLICT'
   | 'INVALID_TITLE_SANITIZATION';
 
 export type ValidationIssue =
@@ -163,6 +165,27 @@ export type ValidationIssue =
       readonly ident: string;
       readonly configuredDefault: string;
       readonly allowedClasses: readonly string[];
+    }
+  | {
+      readonly code: 'DEFAULT_PROPERTY_NAME_CONFLICT';
+      readonly slot: PublicPropSlot;
+      readonly ident: string;
+      readonly displayName: string;
+      readonly conflictingIdent: string;
+      readonly conflictingTitle: string;
+      readonly compatible: boolean;
+      readonly actualType: string;
+      readonly actualCardinality: Cardinality;
+      readonly expectedType: PropValueType;
+      readonly expectedCardinality: Cardinality;
+    }
+  | {
+      readonly code: 'DEFAULT_TAG_NAME_CONFLICT';
+      readonly slot: PublicTagSlot;
+      readonly ident: string;
+      readonly displayName: string;
+      readonly conflictingIdent: string;
+      readonly conflictingTitle: string;
     };
 
 export type ValidationWarning =
@@ -295,6 +318,15 @@ function redactValidationIssue(
         ident: redactText(issue.ident, secrets),
         configuredDefault: redactText(issue.configuredDefault, secrets),
         allowedClasses: issue.allowedClasses.map((cls) => redactText(cls, secrets)),
+      };
+    case 'DEFAULT_PROPERTY_NAME_CONFLICT':
+    case 'DEFAULT_TAG_NAME_CONFLICT':
+      return {
+        ...issue,
+        ident: redactText(issue.ident, secrets),
+        displayName: redactText(issue.displayName, secrets),
+        conflictingIdent: redactText(issue.conflictingIdent, secrets),
+        conflictingTitle: redactText(issue.conflictingTitle, secrets),
       };
   }
 }

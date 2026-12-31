@@ -1,6 +1,7 @@
 import {
   BUILTIN_CLASS_IDENTS,
   DEFAULT_PROP_TARGETS,
+  INTERNAL_PROPS,
   NODE_PROP_SLOTS,
   PROP_SPECS,
   PUBLIC_PROP_SLOTS,
@@ -37,6 +38,155 @@ export type ConfigValidationResult =
 export interface ValidateConfigOptions {
   readonly allowPendingDefaults: boolean;
   readonly allowMultiClassFallback?: boolean;
+}
+
+export type DefaultPropertyNameConflictIssue = Extract<
+  ValidationIssue,
+  { readonly code: 'DEFAULT_PROPERTY_NAME_CONFLICT' }
+>;
+
+export type DefaultTagNameConflictIssue = Extract<
+  ValidationIssue,
+  { readonly code: 'DEFAULT_TAG_NAME_CONFLICT' }
+>;
+
+const INTERNAL_PROP_IDENT_SET = new Set<string>(
+  Object.values(INTERNAL_PROPS).map((spec) => spec.ident),
+);
+
+const BUILTIN_CLASS_IDENT_SET = new Set<string>(Object.values(BUILTIN_CLASS_IDENTS));
+
+export function findPendingDefaultTagConflict(
+  slot: PublicTagSlot,
+  config: GraphSharedConfigV3,
+  catalog: GraphSchemaCatalog,
+): DefaultTagNameConflictIssue | null {
+  const slotCfg = config.bindings.tags[slot];
+  if (!slotCfg.enabled || slotCfg.target.mode !== 'default') {
+    return null;
+  }
+  const spec = TAG_SPECS[slot];
+  const targetIdent = slotCfg.target.resolvedIdent ?? spec.defaultIdent;
+  if (catalog.tagsByIdent.has(targetIdent) || catalog.tagsByIdent.has(spec.defaultIdent)) {
+    return null;
+  }
+  const desiredLower = spec.defaultName.trim().toLowerCase();
+  let matched: { readonly entityId: number; readonly ident: string; readonly title: string } | null =
+    null;
+  for (const tag of catalog.tagsByIdent.values()) {
+    if (tag.ident === targetIdent || tag.ident === spec.defaultIdent) {
+      continue;
+    }
+    if (tag.builtIn === true || BUILTIN_CLASS_IDENT_SET.has(tag.ident)) {
+      continue;
+    }
+    if (tag.title.trim().toLowerCase() !== desiredLower) {
+      continue;
+    }
+    if (matched === null || tag.entityId < matched.entityId) {
+      matched = { entityId: tag.entityId, ident: tag.ident, title: tag.title };
+    }
+  }
+  if (matched === null) {
+    return null;
+  }
+  return {
+    code: 'DEFAULT_TAG_NAME_CONFLICT',
+    slot,
+    ident: targetIdent,
+    displayName: spec.defaultName,
+    conflictingIdent: matched.ident,
+    conflictingTitle: matched.title,
+  };
+}
+
+export function findPendingDefaultPropertyConflict(
+  slot: PublicPropSlot,
+  config: GraphSharedConfigV3,
+  catalog: GraphSchemaCatalog,
+): DefaultPropertyNameConflictIssue | null {
+  const slotCfg = config.bindings.props[slot];
+  if (!slotCfg.enabled || slotCfg.target.mode !== 'default') {
+    return null;
+  }
+  const spec = PROP_SPECS[slot];
+  const defaultKey = slotCfg.target.defaultKey;
+  const defaultTarget = DEFAULT_PROP_TARGETS[defaultKey];
+  const targetIdent = slotCfg.target.resolvedIdent ?? defaultTarget.ident;
+  if (
+    catalog.propertiesByIdent.has(targetIdent) ||
+    catalog.propertiesByIdent.has(defaultTarget.ident)
+  ) {
+    return null;
+  }
+  for (const siblingSlot of PUBLIC_PROP_SLOTS) {
+    const siblingCfg = config.bindings.props[siblingSlot];
+    if (
+      siblingCfg.enabled &&
+      siblingCfg.target.mode === 'default' &&
+      siblingCfg.target.defaultKey === defaultKey &&
+      siblingCfg.target.resolvedIdent !== undefined &&
+      catalog.propertiesByIdent.has(siblingCfg.target.resolvedIdent)
+    ) {
+      return null;
+    }
+  }
+  const displayLower = defaultTarget.displayName.trim().toLowerCase();
+  const keyLower = defaultTarget.key.trim().toLowerCase();
+  let matched: {
+    readonly entityId: number;
+    readonly ident: string;
+    readonly title: string;
+    readonly type: string;
+    readonly cardinality: 'one' | 'many';
+    readonly compatible: boolean;
+  } | null = null;
+  for (const prop of catalog.propertiesByIdent.values()) {
+    if (prop.ident === targetIdent || prop.ident === defaultTarget.ident) {
+      continue;
+    }
+    if (prop.builtIn === true) {
+      continue;
+    }
+    const titleLower = prop.title.trim().toLowerCase();
+    if (titleLower !== displayLower && titleLower !== keyLower) {
+      continue;
+    }
+    const compatible =
+      !INTERNAL_PROP_IDENT_SET.has(prop.ident) &&
+      prop.type === spec.type &&
+      prop.cardinality === spec.cardinality;
+    if (
+      matched === null ||
+      (compatible && !matched.compatible) ||
+      (compatible === matched.compatible && prop.entityId < matched.entityId)
+    ) {
+      matched = {
+        entityId: prop.entityId,
+        ident: prop.ident,
+        title: prop.title,
+        type: prop.type,
+        cardinality: prop.cardinality,
+        compatible,
+      };
+    }
+  }
+  if (matched === null) {
+    return null;
+  }
+  return {
+    code: 'DEFAULT_PROPERTY_NAME_CONFLICT',
+    slot,
+    ident: targetIdent,
+    displayName: defaultTarget.displayName,
+    conflictingIdent: matched.ident,
+    conflictingTitle: matched.title,
+    compatible: matched.compatible,
+    actualType: matched.type,
+    actualCardinality: matched.cardinality,
+    expectedType: spec.type,
+    expectedCardinality: spec.cardinality,
+  };
 }
 
 function buildSubclassesIndex(catalog: GraphSchemaCatalog): Map<string, string[]> {
@@ -150,6 +300,10 @@ export function validateAndResolveConfig(
         displayName: existingTag.title,
       };
     } else if (target.mode === 'default' && opts.allowPendingDefaults) {
+      const tagConflict = findPendingDefaultTagConflict(slot, config, catalog);
+      if (tagConflict !== null) {
+        issues.push(tagConflict);
+      }
       resolvedTags[slot] = {
         slot,
         enabled: true,
@@ -266,6 +420,10 @@ export function validateAndResolveConfig(
               cardinality: spec.cardinality,
             };
     } else if (target.mode === 'default' && opts.allowPendingDefaults && defaultTarget !== null) {
+      const propConflict = findPendingDefaultPropertyConflict(slot, config, catalog);
+      if (propConflict !== null) {
+        issues.push(propConflict);
+      }
       resolvedProps[slot] = {
         slot,
         enabled: true,

@@ -1257,4 +1257,147 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     await flushUi();
     expect(tokenInput().value).toBe(loadedLocal.sources['readwise-reader'].accessToken);
   });
+
+  it('shows inline default-name conflict hints in SchemaTab and binds compatible conflicts in one click', async () => {
+    const container = createContainer();
+    const { controller } = createFakeController({
+      graph: { status: 'uninitialized', graphKey: 'conflict-db', lastError: null },
+      graphConfig: null,
+      configPageUuid: null,
+      localState: null,
+      schemaCatalog: makeCatalog({
+        tags: [
+          {
+            entityId: 10,
+            uuid: 'tag-ref',
+            ident: ':user.class/custom-ref',
+            title: 'Reference',
+            extendsIdents: [],
+            propertyIdents: [],
+          },
+        ],
+        props: [
+          {
+            entityId: 20,
+            uuid: 'prop-title',
+            ident: ':user.property/custom-title',
+            title: 'Title',
+            type: 'default',
+            cardinality: 'one',
+            classes: [],
+          },
+          {
+            entityId: 21,
+            uuid: 'prop-author',
+            ident: ':user.property/text-author',
+            title: 'Author',
+            type: 'default',
+            cardinality: 'one',
+            classes: [],
+          },
+        ],
+      }),
+    });
+
+    render(h(App, { controller, initialTab: 'schema' }), container);
+    await flushUi();
+
+    const refRow = container.querySelector('[data-slot-kind="tag"][data-slot="reference"]')!;
+    const titleRow = container.querySelector('[data-slot-kind="prop"][data-slot="title"]')!;
+    const authorRow = container.querySelector('[data-slot-kind="prop"][data-slot="author"]')!;
+
+    expect(refRow.querySelector('.folio-sub-row--warn')?.textContent).toContain('#Reference');
+    expect(refRow.querySelector('.folio-conflict-bind-btn')).not.toBeNull();
+    expect(titleRow.querySelector('.folio-sub-row--warn')?.textContent).toContain('Title');
+    expect(authorRow.querySelector('.folio-sub-row--warn')?.textContent).toContain('Author');
+    expect(authorRow.querySelector('.folio-conflict-bind-btn')).toBeNull();
+
+    const bindTitleBtn = titleRow.querySelector('.folio-conflict-bind-btn') as HTMLButtonElement;
+    clickElement(bindTitleBtn);
+    await flushUi();
+
+    expect(titleRow.querySelector('.folio-sub-row--warn')).toBeNull();
+    expect(titleRow.querySelector('#folio-prop-select-title')?.textContent).toContain('Title');
+  });
+
+  it('ignores built-in Tags, enforces TagPicker after binding a multi-class node conflict, and enables submit once all conflicts resolve', async () => {
+    const container = createContainer();
+    const { controller } = createFakeController({
+      graph: { status: 'uninitialized', graphKey: 'conflict-multi-db', lastError: null },
+      graphConfig: null,
+      configPageUuid: null,
+      localState: null,
+      schemaCatalog: makeCatalog({
+        tags: [
+          {
+            entityId: 11,
+            uuid: 'tag-person',
+            ident: ':user.class/Person',
+            title: 'Person',
+            extendsIdents: [],
+            propertyIdents: [],
+          },
+          {
+            entityId: 12,
+            uuid: 'tag-org',
+            ident: ':user.class/Org',
+            title: 'Org',
+            extendsIdents: [],
+            propertyIdents: [],
+          },
+        ],
+        props: [
+          {
+            entityId: 23,
+            uuid: 'builtin-tags',
+            ident: ':tags',
+            title: 'Tags',
+            type: 'class',
+            cardinality: 'many',
+            builtIn: true,
+            classes: [],
+          },
+          {
+            entityId: 30,
+            uuid: 'prop-author',
+            ident: ':user.property/custom-author',
+            title: 'Author',
+            type: 'node',
+            cardinality: 'many',
+            classes: [':user.class/Person', ':user.class/Org'],
+          },
+        ],
+      }),
+    });
+
+    render(h(App, { controller, initialTab: 'schema' }), container);
+    await flushUi();
+
+    const submitBtn = () => container.querySelector('.folio-btn--primary') as HTMLButtonElement;
+    const readwiseTagsRow = container.querySelector('[data-slot-kind="prop"][data-slot="readwiseTags"]')!;
+    const authorRow = container.querySelector('[data-slot-kind="prop"][data-slot="author"]')!;
+
+    expect(readwiseTagsRow.querySelector('.folio-sub-row--warn')).toBeNull();
+    expect(submitBtn().disabled).toBe(true);
+
+    const bindAuthorBtn = authorRow.querySelector('.folio-conflict-bind-btn') as HTMLButtonElement;
+    expect(bindAuthorBtn).not.toBeNull();
+    clickElement(bindAuthorBtn);
+    await flushUi();
+
+    expect(authorRow.querySelector('.folio-sub-row--warn')).toBeNull();
+    const defaultTagTrigger = authorRow.querySelector('#folio-multiclass-select-author') as HTMLButtonElement;
+    expect(defaultTagTrigger).not.toBeNull();
+    expect(submitBtn().disabled).toBe(true);
+
+    clickElement(defaultTagTrigger);
+    await flushUi();
+    const personOption = Array.from(authorRow.querySelectorAll('.folio-ss-opt')).find((el) =>
+      el.textContent?.includes('Person'),
+    ) as HTMLButtonElement;
+    clickElement(personOption);
+    await flushUi();
+
+    expect(submitBtn().disabled).toBe(false);
+  });
 });

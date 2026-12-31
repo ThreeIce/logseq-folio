@@ -6,6 +6,10 @@ import type {
   TitleSanitizationConfig,
 } from '../config/graph-config';
 import {
+  findPendingDefaultPropertyConflict,
+  findPendingDefaultTagConflict,
+} from '../config/validator';
+import {
   BUILTIN_CLASS_IDENTS,
   DEFAULT_PROP_TARGETS,
   INTERNAL_PROPS,
@@ -291,6 +295,9 @@ export function SchemaTab(props: SchemaTabProps) {
         ? (binding.resolvedIdent ?? spec.defaultIdent)
         : spec.defaultIdent;
     const liveDefaultTag = schemaCatalog?.tagsByIdent.get(defaultIdent);
+    const tagConflict = schemaCatalog
+      ? findPendingDefaultTagConflict(slot, draftConfig, schemaCatalog)
+      : null;
 
     return (
       <div
@@ -328,6 +335,30 @@ export function SchemaTab(props: SchemaTabProps) {
             )}
           </div>
         </div>
+
+        {tagConflict !== null && (
+          <div class="folio-sub-row folio-sub-row--warn" role="alert">
+            <span class="folio-sub-label folio-sub-label--warn">
+              <span class="folio-sub-branch" aria-hidden="true">
+                └
+              </span>
+              {t.schema.conflictTagCompatible(tagConflict.conflictingTitle)}
+            </span>
+            <button
+              type="button"
+              class="folio-conflict-bind-btn"
+              disabled={disabled}
+              onClick={() =>
+                onTagBindingChange(slot, {
+                  mode: 'existing',
+                  ident: tagConflict.conflictingIdent,
+                })
+              }
+            >
+              {t.schema.conflictBindExisting}
+            </button>
+          </div>
+        )}
       </div>
     );
   };
@@ -372,6 +403,9 @@ export function SchemaTab(props: SchemaTabProps) {
       spec.cardinality === 'many' ? t.schema.cardinalityMany : t.schema.cardinalityOne;
     const defaultTriggerLabel =
       binding.mode === 'default' ? getDefaultTriggerLabel(binding.defaultKey, t.schema) : undefined;
+    const propConflict = schemaCatalog
+      ? findPendingDefaultPropertyConflict(slot, draftConfig, schemaCatalog)
+      : null;
 
     return (
       <div
@@ -418,6 +452,40 @@ export function SchemaTab(props: SchemaTabProps) {
             )}
           </div>
         </div>
+
+        {propConflict !== null && (
+          <div class="folio-sub-row folio-sub-row--warn" role="alert">
+            <span class="folio-sub-label folio-sub-label--warn">
+              <span class="folio-sub-branch" aria-hidden="true">
+                └
+              </span>
+              {propConflict.compatible
+                ? t.schema.conflictPropCompatible(propConflict.conflictingTitle)
+                : t.schema.conflictPropIncompatible(
+                    propConflict.conflictingTitle,
+                    propConflict.actualType,
+                    propConflict.actualCardinality === 'many'
+                      ? t.schema.cardinalityMany
+                      : t.schema.cardinalityOne,
+                  )}
+            </span>
+            {propConflict.compatible && (
+              <button
+                type="button"
+                class="folio-conflict-bind-btn"
+                disabled={disabled}
+                onClick={() =>
+                  onPropBindingChange(slot, {
+                    mode: 'existing',
+                    ident: propConflict.conflictingIdent,
+                  })
+                }
+              >
+                {t.schema.conflictBindExisting}
+              </button>
+            )}
+          </div>
+        )}
 
         {slotCfg.enabled && slot === 'author' && (
           <div class="folio-sub-row">

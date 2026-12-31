@@ -427,6 +427,13 @@ export const enMessages = {
     referencePageTitle: 'Reference Page',
     documentNoteBlockTitle: 'Document Note Block',
     highlightBlockTitle: 'Highlight Block',
+    conflictBindExisting: 'Bind existing',
+    conflictPropCompatible: (title) =>
+      `Graph already has property "${title}"; bind it or rename it in Logseq first`,
+    conflictPropIncompatible: (title, actualType, actualCardinality) =>
+      `Graph already has "${title}" (${actualType} · ${actualCardinality}); rename it in Logseq or uncheck this slot`,
+    conflictTagCompatible: (title) =>
+      `Graph already has tag "#${title}"; bind it or rename it in Logseq first`,
   },
   searchSelect: {
     defaultLabel: 'Default',
@@ -599,6 +606,21 @@ export const enMessages = {
         `Node property "${ident}" for slot "${slot}" restricts multiple tags and requires a default tag selection`,
       invalidMultiClassDefault: (configuredDefault, slot, allowedClasses) =>
         `Configured default tag "${configuredDefault}" for slot "${slot}" is not in allowed classes [${allowedClasses.join(', ')}]`,
+      defaultPropertyNameConflict: (
+        slot,
+        displayName,
+        conflictingTitle,
+        compatible,
+        actualType,
+        actualCardinality,
+        expectedType,
+        expectedCardinality,
+      ) =>
+        compatible
+          ? `Default property "${displayName}" for slot "${slot}" conflicts with existing property "${conflictingTitle}"; bind the existing property or rename it in Logseq`
+          : `Default property "${displayName}" for slot "${slot}" conflicts with existing property "${conflictingTitle}" (${actualType} · ${actualCardinality}; expected ${expectedType} · ${expectedCardinality}); rename it in Logseq or uncheck this slot`,
+      defaultTagNameConflict: (slot, displayName, conflictingTitle) =>
+        `Default tag "#${displayName}" for slot "${slot}" conflicts with existing tag "#${conflictingTitle}"; bind the existing tag or rename it in Logseq`,
     },
     syncWarnings: {
       multiClassDefaultFallback: (propIdent, slot, fallbackTagIdent) =>

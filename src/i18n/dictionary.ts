@@ -335,6 +335,14 @@ export interface I18nDictionary {
     readonly referencePageTitle: string;
     readonly documentNoteBlockTitle: string;
     readonly highlightBlockTitle: string;
+    readonly conflictBindExisting: string;
+    readonly conflictPropCompatible: (title: string) => string;
+    readonly conflictPropIncompatible: (
+      title: string,
+      actualType: string,
+      actualCardinality: string,
+    ) => string;
+    readonly conflictTagCompatible: (title: string) => string;
   };
   readonly searchSelect: {
     readonly defaultLabel: string;
@@ -487,6 +495,21 @@ export interface I18nDictionary {
         configuredDefault: string,
         slot: string,
         allowedClasses: readonly string[],
+      ) => string;
+      readonly defaultPropertyNameConflict: (
+        slot: string,
+        displayName: string,
+        conflictingTitle: string,
+        compatible: boolean,
+        actualType: string,
+        actualCardinality: string,
+        expectedType: string,
+        expectedCardinality: string,
+      ) => string;
+      readonly defaultTagNameConflict: (
+        slot: string,
+        displayName: string,
+        conflictingTitle: string,
       ) => string;
     };
     readonly syncWarnings: {
@@ -725,6 +748,23 @@ export function formatValidationIssue(locale: SupportedLocale, issue: Validation
         issue.configuredDefault,
         issue.slot,
         issue.allowedClasses,
+      );
+    case 'DEFAULT_PROPERTY_NAME_CONFLICT':
+      return issues.defaultPropertyNameConflict(
+        issue.slot,
+        issue.displayName,
+        issue.conflictingTitle,
+        issue.compatible,
+        issue.actualType,
+        issue.actualCardinality,
+        issue.expectedType,
+        issue.expectedCardinality,
+      );
+    case 'DEFAULT_TAG_NAME_CONFLICT':
+      return issues.defaultTagNameConflict(
+        issue.slot,
+        issue.displayName,
+        issue.conflictingTitle,
       );
   }
 }

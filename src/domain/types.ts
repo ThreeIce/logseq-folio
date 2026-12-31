@@ -134,6 +134,7 @@ export interface SnapshotPropertySchema {
   readonly type: PropValueType | (string & {});
   readonly cardinality: Cardinality;
   readonly valueType?: string;
+  readonly builtIn?: boolean;
   readonly hide?: boolean;
   readonly hideEmptyValue?: boolean;
   readonly classes: readonly string[];
@@ -144,6 +145,7 @@ export interface SnapshotTagSchema {
   readonly uuid: string;
   readonly ident: string;
   readonly title: string;
+  readonly builtIn?: boolean;
   readonly extendsIdents: readonly string[];
   readonly propertyIdents: readonly string[];
 }

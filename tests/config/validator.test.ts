@@ -825,4 +825,322 @@ describe('validateAndResolveConfig', () => {
       expect(res.resolved.nodeBindings.author?.effectiveAllowedTagIdents.size).toBe(200);
     }
   });
+
+  it('detects pending default property and tag name conflicts before any write and clears them when bound or disabled', () => {
+    const emptyCatalog: GraphSchemaCatalog = {
+      propertiesByIdent: new Map<string, SnapshotPropertySchema>([
+        [
+          ':user.property/user-title',
+          {
+            entityId: 301,
+            uuid: 'u-title',
+            ident: ':user.property/user-title',
+            title: 'Title',
+            type: 'default',
+            cardinality: 'one',
+            classes: [],
+          },
+        ],
+        [
+          ':user.property/user-author',
+          {
+            entityId: 302,
+            uuid: 'u-author',
+            ident: ':user.property/user-author',
+            title: 'author',
+            type: 'default',
+            cardinality: 'one',
+            classes: [],
+          },
+        ],
+      ]),
+      tagsByIdent: new Map<string, SnapshotTagSchema>([
+        [
+          ':user.class/user-ref',
+          {
+            entityId: 401,
+            uuid: 'u-ref',
+            ident: ':user.class/user-ref',
+            title: 'Reference',
+            extendsIdents: [],
+            propertyIdents: [],
+          },
+        ],
+      ]),
+    };
+
+    const base = createDefaultGraphConfig('2026-12-31T00:00:00.000Z');
+    const failed = validateAndResolveConfig(base, emptyCatalog, { allowPendingDefaults: true });
+    expect(failed.ok).toBe(false);
+    if (!failed.ok) {
+      expect(failed.issues).toContainEqual({
+        code: 'DEFAULT_TAG_NAME_CONFLICT',
+        slot: 'reference',
+        ident: ':plugin.class.logseq-folio/Reference',
+        displayName: 'Reference',
+        conflictingIdent: ':user.class/user-ref',
+        conflictingTitle: 'Reference',
+      });
+      expect(failed.issues).toContainEqual({
+        code: 'DEFAULT_PROPERTY_NAME_CONFLICT',
+        slot: 'title',
+        ident: ':plugin.property.logseq-folio/title',
+        displayName: 'Title',
+        conflictingIdent: ':user.property/user-title',
+        conflictingTitle: 'Title',
+        compatible: true,
+        actualType: 'default',
+        actualCardinality: 'one',
+        expectedType: 'default',
+        expectedCardinality: 'one',
+      });
+      expect(failed.issues).toContainEqual({
+        code: 'DEFAULT_PROPERTY_NAME_CONFLICT',
+        slot: 'author',
+        ident: ':plugin.property.logseq-folio/author',
+        displayName: 'Author',
+        conflictingIdent: ':user.property/user-author',
+        conflictingTitle: 'author',
+        compatible: false,
+        actualType: 'default',
+        actualCardinality: 'one',
+        expectedType: 'node',
+        expectedCardinality: 'many',
+      });
+    }
+
+    const resolvedCfg: GraphSharedConfigV3 = {
+      ...base,
+      bindings: {
+        ...base.bindings,
+        tags: {
+          ...base.bindings.tags,
+          reference: { enabled: true, target: { mode: 'existing', ident: ':user.class/user-ref' } },
+        },
+        props: {
+          ...base.bindings.props,
+          title: { enabled: true, target: { mode: 'existing', ident: ':user.property/user-title' } },
+          author: { ...base.bindings.props.author, enabled: false },
+        },
+      },
+    };
+    const passed = validateAndResolveConfig(resolvedCfg, emptyCatalog, {
+      allowPendingDefaults: true,
+    });
+    expect(passed.ok).toBe(true);
+  });
+
+  it('ignores Logseq built-in properties and classes, blocks binding internal props, prefers compatible matches, and handles shared/sibling defaults', () => {
+    const catalog: GraphSchemaCatalog = {
+      propertiesByIdent: new Map<string, SnapshotPropertySchema>([
+        [
+          ':tags',
+          {
+            entityId: 23,
+            uuid: 'builtin-tags',
+            ident: ':tags',
+            title: 'Tags',
+            type: 'class',
+            cardinality: 'many',
+            builtIn: true,
+            classes: [],
+          },
+        ],
+        [
+          ':plugin.property.logseq-folio/container-role',
+          {
+            entityId: 100,
+            uuid: 'internal-title',
+            ident: ':plugin.property.logseq-folio/container-role',
+            title: 'Title',
+            type: 'default',
+            cardinality: 'one',
+            classes: [],
+          },
+        ],
+        [
+          ':user.property/bad-source-url',
+          {
+            entityId: 200,
+            uuid: 'bad-url',
+            ident: ':user.property/bad-source-url',
+            title: 'source-url',
+            type: 'default',
+            cardinality: 'one',
+            classes: [],
+          },
+        ],
+        [
+          ':user.property/good-source-url',
+          {
+            entityId: 250,
+            uuid: 'good-url',
+            ident: ':user.property/good-source-url',
+            title: 'Source URL',
+            type: 'url',
+            cardinality: 'one',
+            classes: [],
+          },
+        ],
+        [
+          ':user.property/user-tags',
+          {
+            entityId: 300,
+            uuid: 'user-tags',
+            ident: ':user.property/user-tags',
+            title: 'Tags',
+            type: 'node',
+            cardinality: 'many',
+            classes: [],
+          },
+        ],
+      ]),
+      tagsByIdent: new Map<string, SnapshotTagSchema>([
+        [
+          ':logseq.class/Page',
+          {
+            entityId: 4,
+            uuid: 'builtin-page',
+            ident: ':logseq.class/Page',
+            title: 'Reference',
+            builtIn: true,
+            extendsIdents: [],
+            propertyIdents: [],
+          },
+        ],
+      ]),
+    };
+
+    const base = createDefaultGraphConfig('2026-12-31T00:00:00.000Z');
+    const failed = validateAndResolveConfig(base, catalog, { allowPendingDefaults: true });
+    expect(failed.ok).toBe(false);
+    if (!failed.ok) {
+      expect(failed.issues.some((i) => i.code === 'DEFAULT_TAG_NAME_CONFLICT')).toBe(false);
+      expect(failed.issues).toContainEqual(
+        expect.objectContaining({
+          code: 'DEFAULT_PROPERTY_NAME_CONFLICT',
+          slot: 'title',
+          conflictingIdent: ':plugin.property.logseq-folio/container-role',
+          compatible: false,
+        }),
+      );
+      expect(failed.issues).toContainEqual(
+        expect.objectContaining({
+          code: 'DEFAULT_PROPERTY_NAME_CONFLICT',
+          slot: 'sourceUrl',
+          conflictingIdent: ':user.property/good-source-url',
+          compatible: true,
+        }),
+      );
+      expect(
+        failed.issues.filter(
+          (i) => i.code === 'DEFAULT_PROPERTY_NAME_CONFLICT' && i.conflictingIdent === ':tags',
+        ),
+      ).toHaveLength(0);
+      expect(
+        failed.issues.filter(
+          (i) =>
+            i.code === 'DEFAULT_PROPERTY_NAME_CONFLICT' &&
+            i.conflictingIdent === ':user.property/user-tags',
+        ),
+      ).toHaveLength(2);
+    }
+
+    const bindOnlyReadwiseTags: GraphSharedConfigV3 = {
+      ...base,
+      bindings: {
+        ...base.bindings,
+        props: {
+          ...base.bindings.props,
+          readwiseTags: {
+            enabled: true,
+            target: { mode: 'existing', ident: ':user.property/user-tags' },
+          },
+        },
+      },
+    };
+    const partialRes = validateAndResolveConfig(bindOnlyReadwiseTags, catalog, {
+      allowPendingDefaults: true,
+    });
+    expect(partialRes.ok).toBe(false);
+    if (!partialRes.ok) {
+      const zoteroTagsIssues = partialRes.issues.filter(
+        (i) => i.code === 'DEFAULT_PROPERTY_NAME_CONFLICT' && i.slot === 'zoteroTags',
+      );
+      expect(zoteroTagsIssues).toHaveLength(1);
+    }
+
+    const onlyBuiltInCatalog: GraphSchemaCatalog = {
+      propertiesByIdent: new Map<string, SnapshotPropertySchema>([
+        [
+          ':tags',
+          {
+            entityId: 23,
+            uuid: 'builtin-tags',
+            ident: ':tags',
+            title: 'Tags',
+            type: 'class',
+            cardinality: 'many',
+            builtIn: true,
+            classes: [],
+          },
+        ],
+      ]),
+      tagsByIdent: new Map(),
+    };
+    const cleanBuiltIn = validateAndResolveConfig(base, onlyBuiltInCatalog, {
+      allowPendingDefaults: true,
+    });
+    expect(cleanBuiltIn.ok).toBe(true);
+
+    const siblingResolvedCatalog: GraphSchemaCatalog = {
+      propertiesByIdent: new Map<string, SnapshotPropertySchema>([
+        [
+          ':plugin.property.logseq-folio/custom-shared-tags',
+          {
+            entityId: 500,
+            uuid: 'sibling-tags',
+            ident: ':plugin.property.logseq-folio/custom-shared-tags',
+            title: 'Tags',
+            type: 'node',
+            cardinality: 'many',
+            classes: [],
+          },
+        ],
+      ]),
+      tagsByIdent: new Map(),
+    };
+    const siblingCfg: GraphSharedConfigV3 = {
+      ...base,
+      bindings: {
+        ...base.bindings,
+        props: {
+          ...base.bindings.props,
+          readwiseTags: {
+            enabled: true,
+            target: {
+              mode: 'default',
+              defaultKey: 'tags',
+              resolvedIdent: ':plugin.property.logseq-folio/custom-shared-tags',
+            },
+          },
+        },
+      },
+    };
+    const siblingRes = validateAndResolveConfig(siblingCfg, siblingResolvedCatalog, {
+      allowPendingDefaults: true,
+    });
+    expect(siblingRes.ok).toBe(true);
+
+    const strictRes = validateAndResolveConfig(base, catalog, { allowPendingDefaults: false });
+    expect(strictRes.ok).toBe(false);
+    if (!strictRes.ok) {
+      expect(
+        strictRes.issues.some(
+          (i) =>
+            i.code === 'DEFAULT_PROPERTY_NAME_CONFLICT' || i.code === 'DEFAULT_TAG_NAME_CONFLICT',
+        ),
+      ).toBe(false);
+    }
+  });
 });

@@ -41,6 +41,7 @@ export const Q1_SCHEMA_QUERY = `[:find (pull ?e [
   :db/cardinality
   :db/valueType
   :logseq.property/type
+  :logseq.property/built-in?
   :logseq.property/hide?
   :logseq.property/hide-empty-value
   {:logseq.property/classes [:db/id :db/ident]}
@@ -567,6 +568,9 @@ export function parseSchemaCatalog(
       readAttr(baseRecord, 'valueType', ':db/valueType', 'value-type') ??
         readAttr(pulled, ':db/valueType', 'valueType', 'value-type'),
     );
+    const builtIn =
+      readOptionalBoolean(pulled, ':logseq.property/built-in?', 'built-in?') ??
+      readOptionalBoolean(baseRecord, ':logseq.property/built-in?', 'built-in?');
     const hide =
       readOptionalBoolean(baseRecord, ':logseq.property/hide?') ??
       readOptionalBoolean(pulled, ':logseq.property/hide?', 'hide');
@@ -586,6 +590,7 @@ export function parseSchemaCatalog(
       type,
       cardinality,
       ...(valueType !== null ? { valueType } : {}),
+      ...(builtIn !== undefined ? { builtIn } : {}),
       ...(hide !== undefined ? { hide } : {}),
       ...(hideEmptyValue !== undefined ? { hideEmptyValue } : {}),
       classes,
@@ -623,6 +628,9 @@ export function parseSchemaCatalog(
       readString(pulled, ':block/title', 'title') ??
       (typeof base?.name === 'string' && base.name.length > 0 ? base.name : null) ??
       ident;
+    const builtIn =
+      readOptionalBoolean(pulled, ':logseq.property/built-in?', 'built-in?') ??
+      readOptionalBoolean(baseRecord, ':logseq.property/built-in?', 'built-in?');
     const rawExtends =
       readAttr(pulled, ':logseq.property.class/extends') ??
       readAttr(baseRecord, ':logseq.property.class/extends');
@@ -635,6 +643,7 @@ export function parseSchemaCatalog(
       uuid,
       ident,
       title,
+      ...(builtIn !== undefined ? { builtIn } : {}),
       extendsIdents: resolveRefIdents(rawExtends, identByEntityId),
       propertyIdents: resolveRefIdents(rawProps, identByEntityId),
     });

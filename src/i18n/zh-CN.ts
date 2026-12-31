@@ -411,6 +411,11 @@ export const zhCNMessages = {
     referencePageTitle: '文献页面',
     documentNoteBlockTitle: '文档笔记块',
     highlightBlockTitle: '高亮摘录块',
+    conflictBindExisting: '绑定已有',
+    conflictPropCompatible: (title) => `图谱已有同名属性「${title}」，可绑定已有或在 Logseq 重命名后再建`,
+    conflictPropIncompatible: (title, actualType, actualCardinality) =>
+      `图谱已有同名属性「${title}」（${actualType} · ${actualCardinality}），请先在 Logseq 重命名或取消勾选`,
+    conflictTagCompatible: (title) => `图谱已有同名 Tag「#${title}」，可绑定已有或在 Logseq 重命名后再建`,
   },
   searchSelect: {
     defaultLabel: '默认',
@@ -580,6 +585,21 @@ export const zhCNMessages = {
         `槽位「${slot}」的节点属性「${ident}」限定了多个 Tag，请在设置中选择新建节点默认 Tag`,
       invalidMultiClassDefault: (configuredDefault, slot, allowedClasses) =>
         `槽位「${slot}」配置的默认 Tag「${configuredDefault}」不在允许列表 [${allowedClasses.join(', ')}] 中`,
+      defaultPropertyNameConflict: (
+        slot,
+        displayName,
+        conflictingTitle,
+        compatible,
+        actualType,
+        actualCardinality,
+        expectedType,
+        expectedCardinality,
+      ) =>
+        compatible
+          ? `槽位「${slot}」的默认属性「${displayName}」与图谱已有属性「${conflictingTitle}」重名，请绑定已有属性或在 Logseq 中重命名原属性`
+          : `槽位「${slot}」的默认属性「${displayName}」与图谱已有属性「${conflictingTitle}」（${actualType} · ${actualCardinality}，需要 ${expectedType} · ${expectedCardinality}）重名，请先在 Logseq 中重命名原属性或取消勾选该槽位`,
+      defaultTagNameConflict: (slot, displayName, conflictingTitle) =>
+        `槽位「${slot}」的默认 Tag「#${displayName}」与图谱已有 Tag「#${conflictingTitle}」重名，请绑定已有 Tag 或在 Logseq 中重命名原 Tag`,
     },
     syncWarnings: {
       multiClassDefaultFallback: (propIdent, slot, fallbackTagIdent) =>

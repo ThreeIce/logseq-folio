@@ -187,6 +187,40 @@ describe('i18n dictionaries and formatters', () => {
       configuredDefault: ':user.class/OldTag',
       allowedClasses: [':user.class/Topic', ':user.class/Area'],
     },
+    {
+      code: 'DEFAULT_PROPERTY_NAME_CONFLICT',
+      slot: 'title',
+      ident: ':plugin.property.logseq-folio/title',
+      displayName: 'Title',
+      conflictingIdent: ':user.property/title',
+      conflictingTitle: 'Title',
+      compatible: true,
+      actualType: 'default',
+      actualCardinality: 'one',
+      expectedType: 'default',
+      expectedCardinality: 'one',
+    },
+    {
+      code: 'DEFAULT_PROPERTY_NAME_CONFLICT',
+      slot: 'author',
+      ident: ':plugin.property.logseq-folio/author',
+      displayName: 'Author',
+      conflictingIdent: ':user.property/author',
+      conflictingTitle: 'Author',
+      compatible: false,
+      actualType: 'default',
+      actualCardinality: 'one',
+      expectedType: 'node',
+      expectedCardinality: 'many',
+    },
+    {
+      code: 'DEFAULT_TAG_NAME_CONFLICT',
+      slot: 'reference',
+      ident: ':plugin.class.logseq-folio/Reference',
+      displayName: 'Reference',
+      conflictingIdent: ':user.class/Reference',
+      conflictingTitle: 'Reference',
+    },
   ];
 
   const validationWarnings: readonly ValidationWarning[] = [
@@ -549,6 +583,27 @@ describe('redactDescriptor and redactWarning', () => {
           configuredDefault: `def-${secretToken}`,
           allowedClasses: [`cls-${secretToken}`],
         },
+        {
+          code: 'DEFAULT_PROPERTY_NAME_CONFLICT',
+          slot: 'title',
+          ident: `prop-${secretToken}`,
+          displayName: `Title-${secretToken}`,
+          conflictingIdent: `conflict-prop-${secretToken}`,
+          conflictingTitle: `ConflictTitle-${secretToken}`,
+          compatible: true,
+          actualType: 'default',
+          actualCardinality: 'one',
+          expectedType: 'default',
+          expectedCardinality: 'one',
+        },
+        {
+          code: 'DEFAULT_TAG_NAME_CONFLICT',
+          slot: 'reference',
+          ident: `tag-${secretToken}`,
+          displayName: `Ref-${secretToken}`,
+          conflictingIdent: `conflict-tag-${secretToken}`,
+          conflictingTitle: `ConflictRef-${secretToken}`,
+        },
       ],
     };
     const redactedBindings = redactDescriptor(bindingsInvalid, secrets);
@@ -559,6 +614,22 @@ describe('redactDescriptor and redactWarning', () => {
         expect(issue.ident).not.toContain(secretToken);
         expect(issue.configuredDefault).not.toContain(secretToken);
         expect(issue.allowedClasses[0]).not.toContain(secretToken);
+      }
+      const propConflict = redactedBindings.issues[1];
+      expect(propConflict?.code).toBe('DEFAULT_PROPERTY_NAME_CONFLICT');
+      if (propConflict?.code === 'DEFAULT_PROPERTY_NAME_CONFLICT') {
+        expect(propConflict.ident).not.toContain(secretToken);
+        expect(propConflict.displayName).not.toContain(secretToken);
+        expect(propConflict.conflictingIdent).not.toContain(secretToken);
+        expect(propConflict.conflictingTitle).not.toContain(secretToken);
+      }
+      const tagConflict = redactedBindings.issues[2];
+      expect(tagConflict?.code).toBe('DEFAULT_TAG_NAME_CONFLICT');
+      if (tagConflict?.code === 'DEFAULT_TAG_NAME_CONFLICT') {
+        expect(tagConflict.ident).not.toContain(secretToken);
+        expect(tagConflict.displayName).not.toContain(secretToken);
+        expect(tagConflict.conflictingIdent).not.toContain(secretToken);
+        expect(tagConflict.conflictingTitle).not.toContain(secretToken);
       }
     }
   });

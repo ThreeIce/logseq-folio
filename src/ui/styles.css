@@ -688,6 +688,8 @@ input[type='checkbox'] {
   flex-direction: column;
   gap: 6px;
   flex-shrink: 0;
+  max-height: 148px;
+  overflow-y: auto;
 }
 
 .folio-notice {
@@ -1037,6 +1039,45 @@ input[type='checkbox'] {
   color: var(--folio-fg-subtle);
   font-size: 11px;
   user-select: none;
+}
+
+.folio-sub-row--warn {
+  align-items: flex-start;
+}
+
+.folio-sub-row--warn .folio-sub-branch {
+  line-height: 1.45;
+  flex-shrink: 0;
+}
+
+.folio-sub-label--warn {
+  color: var(--folio-warn-fg);
+  align-items: flex-start;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.folio-conflict-bind-btn {
+  appearance: none;
+  border: 1px solid var(--folio-border);
+  background: transparent;
+  color: var(--folio-warn-fg);
+  font-size: 12px;
+  line-height: 1;
+  padding: 4px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.folio-conflict-bind-btn:hover:not(:disabled) {
+  background: var(--folio-warn-trigger-bg);
+}
+
+.folio-conflict-bind-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .folio-footer {
