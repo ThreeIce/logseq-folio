@@ -5,6 +5,7 @@ import {
   type SupportedLocale,
 } from '../../src/i18n/locale';
 import {
+  SOURCE_ERROR_CODES,
   redactDescriptor,
   redactWarning,
   type ErrorDescriptor,
@@ -287,6 +288,20 @@ describe('i18n dictionaries and formatters', () => {
     { kind: 'import_cancelled_graph_changed' },
     { kind: 'import_cancelled' },
     { kind: 'import_not_found' },
+    {
+      kind: 'import_duplicate_page',
+      conflict: {
+        kind: 'page',
+        sourceId: 'readwise-reader',
+        key: 'readwise-reader:doc:doc-1',
+        remoteDocId: 'doc-1',
+        docTitle: 'Duplicate Paper',
+        copies: [
+          { entityId: 1, uuid: 'u-1', title: 'Duplicate Paper', isPage: true },
+          { entityId: 2, uuid: 'u-2', title: 'Duplicate Paper Copy', isPage: true },
+        ],
+      },
+    },
     { kind: 'token_required_before_init' },
     { kind: 'schema_not_initialized' },
     { kind: 'source_not_configured' },
@@ -501,6 +516,54 @@ describe('i18n dictionaries and formatters', () => {
     expect(zh.importPicker.goToZotero).toBe('前往 Zotero 设置');
     expect(en.importPicker.goToZotero).toBe('Open Zotero settings');
   });
+
+  it.each(LOCALES)(
+    'provides plain-language duplicateConflicts and alert copy without Anchor jargon in %s',
+    (locale) => {
+      const m = getMessages(locale);
+      const samples = [
+        m.toolbar.warning,
+        m.toolbar.partialFailure,
+        m.alerts.expand,
+        m.alerts.collapse,
+        m.alerts.dismiss,
+        m.duplicateConflicts.kinds.page,
+        m.duplicateConflicts.kinds.document_note,
+        m.duplicateConflicts.kinds.highlight,
+        m.duplicateConflicts.kinds.highlight_note,
+        m.duplicateConflicts.kinds.container,
+        m.duplicateConflicts.containerRoles.documentNotes,
+        m.duplicateConflicts.containerRoles.highlights,
+        m.duplicateConflicts.headerTitle({ page: 2, block: 0, container: 0 }),
+        m.duplicateConflicts.headerTitle({ page: 0, block: 3, container: 0 }),
+        m.duplicateConflicts.headerTitle({ page: 0, block: 0, container: 1 }),
+        m.duplicateConflicts.headerTitle({ page: 1, block: 2, container: 1 }),
+        m.duplicateConflicts.headerSubtitle,
+        m.duplicateConflicts.pageReason(2),
+        m.duplicateConflicts.blockReason(2),
+        m.duplicateConflicts.containerReason(2, m.duplicateConflicts.containerRoles.highlights),
+        m.duplicateConflicts.moreCopies(2),
+        m.duplicateConflicts.collapseCopies,
+        m.duplicateConflicts.copyLinkTitle,
+        m.duplicateConflicts.untitledCopy,
+        m.duplicateConflicts.inPagePrefix('My Page'),
+        m.duplicateConflicts.importPageTitle(2),
+        m.duplicateConflicts.importPageSubtitle,
+        m.duplicateConflicts.syncSummaryOnlyDuplicates('Zotero', 2),
+        m.duplicateConflicts.syncSummaryOnlyFailures('Zotero', 1),
+        m.duplicateConflicts.syncSummaryFatal('Zotero'),
+        m.duplicateConflicts.syncSummaryMixed('Zotero', 1, 2),
+        m.duplicateConflicts.importBlockSkipToast('My Paper', 2),
+        m.duplicateConflicts.docDuplicateErrorSummary(2),
+      ];
+
+      for (const sample of samples) {
+        expect(sample.trim().length).toBeGreaterThan(0);
+        expect(sample).not.toMatch(/anchor/i);
+      }
+      expect(SOURCE_ERROR_CODES.duplicateSourceAnchor).toBe('DUPLICATE_SOURCE_ANCHOR');
+    },
+  );
 });
 
 describe('redactDescriptor and redactWarning', () => {
@@ -631,6 +694,37 @@ describe('redactDescriptor and redactWarning', () => {
         expect(tagConflict.conflictingIdent).not.toContain(secretToken);
         expect(tagConflict.conflictingTitle).not.toContain(secretToken);
       }
+    }
+
+    const dupPageError: ErrorDescriptor = {
+      kind: 'import_duplicate_page',
+      conflict: {
+        kind: 'page',
+        sourceId: 'readwise-reader',
+        key: `readwise-reader:doc:${secretToken}`,
+        remoteDocId: `doc-${secretToken}`,
+        docTitle: `Secret Title ${secretToken}`,
+        snippet: `Secret Snippet ${secretToken}`,
+        copies: [
+          {
+            entityId: 1,
+            uuid: 'u-1',
+            title: `Copy ${secretToken}`,
+            isPage: true,
+            pageTitle: `Host ${secretToken}`,
+          },
+        ],
+      },
+    };
+    const redactedDupPage = redactDescriptor(dupPageError, secrets);
+    expect(redactedDupPage.kind).toBe('import_duplicate_page');
+    if (redactedDupPage.kind === 'import_duplicate_page') {
+      expect(redactedDupPage.conflict.key).not.toContain(secretToken);
+      expect(redactedDupPage.conflict.remoteDocId).not.toContain(secretToken);
+      expect(redactedDupPage.conflict.docTitle).not.toContain(secretToken);
+      expect(redactedDupPage.conflict.snippet).not.toContain(secretToken);
+      expect(redactedDupPage.conflict.copies[0]?.title).not.toContain(secretToken);
+      expect(redactedDupPage.conflict.copies[0]?.pageTitle).not.toContain(secretToken);
     }
   });
 });

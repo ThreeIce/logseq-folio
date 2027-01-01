@@ -281,15 +281,26 @@ describe('snapshot-loader', () => {
     expect(winningPage?.publicProps.get(DEFAULT_PROP_TARGETS['saved-at'].ident)).toBe(1796466030000);
     expect(winningPage?.publicProps.get(DEFAULT_PROP_TARGETS.author.ident)).toEqual([501]);
 
+    const duplicatePages = snapshot.duplicatePagesByAnchor?.get('readwise-reader:doc:doc-1');
+    expect(duplicatePages?.map((p) => p.entityId)).toEqual([401, 402]);
+
     const winningContainer = snapshot.containersByPageAndRole.get(
       makeContainerMapKey(401, 'highlights'),
     );
     expect(winningContainer?.entityId).toBe(701);
+    const duplicateContainers = snapshot.duplicateContainersByPageAndRole?.get(
+      makeContainerMapKey(401, 'highlights'),
+    );
+    expect(duplicateContainers?.map((c) => c.entityId)).toEqual([701, 702]);
 
     const winningHighlight = snapshot.managedBlocksBySourceAnchor.get(
       'readwise-reader:highlight:hl-1',
     );
     expect(winningHighlight?.entityId).toBe(801);
+    const duplicateBlocks = snapshot.duplicateBlocksByAnchor?.get(
+      'readwise-reader:highlight:hl-1',
+    );
+    expect(duplicateBlocks?.map((b) => b.entityId)).toEqual([801, 802]);
 
     const aliceCandidates = snapshot.pagesByLowerAlias.get('a. smith');
     expect(aliceCandidates).toHaveLength(1);
@@ -501,6 +512,9 @@ describe('snapshot-loader', () => {
 
     const container = snapshot.containersByPageAndRole.get(makeContainerMapKey(335, 'highlights'));
     expect(container?.entityId).toBe(344);
+    expect(snapshot.duplicatePagesByAnchor?.size).toBe(0);
+    expect(snapshot.duplicateBlocksByAnchor?.size).toBe(0);
+    expect(snapshot.duplicateContainersByPageAndRole?.size).toBe(0);
   });
 
   it('loads lightweight anchored reference index in 1 Datalog query supporting :db.type/ref anchors, duplicate priority, and non-doc filtering', async () => {
@@ -603,5 +617,91 @@ describe('snapshot-loader', () => {
     expect(snapshot.pagesByLowerTitle.get('agents')?.map((p) => p.entityId)).toEqual([200]);
     expect(snapshot.pagesByLowerTitle.get('library/research')).toBeUndefined();
     expect(snapshot.pagesByLowerTitle.get('cycleb/cyclea')?.map((p) => p.entityId)).toEqual([201]);
+  });
+
+  it('ignores soft-deleted recycled pages, blocks, and child blocks inside recycled pages', async () => {
+    const sdk = {
+      Editor: {
+        getAllProperties: vi.fn(async () => []),
+        getAllTags: vi.fn(async () => []),
+      },
+      DB: {
+        datascriptQuery: vi.fn(async (query: string) => {
+          if (query.includes(':block/journal-day')) {
+            expect(query).toContain('(not [?p :logseq.property/deleted-at _])');
+            return [
+              [{ ':db/id': 10, ':block/uuid': 'u-live', ':block/title': 'Paper' }],
+              [
+                {
+                  ':db/id': 11,
+                  ':block/uuid': 'u-recycled',
+                  ':block/title': 'Paper (Copy)',
+                  ':logseq.property/deleted-at': 1798784992558,
+                },
+              ],
+            ];
+          }
+          if (query.includes(INTERNAL_PROPS.sourceAnchors.ident)) {
+            expect(query).toContain('(not [?e :logseq.property/deleted-at _])');
+            expect(query).toContain('{:block/page [:db/id :logseq.property/deleted-at]}');
+            return [
+              [
+                {
+                  ':db/id': 10,
+                  ':block/uuid': 'u-live',
+                  ':block/title': 'Paper',
+                  [INTERNAL_PROPS.sourceAnchors.ident]: [{ ':block/title': 'zotero:doc:D1' }],
+                },
+              ],
+              [
+                {
+                  ':db/id': 11,
+                  ':block/uuid': 'u-recycled',
+                  ':block/title': 'Paper (Copy)',
+                  ':logseq.property/deleted-at': 1798784992558,
+                  [INTERNAL_PROPS.sourceAnchors.ident]: [{ ':block/title': 'zotero:doc:D1' }],
+                },
+              ],
+              [
+                {
+                  ':db/id': 20,
+                  ':block/uuid': 'u-hl-live',
+                  ':block/title': 'Live highlight',
+                  ':block/page': { ':db/id': 10 },
+                  [INTERNAL_PROPS.sourceAnchors.ident]: [{ ':block/title': 'zotero:highlight:H1' }],
+                },
+              ],
+              [
+                {
+                  ':db/id': 21,
+                  ':block/uuid': 'u-hl-in-recycled-page',
+                  ':block/title': 'Highlight in recycled page',
+                  ':block/page': { ':db/id': 11, ':logseq.property/deleted-at': 1798784992558 },
+                  [INTERNAL_PROPS.sourceAnchors.ident]: [{ ':block/title': 'zotero:highlight:H1' }],
+                },
+              ],
+              [
+                {
+                  ':db/id': 22,
+                  ':block/uuid': 'u-hl-recycled',
+                  ':block/title': 'Deleted highlight',
+                  ':block/page': { ':db/id': 10 },
+                  ':logseq.property/deleted-at': 1798784992559,
+                  [INTERNAL_PROPS.sourceAnchors.ident]: [{ ':block/title': 'zotero:highlight:H1' }],
+                },
+              ],
+            ];
+          }
+          return [];
+        }),
+      },
+    } as unknown as ILSPluginUser;
+
+    const snapshot = await runEffect(loadGraphSnapshot([]), LogseqSdk.layer(sdk));
+    expect(snapshot.pagesByLowerTitle.get('paper (copy)')).toBeUndefined();
+    expect(snapshot.pagesBySourceAnchor.get('zotero:doc:D1')?.entityId).toBe(10);
+    expect(snapshot.duplicatePagesByAnchor?.size).toBe(0);
+    expect(snapshot.managedBlocksBySourceAnchor.get('zotero:highlight:H1')?.entityId).toBe(20);
+    expect(snapshot.duplicateBlocksByAnchor?.size).toBe(0);
   });
 });

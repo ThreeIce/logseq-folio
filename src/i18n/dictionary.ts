@@ -55,7 +55,53 @@ export interface I18nDictionary {
     readonly disabledError: string;
     readonly disabledIdle: string;
     readonly lastSyncFailed: string;
+    readonly partialFailure: string;
+    readonly warning: string;
     readonly enabled: string;
+  };
+  readonly alerts: {
+    readonly expand: string;
+    readonly collapse: string;
+    readonly dismiss: string;
+  };
+  readonly duplicateConflicts: {
+    readonly kinds: {
+      readonly page: string;
+      readonly document_note: string;
+      readonly highlight: string;
+      readonly highlight_note: string;
+      readonly container: string;
+    };
+    readonly containerRoles: {
+      readonly documentNotes: string;
+      readonly highlights: string;
+    };
+    readonly headerTitle: (counts: {
+      readonly page: number;
+      readonly block: number;
+      readonly container: number;
+    }) => string;
+    readonly headerSubtitle: string;
+    readonly pageReason: (count: number) => string;
+    readonly blockReason: (count: number) => string;
+    readonly containerReason: (count: number, roleLabel: string) => string;
+    readonly moreCopies: (rest: number) => string;
+    readonly collapseCopies: string;
+    readonly copyLinkTitle: string;
+    readonly untitledCopy: string;
+    readonly inPagePrefix: (pageTitle: string) => string;
+    readonly importPageTitle: (count: number) => string;
+    readonly importPageSubtitle: string;
+    readonly syncSummaryOnlyDuplicates: (sourceLabel: string, count: number) => string;
+    readonly syncSummaryOnlyFailures: (sourceLabel: string, failedCount: number) => string;
+    readonly syncSummaryFatal: (sourceLabel: string) => string;
+    readonly syncSummaryMixed: (
+      sourceLabel: string,
+      failedCount: number,
+      dupCount: number,
+    ) => string;
+    readonly importBlockSkipToast: (docTitle: string, count: number) => string;
+    readonly docDuplicateErrorSummary: (count: number) => string;
   };
   readonly configPage: {
     readonly noticeText: string;
@@ -559,6 +605,7 @@ export interface I18nDictionary {
       readonly importCancelledGraphChanged: string;
       readonly importCancelled: string;
       readonly importNotFound: (sourceId?: SourceId) => string;
+      readonly importDuplicatePage: (count: number) => string;
       readonly tokenRequiredBeforeInit: string;
       readonly schemaNotInitialized: string;
       readonly sourceNotConfigured: (sourceId?: SourceId) => string;
@@ -859,6 +906,8 @@ export function formatErrorDescriptor(
       return errors.importCancelled;
     case 'import_not_found':
       return errors.importNotFound(descriptor.sourceId);
+    case 'import_duplicate_page':
+      return errors.importDuplicatePage(descriptor.conflict.copies.length);
     case 'token_required_before_init':
       return errors.tokenRequiredBeforeInit;
     case 'schema_not_initialized':

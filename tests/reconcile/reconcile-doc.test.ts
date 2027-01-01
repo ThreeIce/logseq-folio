@@ -35,6 +35,13 @@ import type {
   TagEnablementMap,
 } from '../../src/domain/types';
 import {
+  buildBlockDuplicateConflict,
+  buildContainerDuplicateConflict,
+  buildPageDuplicateConflict,
+  collectSnapshotDuplicateConflicts,
+  redactDuplicateConflict,
+} from '../../src/reconcile/duplicate-conflicts';
+import {
   computeDocFingerprint,
   computeDocumentNoteFingerprint,
   computeHighlightFingerprint,
@@ -42,7 +49,7 @@ import {
   formatPageFingerprints,
 } from '../../src/reconcile/fingerprint';
 import { reconcileBatch } from '../../src/reconcile/reconcile-batch';
-import { reconcileDocument } from '../../src/reconcile/reconcile-doc';
+import { createReconcileSharedState, reconcileDocument } from '../../src/reconcile/reconcile-doc';
 import type { ReconcileContext } from '../../src/reconcile/reconcile-doc';
 
 function makeAllEnabledTags(): TagEnablementMap {
@@ -2472,5 +2479,518 @@ describe('reconcileDocument — U3 multi-slot union, default tag merge, and #Doc
     const refCreate = plan.ops.find((op) => op.kind === 'create-reference-page');
     expect(refCreate).toBeDefined();
     expect(refCreate?.kind === 'create-reference-page' && refCreate.title).not.toBe('Research');
+  });
+});
+
+describe('reconcileDocument — duplicate anchor rejection', () => {
+  it('rejects entire page with 0 ops and leaves sharedState untouched when Reference page anchor is duplicated', async () => {
+    const bindings = makeDefaultBindings({
+      enabledProps: { readwiseTags: true },
+    });
+    const doc = makeDocMeta({
+      remoteDocId: 'doc-dup-1',
+      title: 'Duplicated Paper',
+      authors: ['New Unseen Author'],
+      tags: ['BrandNewTag'],
+    });
+    const docAnchor = makeAnchorKey('readwise-reader', 'doc', doc.remoteDocId);
+    const page1 = makeSyncedPage(doc, bindings, {
+      entityId: 401,
+      pageTitle: 'Duplicated Paper',
+    });
+    const page2 = makeSyncedPage(doc, bindings, {
+      entityId: 402,
+      pageTitle: 'Duplicated Paper (Copy)',
+    });
+    const snapshot = makeEmptySnapshot({
+      pagesBySourceAnchor: new Map([[docAnchor, page1]]),
+      duplicatePagesByAnchor: new Map([[docAnchor, [page1, page2]]]),
+    });
+    const sharedState = createReconcileSharedState();
+
+    const plan = await reconcileDocument(
+      {
+        doc,
+        documentNotes: [
+          {
+            sourceId: 'readwise-reader',
+            remoteNoteId: doc.remoteDocId,
+            text: 'Doc note should not be written',
+            updatedAt: '2026-12-06T00:00:00Z',
+          },
+        ],
+        highlights: [makeHighlight({ remoteHighlightId: 'hl-new', text: 'Should not write' })],
+        isCompleteChildrenSnapshot: true,
+      },
+      { snapshot, bindings },
+      sharedState,
+    );
+
+    expect(plan.isNoOp).toBe(true);
+    expect(plan.ops).toEqual([]);
+    expect(plan.warnings).toEqual([]);
+    expect(plan.targetPage).toEqual({
+      kind: 'existing',
+      entityId: 401,
+      uuid: 'page-uuid-401',
+      title: 'Duplicated Paper',
+    });
+    expect(plan.rejectedByDuplicatePage).toMatchObject({
+      kind: 'page',
+      sourceId: 'readwise-reader',
+      key: docAnchor,
+      remoteDocId: 'doc-dup-1',
+      docTitle: 'Duplicated Paper',
+      touchedInRun: true,
+    });
+    expect(plan.rejectedByDuplicatePage?.copies.map((c) => c.entityId)).toEqual([401, 402]);
+    expect(plan.duplicateConflicts).toEqual([plan.rejectedByDuplicatePage]);
+    expect(sharedState.batchReservedLowerTitles.size).toBe(0);
+    expect(sharedState.nodePageState.plannedByKey.size).toBe(0);
+  });
+
+  it('skips new inserts and node-page ops for duplicated container role while still updating existing blocks and inserting into healthy container role', async () => {
+    const enabledProps = { ...createAllEnabledPropsMap(), readwiseTags: true };
+    const bindings = makeDefaultBindings({ enabledProps });
+    const doc = makeDocMeta({ remoteDocId: 'doc-cdup', tags: [] });
+    const docAnchor = makeAnchorKey('readwise-reader', 'doc', doc.remoteDocId);
+    const page = makeSyncedPage(doc, bindings, { entityId: 100 });
+
+    const existingHlAnchor = makeAnchorKey('readwise-reader', 'highlight', 'hl-existing');
+    const existingHl: SnapshotManagedBlock = {
+      entityId: 301,
+      uuid: 'hl-301',
+      pageEntityId: 100,
+      parentEntityId: 701,
+      title: 'Old highlight text',
+      sourceAnchors: [existingHlAnchor],
+      tagIdents: [identOfTag(bindings.tags.highlight)],
+      syncFingerprint: computeHighlightFingerprint(
+        makeHighlight({ remoteHighlightId: 'hl-existing', text: 'Old highlight text' }),
+        enabledProps,
+      ),
+      publicProps: new Map([[identOfProp(bindings.props.readerUrl), 'https://read.readwise.io/read/hl-1']]),
+    };
+
+    const dupHlContainers: readonly SnapshotContainerBlock[] = [
+      {
+        entityId: 701,
+        uuid: 'c-hl-701',
+        pageEntityId: 100,
+        parentEntityId: 100,
+        role: CONTAINER_ROLES.highlights,
+        title: 'Highlights',
+      },
+      {
+        entityId: 702,
+        uuid: 'c-hl-702',
+        pageEntityId: 100,
+        parentEntityId: 100,
+        role: CONTAINER_ROLES.highlights,
+        title: 'Highlights Copy',
+      },
+    ];
+    const healthyDocNotesContainer: SnapshotContainerBlock = {
+      entityId: 710,
+      uuid: 'c-dn-710',
+      pageEntityId: 100,
+      parentEntityId: 100,
+      role: CONTAINER_ROLES.documentNotes,
+      title: 'Document Notes',
+    };
+
+    const snapshot = makeEmptySnapshot({
+      pagesBySourceAnchor: new Map([[docAnchor, page]]),
+      managedBlocksBySourceAnchor: new Map([[existingHlAnchor, existingHl]]),
+      containersByPageAndRole: new Map([
+        [makeContainerMapKey(100, CONTAINER_ROLES.highlights), dupHlContainers[0]!],
+        [makeContainerMapKey(100, CONTAINER_ROLES.documentNotes), healthyDocNotesContainer],
+      ]),
+      duplicateContainersByPageAndRole: new Map([
+        [makeContainerMapKey(100, CONTAINER_ROLES.highlights), dupHlContainers],
+      ]),
+    });
+
+    const plan = await reconcileDocument(
+      {
+        doc,
+        documentNotes: [
+          {
+            sourceId: 'readwise-reader',
+            remoteNoteId: doc.remoteDocId,
+            text: 'Fresh doc note goes into healthy container',
+            updatedAt: '2026-12-06T00:00:00Z',
+          },
+        ],
+        highlights: [
+          makeHighlight({ remoteHighlightId: 'hl-existing', text: 'Updated existing highlight' }),
+          makeHighlight({
+            remoteHighlightId: 'hl-new',
+            text: 'Skipped new highlight',
+            tags: ['ShouldNotCreateNodePage'],
+          }),
+        ],
+        isCompleteChildrenSnapshot: true,
+      },
+      { snapshot, bindings },
+    );
+
+    expect(plan.rejectedByDuplicatePage).toBeUndefined();
+    expect(plan.ops.some((op) => op.kind === 'create-node-page')).toBe(false);
+    expect(plan.ops).toContainEqual({
+      kind: 'update-block-title',
+      target: { kind: 'existing', entityId: 301, uuid: 'hl-301' },
+      title: 'Updated existing highlight',
+    });
+    const insertOps = plan.ops.filter((op) => op.kind === 'insert-block-tree');
+    expect(insertOps).toHaveLength(1);
+    expect(insertOps[0]?.kind === 'insert-block-tree' && insertOps[0].parent).toEqual({
+      kind: 'existing',
+      entityId: 710,
+      uuid: 'c-dn-710',
+    });
+    expect(plan.duplicateConflicts).toHaveLength(1);
+    expect(plan.duplicateConflicts?.[0]).toMatchObject({
+      kind: 'container',
+      sourceId: 'readwise-reader',
+      containerRole: CONTAINER_ROLES.highlights,
+      docTitle: doc.title,
+      touchedInRun: true,
+    });
+    expect(plan.duplicateConflicts?.[0]?.copies.map((c) => c.entityId)).toEqual([701, 702]);
+  });
+
+  it('skips duplicated document_note (including Readwise fallback) and duplicated highlight/highlight_note granularly', async () => {
+    const enabledProps = { ...createAllEnabledPropsMap(), readwiseTags: false };
+    const bindings = makeDefaultBindings({ enabledProps });
+    const doc = makeDocMeta({ remoteDocId: 'doc-bdup' });
+    const docAnchor = makeAnchorKey('readwise-reader', 'doc', doc.remoteDocId);
+    const page = makeSyncedPage(doc, bindings, { entityId: 100 });
+
+    const noteAnchor = makeAnchorKey('readwise-reader', 'doc-note', doc.remoteDocId);
+    const hlDupAnchor = makeAnchorKey('readwise-reader', 'highlight', 'hl-dup');
+    const hlDupNoteAnchor = makeAnchorKey('readwise-reader', 'highlight-note', 'hl-dup');
+    const hlOkAnchor = makeAnchorKey('readwise-reader', 'highlight', 'hl-ok');
+    const hlOkNoteAnchor = makeAnchorKey('readwise-reader', 'highlight-note', 'hl-ok');
+
+    const dupNote1: SnapshotManagedBlock = {
+      entityId: 201,
+      uuid: 'dn-201',
+      pageEntityId: 100,
+      parentEntityId: 150,
+      title: 'Old note 1',
+      sourceAnchors: [noteAnchor],
+      tagIdents: [identOfTag(bindings.tags.documentNote)],
+      syncFingerprint: docNoteFp('Old note 1', enabledProps),
+      publicProps: new Map(),
+    };
+    const dupNote2: SnapshotManagedBlock = { ...dupNote1, entityId: 202, uuid: 'dn-202' };
+
+    const dupHl1: SnapshotManagedBlock = {
+      entityId: 301,
+      uuid: 'hl-301',
+      pageEntityId: 100,
+      parentEntityId: 151,
+      title: 'Old dup hl',
+      sourceAnchors: [hlDupAnchor],
+      tagIdents: [identOfTag(bindings.tags.highlight)],
+      syncFingerprint: computeHighlightFingerprint(
+        makeHighlight({ remoteHighlightId: 'hl-dup', text: 'Old dup hl' }),
+        enabledProps,
+      ),
+      publicProps: new Map([[identOfProp(bindings.props.readerUrl), 'https://read.readwise.io/read/hl-1']]),
+    };
+    const dupHl2: SnapshotManagedBlock = { ...dupHl1, entityId: 302, uuid: 'hl-302' };
+
+    const uniqueNoteOfDupHl: SnapshotManagedBlock = {
+      entityId: 305,
+      uuid: 'hln-305',
+      pageEntityId: 100,
+      parentEntityId: 301,
+      title: 'Old unique note under dup hl',
+      sourceAnchors: [hlDupNoteAnchor],
+      tagIdents: [],
+      syncFingerprint: computeTextBlockFingerprint('Old unique note under dup hl'),
+      publicProps: new Map(),
+    };
+
+    const okHl: SnapshotManagedBlock = {
+      entityId: 401,
+      uuid: 'hl-401',
+      pageEntityId: 100,
+      parentEntityId: 151,
+      title: 'Old ok hl',
+      sourceAnchors: [hlOkAnchor],
+      tagIdents: [identOfTag(bindings.tags.highlight)],
+      syncFingerprint: computeHighlightFingerprint(
+        makeHighlight({ remoteHighlightId: 'hl-ok', text: 'Old ok hl' }),
+        enabledProps,
+      ),
+      publicProps: new Map([[identOfProp(bindings.props.readerUrl), 'https://read.readwise.io/read/hl-1']]),
+    };
+    const dupHlOkNote1: SnapshotManagedBlock = {
+      entityId: 402,
+      uuid: 'hln-402',
+      pageEntityId: 100,
+      parentEntityId: 401,
+      title: 'Old dup note',
+      sourceAnchors: [hlOkNoteAnchor],
+      tagIdents: [],
+      syncFingerprint: computeTextBlockFingerprint('Old dup note'),
+      publicProps: new Map(),
+    };
+    const dupHlOkNote2: SnapshotManagedBlock = { ...dupHlOkNote1, entityId: 403, uuid: 'hln-403' };
+
+    const snapshot = makeEmptySnapshot({
+      pagesBySourceAnchor: new Map([[docAnchor, page]]),
+      managedBlocksBySourceAnchor: new Map([
+        [noteAnchor, dupNote1],
+        [hlDupAnchor, dupHl1],
+        [hlDupNoteAnchor, uniqueNoteOfDupHl],
+        [hlOkAnchor, okHl],
+        [hlOkNoteAnchor, dupHlOkNote1],
+      ]),
+      duplicateBlocksByAnchor: new Map([
+        [noteAnchor, [dupNote1, dupNote2]],
+        [hlDupAnchor, [dupHl1, dupHl2]],
+        [hlOkNoteAnchor, [dupHlOkNote1, dupHlOkNote2]],
+      ]),
+    });
+
+    const plan = await reconcileDocument(
+      {
+        doc,
+        documentNotes: [],
+        highlights: [
+          makeHighlight({
+            remoteHighlightId: 'hl-dup',
+            text: 'Updated dup hl should skip',
+            note: 'Updated unique note under dup hl',
+          }),
+          makeHighlight({
+            remoteHighlightId: 'hl-ok',
+            text: 'Updated ok hl should apply',
+            note: 'Updated dup hlNote should skip',
+          }),
+        ],
+        isCompleteChildrenSnapshot: true,
+      },
+      { snapshot, bindings },
+    );
+
+    const updatedIds = plan.ops
+      .filter((op) => op.kind === 'update-block-title')
+      .map((op) => (op.target.kind === 'existing' ? op.target.entityId : -1));
+    expect(updatedIds).toEqual([305, 401]);
+    expect(plan.ops.some((op) => op.kind === 'insert-block-tree')).toBe(false);
+
+    expect(plan.duplicateConflicts?.map((c) => [c.key, c.blockRole])).toEqual([
+      [noteAnchor, 'document_note'],
+      [hlDupAnchor, 'highlight'],
+      [hlOkNoteAnchor, 'highlight_note'],
+    ]);
+  });
+
+  it('does not insert a new highlight_note under a duplicated highlight copy', async () => {
+    const enabledProps = { ...createAllEnabledPropsMap(), readwiseTags: false };
+    const bindings = makeDefaultBindings({ enabledProps });
+    const doc = makeDocMeta({ remoteDocId: 'doc-hl-no-child' });
+    const docAnchor = makeAnchorKey('readwise-reader', 'doc', doc.remoteDocId);
+    const page = makeSyncedPage(doc, bindings, { entityId: 100 });
+    const hlAnchor = makeAnchorKey('readwise-reader', 'highlight', 'hl-ambig');
+
+    const dupHl1: SnapshotManagedBlock = {
+      entityId: 301,
+      uuid: 'hl-301',
+      pageEntityId: 100,
+      parentEntityId: 151,
+      title: 'Copy 1',
+      sourceAnchors: [hlAnchor],
+      tagIdents: [identOfTag(bindings.tags.highlight)],
+      syncFingerprint: null,
+      publicProps: new Map(),
+    };
+    const dupHl2: SnapshotManagedBlock = { ...dupHl1, entityId: 302, uuid: 'hl-302', title: 'Copy 2' };
+
+    const snapshot = makeEmptySnapshot({
+      pagesBySourceAnchor: new Map([[docAnchor, page]]),
+      managedBlocksBySourceAnchor: new Map([[hlAnchor, dupHl1]]),
+      duplicateBlocksByAnchor: new Map([[hlAnchor, [dupHl1, dupHl2]]]),
+    });
+
+    const plan = await reconcileDocument(
+      {
+        doc,
+        documentNotes: [],
+        highlights: [
+          makeHighlight({
+            remoteHighlightId: 'hl-ambig',
+            text: 'Updated text',
+            note: 'Brand new note must not attach to ambiguous highlight',
+          }),
+        ],
+        isCompleteChildrenSnapshot: true,
+      },
+      { snapshot, bindings },
+    );
+
+    expect(plan.isNoOp).toBe(true);
+    expect(plan.ops).toEqual([]);
+    expect(plan.duplicateConflicts).toHaveLength(1);
+    expect(plan.duplicateConflicts?.[0]?.blockRole).toBe('highlight');
+  });
+});
+
+describe('duplicate-conflicts helpers', () => {
+  it('collects, filters by sourceId, merges touched entries, sorts deterministically, and redacts secrets', () => {
+    const rwDocAnchor = makeAnchorKey('readwise-reader', 'doc', 'doc-rw');
+    const zDocAnchor = makeAnchorKey('zotero', 'doc', 'doc-z');
+    const rwHlAnchor = makeAnchorKey('readwise-reader', 'highlight', 'hl-rw');
+    const zHlAnchor = makeAnchorKey('zotero', 'highlight', 'hl-z');
+
+    const rwPage1: SnapshotAnchoredPage = {
+      entityId: 10,
+      uuid: 'u-10',
+      title: 'RW Page 1',
+      sourceAnchors: [rwDocAnchor],
+      tagIdents: [],
+      syncFingerprint: null,
+      publicProps: new Map(),
+    };
+    const rwPage2: SnapshotAnchoredPage = { ...rwPage1, entityId: 11, uuid: 'u-11', title: 'RW Page 2' };
+    const zPage1: SnapshotAnchoredPage = {
+      entityId: 20,
+      uuid: 'u-20',
+      title: 'Z Page 1',
+      sourceAnchors: [zDocAnchor],
+      tagIdents: [],
+      syncFingerprint: null,
+      publicProps: new Map(),
+    };
+    const zPage2: SnapshotAnchoredPage = { ...zPage1, entityId: 21, uuid: 'u-21', title: 'Z Page 2' };
+
+    const rwHl1: SnapshotManagedBlock = {
+      entityId: 30,
+      uuid: 'u-30',
+      pageEntityId: 10,
+      parentEntityId: 10,
+      title: 'Block snippet',
+      sourceAnchors: [rwHlAnchor],
+      tagIdents: [],
+      syncFingerprint: null,
+      publicProps: new Map(),
+    };
+    const rwHl2: SnapshotManagedBlock = { ...rwHl1, entityId: 31, uuid: 'u-31' };
+    const zHl1: SnapshotManagedBlock = {
+      ...rwHl1,
+      entityId: 40,
+      uuid: 'u-40',
+      pageEntityId: 20,
+      sourceAnchors: [zHlAnchor],
+    };
+    const zHl2: SnapshotManagedBlock = { ...zHl1, entityId: 41, uuid: 'u-41' };
+
+    const rwContainers: readonly SnapshotContainerBlock[] = [
+      {
+        entityId: 50,
+        uuid: 'u-50',
+        pageEntityId: 10,
+        parentEntityId: 10,
+        role: CONTAINER_ROLES.highlights,
+        title: 'Highlights',
+      },
+      {
+        entityId: 51,
+        uuid: 'u-51',
+        pageEntityId: 10,
+        parentEntityId: 10,
+        role: CONTAINER_ROLES.highlights,
+        title: 'Highlights 2',
+      },
+    ];
+    const zContainers: readonly SnapshotContainerBlock[] = [
+      {
+        entityId: 60,
+        uuid: 'u-60',
+        pageEntityId: 20,
+        parentEntityId: 20,
+        role: CONTAINER_ROLES.highlights,
+        title: 'Highlights',
+      },
+      {
+        entityId: 61,
+        uuid: 'u-61',
+        pageEntityId: 20,
+        parentEntityId: 20,
+        role: CONTAINER_ROLES.highlights,
+        title: 'Highlights 2',
+      },
+    ];
+
+    const snapshot = makeEmptySnapshot({
+      pagesBySourceAnchor: new Map([
+        [rwDocAnchor, rwPage1],
+        [zDocAnchor, zPage1],
+      ]),
+      duplicatePagesByAnchor: new Map([
+        [rwDocAnchor, [rwPage1, rwPage2]],
+        [zDocAnchor, [zPage1, zPage2]],
+      ]),
+      duplicateBlocksByAnchor: new Map([
+        [rwHlAnchor, [rwHl1, rwHl2]],
+        [zHlAnchor, [zHl1, zHl2]],
+      ]),
+      duplicateContainersByPageAndRole: new Map([
+        [makeContainerMapKey(10, CONTAINER_ROLES.highlights), rwContainers],
+        [makeContainerMapKey(20, CONTAINER_ROLES.highlights), zContainers],
+      ]),
+    });
+
+    const touchedHl = buildBlockDuplicateConflict(
+      rwHlAnchor,
+      [rwHl1, rwHl2],
+      new Map([[10, 'RW Page 1']]),
+      { docTitle: 'Remote RW Title', snippet: 'Remote fresh snippet', touchedInRun: true },
+    )!;
+    const touchedByKey = new Map([[touchedHl.key, touchedHl]]);
+
+    const collected = collectSnapshotDuplicateConflicts(snapshot, 'readwise-reader', touchedByKey);
+    expect(collected.map((c) => c.kind)).toEqual(['page', 'container', 'block']);
+    expect(collected.every((c) => c.sourceId === 'readwise-reader')).toBe(true);
+    expect(collected[2]?.touchedInRun).toBe(true);
+    expect(collected[2]?.docTitle).toBe('Remote RW Title');
+    expect(collected[2]?.snippet).toBe('Remote fresh snippet');
+
+    const secret = 'my-secret-token-999';
+    const rawConflict = buildContainerDuplicateConflict(
+      'readwise-reader',
+      CONTAINER_ROLES.documentNotes,
+      { ...rwPage1, title: `Page ${secret}` },
+      [
+        {
+          entityId: 70,
+          uuid: 'u-70',
+          pageEntityId: 10,
+          parentEntityId: 10,
+          role: CONTAINER_ROLES.documentNotes,
+          title: `Container ${secret}`,
+        },
+      ],
+      { docTitle: `Doc ${secret}` },
+    );
+    const pageConflict = buildPageDuplicateConflict(rwDocAnchor, [
+      { ...rwPage1, title: `Title ${secret}` },
+      { ...rwPage2, title: `Copy ${secret}` },
+    ])!;
+    const redactedContainer = redactDuplicateConflict(
+      { ...rawConflict, snippet: `Snippet ${secret}` },
+      [secret],
+    );
+    expect(redactedContainer.docTitle).not.toContain(secret);
+    expect(redactedContainer.snippet).not.toContain(secret);
+    expect(redactedContainer.copies[0]?.title).not.toContain(secret);
+    expect(redactedContainer.copies[0]?.pageTitle).not.toContain(secret);
+    const redactedPage = redactDuplicateConflict(pageConflict, [secret]);
+    expect(redactedPage.copies.every((c) => !c.title.includes(secret))).toBe(true);
   });
 });

@@ -39,7 +39,67 @@ export const zhCNMessages = {
     disabledError: 'Logseq Folio: 同步已暂停，请检查配置或 Token',
     disabledIdle: 'Logseq Folio: 未启用（点击打开设置面板）',
     lastSyncFailed: 'Logseq Folio: 上次同步失败（点击查看详情）',
+    partialFailure: 'Logseq Folio：上次同步存在失败项，点击查看',
+    warning: 'Logseq Folio：存在重复项或告警，点击查看',
     enabled: 'Logseq Folio: 已启用同步（点击打开面板）',
+  },
+  alerts: {
+    expand: '展开详情 ▾',
+    collapse: '收起 ▴',
+    dismiss: '忽略',
+  },
+  duplicateConflicts: {
+    kinds: {
+      page: '页面',
+      document_note: '笔记块',
+      highlight: '高亮块',
+      highlight_note: '批注块',
+      container: '容器块',
+    },
+    containerRoles: {
+      documentNotes: 'Document Notes',
+      highlights: 'Highlights',
+    },
+    headerTitle: ({ page, block, container }) => {
+      const total = page + block + container;
+      if (page > 0 && block === 0 && container === 0) {
+        return `发现 ${page} 个重复页面，已跳过同步`;
+      }
+      if (block > 0 && page === 0 && container === 0) {
+        return `发现 ${block} 个重复块，已跳过同步`;
+      }
+      if (container > 0 && page === 0 && block === 0) {
+        return `发现 ${container} 个重复容器块，已跳过同步`;
+      }
+      return `发现 ${total} 处重复内容，已跳过同步`;
+    },
+    headerSubtitle:
+      '点击副本核对内容（Shift + 点击在右侧栏打开），保留 1 份并删除多余副本后重新同步即可恢复',
+    pageReason: (count) => `图谱中存在 ${count} 个指向同一条目的页面，已跳过整页同步`,
+    blockReason: (count) =>
+      `图谱中存在 ${count} 个重复副本，已跳过该块更新（页面其余内容照常同步）`,
+    containerReason: (count, roleLabel) =>
+      `该页存在 ${count} 个重复的 ${roleLabel} 容器，已跳过新增子块（已有块照常更新）`,
+    moreCopies: (rest) => `+${rest} 个副本 ▾`,
+    collapseCopies: '收起 ▴',
+    copyLinkTitle: '点击打开 · Shift + 点击在右侧栏打开',
+    untitledCopy: '未命名',
+    inPagePrefix: (pageTitle) => `位于《${pageTitle}》`,
+    importPageTitle: (count) => `无法导入：图谱中存在 ${count} 个重复页面`,
+    importPageSubtitle:
+      '无法确定应写入哪一页。点击下方页面核对（Shift + 点击在右侧栏打开），保留 1 份后重试',
+    syncSummaryOnlyDuplicates: (sourceLabel, count) =>
+      `Logseq Folio（${sourceLabel}）：发现 ${count} 处重复页面或块并已跳过，请打开同步状态页核对并删除多余副本`,
+    syncSummaryOnlyFailures: (sourceLabel, failedCount) =>
+      `Logseq Folio（${sourceLabel}）：同步未完全完成（${failedCount} 篇失败），请打开同步状态页查看详情`,
+    syncSummaryFatal: (sourceLabel) =>
+      `Logseq Folio（${sourceLabel}）：同步失败，请打开同步状态页查看详情`,
+    syncSummaryMixed: (sourceLabel, failedCount, dupCount) =>
+      `Logseq Folio（${sourceLabel}）：同步存在 ${failedCount} 篇失败、${dupCount} 处重复已跳过，请打开同步状态页查看`,
+    importBlockSkipToast: (docTitle, count) =>
+      `已导入《${docTitle}》，但有 ${count} 处重复块已跳过更新。请打开 Logseq Folio 同步状态页核对并删除多余副本。`,
+    docDuplicateErrorSummary: (count) =>
+      `图谱中存在 ${count} 个重复页面，已跳过同步，请删除多余副本后重试`,
   },
   configPage: {
     noticeText:
@@ -664,6 +724,8 @@ export const zhCNMessages = {
         sourceId === 'zotero'
           ? '该条目在 Zotero 中已不存在，已从本地目录缓存移除'
           : '该文章在 Readwise Reader 中已不存在，已从本地目录缓存移除',
+      importDuplicatePage: (count) =>
+        `无法导入：图谱中存在 ${count} 个重复页面，请保留 1 份并删除多余副本后重试`,
       tokenRequiredBeforeInit: '请先填写 Readwise Access Token 后再执行初始化。',
       schemaNotInitialized: '图谱 Schema 尚未初始化，请先在 Schema 页签完成初始化。',
       sourceNotConfigured: (sourceId) => {

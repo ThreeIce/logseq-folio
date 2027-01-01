@@ -21,6 +21,7 @@ import type {
   Cardinality,
   ContainerRole,
   DocumentMutationPlan,
+  DuplicateAnchorConflict,
   EntityRef,
   GraphSnapshot,
   MutationOp,
@@ -40,6 +41,11 @@ import type {
   TaxonomyTerm,
 } from '../domain/types';
 import { escapeBlockContent } from './block-content';
+import {
+  buildBlockDuplicateConflict,
+  buildContainerDuplicateConflict,
+  buildPageDuplicateConflict,
+} from './duplicate-conflicts';
 import {
   computeDocFingerprint,
   computeDocumentNoteFingerprint,
@@ -698,15 +704,71 @@ export async function reconcileDocument(
   ctx: ReconcileContext,
   sharedState?: ReconcileSharedState,
 ): Promise<DocumentMutationPlan> {
+  const { doc } = bundle;
+  const { sourceId } = doc;
+  const docAnchor = makeAnchorKey(sourceId, 'doc', doc.remoteDocId);
+
+  const dupPages = ctx.snapshot.duplicatePagesByAnchor?.get(docAnchor);
+  if (dupPages && dupPages.length >= 2) {
+    const firstDupPage = dupPages[0]!;
+    const conflict = buildPageDuplicateConflict(docAnchor, dupPages, {
+      docTitle: doc.title,
+      touchedInRun: true,
+    });
+    return {
+      sourceId,
+      remoteDocId: doc.remoteDocId,
+      docAnchor,
+      targetPage: {
+        kind: 'existing',
+        entityId: firstDupPage.entityId,
+        uuid: firstDupPage.uuid,
+        title: firstDupPage.title,
+      },
+      isNoOp: true,
+      ops: [],
+      warnings: [],
+      ...(conflict !== null
+        ? {
+            rejectedByDuplicatePage: conflict,
+            duplicateConflicts: [conflict],
+          }
+        : {}),
+    };
+  }
+
+  const pageTitleByEntityId = new Map<number, string>();
+  for (const page of ctx.snapshot.allPages) {
+    pageTitleByEntityId.set(page.entityId, page.title);
+  }
+  for (const page of ctx.snapshot.pagesBySourceAnchor.values()) {
+    if (!pageTitleByEntityId.has(page.entityId)) {
+      pageTitleByEntityId.set(page.entityId, page.title);
+    }
+  }
+  if (ctx.snapshot.duplicatePagesByAnchor) {
+    for (const pages of ctx.snapshot.duplicatePagesByAnchor.values()) {
+      for (const page of pages) {
+        if (!pageTitleByEntityId.has(page.entityId)) {
+          pageTitleByEntityId.set(page.entityId, page.title);
+        }
+      }
+    }
+  }
+
+  const duplicateConflictsByKey = new Map<string, DuplicateAnchorConflict>();
+  const recordDuplicateConflict = (conflict: DuplicateAnchorConflict | null): void => {
+    if (conflict !== null && !duplicateConflictsByKey.has(conflict.key)) {
+      duplicateConflictsByKey.set(conflict.key, conflict);
+    }
+  };
+
   const state = sharedState ?? createReconcileSharedState();
   const sanitization = ctx.titleSanitization ?? DEFAULT_TITLE_SANITIZATION;
   const propOptions = ctx.propOptions ?? DEFAULT_PROP_SLOT_OPTIONS;
   const preExistingNodeTempIds = new Set<string>(
     Array.from(state.nodePageState.plannedByKey.values(), (entry) => entry.tempId),
   );
-  const { doc } = bundle;
-  const { sourceId } = doc;
-  const docAnchor = makeAnchorKey(sourceId, 'doc', doc.remoteDocId);
 
   const nodePageCreateOps: CreateNodePageOp[] = [];
   const nodePageAddTagOps: AddTagsOp[] = [];
@@ -875,6 +937,28 @@ export async function reconcileDocument(
     }
   }
 
+  const dupDocNotesContainers =
+    existingPage !== undefined
+      ? ctx.snapshot.duplicateContainersByPageAndRole?.get(
+          makeContainerMapKey(existingPage.entityId, CONTAINER_ROLES.documentNotes),
+        )
+      : undefined;
+  const isDocNotesContainerDuplicated =
+    existingPage !== undefined &&
+    dupDocNotesContainers !== undefined &&
+    dupDocNotesContainers.length >= 2;
+
+  const dupHighlightsContainers =
+    existingPage !== undefined
+      ? ctx.snapshot.duplicateContainersByPageAndRole?.get(
+          makeContainerMapKey(existingPage.entityId, CONTAINER_ROLES.highlights),
+        )
+      : undefined;
+  const isHighlightsContainerDuplicated =
+    existingPage !== undefined &&
+    dupHighlightsContainers !== undefined &&
+    dupHighlightsContainers.length >= 2;
+
   const pendingNewDocNotes: PlannedBlockNode[] = [];
   const activeDocNoteSpecs = getApplicablePropSpecs(sourceId, 'documentNote', enabledProps);
   const docNoteTagIdent = ctx.bindings.tags.documentNote.enabled
@@ -885,6 +969,19 @@ export async function reconcileDocument(
   for (const note of bundle.documentNotes) {
     processedDocNoteIds.add(note.remoteNoteId);
     const noteAnchor = makeAnchorKey(note.sourceId, 'doc-note', note.remoteNoteId);
+    const dupNotes = ctx.snapshot.duplicateBlocksByAnchor?.get(noteAnchor);
+    if (dupNotes && dupNotes.length >= 2) {
+      recordDuplicateConflict(
+        buildBlockDuplicateConflict(noteAnchor, dupNotes, pageTitleByEntityId, {
+          remoteDocId: doc.remoteDocId,
+          docTitle: doc.title,
+          snippet: note.text.trim().slice(0, 80),
+          touchedInRun: true,
+        }),
+      );
+      continue;
+    }
+
     const existingNote = ctx.snapshot.managedBlocksBySourceAnchor.get(noteAnchor);
     const extractDocNoteProp = (spec: PropSpec): ExtractedPropValue =>
       spec.extractFromDocNote?.(note, propOptions) ?? null;
@@ -911,6 +1008,18 @@ export async function reconcileDocument(
         ops: docOps,
       });
     } else if (note.text.trim().length > 0) {
+      if (isDocNotesContainerDuplicated) {
+        recordDuplicateConflict(
+          buildContainerDuplicateConflict(
+            sourceId,
+            CONTAINER_ROLES.documentNotes,
+            existingPage,
+            dupDocNotesContainers,
+            { docTitle: doc.title, touchedInRun: true },
+          ),
+        );
+        continue;
+      }
       const notePropWrites = buildNewEntityPropertyWrites({
         specs: activeDocNoteSpecs,
         extractValue: extractDocNoteProp,
@@ -937,35 +1046,46 @@ export async function reconcileDocument(
 
   if (sourceId === 'readwise-reader' && !processedDocNoteIds.has(doc.remoteDocId)) {
     const fallbackNoteAnchor = makeAnchorKey(sourceId, 'doc-note', doc.remoteDocId);
-    const existingFallbackNote = ctx.snapshot.managedBlocksBySourceAnchor.get(fallbackNoteAnchor);
-    if (existingFallbackNote) {
-      const emptyNote: RemoteDocumentNote = {
-        sourceId,
-        remoteNoteId: doc.remoteDocId,
-        text: '',
-        sourceItemUrl: null,
-        updatedAt: '',
-      };
-      reconcileExistingTextWithPropsBlock({
-        block: existingFallbackNote,
-        targetText: '',
-        requiredTagIdent: docNoteTagIdent,
-        desiredFp: computeDocumentNoteFingerprint(
-          emptyNote,
-          enabledProps,
-          propOptions,
+    const dupFallbackNotes = ctx.snapshot.duplicateBlocksByAnchor?.get(fallbackNoteAnchor);
+    if (dupFallbackNotes && dupFallbackNotes.length >= 2) {
+      recordDuplicateConflict(
+        buildBlockDuplicateConflict(fallbackNoteAnchor, dupFallbackNotes, pageTitleByEntityId, {
+          remoteDocId: doc.remoteDocId,
+          docTitle: doc.title,
+          touchedInRun: true,
+        }),
+      );
+    } else {
+      const existingFallbackNote = ctx.snapshot.managedBlocksBySourceAnchor.get(fallbackNoteAnchor);
+      if (existingFallbackNote) {
+        const emptyNote: RemoteDocumentNote = {
+          sourceId,
+          remoteNoteId: doc.remoteDocId,
+          text: '',
+          sourceItemUrl: null,
+          updatedAt: '',
+        };
+        reconcileExistingTextWithPropsBlock({
+          block: existingFallbackNote,
+          targetText: '',
+          requiredTagIdent: docNoteTagIdent,
+          desiredFp: computeDocumentNoteFingerprint(
+            emptyNote,
+            enabledProps,
+            propOptions,
+            sanitization,
+          ),
+          specs: activeDocNoteSpecs,
+          extractValue: (spec) => spec.extractFromDocNote?.(emptyNote, propOptions) ?? null,
+          ctx,
           sanitization,
-        ),
-        specs: activeDocNoteSpecs,
-        extractValue: (spec) => spec.extractFromDocNote?.(emptyNote, propOptions) ?? null,
-        ctx,
-        sanitization,
-        nodePageState: state.nodePageState,
-        nodePageCreateOps,
-        nodePageAddTagOps,
-        warnings,
-        ops: docOps,
-      });
+          nodePageState: state.nodePageState,
+          nodePageCreateOps,
+          nodePageAddTagOps,
+          warnings,
+          ops: docOps,
+        });
+      }
     }
   }
 
@@ -976,11 +1096,39 @@ export async function reconcileDocument(
   for (const hl of bundle.highlights) {
     const hlAnchor = makeAnchorKey(hl.sourceId, 'highlight', hl.remoteHighlightId);
     const hlNoteAnchor = makeAnchorKey(hl.sourceId, 'highlight-note', hl.remoteHighlightId);
+    const hlDup = ctx.snapshot.duplicateBlocksByAnchor?.get(hlAnchor);
+    const hlNoteDup = ctx.snapshot.duplicateBlocksByAnchor?.get(hlNoteAnchor);
+    const isHlDuplicated = hlDup !== undefined && hlDup.length >= 2;
+    const isHlNoteDuplicated = hlNoteDup !== undefined && hlNoteDup.length >= 2;
     const existingHl = ctx.snapshot.managedBlocksBySourceAnchor.get(hlAnchor);
     const existingHlNote = ctx.snapshot.managedBlocksBySourceAnchor.get(hlNoteAnchor);
     const extractHlProp = (spec: PropSpec): ExtractedPropValue =>
       spec.extractFromHighlight?.(hl, propOptions) ?? null;
     const desiredHlFp = computeHighlightFingerprint(hl, enabledProps, propOptions, sanitization);
+
+    if (isHlDuplicated) {
+      recordDuplicateConflict(
+        buildBlockDuplicateConflict(hlAnchor, hlDup, pageTitleByEntityId, {
+          remoteDocId: doc.remoteDocId,
+          docTitle: doc.title,
+          snippet: hl.text.trim().slice(0, 80),
+          touchedInRun: true,
+        }),
+      );
+      if (isHlNoteDuplicated) {
+        recordDuplicateConflict(
+          buildBlockDuplicateConflict(hlNoteAnchor, hlNoteDup, pageTitleByEntityId, {
+            remoteDocId: doc.remoteDocId,
+            docTitle: doc.title,
+            snippet: hl.note.trim().slice(0, 80),
+            touchedInRun: true,
+          }),
+        );
+      } else if (existingHlNote) {
+        reconcileExistingTextBlock(existingHlNote, hl.note, null, docOps);
+      }
+      continue;
+    }
 
     if (existingHl) {
       const hlRef: EntityRef = {
@@ -1004,7 +1152,16 @@ export async function reconcileDocument(
         ops: docOps,
       });
 
-      if (existingHlNote) {
+      if (isHlNoteDuplicated) {
+        recordDuplicateConflict(
+          buildBlockDuplicateConflict(hlNoteAnchor, hlNoteDup, pageTitleByEntityId, {
+            remoteDocId: doc.remoteDocId,
+            docTitle: doc.title,
+            snippet: hl.note.trim().slice(0, 80),
+            touchedInRun: true,
+          }),
+        );
+      } else if (existingHlNote) {
         reconcileExistingTextBlock(existingHlNote, hl.note, null, docOps);
       } else if (hl.note.trim().length > 0) {
         const noteNode: PlannedBlockNode = {
@@ -1026,6 +1183,31 @@ export async function reconcileDocument(
         });
       }
     } else {
+      if (isHighlightsContainerDuplicated) {
+        recordDuplicateConflict(
+          buildContainerDuplicateConflict(
+            sourceId,
+            CONTAINER_ROLES.highlights,
+            existingPage,
+            dupHighlightsContainers,
+            { docTitle: doc.title, touchedInRun: true },
+          ),
+        );
+        if (isHlNoteDuplicated) {
+          recordDuplicateConflict(
+            buildBlockDuplicateConflict(hlNoteAnchor, hlNoteDup, pageTitleByEntityId, {
+              remoteDocId: doc.remoteDocId,
+              docTitle: doc.title,
+              snippet: hl.note.trim().slice(0, 80),
+              touchedInRun: true,
+            }),
+          );
+        } else if (existingHlNote) {
+          reconcileExistingTextBlock(existingHlNote, hl.note, null, docOps);
+        }
+        continue;
+      }
+
       const hlPropWrites = buildNewEntityPropertyWrites({
         specs: activeHlSpecs,
         extractValue: extractHlProp,
@@ -1038,7 +1220,16 @@ export async function reconcileDocument(
       });
 
       const children: PlannedBlockNode[] = [];
-      if (existingHlNote) {
+      if (isHlNoteDuplicated) {
+        recordDuplicateConflict(
+          buildBlockDuplicateConflict(hlNoteAnchor, hlNoteDup, pageTitleByEntityId, {
+            remoteDocId: doc.remoteDocId,
+            docTitle: doc.title,
+            snippet: hl.note.trim().slice(0, 80),
+            touchedInRun: true,
+          }),
+        );
+      } else if (existingHlNote) {
         reconcileExistingTextBlock(existingHlNote, hl.note, null, docOps);
       } else if (hl.note.trim().length > 0) {
         children.push({
@@ -1173,6 +1364,8 @@ export async function reconcileDocument(
   const prefixOps: MutationOp[] = [...dedupedNodePageCreateOps, ...dedupedNodePageAddTagOps];
   const ops: MutationOp[] = prefixOps.length > 0 ? [...prefixOps, ...docOps] : docOps;
 
+  const duplicateConflicts = Array.from(duplicateConflictsByKey.values());
+
   return {
     sourceId,
     remoteDocId: doc.remoteDocId,
@@ -1181,5 +1374,6 @@ export async function reconcileDocument(
     isNoOp: ops.length === 0,
     ops,
     warnings,
+    ...(duplicateConflicts.length > 0 ? { duplicateConflicts } : {}),
   };
 }

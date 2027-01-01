@@ -1,12 +1,14 @@
 import { redactText } from '../dev/redact';
 import type {
   Cardinality,
+  DuplicateAnchorConflict,
   NodePropSlot,
   PropValueType,
   PublicPropSlot,
   PublicTagSlot,
   SourceId,
 } from '../domain/types';
+import { redactDuplicateConflict } from '../reconcile/duplicate-conflicts';
 
 type GraphLifecycleStatusName =
   | 'booting'
@@ -34,6 +36,7 @@ export const SOURCE_ERROR_CODES = {
   zoteroPermissionLibraryDenied: 'ZOTERO_PERMISSION_LIBRARY_DENIED',
   schemaNotInitialized: 'SCHEMA_NOT_INITIALIZED',
   sourceNotConfigured: 'SOURCE_NOT_CONFIGURED',
+  duplicateSourceAnchor: 'DUPLICATE_SOURCE_ANCHOR',
 } as const;
 
 export type UnsupportedGraphReason = 'not_db_graph' | 'no_active_graph';
@@ -253,6 +256,7 @@ export type ErrorDescriptor =
   | { readonly kind: 'import_cancelled_graph_changed' }
   | { readonly kind: 'import_cancelled' }
   | { readonly kind: 'import_not_found'; readonly sourceId?: SourceId }
+  | { readonly kind: 'import_duplicate_page'; readonly conflict: DuplicateAnchorConflict }
   | { readonly kind: 'token_required_before_init' }
   | { readonly kind: 'zotero_key_invalid' }
   | { readonly kind: 'zotero_permission_library_denied' }
@@ -428,6 +432,11 @@ function redactErrorDescriptor(
       return {
         ...descriptor,
         tempId: redactText(descriptor.tempId, secrets),
+      };
+    case 'import_duplicate_page':
+      return {
+        ...descriptor,
+        conflict: redactDuplicateConflict(descriptor.conflict, secrets),
       };
     case 'raw':
       return {

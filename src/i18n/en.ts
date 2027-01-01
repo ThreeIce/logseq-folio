@@ -39,7 +39,67 @@ export const enMessages = {
     disabledError: 'Logseq Folio: Sync paused; check configuration or token',
     disabledIdle: 'Logseq Folio: Not enabled (click to open settings)',
     lastSyncFailed: 'Logseq Folio: Last sync failed (click for details)',
+    partialFailure: 'Logseq Folio: Last sync had failures (click to inspect)',
+    warning: 'Logseq Folio: Duplicate items or warnings found (click to inspect)',
     enabled: 'Logseq Folio: Sync enabled (click to open panel)',
+  },
+  alerts: {
+    expand: 'Details ▾',
+    collapse: 'Hide ▴',
+    dismiss: 'Dismiss',
+  },
+  duplicateConflicts: {
+    kinds: {
+      page: 'Page',
+      document_note: 'Note block',
+      highlight: 'Highlight',
+      highlight_note: 'Note',
+      container: 'Container',
+    },
+    containerRoles: {
+      documentNotes: 'Document Notes',
+      highlights: 'Highlights',
+    },
+    headerTitle: ({ page, block, container }) => {
+      const total = page + block + container;
+      if (page > 0 && block === 0 && container === 0) {
+        return `${page} duplicate ${page === 1 ? 'page' : 'pages'} found; sync skipped`;
+      }
+      if (block > 0 && page === 0 && container === 0) {
+        return `${block} duplicate ${block === 1 ? 'block' : 'blocks'} found; sync skipped`;
+      }
+      if (container > 0 && page === 0 && block === 0) {
+        return `${container} duplicate ${container === 1 ? 'container' : 'containers'} found; sync skipped`;
+      }
+      return `${total} duplicate ${total === 1 ? 'item' : 'items'} found; sync skipped`;
+    },
+    headerSubtitle:
+      'Click a copy to inspect it (Shift + Click opens in right sidebar). Keep 1 copy, delete the duplicates, and sync again to resume.',
+    pageReason: (count) => `${count} pages in the graph match this item; full page sync skipped`,
+    blockReason: (count) =>
+      `${count} duplicate copies found in the graph; this block was skipped (the rest of the page synced normally)`,
+    containerReason: (count, roleLabel) =>
+      `${count} duplicate ${roleLabel} containers found on this page; new child blocks were skipped (existing blocks still updated)`,
+    moreCopies: (rest) => `+${rest} more ▾`,
+    collapseCopies: 'Show less ▴',
+    copyLinkTitle: 'Click to open · Shift + Click for right sidebar',
+    untitledCopy: 'Untitled',
+    inPagePrefix: (pageTitle) => `In "${pageTitle}"`,
+    importPageTitle: (count) => `Cannot import: ${count} duplicate pages found in graph`,
+    importPageSubtitle:
+      'Unable to tell which page to update. Click a page below to inspect (Shift + Click opens in right sidebar), keep 1 copy, and retry.',
+    syncSummaryOnlyDuplicates: (sourceLabel, count) =>
+      `Logseq Folio (${sourceLabel}): Skipped ${count} duplicate ${count === 1 ? 'page or block' : 'pages or blocks'}. Open Sync Status to inspect and delete extra copies.`,
+    syncSummaryOnlyFailures: (sourceLabel, failedCount) =>
+      `Logseq Folio (${sourceLabel}): Sync finished with ${failedCount} failed ${failedCount === 1 ? 'item' : 'items'}. Open Sync Status for details.`,
+    syncSummaryFatal: (sourceLabel) =>
+      `Logseq Folio (${sourceLabel}): Sync failed. Open Sync Status for details.`,
+    syncSummaryMixed: (sourceLabel, failedCount, dupCount) =>
+      `Logseq Folio (${sourceLabel}): Sync had ${failedCount} failed and ${dupCount} duplicate ${dupCount === 1 ? 'item' : 'items'} skipped. Open Sync Status for details.`,
+    importBlockSkipToast: (docTitle, count) =>
+      `Imported "${docTitle}", but skipped ${count} duplicate ${count === 1 ? 'block' : 'blocks'}. Open Logseq Folio Sync Status to inspect and delete extra copies.`,
+    docDuplicateErrorSummary: (count) =>
+      `${count} duplicate pages found in graph; sync skipped. Delete extra copies and retry.`,
   },
   configPage: {
     noticeText:
@@ -695,6 +755,8 @@ export const enMessages = {
         sourceId === 'zotero'
           ? 'This item no longer exists in Zotero and was removed from the local catalog cache'
           : 'This document no longer exists in Readwise Reader and was removed from the local catalog cache',
+      importDuplicatePage: (count) =>
+        `Cannot import: ${count} duplicate pages found in graph. Keep 1 copy, delete the duplicates, and retry.`,
       tokenRequiredBeforeInit: 'Enter your Readwise Access Token before initializing.',
       schemaNotInitialized:
         'Graph schema is not initialized yet; initialize it in the Schema tab first.',

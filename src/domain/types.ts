@@ -15,6 +15,32 @@ export type AnchorKey = `${SourceId}:${AnchorEntityKind}:${string}`;
 
 export type ContainerRole = 'document-notes' | 'highlights';
 
+export type DuplicateAnchorKind = 'page' | 'block' | 'container';
+
+export type DuplicateBlockRole = 'document_note' | 'highlight' | 'highlight_note';
+
+export interface DuplicateCopyRef {
+  readonly entityId: number;
+  readonly uuid: string;
+  readonly title: string;
+  readonly isPage: boolean;
+  readonly pageTitle?: string;
+  readonly createdAt?: number;
+}
+
+export interface DuplicateAnchorConflict {
+  readonly kind: DuplicateAnchorKind;
+  readonly sourceId: SourceId;
+  readonly key: string;
+  readonly remoteDocId?: string;
+  readonly docTitle?: string;
+  readonly blockRole?: DuplicateBlockRole;
+  readonly containerRole?: ContainerRole;
+  readonly snippet?: string;
+  readonly copies: readonly DuplicateCopyRef[];
+  readonly touchedInRun?: boolean;
+}
+
 export type PublicTagSlot = 'reference' | 'documentNote' | 'highlight';
 
 export type PublicPropSlot =
@@ -211,6 +237,12 @@ export interface GraphSnapshot {
   readonly pagesBySourceAnchor: ReadonlyMap<AnchorKey, SnapshotAnchoredPage>;
   readonly managedBlocksBySourceAnchor: ReadonlyMap<AnchorKey, SnapshotManagedBlock>;
   readonly containersByPageAndRole: ReadonlyMap<string, SnapshotContainerBlock>;
+  readonly duplicatePagesByAnchor?: ReadonlyMap<AnchorKey, readonly SnapshotAnchoredPage[]>;
+  readonly duplicateBlocksByAnchor?: ReadonlyMap<AnchorKey, readonly SnapshotManagedBlock[]>;
+  readonly duplicateContainersByPageAndRole?: ReadonlyMap<
+    string,
+    readonly SnapshotContainerBlock[]
+  >;
   readonly allPages: readonly SnapshotPageCandidate[];
   readonly pagesByLowerTitle: ReadonlyMap<string, readonly SnapshotPageCandidate[]>;
   readonly pagesByLowerAlias: ReadonlyMap<string, readonly SnapshotPageCandidate[]>;
@@ -377,6 +409,8 @@ export interface DocumentMutationPlan {
   readonly isNoOp: boolean;
   readonly ops: readonly MutationOp[];
   readonly warnings: readonly SyncWarning[];
+  readonly rejectedByDuplicatePage?: DuplicateAnchorConflict;
+  readonly duplicateConflicts?: readonly DuplicateAnchorConflict[];
 }
 
 export type SyncRunPhase =
@@ -430,6 +464,7 @@ export interface SyncReport {
   readonly warnings: readonly SyncWarning[];
   readonly docErrors: readonly DocumentSyncError[];
   readonly fatalError: UserFacingError | null;
+  readonly duplicateConflicts?: readonly DuplicateAnchorConflict[];
 }
 
 export type ImportRunPhase =
@@ -480,19 +515,23 @@ export type SourceLifecycleState =
       readonly status: 'idle';
       readonly nextPollAt: string | null;
       readonly lastReport: SyncReport | null;
+      readonly importDuplicateConflicts?: readonly DuplicateAnchorConflict[];
     }
   | {
       readonly status: 'queued';
       readonly trigger: SyncTrigger;
       readonly lastReport: SyncReport | null;
+      readonly importDuplicateConflicts?: readonly DuplicateAnchorConflict[];
     }
   | {
       readonly status: 'syncing';
       readonly run: ActiveSyncRunState;
       readonly lastReport: SyncReport | null;
+      readonly importDuplicateConflicts?: readonly DuplicateAnchorConflict[];
     }
   | {
       readonly status: 'importing';
       readonly activeImport: ActiveImportState;
       readonly lastReport: SyncReport | null;
+      readonly importDuplicateConflicts?: readonly DuplicateAnchorConflict[];
     };

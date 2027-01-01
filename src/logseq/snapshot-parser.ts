@@ -54,10 +54,11 @@ export const Q1_SCHEMA_QUERY = `[:find (pull ?e [
   [?t :db/ident ${BUILTIN_CLASS_IDENTS.tag}])
 [?e :block/tags ?t]]`;
 
-export const Q3_ALL_PAGES_QUERY = `[:find (pull ?p [:db/id :block/uuid :block/title :block/journal-day :logseq.property/alias :block/parent :logseq.property/built-in?])
+export const Q3_ALL_PAGES_QUERY = `[:find (pull ?p [:db/id :block/uuid :block/title :block/journal-day :logseq.property/alias :block/parent :logseq.property/built-in? :logseq.property/deleted-at])
 :where
 [?t :db/ident ${BUILTIN_CLASS_IDENTS.page}]
-[?p :block/tags ?t]]`;
+[?p :block/tags ?t]
+(not [?p :logseq.property/deleted-at _])]`;
 
 export const Q4_PAGE_TAGS_QUERY = `[:find ?p ?tagIdent
 :where
@@ -72,17 +73,24 @@ export const ANCHORED_REFERENCE_INDEX_QUERY = `[:find (pull ?p [
   :block/title
   :block/created-at
   :logseq.property/created-at
+  :logseq.property/deleted-at
   {${INTERNAL_PROPS.sourceAnchors.ident} [:db/id :block/title :block/content]}
 ])
 :where
 [?t :db/ident ${BUILTIN_CLASS_IDENTS.page}]
 [?p :block/tags ?t]
-[?p ${INTERNAL_PROPS.sourceAnchors.ident} _]]`;
+[?p ${INTERNAL_PROPS.sourceAnchors.ident} _]
+(not [?p :logseq.property/deleted-at _])]`;
 
 const SAFE_DATALOG_ATTR_PATTERN = /^:[A-Za-z0-9._/+*-]+$/;
 
 function isPlainRecord(value: unknown): value is RawRecord {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isRecycledRecord(record: RawRecord | undefined): boolean {
+  const deletedAt = readAttr(record, ':logseq.property/deleted-at', 'deleted-at', 'deletedAt');
+  return deletedAt !== undefined && deletedAt !== null;
 }
 
 function stripLeadingColon(key: string): string {
@@ -246,6 +254,53 @@ function compareEntityPriority(
   return a.entityId - b.entityId;
 }
 
+function collectEntitiesByKey<K, T extends { readonly entityId: number }>(
+  sortedEntities: readonly T[],
+  getKeys: (entity: T) => readonly K[],
+): {
+  readonly firstByKey: Map<K, T>;
+  readonly duplicatesByKey: Map<K, readonly T[]>;
+} {
+  const firstByKey = new Map<K, T>();
+  const allByKey = new Map<K, T[]>();
+  const seenEntityIdsByKey = new Map<K, Set<number>>();
+
+  for (const entity of sortedEntities) {
+    for (const key of getKeys(entity)) {
+      if (!firstByKey.has(key)) {
+        firstByKey.set(key, entity);
+      }
+      let seen = seenEntityIdsByKey.get(key);
+      if (!seen) {
+        seen = new Set<number>();
+        seenEntityIdsByKey.set(key, seen);
+      }
+      if (seen.has(entity.entityId)) {
+        continue;
+      }
+      seen.add(entity.entityId);
+      let list = allByKey.get(key);
+      if (!list) {
+        list = [];
+        allByKey.set(key, list);
+      }
+      list.push(entity);
+    }
+  }
+
+  const duplicatesByKey = new Map<K, readonly T[]>();
+  for (const [key, list] of allByKey.entries()) {
+    if (list.length >= 2) {
+      duplicatesByKey.set(key, list);
+    }
+  }
+
+  return {
+    firstByKey,
+    duplicatesByKey,
+  };
+}
+
 function isTextRefProperty(ident: string, schema: GraphSchemaCatalog): boolean {
   const prop = schema.propertiesByIdent.get(ident);
   if (!prop) {
@@ -279,7 +334,8 @@ export function buildManagedEntitiesQuery(
     ':block/title',
     ':block/created-at',
     ':logseq.property/created-at',
-    ':block/page',
+    ':logseq.property/deleted-at',
+    '{:block/page [:db/id :logseq.property/deleted-at]}',
     ':block/parent',
     ':block/tags',
   ];
@@ -289,7 +345,7 @@ export function buildManagedEntitiesQuery(
     INTERNAL_PROPS.containerRole.ident,
     INTERNAL_PROPS.syncFingerprint.ident,
   ];
-  const seen = new Set<string>([...baseAttrs, ...propIdents]);
+  const seen = new Set<string>([...baseAttrs, ':block/page', ...propIdents]);
   for (const rawIdent of activePropIdents) {
     const normalized = normalizeKeywordIdent(rawIdent);
     if (
@@ -312,7 +368,8 @@ export function buildManagedEntitiesQuery(
 (or
   [?e ${INTERNAL_PROPS.config.ident} _]
   [?e ${INTERNAL_PROPS.sourceAnchors.ident} _]
-  [?e ${INTERNAL_PROPS.containerRole.ident} _])]`;
+  [?e ${INTERNAL_PROPS.containerRole.ident} _])
+(not [?e :logseq.property/deleted-at _])]`;
 }
 
 function expandAncestorTags(
@@ -719,6 +776,9 @@ export function parseGraphSnapshot(
   const rawPages: RawPageInfo[] = [];
   const rawPageById = new Map<number, RawPageInfo>();
   for (const row of pageRows) {
+    if (isRecycledRecord(row)) {
+      continue;
+    }
     const entityId = readEntityId(row);
     if (entityId === null) {
       continue;
@@ -859,6 +919,13 @@ export function parseGraphSnapshot(
   const containerCandidates: SnapshotContainerBlock[] = [];
 
   for (const row of managedRows) {
+    if (isRecycledRecord(row)) {
+      continue;
+    }
+    const rawBlockPage = readAttr(row, ':block/page', 'page');
+    if (isPlainRecord(rawBlockPage) && isRecycledRecord(rawBlockPage)) {
+      continue;
+    }
     const entityId = readEntityId(row);
     if (entityId === null) {
       continue;
@@ -872,7 +939,7 @@ export function parseGraphSnapshot(
       'created-at',
       'createdAt',
     );
-    const pageRefId = extractEntityIds(readAttr(row, ':block/page', 'page'))[0];
+    const pageRefId = extractEntityIds(rawBlockPage)[0];
     const parentRefId = extractEntityIds(readAttr(row, ':block/parent', 'parent'))[0];
     const directRowTags = resolveRefIdents(readAttr(row, ':block/tags', 'tags'), tagIdentByEntityId);
     const q4PageTags = pageTagsByEntityId.get(entityId) ?? [];
@@ -964,33 +1031,24 @@ export function parseGraphSnapshot(
     : null;
 
   anchoredPageCandidates.sort(compareEntityPriority);
-  const pagesBySourceAnchor = new Map<AnchorKey, SnapshotAnchoredPage>();
-  for (const page of anchoredPageCandidates) {
-    for (const anchor of page.sourceAnchors) {
-      if (!pagesBySourceAnchor.has(anchor)) {
-        pagesBySourceAnchor.set(anchor, page);
-      }
-    }
-  }
+  const {
+    firstByKey: pagesBySourceAnchor,
+    duplicatesByKey: duplicatePagesByAnchor,
+  } = collectEntitiesByKey(anchoredPageCandidates, (page) => page.sourceAnchors);
 
   managedBlockCandidates.sort(compareEntityPriority);
-  const managedBlocksBySourceAnchor = new Map<AnchorKey, SnapshotManagedBlock>();
-  for (const block of managedBlockCandidates) {
-    for (const anchor of block.sourceAnchors) {
-      if (!managedBlocksBySourceAnchor.has(anchor)) {
-        managedBlocksBySourceAnchor.set(anchor, block);
-      }
-    }
-  }
+  const {
+    firstByKey: managedBlocksBySourceAnchor,
+    duplicatesByKey: duplicateBlocksByAnchor,
+  } = collectEntitiesByKey(managedBlockCandidates, (block) => block.sourceAnchors);
 
   containerCandidates.sort(compareEntityPriority);
-  const containersByPageAndRole = new Map<string, SnapshotContainerBlock>();
-  for (const container of containerCandidates) {
-    const key = makeContainerMapKey(container.pageEntityId, container.role);
-    if (!containersByPageAndRole.has(key)) {
-      containersByPageAndRole.set(key, container);
-    }
-  }
+  const {
+    firstByKey: containersByPageAndRole,
+    duplicatesByKey: duplicateContainersByPageAndRole,
+  } = collectEntitiesByKey(containerCandidates, (container) => [
+    makeContainerMapKey(container.pageEntityId, container.role),
+  ]);
 
   return {
     schema,
@@ -998,6 +1056,9 @@ export function parseGraphSnapshot(
     pagesBySourceAnchor,
     managedBlocksBySourceAnchor,
     containersByPageAndRole,
+    duplicatePagesByAnchor,
+    duplicateBlocksByAnchor,
+    duplicateContainersByPageAndRole,
     allPages,
     pagesByLowerTitle,
     pagesByLowerAlias,
@@ -1020,6 +1081,9 @@ export function parseAnchoredReferenceIndex(
 
   const candidates: AnchoredIndexCandidate[] = [];
   for (const row of pulledRows) {
+    if (isRecycledRecord(row)) {
+      continue;
+    }
     const entityId = readEntityId(row);
     const uuid = readUuid(row);
     if (entityId === null || uuid.length === 0) {
