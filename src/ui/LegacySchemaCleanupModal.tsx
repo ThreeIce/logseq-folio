@@ -28,13 +28,13 @@ export function LegacySchemaCleanupModal(props: LegacySchemaCleanupModalProps) {
   const { t } = useI18n();
   const copy = t.zoteroMigration.cleanupModal;
   const kindLabels = t.zoteroMigration.cleanupReport.kindLabels;
-  const linkTitle = t.zoteroMigration.migrationReport.linkTitle;
   const [confirmed, setConfirmed] = useState(false);
 
   const safeCount = audit.safeToDelete.length;
   const inUseCount = audit.inUse.length;
   const protectedCount = audit.protectedItems.length;
-  const isEmpty = safeCount === 0 && inUseCount === 0;
+  const totalCleanable = safeCount + inUseCount;
+  const isEmpty = totalCleanable === 0;
   const hasInUse = inUseCount > 0;
   const hasProtected = protectedCount > 0;
 
@@ -55,8 +55,8 @@ export function LegacySchemaCleanupModal(props: LegacySchemaCleanupModalProps) {
   const summaryText = isEmpty
     ? copy.emptySummary
     : hasInUse
-      ? copy.hasInUseSummary(safeCount, inUseCount)
-      : copy.allSafeSummary(safeCount);
+      ? copy.hasInUseSummary(totalCleanable)
+      : copy.allSafeSummary(totalCleanable);
 
   return (
     <div
@@ -73,18 +73,18 @@ export function LegacySchemaCleanupModal(props: LegacySchemaCleanupModalProps) {
       <div class="folio-confirm-dialog folio-modal--compact">
         <div class="folio-confirm-title">{copy.title}</div>
 
-        <div class="folio-modal-text">{summaryText}</div>
+        <p class="folio-modal-sub">{summaryText}</p>
 
         {(hasInUse || hasProtected) && (
           <div class="folio-modal-cards">
             {hasInUse && (
               <AlertNotice
                 tone="warn"
+                compact
                 collapsible
                 defaultOpen
-                bodyMaxHeight={160}
+                bodyMaxHeight={165}
                 title={copy.inUseCardTitle(inUseCount)}
-                subtitle={copy.inUseCardSubtitle}
               >
                 <div class="folio-legacy-list">
                   {audit.inUse.map((item) => (
@@ -94,7 +94,7 @@ export function LegacySchemaCleanupModal(props: LegacySchemaCleanupModalProps) {
                         <button
                           type="button"
                           class="folio-node-link folio-legacy-link"
-                          title={linkTitle}
+                          title={copy.itemLinkTitle(item.ident)}
                           onClick={(e) =>
                             onOpenNodeRef?.(
                               { uuid: item.uuid, isPage: true, title: item.title },
@@ -108,7 +108,7 @@ export function LegacySchemaCleanupModal(props: LegacySchemaCleanupModalProps) {
                           {item.shortSuffix}
                         </span>
                       </div>
-                      <span class="folio-legacy-meta">{copy.refCount(item.refCount)}</span>
+                      <span class="folio-legacy-count--warn">{copy.refCount(item.refCount)}</span>
                     </div>
                   ))}
                 </div>
@@ -118,39 +118,42 @@ export function LegacySchemaCleanupModal(props: LegacySchemaCleanupModalProps) {
             {hasProtected && (
               <AlertNotice
                 tone="muted"
+                compact
                 collapsible
                 defaultOpen={false}
-                bodyMaxHeight={160}
+                bodyMaxHeight={150}
                 title={copy.protectedCardTitle(protectedCount)}
-                subtitle={copy.protectedCardSubtitle}
               >
                 <div class="folio-legacy-list">
-                  {audit.protectedItems.map((item) => (
-                    <div key={`${item.kind}-${item.ident}`} class="folio-legacy-item">
-                      <div class="folio-legacy-item-left">
-                        <span class="folio-kind-pill">{kindLabels[item.kind]}</span>
-                        <button
-                          type="button"
-                          class="folio-node-link folio-legacy-link"
-                          title={linkTitle}
-                          onClick={(e) =>
-                            onOpenNodeRef?.(
-                              { uuid: item.uuid, isPage: true, title: item.title },
-                              { shiftKey: e.shiftKey },
-                            )
-                          }
-                        >
-                          {item.title}
-                        </button>
-                        <span class="folio-mono folio-legacy-suffix" title={item.ident}>
-                          {item.shortSuffix}
-                        </span>
+                  {audit.protectedItems.map((item) => {
+                    const slotLabel = item.boundSlots
+                      .map((slot) => getSlotLabel(slot, t))
+                      .join(', ');
+                    return (
+                      <div key={`${item.kind}-${item.ident}`} class="folio-legacy-item">
+                        <div class="folio-legacy-item-left">
+                          <span class="folio-kind-pill">{kindLabels[item.kind]}</span>
+                          <button
+                            type="button"
+                            class="folio-node-link folio-legacy-link"
+                            title={copy.itemLinkTitle(item.ident)}
+                            onClick={(e) =>
+                              onOpenNodeRef?.(
+                                { uuid: item.uuid, isPage: true, title: item.title },
+                                { shiftKey: e.shiftKey },
+                              )
+                            }
+                          >
+                            {item.title}
+                          </button>
+                          <span class="folio-mono folio-legacy-suffix" title={item.ident}>
+                            {item.shortSuffix}
+                          </span>
+                        </div>
+                        <span class="folio-legacy-meta">{copy.protectedSlotMeta(slotLabel)}</span>
                       </div>
-                      <span class="folio-legacy-meta">
-                        {item.boundSlots.map((slot) => getSlotLabel(slot, t)).join(', ')}
-                      </span>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </AlertNotice>
             )}
@@ -168,7 +171,7 @@ export function LegacySchemaCleanupModal(props: LegacySchemaCleanupModalProps) {
           </label>
         )}
 
-        <div class="folio-confirm-actions">
+        <div class="folio-modal-foot">
           {isEmpty ? (
             <button type="button" class="folio-btn" onClick={onClose}>
               {copy.close}
@@ -180,19 +183,19 @@ export function LegacySchemaCleanupModal(props: LegacySchemaCleanupModalProps) {
               </button>
               <button
                 type="button"
-                class="folio-btn"
-                disabled={!confirmed || safeCount === 0}
-                onClick={() => onConfirm('unused_only')}
-              >
-                {copy.cleanUnusedOnly}
-              </button>
-              <button
-                type="button"
                 class="folio-btn folio-btn--danger"
                 disabled={!confirmed}
                 onClick={() => onConfirm('force_all_unprotected')}
               >
-                {copy.forceDeleteAll}
+                {copy.forceDeleteAll(totalCleanable)}
+              </button>
+              <button
+                type="button"
+                class="folio-btn folio-btn--primary"
+                disabled={!confirmed || safeCount === 0}
+                onClick={() => onConfirm('unused_only')}
+              >
+                {copy.cleanUnusedOnly(safeCount)}
               </button>
             </>
           ) : (
@@ -206,7 +209,7 @@ export function LegacySchemaCleanupModal(props: LegacySchemaCleanupModalProps) {
                 disabled={!confirmed}
                 onClick={() => onConfirm('unused_only')}
               >
-                {copy.confirmCleanup}
+                {copy.confirmCleanup(totalCleanable)}
               </button>
             </>
           )}

@@ -451,40 +451,69 @@ export const zhCNMessages = {
       subtitleRateLimitAborted: '触发 Zotero 限流，迁移已中止（未误判为未找到）。请稍后重跑。',
       subtitleAccountMismatch: '远端未找到比例异常偏高，请核对当前连接的 Zotero 账户是否正确。',
       untitledPage: '未命名页面',
-      relatedPrefix: '关联页面',
       moreRelated: (rest) => `+${rest} 个页面 ▾`,
       collapseRelated: '收起 ▴',
       linkTitle: '点击打开 · Shift + 点击在右侧栏打开',
+      reasonBadge: (reason, subReason) => {
+        switch (reason) {
+          case 'duplicate_folio_page':
+          case 'duplicate_legacy_pages':
+            return '重复页';
+          case 'same_page_key_conflict':
+          case 'same_page_anchor_conflict':
+            return '标识冲突';
+          case 'invalid_or_unsupported':
+            if (subReason === 'group_library') {
+              return '群组库';
+            }
+            if (subReason === 'child_item') {
+              return '子条目';
+            }
+            return '标识无效';
+          case 'not_found_remote':
+            if (subReason === 'trashed') {
+              return '回收站';
+            }
+            if (subReason === 'unsupported_item_type') {
+              return '类型不支持';
+            }
+            return 'Zotero 未找到';
+          case 'resumed_duplicate_conflict':
+            return '块冲突';
+          case 'fetch_or_write_error':
+            return '同步失败';
+        }
+      },
       reasonText: (reason, subReason) => {
         switch (reason) {
           case 'duplicate_folio_page':
-            return '活跃图谱中已有其他 Folio 页面指向同一条目；请手动合并或移除多余页面后重跑。';
+            return '已有其他 Folio 页面指向同一条目，请合并或移除多余页面后重跑';
           case 'duplicate_legacy_pages':
-            return '活跃图谱中存在多张旧页面指向同一条目；请保留一页后重跑。';
+            return '存在多张旧页面指向同一条目，请保留一页后重跑';
           case 'same_page_key_conflict':
-            return '同一页面的定位属性存在多个不同的标识；请核对并清理冲突属性后重跑。';
+            return '同页定位属性存在多个不同标识，请核对清理冲突属性后重跑';
           case 'same_page_anchor_conflict':
-            return '该页面已绑定其他不同的 Zotero 条目；请核对冲突属性后重跑。';
+            return '该页已绑定其他 Zotero 条目，请核对冲突属性后重跑';
           case 'invalid_or_unsupported':
             if (subReason === 'group_library') {
-              return '定位链接指向 Zotero 群组库，暂不支持迁移群组库条目。';
+              return '定位链接指向 Zotero 群组库，暂不支持迁移';
             }
             if (subReason === 'child_item') {
-              return '定位标识指向子附件、子笔记或批注，而非顶层文献。';
+              return '定位标识指向子附件、子笔记或批注，而非顶层文献';
             }
-            return '定位标识格式非法，无法解析出有效的个人库条目。';
+            return '定位标识格式无效，无法解析为个人库条目';
           case 'not_found_remote':
             if (subReason === 'trashed') {
-              return '该条目在 Zotero 中位于回收站，已保留原页面不变。';
+              return '该条目位于 Zotero 回收站，原页面已保持不变';
             }
             if (subReason === 'unsupported_item_type') {
-              return '该 Zotero 条目类型暂不支持迁移，已保留原页面不变。';
+              return '该 Zotero 条目类型暂不支持迁移，原页面已保持不变';
             }
-            return '在当前连接的 Zotero 个人库中未找到该条目，请核对条目是否存在或账户是否正确。';
+            return '当前 Zotero 个人库中未找到该条目，请核对条目或账户';
           case 'resumed_duplicate_conflict':
-            return '续跑刷新时检测到页内存在重复的受管块或容器，已保留旧字段以便核对。';
+            return '续跑刷新时检测到页内重复的受管块或容器，已保留旧字段以便核对';
           case 'fetch_or_write_error':
-            return '拉取或写入出错，已保留旧字段；排除故障后重跑可续齐。';
+            return '拉取或写入出错，已保留旧字段，排除故障后重跑可续齐';
         }
       },
     },
@@ -495,8 +524,8 @@ export const zhCNMessages = {
       subtitlePartial: '部分项清理失败（未计入成功），请展开查看原因；排除问题后可重跑。',
       subtitleFailed: '旧 Schema 清理未能完成，请展开查看失败详情。',
       kindLabels: {
-        tag: 'Tag',
-        property: 'Prop',
+        tag: '标签',
+        property: '属性',
       },
     },
     migrationModal: {
@@ -504,7 +533,6 @@ export const zhCNMessages = {
       title: '从 Zotero Local 迁移',
       backupNotice:
         '迁移前请先手动备份 Logseq DB 图谱。建议先停用 logseq-zoterolocal-plugin，并暂停其他设备的 Zotero 自动同步，以避免并发写入冲突。',
-      summaryHeading: '预扫描摘要',
       candidateCount: (count) => `预计待迁移页面：${count} 篇`,
       runnableDetail: (runnable, preflightFailures, resumed) =>
         `可执行 ${runnable} 篇（含续跑 ${resumed} 篇）· 预检失败 ${preflightFailures} 篇`,
@@ -517,25 +545,26 @@ export const zhCNMessages = {
     },
     cleanupModal: {
       ariaLabel: '确认清理旧 Zotero Local Schema',
-      title: '清理旧 Schema',
+      title: '清理旧 Zotero Local Schema',
       emptySummary: '未发现可清理的旧 Zotero Local 属性或标签。',
-      allSafeSummary: (count) => `当前均可安全清理（共 ${count} 项）。`,
-      hasInUseSummary: (safeCount, inUseCount) =>
-        `可安全清理 ${safeCount} 项，另有 ${inUseCount} 项仍在图谱中被使用。点击名称可跳转核对（Shift + 点击在右侧栏打开）。`,
-      inUseCardTitle: (count) => `仍在图谱中被使用（${count} 项）`,
-      inUseCardSubtitle: '点击名称打开对应 Property/Tag 页面查看引用（Shift + 点击在右侧栏打开）',
-      protectedCardTitle: (count) => `本次将保留 ${count} 个当前 Folio 配置正在使用的项`,
-      protectedCardSubtitle: '已启用 Folio 槽位直接绑定，清理（含强制删除）不会移除这些项',
-      refCount: (count) => `${count} 处引用`,
+      allSafeSummary: (totalCleanable) =>
+        `共发现 ${totalCleanable} 个旧插件属性与标签，当前均可安全清理。`,
+      hasInUseSummary: (totalCleanable) =>
+        `共发现 ${totalCleanable} 个可清理项（点击名称跳转查看，Shift + 点击在右侧栏打开）。`,
+      inUseCardTitle: (count) => `${count} 个旧 Schema 仍在图谱中被使用`,
+      protectedCardTitle: (count) => `${count} 个旧 Schema 正被 Folio 使用，本次将保留`,
+      itemLinkTitle: (ident) => `${ident}（点击打开 · Shift + 点击在右侧栏打开）`,
+      refCount: (count) => `${count} 处使用`,
+      protectedSlotMeta: (slotLabel) => `用于 ${slotLabel}`,
       confirmCheckboxLabel: (hasInUse) =>
         hasInUse
-          ? '我已手动备份图谱，并知晓此操作不可撤销（选择强制删除时会一并清除在用项的数据）'
-          : '我已手动备份图谱，并知晓此操作不可撤销',
+          ? '我已手动备份图谱，了解删除不可撤销（强制删除会一并清除上述在用项的数据）'
+          : '我已手动备份图谱，了解删除不可撤销',
       cancel: '取消',
       close: '关闭',
-      confirmCleanup: '确认清理',
-      cleanUnusedOnly: '仅清理未使用',
-      forceDeleteAll: '强制删除全部',
+      confirmCleanup: (count) => `确认清理 (${count})`,
+      cleanUnusedOnly: (count) => `仅清理未使用 (${count})`,
+      forceDeleteAll: (count) => `强制删除全部 (${count})`,
     },
   },
   schema: {

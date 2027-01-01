@@ -388,10 +388,13 @@ export interface I18nDictionary {
       readonly subtitleRateLimitAborted: string;
       readonly subtitleAccountMismatch: string;
       readonly untitledPage: string;
-      readonly relatedPrefix: string;
       readonly moreRelated: (rest: number) => string;
       readonly collapseRelated: string;
       readonly linkTitle: string;
+      readonly reasonBadge: (
+        reason: MigrationFailureReason,
+        subReason?: MigrationFailureSubReason,
+      ) => string;
       readonly reasonText: (
         reason: MigrationFailureReason,
         subReason?: MigrationFailureSubReason,
@@ -412,7 +415,6 @@ export interface I18nDictionary {
       readonly ariaLabel: string;
       readonly title: string;
       readonly backupNotice: string;
-      readonly summaryHeading: string;
       readonly candidateCount: (count: number) => string;
       readonly runnableDetail: (
         runnable: number,
@@ -429,19 +431,19 @@ export interface I18nDictionary {
       readonly ariaLabel: string;
       readonly title: string;
       readonly emptySummary: string;
-      readonly allSafeSummary: (count: number) => string;
-      readonly hasInUseSummary: (safeCount: number, inUseCount: number) => string;
+      readonly allSafeSummary: (totalCleanable: number) => string;
+      readonly hasInUseSummary: (totalCleanable: number) => string;
       readonly inUseCardTitle: (count: number) => string;
-      readonly inUseCardSubtitle: string;
       readonly protectedCardTitle: (count: number) => string;
-      readonly protectedCardSubtitle: string;
+      readonly itemLinkTitle: (ident: string) => string;
       readonly refCount: (count: number) => string;
+      readonly protectedSlotMeta: (slotLabel: string) => string;
       readonly confirmCheckboxLabel: (hasInUse: boolean) => string;
       readonly cancel: string;
       readonly close: string;
-      readonly confirmCleanup: string;
-      readonly cleanUnusedOnly: string;
-      readonly forceDeleteAll: string;
+      readonly confirmCleanup: (count: number) => string;
+      readonly cleanUnusedOnly: (count: number) => string;
+      readonly forceDeleteAll: (count: number) => string;
     };
   };
   readonly schema: {

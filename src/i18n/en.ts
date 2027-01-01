@@ -472,40 +472,69 @@ export const enMessages = {
       subtitleAccountMismatch:
         'An unusually high share of items were not found remotely. Please verify the connected Zotero account.',
       untitledPage: 'Untitled page',
-      relatedPrefix: 'Related pages',
       moreRelated: (rest) => `+${rest} more ▾`,
       collapseRelated: 'Show less ▴',
       linkTitle: 'Click to open · Shift + Click for right sidebar',
+      reasonBadge: (reason, subReason) => {
+        switch (reason) {
+          case 'duplicate_folio_page':
+          case 'duplicate_legacy_pages':
+            return 'Duplicate';
+          case 'same_page_key_conflict':
+          case 'same_page_anchor_conflict':
+            return 'Key conflict';
+          case 'invalid_or_unsupported':
+            if (subReason === 'group_library') {
+              return 'Group library';
+            }
+            if (subReason === 'child_item') {
+              return 'Child item';
+            }
+            return 'Invalid key';
+          case 'not_found_remote':
+            if (subReason === 'trashed') {
+              return 'In Trash';
+            }
+            if (subReason === 'unsupported_item_type') {
+              return 'Unsupported';
+            }
+            return 'Not found';
+          case 'resumed_duplicate_conflict':
+            return 'Block conflict';
+          case 'fetch_or_write_error':
+            return 'Sync error';
+        }
+      },
       reasonText: (reason, subReason) => {
         switch (reason) {
           case 'duplicate_folio_page':
-            return 'Another Folio page in the active graph already points to this item; merge or remove the extra page and rerun.';
+            return 'Another Folio page already points to this item; merge or remove the extra page and rerun';
           case 'duplicate_legacy_pages':
-            return 'Multiple legacy pages in the active graph resolve to the same item; keep one page and rerun.';
+            return 'Multiple legacy pages resolve to this item; keep one page and rerun';
           case 'same_page_key_conflict':
-            return 'Locator properties on this page contain multiple conflicting identifiers; review and clean them up before rerunning.';
+            return 'Locator properties on this page contain multiple conflicting keys; clean up and rerun';
           case 'same_page_anchor_conflict':
-            return 'This page is already linked to a different Zotero item; resolve the conflict before rerunning.';
+            return 'This page is already linked to a different Zotero item; resolve the conflict and rerun';
           case 'invalid_or_unsupported':
             if (subReason === 'group_library') {
-              return 'The locator link points to a Zotero group library, which is not supported.';
+              return 'Locator link points to a Zotero group library, which is not supported';
             }
             if (subReason === 'child_item') {
-              return 'The locator points to a child attachment, note, or annotation instead of a top-level item.';
+              return 'Locator points to a child attachment, note, or annotation rather than a top-level item';
             }
-            return 'The locator format is invalid and cannot be parsed into a valid personal library item.';
+            return 'Invalid locator format; cannot resolve a personal library item';
           case 'not_found_remote':
             if (subReason === 'trashed') {
-              return 'This item is in the Zotero Trash; the original page was left unchanged.';
+              return 'Item is in the Zotero Trash; original page left unchanged';
             }
             if (subReason === 'unsupported_item_type') {
-              return 'This Zotero item type is not supported; the original page was left unchanged.';
+              return 'Unsupported Zotero item type; original page left unchanged';
             }
-            return 'This item was not found in the connected Zotero personal library; check whether it exists or verify your account.';
+            return 'Item not found in the connected Zotero personal library; check the item or account';
           case 'resumed_duplicate_conflict':
-            return 'Duplicate managed blocks or containers were detected during resumed refresh; legacy fields were kept for inspection.';
+            return 'Duplicate managed blocks or containers found during resume; legacy fields kept for inspection';
           case 'fetch_or_write_error':
-            return 'A fetch or write error occurred and legacy fields were kept; resolve the issue and rerun to resume.';
+            return 'Fetch or write error; legacy fields kept, resolve and rerun to resume';
         }
       },
     },
@@ -526,7 +555,6 @@ export const enMessages = {
       title: 'Migrate from Zotero Local',
       backupNotice:
         'Back up your Logseq DB graph manually before migrating. We recommend disabling logseq-zoterolocal-plugin and pausing Zotero auto-sync on other devices to avoid concurrent writes.',
-      summaryHeading: 'Pre-scan summary',
       candidateCount: (count) => `Candidate pages to migrate: ${count}`,
       runnableDetail: (runnable, preflightFailures, resumed) =>
         `${runnable} runnable (${resumed} resuming) · ${preflightFailures} preflight failures`,
@@ -539,27 +567,26 @@ export const enMessages = {
     },
     cleanupModal: {
       ariaLabel: 'Confirm legacy Zotero Local schema cleanup',
-      title: 'Clean up legacy schema',
+      title: 'Clean up legacy Zotero Local schema',
       emptySummary: 'No cleanable legacy Zotero Local properties or tags were found.',
-      allSafeSummary: (count) => `All ${count} items can be safely cleaned up right now.`,
-      hasInUseSummary: (safeCount, inUseCount) =>
-        `${safeCount} ready to clean safely, and ${inUseCount} still used in the graph. Click a name to inspect (Shift + Click opens in right sidebar).`,
-      inUseCardTitle: (count) => `Still used in graph (${count})`,
-      inUseCardSubtitle:
-        'Click an item name to open its Property/Tag page (Shift + Click opens in right sidebar)',
-      protectedCardTitle: (count) => `Will keep ${count} items currently used by Folio config`,
-      protectedCardSubtitle:
-        'Directly bound by enabled Folio slots; cleanup (including force delete) will never remove these',
-      refCount: (count) => `${count} ${count === 1 ? 'ref' : 'refs'}`,
+      allSafeSummary: (totalCleanable) =>
+        `Found ${totalCleanable} legacy properties and tags. All can be safely cleaned up.`,
+      hasInUseSummary: (totalCleanable) =>
+        `Found ${totalCleanable} cleanable items (click a name to inspect, Shift + Click opens in right sidebar).`,
+      inUseCardTitle: (count) => `${count} legacy schema items still in use`,
+      protectedCardTitle: (count) => `${count} legacy schema items used by Folio will be kept`,
+      itemLinkTitle: (ident) => `${ident} (click to open · Shift + Click for right sidebar)`,
+      refCount: (count) => `${count} ${count === 1 ? 'use' : 'uses'}`,
+      protectedSlotMeta: (slotLabel) => `Used by ${slotLabel}`,
       confirmCheckboxLabel: (hasInUse) =>
         hasInUse
-          ? 'I have manually backed up my graph and understand this action cannot be undone (force deleting will also clear data on in-use items)'
-          : 'I have manually backed up my graph and understand this action cannot be undone',
+          ? 'I have manually backed up my graph and understand deletion cannot be undone (force delete will also clear data on in-use items)'
+          : 'I have manually backed up my graph and understand deletion cannot be undone',
       cancel: 'Cancel',
       close: 'Close',
-      confirmCleanup: 'Confirm cleanup',
-      cleanUnusedOnly: 'Clean unused only',
-      forceDeleteAll: 'Force delete all',
+      confirmCleanup: (count) => `Confirm cleanup (${count})`,
+      cleanUnusedOnly: (count) => `Clean unused only (${count})`,
+      forceDeleteAll: (count) => `Force delete all (${count})`,
     },
   },
   schema: {

@@ -85,11 +85,12 @@ function MigrationFailureItem(props: {
   readonly onOpenNodeRef?: OpenNodeRefHandler;
 }) {
   const { failure, onOpenNodeRef } = props;
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const reportCopy = t.zoteroMigration.migrationReport;
   const [expandedRelated, setExpandedRelated] = useState(false);
 
   const pageTitle = failure.pageTitle.trim().length > 0 ? failure.pageTitle : reportCopy.untitledPage;
+  const reasonBadge = reportCopy.reasonBadge(failure.reason, failure.subReason);
   const baseReason = reportCopy.reasonText(failure.reason, failure.subReason);
   const detailText =
     failure.reason === 'fetch_or_write_error' &&
@@ -99,6 +100,7 @@ function MigrationFailureItem(props: {
       ? `${baseReason} (${failure.detail.trim()})`
       : baseReason;
 
+  const reasonSep = locale === 'zh-CN' ? '：' : ': ';
   const visibleRelated = expandedRelated
     ? failure.relatedNodes
     : failure.relatedNodes.slice(0, DEFAULT_VISIBLE_RELATED);
@@ -111,6 +113,7 @@ function MigrationFailureItem(props: {
       data-page-uuid={failure.pageUuid}
     >
       <div class="folio-dup-title-line">
+        <span class="folio-kind-pill">{reasonBadge}</span>
         <button
           type="button"
           class="folio-node-link"
@@ -129,50 +132,50 @@ function MigrationFailureItem(props: {
         )}
       </div>
 
-      <div class="folio-dup-reason">{detailText}</div>
-
-      {failure.relatedNodes.length > 0 && (
-        <div class="folio-dup-reason">
-          {reportCopy.relatedPrefix}
-          {': '}
-          {visibleRelated.map((node, index) => {
-            const label = node.title.trim().length > 0 ? node.title : reportCopy.untitledPage;
-            return (
-              <span key={`${node.uuid}-${index}`}>
-                {index > 0 ? ' · ' : ''}
+      <div class="folio-dup-reason">
+        {detailText}
+        {failure.relatedNodes.length > 0 && (
+          <>
+            {reasonSep}
+            {visibleRelated.map((node, index) => {
+              const label = node.title.trim().length > 0 ? node.title : reportCopy.untitledPage;
+              return (
+                <span key={`${node.uuid}-${index}`}>
+                  {index > 0 ? ' · ' : ''}
+                  <button
+                    type="button"
+                    class="folio-node-link folio-node-link--sub"
+                    title={reportCopy.linkTitle}
+                    onClick={(e) =>
+                      onOpenNodeRef?.(
+                        { uuid: node.uuid, isPage: node.isPage, title: label },
+                        { shiftKey: e.shiftKey },
+                      )
+                    }
+                  >
+                    {label}
+                  </button>
+                </span>
+              );
+            })}
+            {failure.relatedNodes.length > DEFAULT_VISIBLE_RELATED && (
+              <span>
+                {' · '}
                 <button
                   type="button"
-                  class="folio-node-link folio-node-link--sub"
-                  title={reportCopy.linkTitle}
-                  onClick={(e) =>
-                    onOpenNodeRef?.(
-                      { uuid: node.uuid, isPage: node.isPage, title: label },
-                      { shiftKey: e.shiftKey },
-                    )
-                  }
+                  class="folio-alert-toggle folio-dup-more"
+                  aria-expanded={expandedRelated}
+                  onClick={() => setExpandedRelated((prev) => !prev)}
                 >
-                  {label}
+                  {expandedRelated
+                    ? reportCopy.collapseRelated
+                    : reportCopy.moreRelated(hiddenRelatedCount)}
                 </button>
               </span>
-            );
-          })}
-          {failure.relatedNodes.length > DEFAULT_VISIBLE_RELATED && (
-            <span>
-              {' · '}
-              <button
-                type="button"
-                class="folio-alert-toggle folio-dup-more"
-                aria-expanded={expandedRelated}
-                onClick={() => setExpandedRelated((prev) => !prev)}
-              >
-                {expandedRelated
-                  ? reportCopy.collapseRelated
-                  : reportCopy.moreRelated(hiddenRelatedCount)}
-              </button>
-            </span>
-          )}
-        </div>
-      )}
+            )}
+          </>
+        )}
+      </div>
 
       {failure.reason === 'resumed_duplicate_conflict' &&
         failure.duplicateConflicts !== undefined &&
@@ -210,12 +213,14 @@ export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionPr
   const [isAuditing, setIsAuditing] = useState(false);
   const [prescanModal, setPrescanModal] = useState<MigrationPrescanResult | null>(null);
   const [cleanupModal, setCleanupModal] = useState<LegacySchemaAuditResult | null>(null);
-  const [actionError, setActionError] = useState<UserFacingError | null>(null);
+  const [migrationError, setMigrationError] = useState<UserFacingError | null>(null);
+  const [cleanupError, setCleanupError] = useState<UserFacingError | null>(null);
 
   useEffect(() => {
     setPrescanModal(null);
     setCleanupModal(null);
-    setActionError(null);
+    setMigrationError(null);
+    setCleanupError(null);
   }, [graphKey]);
 
   const isSchemaReady = graphStatus === 'ready';
@@ -225,7 +230,13 @@ export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionPr
     legacySchemaCleanup.status === 'running' || legacySchemaCleanup.status === 'auditing';
 
   const migrateDisabled =
-    !isSchemaReady || !zoteroConnected || isMainOpBusy || isMigrating || isCleaning || isPrescanning || isAuditing;
+    !isSchemaReady ||
+    !zoteroConnected ||
+    isMainOpBusy ||
+    isMigrating ||
+    isCleaning ||
+    isPrescanning ||
+    isAuditing;
   const cleanupDisabled =
     !isSchemaReady || isMainOpBusy || isMigrating || isCleaning || isPrescanning || isAuditing;
 
@@ -244,14 +255,14 @@ export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionPr
       : null;
 
   const handleOpenMigrationModal = async () => {
-    setActionError(null);
+    setMigrationError(null);
     setIsPrescanning(true);
     try {
       const result = await onPrescanMigration();
       if (result.ok) {
         setPrescanModal(result.result);
       } else {
-        setActionError(result.error);
+        setMigrationError(result.error);
       }
     } finally {
       setIsPrescanning(false);
@@ -260,23 +271,23 @@ export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionPr
 
   const handleConfirmMigration = () => {
     setPrescanModal(null);
-    setActionError(null);
+    setMigrationError(null);
     void onStartMigration().then((result) => {
       if (!result.ok && result.report === undefined) {
-        setActionError(result.error);
+        setMigrationError(result.error);
       }
     });
   };
 
   const handleOpenCleanupModal = async () => {
-    setActionError(null);
+    setCleanupError(null);
     setIsAuditing(true);
     try {
       const result = await onAuditLegacySchema();
       if (result.ok) {
         setCleanupModal(result.result);
       } else {
-        setActionError(result.error);
+        setCleanupError(result.error);
       }
     } finally {
       setIsAuditing(false);
@@ -285,10 +296,10 @@ export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionPr
 
   const handleConfirmCleanup = (mode: LegacySchemaCleanupMode) => {
     setCleanupModal(null);
-    setActionError(null);
+    setCleanupError(null);
     void onRunLegacySchemaCleanup(mode).then((result) => {
       if (!result.ok && result.report === undefined) {
-        setActionError(result.error);
+        setCleanupError(result.error);
       }
     });
   };
@@ -336,163 +347,184 @@ export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionPr
         <span class="folio-group-title">{copy.sectionTitle}</span>
       </div>
 
-      <div class="folio-item">
-        <div class="folio-row-text">
-          <div class="folio-row-title">{copy.migrateRow.title}</div>
-          <div class="folio-row-desc">{copy.migrateRow.desc}</div>
-          {migrateHint && <div class="folio-row-desc folio-migration-hint">{migrateHint}</div>}
+      <div class="folio-migration-row-group" data-migration-group="migrate">
+        <div class="folio-item">
+          <div class="folio-row-text">
+            <div class="folio-row-title">{copy.migrateRow.title}</div>
+            <div class="folio-row-desc">{copy.migrateRow.desc}</div>
+            {migrateHint && <div class="folio-row-desc folio-migration-hint">{migrateHint}</div>}
+          </div>
+          <button
+            type="button"
+            class="folio-btn"
+            disabled={migrateDisabled}
+            onClick={() => void handleOpenMigrationModal()}
+          >
+            {isPrescanning ? copy.migrateRow.scanningButton : copy.migrateRow.button}
+          </button>
         </div>
-        <button
-          type="button"
-          class="folio-btn"
-          disabled={migrateDisabled}
-          onClick={() => void handleOpenMigrationModal()}
-        >
-          {isPrescanning ? copy.migrateRow.scanningButton : copy.migrateRow.button}
-        </button>
-      </div>
 
-      {isMigrating && (
-        <div class="folio-item folio-item--stack folio-migration-progress" role="status">
-          <div class="folio-row-head">
-            <div class="folio-row-text">
-              <div class="folio-row-title">
-                <span class="folio-dot folio-dot--run" />
-                <span>{copy.migrateRow.runningTitle}</span>
-                {progress && (
-                  <span class="folio-mono">
-                    {copy.migrateRow.progressCount(progress.processedPages, progress.totalPages)}
-                  </span>
+        {isMigrating && (
+          <div class="folio-item folio-item--stack folio-migration-progress" role="status">
+            <div class="folio-row-head">
+              <div class="folio-row-text">
+                <div class="folio-row-title">
+                  <span class="folio-dot folio-dot--run" />
+                  <span>{copy.migrateRow.runningTitle}</span>
+                  {progress && (
+                    <span class="folio-mono">
+                      {copy.migrateRow.progressCount(progress.processedPages, progress.totalPages)}
+                    </span>
+                  )}
+                </div>
+                {progress?.currentPageTitle && (
+                  <div class="folio-row-desc">
+                    {copy.migrateRow.progressCurrent(progress.currentPageTitle)}
+                  </div>
                 )}
               </div>
-              {progress?.currentPageTitle && (
-                <div class="folio-row-desc">
-                  {copy.migrateRow.progressCurrent(progress.currentPageTitle)}
-                </div>
-              )}
+              <button
+                type="button"
+                class="folio-btn"
+                onClick={() => {
+                  onCancelMigration();
+                }}
+              >
+                {copy.migrateRow.cancelButton}
+              </button>
             </div>
-            <button
-              type="button"
-              class="folio-btn"
-              onClick={() => {
-                onCancelMigration();
-              }}
-            >
-              {copy.migrateRow.cancelButton}
-            </button>
+            <div class="folio-progress-track">
+              <div class="folio-progress-fill" style={{ width: `${progressPct}%` }} />
+            </div>
           </div>
-          <div class="folio-progress-track">
-            <div class="folio-progress-fill" style={{ width: `${progressPct}%` }} />
-          </div>
-        </div>
-      )}
+        )}
 
-      <div class="folio-item">
-        <div class="folio-row-text">
-          <div class="folio-row-title">{copy.cleanupRow.title}</div>
-          <div class="folio-row-desc">{copy.cleanupRow.desc}</div>
-          {cleanupHint && <div class="folio-row-desc folio-migration-hint">{cleanupHint}</div>}
-        </div>
-        <button
-          type="button"
-          class="folio-btn"
-          disabled={cleanupDisabled}
-          onClick={() => void handleOpenCleanupModal()}
-        >
-          {isAuditing
-            ? copy.cleanupRow.auditingButton
-            : legacySchemaCleanup.status === 'running'
-              ? copy.cleanupRow.runningTitle
-              : copy.cleanupRow.button}
-        </button>
+        {(migrationError !== null || migrationReport !== null) && (
+          <div class="folio-source-alerts folio-migration-alerts">
+            {migrationError !== null && (
+              <AlertNotice
+                tone="error"
+                compact
+                role="alert"
+                title={formatUserError(locale, migrationError)}
+              />
+            )}
+
+            {migrationReport !== null && (
+              <AlertNotice
+                tone={getMigrationReportTone(migrationReport)}
+                role={
+                  migrationReport.status === 'failed' || migrationReport.status === 'aborted_auth'
+                    ? 'alert'
+                    : 'status'
+                }
+                collapsible={migrationReport.failures.length > 0}
+                defaultOpen={migrationReport.failures.length > 0}
+                bodyMaxHeight={240}
+                meta={formatShortTime(migrationReport.finishedAt)}
+                title={`${copy.migrationReport.countsLine(
+                  migrationReport.succeededCount,
+                  migrationReport.failedCount,
+                  migrationReport.unprocessedCount,
+                )}${
+                  migrationReport.skippedCompletedCount > 0
+                    ? copy.migrationReport.skippedCompletedSuffix(
+                        migrationReport.skippedCompletedCount,
+                      )
+                    : ''
+                }`}
+                subtitle={migrationSubtitle}
+              >
+                {migrationReport.failures.length > 0 && (
+                  <div class="folio-dup-list">
+                    {migrationReport.failures.map((failure, index) => (
+                      <MigrationFailureItem
+                        key={`${failure.pageUuid}-${failure.reason}-${index}`}
+                        failure={failure}
+                        onOpenNodeRef={onOpenNodeRef}
+                      />
+                    ))}
+                  </div>
+                )}
+              </AlertNotice>
+            )}
+          </div>
+        )}
       </div>
 
-      {(actionError !== null || migrationReport !== null || cleanupReport !== null) && (
-        <div class="folio-source-alerts folio-migration-alerts">
-          {actionError !== null && (
-            <AlertNotice
-              tone="error"
-              compact
-              role="alert"
-              title={formatUserError(locale, actionError)}
-            />
-          )}
-
-          {migrationReport !== null && (
-            <AlertNotice
-              tone={getMigrationReportTone(migrationReport)}
-              role={migrationReport.status === 'failed' || migrationReport.status === 'aborted_auth' ? 'alert' : 'status'}
-              collapsible={migrationReport.failures.length > 0}
-              defaultOpen={migrationReport.failures.length > 0}
-              bodyMaxHeight={240}
-              meta={formatShortTime(migrationReport.finishedAt)}
-              title={`${copy.migrationReport.countsLine(
-                migrationReport.succeededCount,
-                migrationReport.failedCount,
-                migrationReport.unprocessedCount,
-              )}${
-                migrationReport.skippedCompletedCount > 0
-                  ? copy.migrationReport.skippedCompletedSuffix(
-                      migrationReport.skippedCompletedCount,
-                    )
-                  : ''
-              }`}
-              subtitle={migrationSubtitle}
-            >
-              {migrationReport.failures.length > 0 && (
-                <div class="folio-dup-list">
-                  {migrationReport.failures.map((failure, index) => (
-                    <MigrationFailureItem
-                      key={`${failure.pageUuid}-${failure.reason}-${index}`}
-                      failure={failure}
-                      onOpenNodeRef={onOpenNodeRef}
-                    />
-                  ))}
-                </div>
-              )}
-            </AlertNotice>
-          )}
-
-          {cleanupReport !== null && (
-            <AlertNotice
-              tone={getCleanupReportTone(cleanupReport)}
-              role={cleanupReport.status === 'failed' ? 'alert' : 'status'}
-              collapsible={cleanupReport.failures.length > 0}
-              defaultOpen={cleanupReport.failures.length > 0}
-              bodyMaxHeight={240}
-              meta={formatShortTime(cleanupReport.finishedAt)}
-              title={copy.cleanupReport.countsLine(
-                cleanupReport.deletedCount,
-                cleanupReport.skippedInUseCount,
-                cleanupReport.preservedProtectedCount,
-              )}
-              subtitle={cleanupSubtitle}
-            >
-              {cleanupReport.failures.length > 0 && (
-                <div class="folio-legacy-list">
-                  {cleanupReport.failures.map((failure) => (
-                    <div
-                      key={`${failure.kind}-${failure.ident}`}
-                      class="folio-legacy-failure-item"
-                    >
-                      <div class="folio-legacy-item-left">
-                        <span class="folio-kind-pill">
-                          {copy.cleanupReport.kindLabels[failure.kind]}
-                        </span>
-                        <span class="folio-legacy-failure-title">{failure.title}</span>
-                        <span class="folio-mono folio-legacy-suffix" title={failure.ident}>
-                          {failure.shortSuffix}
-                        </span>
-                      </div>
-                      <div class="folio-dup-reason">{failure.reason}</div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </AlertNotice>
-          )}
+      <div class="folio-migration-row-group" data-migration-group="cleanup">
+        <div class="folio-item">
+          <div class="folio-row-text">
+            <div class="folio-row-title">{copy.cleanupRow.title}</div>
+            <div class="folio-row-desc">{copy.cleanupRow.desc}</div>
+            {cleanupHint && <div class="folio-row-desc folio-migration-hint">{cleanupHint}</div>}
+          </div>
+          <button
+            type="button"
+            class="folio-btn"
+            disabled={cleanupDisabled}
+            onClick={() => void handleOpenCleanupModal()}
+          >
+            {isAuditing
+              ? copy.cleanupRow.auditingButton
+              : legacySchemaCleanup.status === 'running'
+                ? copy.cleanupRow.runningTitle
+                : copy.cleanupRow.button}
+          </button>
         </div>
-      )}
+
+        {(cleanupError !== null || cleanupReport !== null) && (
+          <div class="folio-source-alerts folio-migration-alerts">
+            {cleanupError !== null && (
+              <AlertNotice
+                tone="error"
+                compact
+                role="alert"
+                title={formatUserError(locale, cleanupError)}
+              />
+            )}
+
+            {cleanupReport !== null && (
+              <AlertNotice
+                tone={getCleanupReportTone(cleanupReport)}
+                role={cleanupReport.status === 'failed' ? 'alert' : 'status'}
+                collapsible={cleanupReport.failures.length > 0}
+                defaultOpen={cleanupReport.failures.length > 0}
+                bodyMaxHeight={240}
+                meta={formatShortTime(cleanupReport.finishedAt)}
+                title={copy.cleanupReport.countsLine(
+                  cleanupReport.deletedCount,
+                  cleanupReport.skippedInUseCount,
+                  cleanupReport.preservedProtectedCount,
+                )}
+                subtitle={cleanupSubtitle}
+              >
+                {cleanupReport.failures.length > 0 && (
+                  <div class="folio-legacy-list">
+                    {cleanupReport.failures.map((failure) => (
+                      <div
+                        key={`${failure.kind}-${failure.ident}`}
+                        class="folio-legacy-failure-item"
+                      >
+                        <div class="folio-legacy-item-left">
+                          <span class="folio-kind-pill">
+                            {copy.cleanupReport.kindLabels[failure.kind]}
+                          </span>
+                          <span class="folio-legacy-failure-title">{failure.title}</span>
+                          <span class="folio-mono folio-legacy-suffix" title={failure.ident}>
+                            {failure.shortSuffix}
+                          </span>
+                        </div>
+                        <div class="folio-dup-reason">{failure.reason}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </AlertNotice>
+            )}
+          </div>
+        )}
+      </div>
 
       {prescanModal !== null && (
         <MigrationConfirmModal

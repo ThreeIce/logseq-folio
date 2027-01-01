@@ -1,6 +1,5 @@
 import { useLayoutEffect } from 'preact/hooks';
 import type { MigrationPrescanResult } from '../migration/legacy-zotero-domain';
-import { AlertNotice } from './AlertNotice';
 import { useI18n } from './i18n';
 
 export interface MigrationConfirmModalProps {
@@ -44,31 +43,33 @@ export function MigrationConfirmModal(props: MigrationConfirmModalProps) {
       <div class="folio-confirm-dialog folio-modal--compact">
         <div class="folio-confirm-title">{copy.title}</div>
 
-        <AlertNotice tone="warn" compact role="status" title={copy.backupNotice} />
+        {hasCandidates ? (
+          <div class="folio-modal-summary">
+            <div class="folio-modal-text folio-modal-text--strong">
+              {copy.candidateCount(prescan.totalCandidatePages)}
+            </div>
+            <p class="folio-confirm-body">
+              {copy.runnableDetail(
+                prescan.runnableCount,
+                prescan.preflightFailureCount,
+                prescan.resumedCount,
+              )}
+            </p>
+          </div>
+        ) : (
+          <p class="folio-confirm-body">{copy.zeroCandidates}</p>
+        )}
 
-        <div class="folio-modal-section">
-          <div class="folio-modal-label">{copy.summaryHeading}</div>
-          {hasCandidates ? (
-            <>
-              <div class="folio-modal-text folio-modal-text--strong">
-                {copy.candidateCount(prescan.totalCandidatePages)}
-              </div>
-              <div class="folio-modal-sub">
-                {copy.runnableDetail(
-                  prescan.runnableCount,
-                  prescan.preflightFailureCount,
-                  prescan.resumedCount,
-                )}
-              </div>
-            </>
-          ) : (
-            <div class="folio-modal-text">{copy.zeroCandidates}</div>
-          )}
+        <p class="folio-confirm-body">{copy.preserveNote}</p>
+
+        <div class="folio-modal-warn-line" role="status">
+          <span class="folio-alert-dot-wrap" aria-hidden="true">
+            <span class="folio-alert-dot folio-alert-dot--warn" />
+          </span>
+          <span class="folio-modal-warn-text">{copy.backupNotice}</span>
         </div>
 
-        <div class="folio-modal-sub">{copy.preserveNote}</div>
-
-        <div class="folio-confirm-actions">
+        <div class="folio-modal-foot">
           <button type="button" class="folio-btn" onClick={onClose}>
             {hasCandidates ? copy.cancel : copy.close}
           </button>

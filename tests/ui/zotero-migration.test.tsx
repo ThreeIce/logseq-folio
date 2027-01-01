@@ -314,6 +314,10 @@ describe('ZoteroLocalMigrationSection & modals', () => {
 
     const emptyDialog = container.querySelector('[role="alertdialog"]')!;
     expect(emptyDialog).not.toBeNull();
+    expect(emptyDialog.querySelector('.folio-alert')).toBeNull();
+    expect(emptyDialog.querySelector('.folio-modal-section')).toBeNull();
+    expect(emptyDialog.querySelector('.folio-modal-warn-line .folio-alert-dot--warn')).not.toBeNull();
+    expect(emptyDialog.querySelector('.folio-modal-foot')).not.toBeNull();
     expect(emptyDialog.textContent).toContain('logseq-zoterolocal-plugin');
     expect(emptyDialog.textContent).toContain('未在活跃图谱中检测到待迁移');
     const confirmEmptyBtn = Array.from(emptyDialog.querySelectorAll('button')).find(
@@ -328,6 +332,8 @@ describe('ZoteroLocalMigrationSection & modals', () => {
     click(migrateBtn);
     await flushUi();
     const dialog = container.querySelector('[role="alertdialog"]')!;
+    expect(dialog.querySelector('.folio-alert')).toBeNull();
+    expect(dialog.querySelector('.folio-modal-section')).toBeNull();
     expect(dialog.textContent).toContain('预计待迁移页面：3 篇');
     expect(dialog.textContent).toContain('Local Block');
     const confirmBtn = Array.from(dialog.querySelectorAll('button')).find(
@@ -450,12 +456,25 @@ describe('ZoteroLocalMigrationSection & modals', () => {
     await flushUi();
 
     const section = container.querySelector('[data-section="zotero-local-migration"]')!;
-    expect(section.querySelector('.folio-alert')?.getAttribute('data-tone')).toBe('warn');
-    expect(section.textContent).toContain('已迁移 2 篇 · 失败 2 篇 · 未处理 1 篇');
-    expect(section.textContent).toContain('核对当前连接的 Zotero 账户');
+    const migrateGroup = section.querySelector('[data-migration-group="migrate"]')!;
+    const cleanupGroup = section.querySelector('[data-migration-group="cleanup"]')!;
+    expect(migrateGroup.querySelector('.folio-alert')?.getAttribute('data-tone')).toBe('warn');
+    expect(cleanupGroup.querySelector('.folio-alert')).toBeNull();
+    expect(migrateGroup.textContent).toContain('已迁移 2 篇 · 失败 2 篇 · 未处理 1 篇');
+    expect(migrateGroup.textContent).toContain('核对当前连接的 Zotero 账户');
 
-    const firstFailure = section.querySelector('[data-failure-reason="duplicate_folio_page"]')!;
+    const firstFailure = migrateGroup.querySelector('[data-failure-reason="duplicate_folio_page"]')!;
+    expect(firstFailure.querySelector('.folio-dup-title-line .folio-kind-pill')?.textContent).toBe(
+      '重复页',
+    );
+    expect(firstFailure.querySelector('.folio-dup-title-line .folio-migration-key')?.textContent).toBe(
+      'KEYA1234',
+    );
     expect(countOccurrences(firstFailure.textContent ?? '', 'KEYA1234')).toBe(1);
+
+    const reasonLines = firstFailure.querySelectorAll('.folio-dup-reason');
+    expect(reasonLines).toHaveLength(1);
+    expect(reasonLines[0]?.textContent).toContain('：Rel 1 · Rel 2 · Rel 3');
 
     const relLinksBefore = Array.from(firstFailure.querySelectorAll('.folio-dup-reason .folio-node-link'));
     expect(relLinksBefore).toHaveLength(3);
@@ -479,7 +498,13 @@ describe('ZoteroLocalMigrationSection & modals', () => {
       { shiftKey: true },
     );
 
-    expect(section.querySelector('[data-failure-reason="resumed_duplicate_conflict"] .folio-dup-list')).not.toBeNull();
+    const resumedFailure = migrateGroup.querySelector(
+      '[data-failure-reason="resumed_duplicate_conflict"]',
+    )!;
+    expect(resumedFailure.querySelector('.folio-dup-title-line .folio-kind-pill')?.textContent).toBe(
+      '块冲突',
+    );
+    expect(resumedFailure.querySelector('.folio-dup-list')).not.toBeNull();
   });
 
   it('handles dual-mode LegacySchemaCleanupModal with aligned cards, shortSuffix tooltips, single checkbox, and direct force delete', async () => {
@@ -514,18 +539,19 @@ describe('ZoteroLocalMigrationSection & modals', () => {
     await flushUi();
 
     let dialog = container.querySelector('[role="dialog"][aria-label="确认清理旧 Zotero Local Schema"]')!;
-    expect(dialog.textContent).toContain('当前均可安全清理');
+    expect(dialog.textContent).toContain('共发现 1 个旧插件属性与标签，当前均可安全清理。');
     expect(dialog.querySelectorAll('.folio-modal-cards .folio-alert')).toHaveLength(0);
+    expect(dialog.querySelector('.folio-modal-foot')).not.toBeNull();
 
-    const safeConfirmBtn = Array.from(dialog.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === '确认清理',
-    ) as HTMLButtonElement;
-    expect(safeConfirmBtn.disabled).toBe(true);
+    const safeFootBtns = Array.from(dialog.querySelectorAll('.folio-modal-foot button')) as HTMLButtonElement[];
+    expect(safeFootBtns.map((b) => b.textContent?.trim())).toEqual(['取消', '确认清理 (1)']);
+    expect(safeFootBtns[1]!.classList.contains('folio-btn--primary')).toBe(true);
+    expect(safeFootBtns[1]!.disabled).toBe(true);
     const safeCb = dialog.querySelector('input[type="checkbox"]') as HTMLInputElement;
     click(safeCb);
     await flushUi();
-    expect(safeConfirmBtn.disabled).toBe(false);
-    click(safeConfirmBtn);
+    expect(safeFootBtns[1]!.disabled).toBe(false);
+    click(safeFootBtns[1]!);
     await flushUi();
     expect(spies.runLegacyZoteroSchemaCleanup).toHaveBeenCalledWith('unused_only');
 
@@ -569,18 +595,35 @@ describe('ZoteroLocalMigrationSection & modals', () => {
     await flushUi();
 
     dialog = container.querySelector('[role="dialog"][aria-label="确认清理旧 Zotero Local Schema"]')!;
+    expect(dialog.textContent).toContain(
+      '共发现 2 个可清理项（点击名称跳转查看，Shift + 点击在右侧栏打开）。',
+    );
     const cards = dialog.querySelectorAll('.folio-modal-cards .folio-alert');
     expect(cards).toHaveLength(2);
+    expect(dialog.querySelectorAll('.folio-modal-cards .folio-alert-sub')).toHaveLength(0);
+    expect(cards[0]?.querySelector('.folio-alert-head--compact')).not.toBeNull();
+    expect(cards[1]?.querySelector('.folio-alert-head--compact')).not.toBeNull();
+
     expect(cards[0]?.getAttribute('data-tone')).toBe('warn');
+    expect(cards[0]?.textContent).toContain('1 个旧 Schema 仍在图谱中被使用');
     expect(cards[0]?.querySelector('.folio-alert-body')).not.toBeNull();
+    expect(cards[0]?.querySelector('.folio-kind-pill')?.textContent).toBe('标签');
+    expect(cards[0]?.querySelector('.folio-legacy-link')?.getAttribute('title')).toContain(
+      ':plugin.class.logseq-zoterolocal-plugin/zotero-item',
+    );
     expect(cards[0]?.querySelector('.folio-legacy-suffix')?.getAttribute('title')).toBe(
       ':plugin.class.logseq-zoterolocal-plugin/zotero-item',
     );
-    expect(cards[0]?.textContent).toContain('3 处引用');
+    expect(cards[0]?.querySelector('.folio-legacy-count--warn')?.textContent).toBe('3 处使用');
 
     expect(cards[1]?.getAttribute('data-tone')).toBe('muted');
-    expect(cards[1]?.textContent).toContain('本次将保留 1 个当前 Folio 配置正在使用的项');
+    expect(cards[1]?.textContent).toContain('1 个旧 Schema 正被 Folio 使用，本次将保留');
     expect(cards[1]?.querySelector('.folio-alert-body')).toBeNull();
+    click(cards[1]!.querySelector('.folio-alert-toggle')!);
+    await flushUi();
+    expect(cards[1]?.querySelector('.folio-kind-pill')?.textContent).toBe('属性');
+    expect(cards[1]?.querySelector('.folio-legacy-meta')?.textContent).toBe('用于 Title');
+    expect(cards[1]?.querySelector('.folio-legacy-count--warn')).toBeNull();
 
     const inUseLink = cards[0]!.querySelector('.folio-node-link')!;
     clickWithShift(inUseLink);
@@ -589,12 +632,16 @@ describe('ZoteroLocalMigrationSection & modals', () => {
       { shiftKey: true },
     );
 
-    const unusedBtn = Array.from(dialog.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === '仅清理未使用',
-    ) as HTMLButtonElement;
-    const forceBtn = Array.from(dialog.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === '强制删除全部',
-    ) as HTMLButtonElement;
+    const mixedFootBtns = Array.from(dialog.querySelectorAll('.folio-modal-foot button')) as HTMLButtonElement[];
+    expect(mixedFootBtns.map((b) => b.textContent?.trim())).toEqual([
+      '取消',
+      '强制删除全部 (2)',
+      '仅清理未使用 (1)',
+    ]);
+    const forceBtn = mixedFootBtns[1]!;
+    const unusedBtn = mixedFootBtns[2]!;
+    expect(forceBtn.classList.contains('folio-btn--danger')).toBe(true);
+    expect(unusedBtn.classList.contains('folio-btn--primary')).toBe(true);
     expect(unusedBtn.disabled).toBe(true);
     expect(forceBtn.disabled).toBe(true);
 
@@ -653,18 +700,22 @@ describe('ZoteroLocalMigrationSection & modals', () => {
     await flushUi();
 
     const section = container.querySelector('[data-section="zotero-local-migration"]')!;
-    expect(section.textContent).toContain('已删除 2 项 · 跳过在用 1 项 · 保留受保护 1 项');
-    expect(section.textContent).toContain('Delete rejected');
-    expect(section.querySelector('.folio-legacy-suffix')?.getAttribute('title')).toBe(
+    const migrateGroup = section.querySelector('[data-migration-group="migrate"]')!;
+    const cleanupGroup = section.querySelector('[data-migration-group="cleanup"]')!;
+    expect(migrateGroup.querySelector('.folio-alert')).toBeNull();
+    expect(cleanupGroup.textContent).toContain('已删除 2 项 · 跳过在用 1 项 · 保留受保护 1 项');
+    expect(cleanupGroup.textContent).toContain('Delete rejected');
+    expect(cleanupGroup.querySelector('.folio-legacy-suffix')?.getAttribute('title')).toBe(
       ':plugin.property.logseq-zoterolocal-plugin/stuck',
     );
 
-    const migrateBtn = Array.from(section.querySelectorAll('button')).find(
+    const migrateBtn = Array.from(migrateGroup.querySelectorAll('button')).find(
       (b) => b.textContent?.trim() === '迁移旧 Zotero 页面',
     ) as HTMLButtonElement;
     click(migrateBtn);
     await flushUi();
-    expect(section.textContent).toContain('正在保存 Schema 配置');
+    expect(migrateGroup.textContent).toContain('正在保存 Schema 配置');
+    expect(cleanupGroup.textContent).not.toContain('正在保存 Schema 配置');
 
     const readyGraph = { status: 'ready' as const, graphKey: 'db-1', configPageUuid: 'cfg-1' };
     expect(

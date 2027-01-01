@@ -536,16 +536,43 @@ describe('i18n dictionaries and formatters', () => {
     expect(en.zoteroMigration.sectionTitle).toBe('Migrate from Zotero Local');
     expect(zh.zoteroMigration.migrateRow.cancelButton).toBe('取消迁移');
     expect(en.zoteroMigration.migrateRow.cancelButton).toBe('Cancel migration');
-    expect(zh.zoteroMigration.cleanupModal.allSafeSummary(3)).toContain('当前均可安全清理');
+    expect(zh.zoteroMigration.cleanupReport.kindLabels).toEqual({ tag: '标签', property: '属性' });
+    expect(en.zoteroMigration.cleanupReport.kindLabels).toEqual({ tag: 'Tag', property: 'Prop' });
+    expect(zh.zoteroMigration.cleanupModal.allSafeSummary(3)).toBe(
+      '共发现 3 个旧插件属性与标签，当前均可安全清理。',
+    );
+    expect(en.zoteroMigration.cleanupModal.allSafeSummary(3)).toBe(
+      'Found 3 legacy properties and tags. All can be safely cleaned up.',
+    );
+    expect(zh.zoteroMigration.cleanupModal.hasInUseSummary(5)).toBe(
+      '共发现 5 个可清理项（点击名称跳转查看，Shift + 点击在右侧栏打开）。',
+    );
+    expect(en.zoteroMigration.cleanupModal.hasInUseSummary(5)).toBe(
+      'Found 5 cleanable items (click a name to inspect, Shift + Click opens in right sidebar).',
+    );
+    expect(zh.zoteroMigration.cleanupModal.inUseCardTitle(4)).toBe(
+      '4 个旧 Schema 仍在图谱中被使用',
+    );
+    expect(en.zoteroMigration.cleanupModal.inUseCardTitle(4)).toBe(
+      '4 legacy schema items still in use',
+    );
     expect(zh.zoteroMigration.cleanupModal.protectedCardTitle(2)).toBe(
-      '本次将保留 2 个当前 Folio 配置正在使用的项',
+      '2 个旧 Schema 正被 Folio 使用，本次将保留',
     );
     expect(en.zoteroMigration.cleanupModal.protectedCardTitle(2)).toBe(
-      'Will keep 2 items currently used by Folio config',
+      '2 legacy schema items used by Folio will be kept',
     );
-    expect(zh.zoteroMigration.cleanupModal.cleanUnusedOnly).toBe('仅清理未使用');
-    expect(zh.zoteroMigration.cleanupModal.forceDeleteAll).toBe('强制删除全部');
-    expect(zh.zoteroMigration.cleanupModal.confirmCleanup).toBe('确认清理');
+    expect(zh.zoteroMigration.cleanupModal.refCount(3)).toBe('3 处使用');
+    expect(en.zoteroMigration.cleanupModal.refCount(1)).toBe('1 use');
+    expect(en.zoteroMigration.cleanupModal.refCount(3)).toBe('3 uses');
+    expect(zh.zoteroMigration.cleanupModal.protectedSlotMeta('Title')).toBe('用于 Title');
+    expect(en.zoteroMigration.cleanupModal.protectedSlotMeta('Title')).toBe('Used by Title');
+    expect(zh.zoteroMigration.cleanupModal.cleanUnusedOnly(19)).toBe('仅清理未使用 (19)');
+    expect(en.zoteroMigration.cleanupModal.cleanUnusedOnly(19)).toBe('Clean unused only (19)');
+    expect(zh.zoteroMigration.cleanupModal.forceDeleteAll(23)).toBe('强制删除全部 (23)');
+    expect(en.zoteroMigration.cleanupModal.forceDeleteAll(23)).toBe('Force delete all (23)');
+    expect(zh.zoteroMigration.cleanupModal.confirmCleanup(19)).toBe('确认清理 (19)');
+    expect(en.zoteroMigration.cleanupModal.confirmCleanup(19)).toBe('Confirm cleanup (19)');
 
     const reasons = [
       'duplicate_folio_page',
@@ -568,8 +595,18 @@ describe('i18n dictionaries and formatters', () => {
     ] as const;
     for (const reason of reasons) {
       for (const subReason of subReasons) {
-        expect(zh.zoteroMigration.migrationReport.reasonText(reason, subReason).trim().length).toBeGreaterThan(0);
-        expect(en.zoteroMigration.migrationReport.reasonText(reason, subReason).trim().length).toBeGreaterThan(0);
+        expect(
+          zh.zoteroMigration.migrationReport.reasonBadge(reason, subReason).trim().length,
+        ).toBeGreaterThan(0);
+        expect(
+          en.zoteroMigration.migrationReport.reasonBadge(reason, subReason).trim().length,
+        ).toBeGreaterThan(0);
+        expect(
+          zh.zoteroMigration.migrationReport.reasonText(reason, subReason).trim().length,
+        ).toBeGreaterThan(0);
+        expect(
+          en.zoteroMigration.migrationReport.reasonText(reason, subReason).trim().length,
+        ).toBeGreaterThan(0);
       }
     }
   });
