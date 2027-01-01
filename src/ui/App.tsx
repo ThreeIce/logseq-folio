@@ -4,9 +4,11 @@ import {
   createDefaultGraphConfig,
   type GraphSharedConfigV3,
   type PropBindingTarget,
+  type PropSlotBindingConfig,
   type ReadwiseAdmissionRules,
   type ReadwiseImportRules,
   type TagBindingTarget,
+  type TagSlotBindingConfig,
   type TitleSanitizationConfig,
   type ZoteroAdmissionRules,
 } from '../config/graph-config';
@@ -15,14 +17,22 @@ import {
   MIN_POLL_INTERVAL_MINUTES,
   type PerGraphLocalState,
 } from '../config/local-config';
-import { validateAndResolveConfig } from '../config/validator';
+import {
+  deriveSourceStage,
+  validateAndResolveConfig,
+  type ValidationIssue,
+} from '../config/validator';
 import {
   BUILTIN_CLASS_IDENTS,
   DEFAULT_PROP_TARGETS,
   NODE_PROP_SLOTS,
-  PUBLIC_PROP_SLOTS,
   PUBLIC_TAG_SLOTS,
-  TAG_SPECS,
+  SHARED_NODE_PROP_SLOTS,
+  SHARED_PROP_SLOTS,
+  SOURCE_NODE_PROP_SLOTS,
+  SOURCE_PROP_SLOTS,
+  getSourceNodePropSlots,
+  getSourcePropSlots,
 } from '../domain/schema-specs';
 import {
   SOURCE_IDS,
@@ -47,12 +57,14 @@ import type {
   ControllerSnapshot,
   FolioController,
   SettingsTabId,
+  SourceSchemaBindingsInput,
 } from '../runtime/folio-controller';
 import { AlertNotice } from './AlertNotice';
 import { mergeDuplicateConflicts } from './DuplicateConflictList';
 import { I18nProvider, useI18n } from './i18n';
 import type { OpenNodeRefHandler } from './node-navigation';
 import { ReadwiseTab } from './ReadwiseTab';
+import { countPendingMultiClassSlots, hasScopedBindingChanges } from './schema-markers';
 import { SchemaTab } from './SchemaTab';
 import { SyncStatusTab } from './SyncStatusTab';
 import type { ZoteroLocalMigrationBindings } from './ZoteroLocalMigrationSection';
@@ -69,9 +81,12 @@ export interface AppProps {
   readonly onOpenNodeRef?: OpenNodeRefHandler;
 }
 
-interface SchemaDraft {
+interface SharedSchemaDraft {
   readonly titleSanitization: TitleSanitizationConfig;
-  readonly bindings: GraphSharedConfigV3['bindings'];
+  readonly tags: Readonly<Record<PublicTagSlot, TagSlotBindingConfig>>;
+  readonly props: Readonly<Partial<Record<PublicPropSlot, PropSlotBindingConfig>>>;
+  readonly multiClassDefaultTagIdents: Readonly<Partial<Record<NodePropSlot, string>>>;
+  readonly authorOptions: PropSlotOptions['author'];
 }
 
 interface ReadwiseDraft {
@@ -79,22 +94,74 @@ interface ReadwiseDraft {
   readonly pollIntervalMinutes: number;
   readonly admission: ReadwiseAdmissionRules;
   readonly importRules: ReadwiseImportRules;
+  readonly props: Readonly<Partial<Record<PublicPropSlot, PropSlotBindingConfig>>>;
+  readonly multiClassDefaultTagIdents: Readonly<Partial<Record<NodePropSlot, string>>>;
 }
 
 interface ZoteroDraft {
   readonly apiKey: string;
   readonly pollIntervalMinutes: number;
   readonly admission: ZoteroAdmissionRules;
+  readonly props: Readonly<Partial<Record<PublicPropSlot, PropSlotBindingConfig>>>;
+  readonly multiClassDefaultTagIdents: Readonly<Partial<Record<NodePropSlot, string>>>;
+  readonly zoteroTagsOptions: PropSlotOptions['zoteroTags'];
 }
+
+type PendingConfirmAction =
+  | { readonly kind: 'save_schema' }
+  | { readonly kind: 'save_source'; readonly sourceId: SourceId }
+  | { readonly kind: 'enable_source'; readonly sourceId: SourceId };
+
+type SubmittingAction =
+  | null
+  | 'init_schema'
+  | 'save_schema'
+  | 'init_source'
+  | 'save_source'
+  | 'enable_source'
+  | 'disable_source'
+  | 'auto_sync';
 
 type ActionFeedback =
   | { readonly tone: 'success'; readonly kind: 'settings_saved' }
+  | { readonly tone: 'success'; readonly kind: 'source_schema_initialized' }
+  | { readonly tone: 'success'; readonly kind: 'source_enabled' }
+  | { readonly tone: 'success'; readonly kind: 'source_disabled' }
+  | { readonly tone: 'warn'; readonly kind: 'source_saved_disabled_empty_credentials' }
+  | {
+      readonly tone: 'warn';
+      readonly kind: 'source_saved_disabled_invalid_credentials';
+      readonly credentialError?: UserFacingError;
+    }
   | { readonly tone: 'error'; readonly error: UserFacingError }
   | { readonly tone: 'error'; readonly descriptor: ErrorDescriptor };
 
+type ScopedAlertModel =
+  | { readonly kind: 'issues'; readonly key: string; readonly issues: readonly ValidationIssue[] }
+  | { readonly kind: 'message'; readonly key: string; readonly message: string };
+
 function formatActionFeedback(locale: SupportedLocale, feedback: ActionFeedback): string {
+  const appCopy = getMessages(locale).app;
   if (feedback.tone === 'success') {
-    return getMessages(locale).app.settingsSaved;
+    switch (feedback.kind) {
+      case 'settings_saved':
+        return appCopy.settingsSaved;
+      case 'source_schema_initialized':
+        return appCopy.sourceSchemaInitialized;
+      case 'source_enabled':
+        return appCopy.sourceEnabled;
+      case 'source_disabled':
+        return appCopy.sourceDisabled;
+    }
+  }
+  if (feedback.tone === 'warn') {
+    if (feedback.kind === 'source_saved_disabled_empty_credentials') {
+      return appCopy.sourceSavedAndDisabledEmptyCredentials;
+    }
+    const detail = feedback.credentialError
+      ? formatUserError(locale, feedback.credentialError)
+      : '';
+    return appCopy.sourceSavedAndDisabledInvalidCredentials(detail);
   }
   if ('error' in feedback) {
     return formatUserError(locale, feedback.error);
@@ -124,14 +191,49 @@ function clampPollMinutes(value: number): number {
   return Math.max(MIN_POLL_INTERVAL_MINUTES, Math.floor(value || MIN_POLL_INTERVAL_MINUTES));
 }
 
-function extractSchemaDraft(
+function pickPropSlots(
+  sourceProps: Readonly<Record<PublicPropSlot, PropSlotBindingConfig>>,
+  slots: readonly PublicPropSlot[],
+): Readonly<Partial<Record<PublicPropSlot, PropSlotBindingConfig>>> {
+  const picked: Partial<Record<PublicPropSlot, PropSlotBindingConfig>> = {};
+  for (const slot of slots) {
+    picked[slot] = sourceProps[slot];
+  }
+  return picked;
+}
+
+function pickMultiClassSlots(
+  sourceMultiClass: Readonly<Partial<Record<NodePropSlot, string>>>,
+  slots: readonly NodePropSlot[],
+): Readonly<Partial<Record<NodePropSlot, string>>> {
+  const picked: Partial<Record<NodePropSlot, string>> = {};
+  for (const slot of slots) {
+    const value = sourceMultiClass[slot];
+    if (value !== undefined) {
+      picked[slot] = value;
+    }
+  }
+  return picked;
+}
+
+function extractSharedSchemaDraft(
   config: GraphSharedConfigV3 | null,
   fallback: GraphSharedConfigV3,
-): SchemaDraft {
+): SharedSchemaDraft {
   const base = config ?? fallback;
+  const tags = {} as Record<PublicTagSlot, TagSlotBindingConfig>;
+  for (const slot of PUBLIC_TAG_SLOTS) {
+    tags[slot] = base.bindings.tags[slot];
+  }
   return {
     titleSanitization: base.titleSanitization,
-    bindings: base.bindings,
+    tags,
+    props: pickPropSlots(base.bindings.props, SHARED_PROP_SLOTS),
+    multiClassDefaultTagIdents: pickMultiClassSlots(
+      base.bindings.multiClassDefaultTagIdents,
+      SHARED_NODE_PROP_SLOTS,
+    ),
+    authorOptions: base.bindings.propOptions.author,
   };
 }
 
@@ -141,13 +243,19 @@ function extractReadwiseDraft(
   fallbackConfig: GraphSharedConfigV3,
   fallbackLocal: PerGraphLocalState,
 ): ReadwiseDraft {
-  const rwCfg = (config ?? fallbackConfig).sources['readwise-reader'];
+  const baseConfig = config ?? fallbackConfig;
+  const rwCfg = baseConfig.sources['readwise-reader'];
   const rwLocal = (localState ?? fallbackLocal).sources['readwise-reader'];
   return {
     token: rwLocal.accessToken,
     pollIntervalMinutes: rwLocal.pollIntervalMinutes,
     admission: rwCfg.admission,
     importRules: rwCfg.importRules,
+    props: pickPropSlots(baseConfig.bindings.props, SOURCE_PROP_SLOTS['readwise-reader']),
+    multiClassDefaultTagIdents: pickMultiClassSlots(
+      baseConfig.bindings.multiClassDefaultTagIdents,
+      SOURCE_NODE_PROP_SLOTS['readwise-reader'],
+    ),
   };
 }
 
@@ -157,60 +265,123 @@ function extractZoteroDraft(
   fallbackConfig: GraphSharedConfigV3,
   fallbackLocal: PerGraphLocalState,
 ): ZoteroDraft {
-  const zCfg = (config ?? fallbackConfig).sources.zotero;
+  const baseConfig = config ?? fallbackConfig;
+  const zCfg = baseConfig.sources.zotero;
   const zLocal = (localState ?? fallbackLocal).sources.zotero;
   return {
     apiKey: zLocal.apiKey,
     pollIntervalMinutes: zLocal.pollIntervalMinutes,
     admission: zCfg.admission,
+    props: pickPropSlots(baseConfig.bindings.props, SOURCE_PROP_SLOTS.zotero),
+    multiClassDefaultTagIdents: pickMultiClassSlots(
+      baseConfig.bindings.multiClassDefaultTagIdents,
+      SOURCE_NODE_PROP_SLOTS.zotero,
+    ),
+    zoteroTagsOptions: baseConfig.bindings.propOptions.zoteroTags,
   };
 }
 
-function canonicalTagKey(target: TagBindingTarget, defaultIdent: string): string {
-  if (target.mode === 'existing') {
-    return `existing:${target.ident}`;
-  }
-  return `default:${target.resolvedIdent ?? defaultIdent}`;
-}
-
-function canonicalPropKey(target: PropBindingTarget): string {
-  if (target.mode === 'existing') {
-    return `existing:${target.ident}`;
-  }
-  const defaultIdent = target.resolvedIdent ?? DEFAULT_PROP_TARGETS[target.defaultKey].ident;
-  return `default:${target.defaultKey}:${defaultIdent}`;
-}
-
-function hasSchemaBindingChanges(
-  baseline: GraphSharedConfigV3 | null,
-  draft: SchemaDraft,
-): boolean {
-  if (!baseline) {
-    return false;
-  }
-  for (const slot of PUBLIC_TAG_SLOTS) {
-    const baseSlot = baseline.bindings.tags[slot];
-    const draftSlot = draft.bindings.tags[slot];
-    const defaultIdent = TAG_SPECS[slot].defaultIdent;
-    if (
-      baseSlot.enabled !== draftSlot.enabled ||
-      canonicalTagKey(baseSlot.target, defaultIdent) !==
-        canonicalTagKey(draftSlot.target, defaultIdent)
-    ) {
-      return true;
+function composeSharedSchemaConfig(
+  base: GraphSharedConfigV3,
+  draft: SharedSchemaDraft,
+): GraphSharedConfigV3 {
+  const props: Record<PublicPropSlot, PropSlotBindingConfig> = { ...base.bindings.props };
+  for (const slot of SHARED_PROP_SLOTS) {
+    const nextSlot = draft.props[slot];
+    if (nextSlot !== undefined) {
+      props[slot] = nextSlot;
     }
   }
-  for (const slot of PUBLIC_PROP_SLOTS) {
-    const baseSlot = baseline.bindings.props[slot];
-    const draftSlot = draft.bindings.props[slot];
-    if (
-      baseSlot.enabled !== draftSlot.enabled ||
-      canonicalPropKey(baseSlot.target) !== canonicalPropKey(draftSlot.target)
-    ) {
-      return true;
+  const multiClassDefaultTagIdents: Partial<Record<NodePropSlot, string>> = {
+    ...base.bindings.multiClassDefaultTagIdents,
+  };
+  for (const slot of SHARED_NODE_PROP_SLOTS) {
+    const nextTag = draft.multiClassDefaultTagIdents[slot];
+    if (nextTag !== undefined) {
+      multiClassDefaultTagIdents[slot] = nextTag;
+    } else {
+      delete multiClassDefaultTagIdents[slot];
     }
   }
-  return false;
+  return {
+    ...base,
+    titleSanitization: draft.titleSanitization,
+    bindings: {
+      tags: draft.tags,
+      props,
+      multiClassDefaultTagIdents,
+      propOptions: {
+        ...base.bindings.propOptions,
+        author: draft.authorOptions,
+      },
+    },
+  };
+}
+
+function composeSourceSchemaConfig(
+  base: GraphSharedConfigV3,
+  sourceId: SourceId,
+  draftProps: Readonly<Partial<Record<PublicPropSlot, PropSlotBindingConfig>>>,
+  draftMultiClass: Readonly<Partial<Record<NodePropSlot, string>>>,
+  zoteroTagsOptions?: PropSlotOptions['zoteroTags'],
+): GraphSharedConfigV3 {
+  const props: Record<PublicPropSlot, PropSlotBindingConfig> = { ...base.bindings.props };
+  for (const slot of getSourcePropSlots(sourceId)) {
+    const nextSlot = draftProps[slot];
+    if (nextSlot !== undefined) {
+      props[slot] = nextSlot;
+    }
+  }
+  const multiClassDefaultTagIdents: Partial<Record<NodePropSlot, string>> = {
+    ...base.bindings.multiClassDefaultTagIdents,
+  };
+  for (const slot of getSourceNodePropSlots(sourceId)) {
+    const nextTag = draftMultiClass[slot];
+    if (nextTag !== undefined) {
+      multiClassDefaultTagIdents[slot] = nextTag;
+    } else {
+      delete multiClassDefaultTagIdents[slot];
+    }
+  }
+  return {
+    ...base,
+    bindings: {
+      ...base.bindings,
+      props,
+      multiClassDefaultTagIdents,
+      propOptions:
+        zoteroTagsOptions !== undefined
+          ? {
+              ...base.bindings.propOptions,
+              zoteroTags: zoteroTagsOptions,
+            }
+          : base.bindings.propOptions,
+    },
+  };
+}
+
+function buildSourceSchemaInput(
+  sourceId: SourceId,
+  draftProps: Readonly<Partial<Record<PublicPropSlot, PropSlotBindingConfig>>>,
+  draftMultiClass: Readonly<Partial<Record<NodePropSlot, string>>>,
+  zoteroTagsOptions?: PropSlotOptions['zoteroTags'],
+): SourceSchemaBindingsInput {
+  const props: Partial<Record<PublicPropSlot, PropSlotBindingConfig>> = {};
+  for (const slot of getSourcePropSlots(sourceId)) {
+    const nextSlot = draftProps[slot];
+    if (nextSlot !== undefined) {
+      props[slot] = nextSlot;
+    }
+  }
+  const multiClassDefaultTagIdents: Partial<Record<NodePropSlot, string | undefined>> = {};
+  for (const slot of getSourceNodePropSlots(sourceId)) {
+    multiClassDefaultTagIdents[slot] = draftMultiClass[slot];
+  }
+  return {
+    props,
+    multiClassDefaultTagIdents,
+    ...(zoteroTagsOptions !== undefined ? { propOptions: { zoteroTags: zoteroTagsOptions } } : {}),
+  };
 }
 
 function formatShortGraphName(graphKey: string | null, noGraphDetected: string): string {
@@ -239,7 +410,11 @@ function getSidebarDotClass(snapshot: ControllerSnapshot): string {
   }
   for (const sourceId of SOURCE_IDS) {
     const source = sources[sourceId];
-    if (source.status === 'disconnected' && source.reason === 'token_invalidated') {
+    if (
+      source.status === 'disconnected' &&
+      (source.reason === 'token_invalidated' ||
+        (source.reason === 'schema_uninitialized' && source.lastError !== null))
+    ) {
       return 'folio-dot--err';
     }
     if (source.status !== 'disconnected') {
@@ -293,6 +468,32 @@ function resolvePropTargetIdent(target: PropBindingTarget): string {
   return target.resolvedIdent ?? DEFAULT_PROP_TARGETS[target.defaultKey].ident;
 }
 
+function updateMultiClassOnTargetChange(
+  prevMultiClass: Readonly<Partial<Record<NodePropSlot, string>>>,
+  slot: PublicPropSlot,
+  target: PropBindingTarget,
+  schemaCatalog: ControllerSnapshot['schemaCatalog'],
+): Readonly<Partial<Record<NodePropSlot, string>>> {
+  if (!isNodePropSlot(slot)) {
+    return prevMultiClass;
+  }
+  const currentDefault = prevMultiClass[slot];
+  if (currentDefault === undefined) {
+    return prevMultiClass;
+  }
+  const targetIdent = resolvePropTargetIdent(target);
+  const allowed =
+    schemaCatalog?.propertiesByIdent
+      .get(targetIdent)
+      ?.classes.filter((c) => c !== BUILTIN_CLASS_IDENTS.page) ?? [];
+  if (allowed.includes(currentDefault)) {
+    return prevMultiClass;
+  }
+  const copy = { ...prevMultiClass };
+  delete copy[slot];
+  return copy;
+}
+
 export function App(props: AppProps) {
   const { controller, onClose, initialTab, onOpenExternalLink, onOpenNodeRef } = props;
   const [snapshot, setSnapshot] = useState<ControllerSnapshot>(() => controller.getSnapshot());
@@ -342,8 +543,8 @@ function AppContent(props: {
     initialTab ?? (snapshot.graph.status === 'uninitialized' ? 'schema' : 'sync');
 
   const [activeTab, setActiveTab] = useState<AppTab>(resolvedInitialTab);
-  const [schemaDraft, setSchemaDraft] = useState<SchemaDraft>(() =>
-    extractSchemaDraft(snapshot.graphConfig, fallbackConfig),
+  const [sharedSchemaDraft, setSharedSchemaDraft] = useState<SharedSchemaDraft>(() =>
+    extractSharedSchemaDraft(snapshot.graphConfig, fallbackConfig),
   );
   const [readwiseDraft, setReadwiseDraft] = useState<ReadwiseDraft>(() =>
     extractReadwiseDraft(snapshot.graphConfig, snapshot.localState, fallbackConfig, fallbackLocal),
@@ -351,13 +552,16 @@ function AppContent(props: {
   const [zoteroDraft, setZoteroDraft] = useState<ZoteroDraft>(() =>
     extractZoteroDraft(snapshot.graphConfig, snapshot.localState, fallbackConfig, fallbackLocal),
   );
-  const [isSchemaEdited, setIsSchemaEdited] = useState(false);
+  const [isSharedSchemaEdited, setIsSharedSchemaEdited] = useState(false);
   const [isReadwiseEdited, setIsReadwiseEdited] = useState(false);
   const [isZoteroEdited, setIsZoteroEdited] = useState(false);
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [isRefreshingSchema, setIsRefreshingSchema] = useState(false);
-  const [saveConfirmOpen, setSaveConfirmOpen] = useState(false);
+  const [submittingAction, setSubmittingAction] = useState<SubmittingAction>(null);
+  const [pendingConfirmAction, setPendingConfirmAction] = useState<PendingConfirmAction | null>(
+    null,
+  );
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
+
+  const isSubmitting = submittingAction !== null;
 
   const prevInitialTabRef = useRef<AppTab | undefined>(initialTab);
   const currentGraphKeyRef = useRef<string | null>(snapshot.graph.graphKey);
@@ -371,19 +575,19 @@ function AppContent(props: {
       prevInitialTabRef.current = initialTab;
       if (initialTab !== undefined) {
         setActiveTab(initialTab);
-        setSaveConfirmOpen(false);
+        setPendingConfirmAction(null);
         setFeedback(null);
       }
     }
   }, [initialTab]);
 
-  const hasSchemaChanges = useMemo(() => {
+  const hasSharedSchemaChanges = useMemo(() => {
     if (snapshot.graphConfig === null) {
-      return isSchemaEdited;
+      return isSharedSchemaEdited;
     }
-    const base = extractSchemaDraft(snapshot.graphConfig, fallbackConfig);
-    return JSON.stringify(base) !== JSON.stringify(schemaDraft);
-  }, [snapshot.graphConfig, schemaDraft, isSchemaEdited, fallbackConfig]);
+    const base = extractSharedSchemaDraft(snapshot.graphConfig, fallbackConfig);
+    return JSON.stringify(base) !== JSON.stringify(sharedSchemaDraft);
+  }, [snapshot.graphConfig, sharedSchemaDraft, isSharedSchemaEdited, fallbackConfig]);
 
   const hasReadwiseChanges = useMemo(() => {
     if (snapshot.graphConfig === null && snapshot.localState === null) {
@@ -396,7 +600,14 @@ function AppContent(props: {
       fallbackLocal,
     );
     return JSON.stringify(base) !== JSON.stringify(readwiseDraft);
-  }, [snapshot.graphConfig, snapshot.localState, readwiseDraft, isReadwiseEdited, fallbackConfig, fallbackLocal]);
+  }, [
+    snapshot.graphConfig,
+    snapshot.localState,
+    readwiseDraft,
+    isReadwiseEdited,
+    fallbackConfig,
+    fallbackLocal,
+  ]);
 
   const hasZoteroChanges = useMemo(() => {
     if (snapshot.graphConfig === null && snapshot.localState === null) {
@@ -409,7 +620,14 @@ function AppContent(props: {
       fallbackLocal,
     );
     return JSON.stringify(base) !== JSON.stringify(zoteroDraft);
-  }, [snapshot.graphConfig, snapshot.localState, zoteroDraft, isZoteroEdited, fallbackConfig, fallbackLocal]);
+  }, [
+    snapshot.graphConfig,
+    snapshot.localState,
+    zoteroDraft,
+    isZoteroEdited,
+    fallbackConfig,
+    fallbackLocal,
+  ]);
 
   useLayoutEffect(() => {
     const graphKey = snapshot.graph.graphKey;
@@ -417,17 +635,22 @@ function AppContent(props: {
       prevGraphKeyRef.current = graphKey;
       prevGraphConfigRef.current = snapshot.graphConfig;
       prevLocalStateRef.current = snapshot.localState;
-      setSchemaDraft(extractSchemaDraft(snapshot.graphConfig, fallbackConfig));
+      setSharedSchemaDraft(extractSharedSchemaDraft(snapshot.graphConfig, fallbackConfig));
       setReadwiseDraft(
-        extractReadwiseDraft(snapshot.graphConfig, snapshot.localState, fallbackConfig, fallbackLocal),
+        extractReadwiseDraft(
+          snapshot.graphConfig,
+          snapshot.localState,
+          fallbackConfig,
+          fallbackLocal,
+        ),
       );
       setZoteroDraft(
         extractZoteroDraft(snapshot.graphConfig, snapshot.localState, fallbackConfig, fallbackLocal),
       );
-      setIsSchemaEdited(false);
+      setIsSharedSchemaEdited(false);
       setIsReadwiseEdited(false);
       setIsZoteroEdited(false);
-      setSaveConfirmOpen(false);
+      setPendingConfirmAction(null);
       setFeedback(null);
       return;
     }
@@ -442,10 +665,10 @@ function AppContent(props: {
 
     if (configChanged) {
       if (snapshot.graphConfig === null) {
-        setSchemaDraft(extractSchemaDraft(null, fallbackConfig));
-        setIsSchemaEdited(false);
-      } else if (!isSchemaEdited) {
-        setSchemaDraft(extractSchemaDraft(snapshot.graphConfig, fallbackConfig));
+        setSharedSchemaDraft(extractSharedSchemaDraft(null, fallbackConfig));
+        setIsSharedSchemaEdited(false);
+      } else if (!isSharedSchemaEdited) {
+        setSharedSchemaDraft(extractSharedSchemaDraft(snapshot.graphConfig, fallbackConfig));
       }
     }
     if (snapshot.graphConfig === null && snapshot.localState === null) {
@@ -479,7 +702,7 @@ function AppContent(props: {
     snapshot.graph.graphKey,
     snapshot.graphConfig,
     snapshot.localState,
-    isSchemaEdited,
+    isSharedSchemaEdited,
     isReadwiseEdited,
     isZoteroEdited,
     fallbackConfig,
@@ -487,7 +710,7 @@ function AppContent(props: {
   ]);
 
   useEffect(() => {
-    if (saveConfirmOpen || !onClose) {
+    if (pendingConfirmAction !== null || !onClose) {
       return;
     }
     const handlePanelEscape = (event: KeyboardEvent) => {
@@ -500,78 +723,124 @@ function AppContent(props: {
     return () => {
       document.removeEventListener('keydown', handlePanelEscape);
     };
-  }, [saveConfirmOpen, onClose]);
+  }, [pendingConfirmAction, onClose]);
 
   useEffect(() => {
-    if (!saveConfirmOpen) {
+    if (pendingConfirmAction === null) {
       return;
     }
     const handleEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        setSaveConfirmOpen(false);
+        setPendingConfirmAction(null);
       }
     };
     document.addEventListener('keydown', handleEscape, true);
     return () => {
       document.removeEventListener('keydown', handleEscape, true);
     };
-  }, [saveConfirmOpen]);
+  }, [pendingConfirmAction]);
+
+  const baseConfig = snapshot.graphConfig ?? fallbackConfig;
 
   const schemaTabConfig = useMemo<GraphSharedConfigV3>(
-    () => ({
-      ...(snapshot.graphConfig ?? fallbackConfig),
-      titleSanitization: schemaDraft.titleSanitization,
-      bindings: schemaDraft.bindings,
-    }),
-    [snapshot.graphConfig, fallbackConfig, schemaDraft],
+    () => composeSharedSchemaConfig(baseConfig, sharedSchemaDraft),
+    [baseConfig, sharedSchemaDraft],
   );
 
-  const validation = useMemo(() => {
+  const readwiseSchemaConfig = useMemo<GraphSharedConfigV3>(
+    () =>
+      composeSourceSchemaConfig(
+        baseConfig,
+        'readwise-reader',
+        readwiseDraft.props,
+        readwiseDraft.multiClassDefaultTagIdents,
+      ),
+    [baseConfig, readwiseDraft.props, readwiseDraft.multiClassDefaultTagIdents],
+  );
+
+  const zoteroSchemaConfig = useMemo<GraphSharedConfigV3>(
+    () =>
+      composeSourceSchemaConfig(
+        baseConfig,
+        'zotero',
+        zoteroDraft.props,
+        zoteroDraft.multiClassDefaultTagIdents,
+        zoteroDraft.zoteroTagsOptions,
+      ),
+    [baseConfig, zoteroDraft.props, zoteroDraft.multiClassDefaultTagIdents, zoteroDraft.zoteroTagsOptions],
+  );
+
+  const sharedValidation = useMemo(() => {
     if (!snapshot.schemaCatalog) {
       return null;
     }
     return validateAndResolveConfig(schemaTabConfig, snapshot.schemaCatalog, {
+      scope: { kind: 'shared' },
       allowPendingDefaults: true,
       allowMultiClassFallback: false,
     });
   }, [schemaTabConfig, snapshot.schemaCatalog]);
 
-  const pendingMultiClassCount = useMemo(() => {
+  const readwiseValidation = useMemo(() => {
     if (!snapshot.schemaCatalog) {
-      return 0;
+      return null;
     }
-    let count = 0;
-    for (const slot of NODE_PROP_SLOTS) {
-      const slotCfg = schemaDraft.bindings.props[slot];
-      if (!slotCfg.enabled) {
-        continue;
-      }
-      const targetIdent = resolvePropTargetIdent(slotCfg.target);
-      const schemaProp = snapshot.schemaCatalog.propertiesByIdent.get(targetIdent);
-      if (!schemaProp) {
-        continue;
-      }
-      const allowedBusinessTagIdents = Array.from(
-        new Set(
-          schemaProp.classes.filter((classIdent) => classIdent !== BUILTIN_CLASS_IDENTS.page),
-        ),
+    return validateAndResolveConfig(readwiseSchemaConfig, snapshot.schemaCatalog, {
+      scope: { kind: 'source_only', sourceId: 'readwise-reader' },
+      allowPendingDefaults: true,
+      allowMultiClassFallback: false,
+    });
+  }, [readwiseSchemaConfig, snapshot.schemaCatalog]);
+
+  const zoteroValidation = useMemo(() => {
+    if (!snapshot.schemaCatalog) {
+      return null;
+    }
+    return validateAndResolveConfig(zoteroSchemaConfig, snapshot.schemaCatalog, {
+      scope: { kind: 'source_only', sourceId: 'zotero' },
+      allowPendingDefaults: true,
+      allowMultiClassFallback: false,
+    });
+  }, [zoteroSchemaConfig, snapshot.schemaCatalog]);
+
+  const pendingMultiClassCount = useMemo(() => {
+    if (activeTab === 'schema') {
+      return countPendingMultiClassSlots(
+        schemaTabConfig,
+        snapshot.schemaCatalog,
+        SHARED_NODE_PROP_SLOTS,
       );
-      if (allowedBusinessTagIdents.length < 2) {
-        continue;
-      }
-      const selected = schemaDraft.bindings.multiClassDefaultTagIdents[slot];
-      if (!selected || !allowedBusinessTagIdents.includes(selected)) {
-        count += 1;
-      }
     }
-    return count;
-  }, [schemaDraft, snapshot.schemaCatalog]);
+    if (activeTab === 'readwise') {
+      return countPendingMultiClassSlots(
+        readwiseSchemaConfig,
+        snapshot.schemaCatalog,
+        SOURCE_NODE_PROP_SLOTS['readwise-reader'],
+      );
+    }
+    if (activeTab === 'zotero') {
+      return countPendingMultiClassSlots(
+        zoteroSchemaConfig,
+        snapshot.schemaCatalog,
+        SOURCE_NODE_PROP_SLOTS.zotero,
+      );
+    }
+    return 0;
+  }, [
+    activeTab,
+    schemaTabConfig,
+    readwiseSchemaConfig,
+    zoteroSchemaConfig,
+    snapshot.schemaCatalog,
+  ]);
 
   const { graph, sources } = snapshot;
   const readwiseState = sources['readwise-reader'];
   const zoteroState = sources.zotero;
+  const readwiseStage = deriveSourceStage(snapshot, 'readwise-reader');
+  const zoteroStage = deriveSourceStage(snapshot, 'zotero');
   const isUnsupported = graph.status === 'unsupported_graph';
   const isGraphReady = graph.status === 'ready';
   const isGraphBusy = graph.status === 'initializing';
@@ -584,7 +853,7 @@ function AppContent(props: {
 
   const activeTabDirty =
     activeTab === 'schema'
-      ? hasSchemaChanges
+      ? hasSharedSchemaChanges
       : activeTab === 'readwise'
         ? hasReadwiseChanges
         : activeTab === 'zotero'
@@ -597,10 +866,21 @@ function AppContent(props: {
     !isGraphBusy &&
     graph.status !== 'booting' &&
     !anySourceBusy &&
-    (validation === null || validation.ok);
+    (sharedValidation === null || sharedValidation.ok);
 
-  const canSubmitReadwise = isGraphReady && !isSubmitting && !readwiseBusy;
-  const canSubmitZotero = isGraphReady && !isSubmitting && !zoteroBusy;
+  const canSubmitReadwise =
+    isGraphReady &&
+    !isSubmitting &&
+    !isGraphBusy &&
+    !readwiseBusy &&
+    (readwiseValidation === null || readwiseValidation.ok);
+
+  const canSubmitZotero =
+    isGraphReady &&
+    !isSubmitting &&
+    !isGraphBusy &&
+    !zoteroBusy &&
+    (zoteroValidation === null || zoteroValidation.ok);
 
   const canRebuildReadwiseCatalog =
     isGraphReady &&
@@ -622,111 +902,75 @@ function AppContent(props: {
 
   const handleSelectTab = (nextTab: AppTab) => {
     setActiveTab(nextTab);
-    setSaveConfirmOpen(false);
+    setPendingConfirmAction(null);
     setFeedback(null);
   };
 
-  const handleRefreshSchema = async () => {
-    setIsRefreshingSchema(true);
-    try {
-      await controller.refreshSchemaCatalog();
-    } catch (error) {
-      setFeedback({
-        tone: 'error',
-        descriptor: {
-          kind: 'raw',
-          detail: error instanceof Error ? error.message : String(error),
-        },
-      });
-    } finally {
-      setIsRefreshingSchema(false);
-    }
-  };
-
   const handleTitleSanitizationChange = (titleSanitization: TitleSanitizationConfig) => {
-    setIsSchemaEdited(true);
-    setSchemaDraft((prev) => ({ ...prev, titleSanitization }));
+    setIsSharedSchemaEdited(true);
+    setSharedSchemaDraft((prev) => ({ ...prev, titleSanitization }));
   };
 
   const handleTagEnabledChange = (slot: PublicTagSlot, enabled: boolean) => {
-    setIsSchemaEdited(true);
-    setSchemaDraft((prev) => ({
+    setIsSharedSchemaEdited(true);
+    setSharedSchemaDraft((prev) => ({
       ...prev,
-      bindings: {
-        ...prev.bindings,
-        tags: {
-          ...prev.bindings.tags,
-          [slot]: { ...prev.bindings.tags[slot], enabled },
-        },
-      },
-    }));
-  };
-
-  const handlePropEnabledChange = (slot: PublicPropSlot, enabled: boolean) => {
-    setIsSchemaEdited(true);
-    setSchemaDraft((prev) => ({
-      ...prev,
-      bindings: {
-        ...prev.bindings,
-        props: {
-          ...prev.bindings.props,
-          [slot]: { ...prev.bindings.props[slot], enabled },
-        },
+      tags: {
+        ...prev.tags,
+        [slot]: { ...prev.tags[slot], enabled },
       },
     }));
   };
 
   const handleTagBindingChange = (slot: PublicTagSlot, target: TagBindingTarget) => {
-    setIsSchemaEdited(true);
-    setSchemaDraft((prev) => ({
+    setIsSharedSchemaEdited(true);
+    setSharedSchemaDraft((prev) => ({
       ...prev,
-      bindings: {
-        ...prev.bindings,
-        tags: {
-          ...prev.bindings.tags,
-          [slot]: { ...prev.bindings.tags[slot], target },
-        },
+      tags: {
+        ...prev.tags,
+        [slot]: { ...prev.tags[slot], target },
       },
     }));
   };
 
-  const handlePropBindingChange = (slot: PublicPropSlot, target: PropBindingTarget) => {
-    setIsSchemaEdited(true);
-    setSchemaDraft((prev) => {
-      let nextMultiClass = prev.bindings.multiClassDefaultTagIdents;
-      if (isNodePropSlot(slot)) {
-        const currentDefault = prev.bindings.multiClassDefaultTagIdents[slot];
-        if (currentDefault !== undefined) {
-          const targetIdent = resolvePropTargetIdent(target);
-          const allowed =
-            snapshot.schemaCatalog?.propertiesByIdent
-              .get(targetIdent)
-              ?.classes.filter((c) => c !== BUILTIN_CLASS_IDENTS.page) ?? [];
-          if (!allowed.includes(currentDefault)) {
-            const copy = { ...prev.bindings.multiClassDefaultTagIdents };
-            delete copy[slot];
-            nextMultiClass = copy;
-          }
-        }
-      }
+  const handleSharedPropEnabledChange = (slot: PublicPropSlot, enabled: boolean) => {
+    setIsSharedSchemaEdited(true);
+    setSharedSchemaDraft((prev) => {
+      const current = prev.props[slot] ?? baseConfig.bindings.props[slot];
       return {
         ...prev,
-        bindings: {
-          ...prev.bindings,
-          props: {
-            ...prev.bindings.props,
-            [slot]: { ...prev.bindings.props[slot], target },
-          },
-          multiClassDefaultTagIdents: nextMultiClass,
+        props: {
+          ...prev.props,
+          [slot]: { ...current, enabled },
         },
       };
     });
   };
 
-  const handleMultiClassDefaultChange = (slot: NodePropSlot, tagIdent: string | null) => {
-    setIsSchemaEdited(true);
-    setSchemaDraft((prev) => {
-      const next = { ...prev.bindings.multiClassDefaultTagIdents };
+  const handleSharedPropBindingChange = (slot: PublicPropSlot, target: PropBindingTarget) => {
+    setIsSharedSchemaEdited(true);
+    setSharedSchemaDraft((prev) => {
+      const current = prev.props[slot] ?? baseConfig.bindings.props[slot];
+      return {
+        ...prev,
+        props: {
+          ...prev.props,
+          [slot]: { ...current, target },
+        },
+        multiClassDefaultTagIdents: updateMultiClassOnTargetChange(
+          prev.multiClassDefaultTagIdents,
+          slot,
+          target,
+          snapshot.schemaCatalog,
+        ),
+      };
+    });
+  };
+
+  const handleSharedMultiClassDefaultChange = (slot: NodePropSlot, tagIdent: string | null) => {
+    setIsSharedSchemaEdited(true);
+    setSharedSchemaDraft((prev) => {
+      const next = { ...prev.multiClassDefaultTagIdents };
       if (tagIdent === null) {
         delete next[slot];
       } else {
@@ -734,23 +978,166 @@ function AppContent(props: {
       }
       return {
         ...prev,
-        bindings: {
-          ...prev.bindings,
-          multiClassDefaultTagIdents: next,
+        multiClassDefaultTagIdents: next,
+      };
+    });
+  };
+
+  const handleSharedPropOptionsChange = (propOptions: PropSlotOptions) => {
+    setIsSharedSchemaEdited(true);
+    setSharedSchemaDraft((prev) => ({
+      ...prev,
+      authorOptions: propOptions.author,
+    }));
+  };
+
+  const handleReadwisePropEnabledChange = (slot: PublicPropSlot, enabled: boolean) => {
+    setIsReadwiseEdited(true);
+    setReadwiseDraft((prev) => {
+      const current = prev.props[slot] ?? baseConfig.bindings.props[slot];
+      return {
+        ...prev,
+        props: {
+          ...prev.props,
+          [slot]: { ...current, enabled },
         },
       };
     });
   };
 
-  const handlePropOptionsChange = (propOptions: PropSlotOptions) => {
-    setIsSchemaEdited(true);
-    setSchemaDraft((prev) => ({
+  const handleReadwisePropBindingChange = (slot: PublicPropSlot, target: PropBindingTarget) => {
+    setIsReadwiseEdited(true);
+    setReadwiseDraft((prev) => {
+      const current = prev.props[slot] ?? baseConfig.bindings.props[slot];
+      return {
+        ...prev,
+        props: {
+          ...prev.props,
+          [slot]: { ...current, target },
+        },
+        multiClassDefaultTagIdents: updateMultiClassOnTargetChange(
+          prev.multiClassDefaultTagIdents,
+          slot,
+          target,
+          snapshot.schemaCatalog,
+        ),
+      };
+    });
+  };
+
+  const handleReadwiseMultiClassDefaultChange = (slot: NodePropSlot, tagIdent: string | null) => {
+    setIsReadwiseEdited(true);
+    setReadwiseDraft((prev) => {
+      const next = { ...prev.multiClassDefaultTagIdents };
+      if (tagIdent === null) {
+        delete next[slot];
+      } else {
+        next[slot] = tagIdent;
+      }
+      return {
+        ...prev,
+        multiClassDefaultTagIdents: next,
+      };
+    });
+  };
+
+  const handleZoteroPropEnabledChange = (slot: PublicPropSlot, enabled: boolean) => {
+    setIsZoteroEdited(true);
+    setZoteroDraft((prev) => {
+      const current = prev.props[slot] ?? baseConfig.bindings.props[slot];
+      return {
+        ...prev,
+        props: {
+          ...prev.props,
+          [slot]: { ...current, enabled },
+        },
+      };
+    });
+  };
+
+  const handleZoteroPropBindingChange = (slot: PublicPropSlot, target: PropBindingTarget) => {
+    setIsZoteroEdited(true);
+    setZoteroDraft((prev) => {
+      const current = prev.props[slot] ?? baseConfig.bindings.props[slot];
+      return {
+        ...prev,
+        props: {
+          ...prev.props,
+          [slot]: { ...current, target },
+        },
+        multiClassDefaultTagIdents: updateMultiClassOnTargetChange(
+          prev.multiClassDefaultTagIdents,
+          slot,
+          target,
+          snapshot.schemaCatalog,
+        ),
+      };
+    });
+  };
+
+  const handleZoteroMultiClassDefaultChange = (slot: NodePropSlot, tagIdent: string | null) => {
+    setIsZoteroEdited(true);
+    setZoteroDraft((prev) => {
+      const next = { ...prev.multiClassDefaultTagIdents };
+      if (tagIdent === null) {
+        delete next[slot];
+      } else {
+        next[slot] = tagIdent;
+      }
+      return {
+        ...prev,
+        multiClassDefaultTagIdents: next,
+      };
+    });
+  };
+
+  const handleZoteroPropOptionsChange = (propOptions: PropSlotOptions) => {
+    setIsZoteroEdited(true);
+    setZoteroDraft((prev) => ({
       ...prev,
-      bindings: {
-        ...prev.bindings,
-        propOptions,
-      },
+      zoteroTagsOptions: propOptions.zoteroTags,
     }));
+  };
+
+  const buildSourceActionInput = (sourceId: SourceId) => {
+    if (sourceId === 'readwise-reader') {
+      return {
+        token: readwiseDraft.token,
+        pollIntervalMinutes: clampPollMinutes(readwiseDraft.pollIntervalMinutes),
+        admission: readwiseDraft.admission,
+        importRules: readwiseDraft.importRules,
+        schema: buildSourceSchemaInput(
+          'readwise-reader',
+          readwiseDraft.props,
+          readwiseDraft.multiClassDefaultTagIdents,
+        ),
+      };
+    }
+    return {
+      token: zoteroDraft.apiKey,
+      pollIntervalMinutes: clampPollMinutes(zoteroDraft.pollIntervalMinutes),
+      admission: zoteroDraft.admission,
+      schema: buildSourceSchemaInput(
+        'zotero',
+        zoteroDraft.props,
+        zoteroDraft.multiClassDefaultTagIdents,
+        zoteroDraft.zoteroTagsOptions,
+      ),
+    };
+  };
+
+  const syncSourceDraftFromResult = (
+    sourceId: SourceId,
+    config: GraphSharedConfigV3,
+    localState: PerGraphLocalState,
+  ) => {
+    if (sourceId === 'readwise-reader') {
+      setReadwiseDraft(extractReadwiseDraft(config, localState, fallbackConfig, fallbackLocal));
+      setIsReadwiseEdited(false);
+    } else {
+      setZoteroDraft(extractZoteroDraft(config, localState, fallbackConfig, fallbackLocal));
+      setIsZoteroEdited(false);
+    }
   };
 
   const executeInitializeSchema = async () => {
@@ -758,7 +1145,7 @@ function AppContent(props: {
       return;
     }
     const submittedGraphKey = currentGraphKeyRef.current;
-    setIsSubmitting(true);
+    setSubmittingAction('init_schema');
     setFeedback(null);
     try {
       const result = await controller.initializeSchema(schemaTabConfig);
@@ -766,14 +1153,14 @@ function AppContent(props: {
         return;
       }
       if (result.ok) {
-        setSchemaDraft(extractSchemaDraft(result.config, fallbackConfig));
-        setIsSchemaEdited(false);
+        setSharedSchemaDraft(extractSharedSchemaDraft(result.config, fallbackConfig));
+        setIsSharedSchemaEdited(false);
         setFeedback({ tone: 'success', kind: 'settings_saved' });
       } else {
         setFeedback({ tone: 'error', error: result.error });
       }
     } finally {
-      setIsSubmitting(false);
+      setSubmittingAction(null);
     }
   };
 
@@ -782,8 +1169,8 @@ function AppContent(props: {
       return;
     }
     const submittedGraphKey = currentGraphKeyRef.current;
-    setIsSubmitting(true);
-    setSaveConfirmOpen(false);
+    setSubmittingAction('save_schema');
+    setPendingConfirmAction(null);
     setFeedback(null);
     try {
       const result = await controller.saveSchemaConfig(schemaTabConfig);
@@ -791,105 +1178,191 @@ function AppContent(props: {
         return;
       }
       if (result.ok) {
-        setSchemaDraft(extractSchemaDraft(result.config, fallbackConfig));
-        setIsSchemaEdited(false);
+        setSharedSchemaDraft(extractSharedSchemaDraft(result.config, fallbackConfig));
+        setIsSharedSchemaEdited(false);
         setFeedback({ tone: 'success', kind: 'settings_saved' });
       } else {
         setFeedback({ tone: 'error', error: result.error });
       }
     } finally {
-      setIsSubmitting(false);
+      setSubmittingAction(null);
     }
   };
 
-  const executeSaveReadwise = async () => {
-    if (!canSubmitReadwise) {
+  const executeInitializeSourceSchema = async (sourceId: SourceId) => {
+    const canSubmit = sourceId === 'zotero' ? canSubmitZotero : canSubmitReadwise;
+    if (!canSubmit) {
       return;
     }
     const submittedGraphKey = currentGraphKeyRef.current;
-    setIsSubmitting(true);
+    setSubmittingAction('init_source');
     setFeedback(null);
     try {
-      const result = await controller.saveSourceSettings('readwise-reader', {
-        token: readwiseDraft.token,
-        pollIntervalMinutes: clampPollMinutes(readwiseDraft.pollIntervalMinutes),
-        admission: readwiseDraft.admission,
-        importRules: readwiseDraft.importRules,
-      });
+      const result = await controller.initializeSourceSchema(
+        sourceId,
+        buildSourceActionInput(sourceId),
+      );
       if (currentGraphKeyRef.current !== submittedGraphKey) {
         return;
       }
       if (result.ok) {
-        setReadwiseDraft(
-          extractReadwiseDraft(result.config, result.localState, fallbackConfig, fallbackLocal),
-        );
-        setIsReadwiseEdited(false);
-        setFeedback({ tone: 'success', kind: 'settings_saved' });
+        syncSourceDraftFromResult(sourceId, result.config, result.localState);
+        setFeedback({ tone: 'success', kind: 'source_schema_initialized' });
       } else {
         setFeedback({ tone: 'error', error: result.error });
       }
     } finally {
-      setIsSubmitting(false);
+      setSubmittingAction(null);
     }
   };
 
-  const executeSaveZotero = async () => {
-    if (!canSubmitZotero) {
+  const executeSaveSourceSettings = async (sourceId: SourceId) => {
+    const canSubmit = sourceId === 'zotero' ? canSubmitZotero : canSubmitReadwise;
+    if (!canSubmit) {
       return;
     }
     const submittedGraphKey = currentGraphKeyRef.current;
-    setIsSubmitting(true);
+    setSubmittingAction('save_source');
+    setPendingConfirmAction(null);
     setFeedback(null);
     try {
-      const result = await controller.saveSourceSettings('zotero', {
-        token: zoteroDraft.apiKey,
-        pollIntervalMinutes: clampPollMinutes(zoteroDraft.pollIntervalMinutes),
-        admission: zoteroDraft.admission,
-      });
+      const result = await controller.saveSourceSettings(
+        sourceId,
+        buildSourceActionInput(sourceId),
+      );
       if (currentGraphKeyRef.current !== submittedGraphKey) {
         return;
       }
       if (result.ok) {
-        setZoteroDraft(
-          extractZoteroDraft(result.config, result.localState, fallbackConfig, fallbackLocal),
-        );
-        setIsZoteroEdited(false);
-        setFeedback({ tone: 'success', kind: 'settings_saved' });
+        syncSourceDraftFromResult(sourceId, result.config, result.localState);
+        if (result.downgradedToDisabled === 'empty_credentials') {
+          setFeedback({ tone: 'warn', kind: 'source_saved_disabled_empty_credentials' });
+        } else if (result.downgradedToDisabled === 'invalid_credentials') {
+          setFeedback({
+            tone: 'warn',
+            kind: 'source_saved_disabled_invalid_credentials',
+            ...(result.credentialError !== undefined
+              ? { credentialError: result.credentialError }
+              : {}),
+          });
+        } else {
+          setFeedback({ tone: 'success', kind: 'settings_saved' });
+        }
       } else {
         setFeedback({ tone: 'error', error: result.error });
       }
     } finally {
-      setIsSubmitting(false);
+      setSubmittingAction(null);
     }
   };
 
-  const handlePrimarySubmit = async () => {
-    if (activeTab === 'schema') {
-      if (!canSubmitSchema) {
+  const executeEnableSource = async (sourceId: SourceId) => {
+    const canSubmit = sourceId === 'zotero' ? canSubmitZotero : canSubmitReadwise;
+    if (!canSubmit) {
+      return;
+    }
+    const submittedGraphKey = currentGraphKeyRef.current;
+    setSubmittingAction('enable_source');
+    setPendingConfirmAction(null);
+    setFeedback(null);
+    try {
+      const result = await controller.enableSource(sourceId, buildSourceActionInput(sourceId));
+      if (currentGraphKeyRef.current !== submittedGraphKey) {
         return;
       }
-      if (graph.status === 'uninitialized') {
-        await executeInitializeSchema();
+      if (result.ok) {
+        syncSourceDraftFromResult(sourceId, result.config, result.localState);
+        setFeedback({ tone: 'success', kind: 'source_enabled' });
+      } else {
+        setFeedback({ tone: 'error', error: result.error });
+      }
+    } finally {
+      setSubmittingAction(null);
+    }
+  };
+
+  const executeDisableSource = async (sourceId: SourceId) => {
+    const srcState = sources[sourceId];
+    if (!isGraphReady || isSubmitting || isGraphBusy || srcState.status === 'importing') {
+      return;
+    }
+    const submittedGraphKey = currentGraphKeyRef.current;
+    setSubmittingAction('disable_source');
+    setFeedback(null);
+    try {
+      const result = await controller.disableSource(sourceId);
+      if (currentGraphKeyRef.current !== submittedGraphKey) {
         return;
       }
-      if (hasSchemaBindingChanges(snapshot.graphConfig, schemaDraft)) {
-        setSaveConfirmOpen(true);
-        return;
+      if (result.ok) {
+        setFeedback({ tone: 'success', kind: 'source_disabled' });
+      } else {
+        setFeedback({ tone: 'error', error: result.error });
       }
+    } finally {
+      setSubmittingAction(null);
+    }
+  };
+
+  const handleSchemaPrimaryClick = async () => {
+    if (!canSubmitSchema) {
+      return;
+    }
+    if (graph.status === 'uninitialized') {
+      await executeInitializeSchema();
+      return;
+    }
+    if (hasScopedBindingChanges(snapshot.graphConfig, schemaTabConfig, { kind: 'shared' })) {
+      setPendingConfirmAction({ kind: 'save_schema' });
+      return;
+    }
+    await executeSaveSchema();
+  };
+
+  const handleRequestSaveSource = async (sourceId: SourceId) => {
+    const canSubmit = sourceId === 'zotero' ? canSubmitZotero : canSubmitReadwise;
+    if (!canSubmit) {
+      return;
+    }
+    const draftConfig = sourceId === 'zotero' ? zoteroSchemaConfig : readwiseSchemaConfig;
+    if (hasScopedBindingChanges(snapshot.graphConfig, draftConfig, { kind: 'source', sourceId })) {
+      setPendingConfirmAction({ kind: 'save_source', sourceId });
+      return;
+    }
+    await executeSaveSourceSettings(sourceId);
+  };
+
+  const handleRequestEnableSource = async (sourceId: SourceId) => {
+    const canSubmit = sourceId === 'zotero' ? canSubmitZotero : canSubmitReadwise;
+    if (!canSubmit) {
+      return;
+    }
+    const draftConfig = sourceId === 'zotero' ? zoteroSchemaConfig : readwiseSchemaConfig;
+    if (hasScopedBindingChanges(snapshot.graphConfig, draftConfig, { kind: 'source', sourceId })) {
+      setPendingConfirmAction({ kind: 'enable_source', sourceId });
+      return;
+    }
+    await executeEnableSource(sourceId);
+  };
+
+  const handleConfirmPendingAction = async () => {
+    if (pendingConfirmAction === null) {
+      return;
+    }
+    const action = pendingConfirmAction;
+    if (action.kind === 'save_schema') {
       await executeSaveSchema();
       return;
     }
-    if (activeTab === 'readwise') {
-      await executeSaveReadwise();
+    if (action.kind === 'save_source') {
+      await executeSaveSourceSettings(action.sourceId);
       return;
     }
-    if (activeTab === 'zotero') {
-      await executeSaveZotero();
-    }
+    await executeEnableSource(action.sourceId);
   };
 
   const handleEnableAutoSync = async (sourceId: SourceId) => {
-    setIsSubmitting(true);
+    setSubmittingAction('auto_sync');
     setFeedback(null);
     try {
       await controller.enableAutoSync(sourceId);
@@ -902,12 +1375,12 @@ function AppContent(props: {
         },
       });
     } finally {
-      setIsSubmitting(false);
+      setSubmittingAction(null);
     }
   };
 
   const handleDisableAutoSync = async (sourceId: SourceId) => {
-    setIsSubmitting(true);
+    setSubmittingAction('auto_sync');
     setFeedback(null);
     try {
       await controller.disableAutoSync(sourceId);
@@ -920,7 +1393,7 @@ function AppContent(props: {
         },
       });
     } finally {
-      setIsSubmitting(false);
+      setSubmittingAction(null);
     }
   };
 
@@ -955,83 +1428,217 @@ function AppContent(props: {
     ],
   );
 
-  const getFooterAction = (): { readonly label: string; readonly disabled: boolean } => {
+  const scopedAlert = useMemo<ScopedAlertModel | null>(() => {
+    if (isUnsupported) {
+      return null;
+    }
     if (activeTab === 'schema') {
-      if (graph.status === 'initializing' || (isSubmitting && graph.status === 'uninitialized')) {
-        return { label: t.app.actions.initializing, disabled: true };
+      if (sharedValidation !== null && !sharedValidation.ok) {
+        return {
+          kind: 'issues',
+          key: `schema-draft-${sharedValidation.issues.length <= 3 ? 'open' : 'closed'}`,
+          issues: sharedValidation.issues,
+        };
       }
-      if (isSubmitting) {
-        return { label: t.app.actions.saving, disabled: true };
+      if (graph.status === 'invalid_config') {
+        if (
+          graph.error.descriptor.kind === 'config_bindings_invalid' &&
+          graph.error.descriptor.issues.length > 0
+        ) {
+          const issues = graph.error.descriptor.issues;
+          return {
+            kind: 'issues',
+            key: `schema-invalid-${issues.length <= 3 ? 'open' : 'closed'}`,
+            issues,
+          };
+        }
+        return {
+          kind: 'message',
+          key: 'schema-invalid-msg',
+          message: formatUserError(locale, graph.error),
+        };
       }
-      if (graph.status === 'booting') {
-        return { label: t.app.actions.booting, disabled: true };
-      }
-      if (anySourceSyncing) {
-        return { label: t.app.actions.syncing, disabled: true };
-      }
-      if (anySourceImporting) {
-        return { label: t.app.actions.importing, disabled: true };
-      }
-      return {
-        label:
-          graph.status === 'uninitialized'
-            ? t.app.actions.initSchema
-            : t.app.actions.saveSchema,
-        disabled: !canSubmitSchema,
-      };
+      return null;
     }
 
-    if (activeTab === 'readwise') {
-      if (isSubmitting) {
-        return { label: t.app.actions.saving, disabled: true };
+    if ((activeTab === 'readwise' || activeTab === 'zotero') && isGraphReady) {
+      const sourceId: SourceId = activeTab === 'zotero' ? 'zotero' : 'readwise-reader';
+      const srcValidation = activeTab === 'zotero' ? zoteroValidation : readwiseValidation;
+      if (srcValidation !== null && !srcValidation.ok) {
+        return {
+          kind: 'issues',
+          key: `${activeTab}-draft-${srcValidation.issues.length <= 3 ? 'open' : 'closed'}`,
+          issues: srcValidation.issues,
+        };
       }
-      if (readwiseState.status === 'syncing') {
-        return { label: t.app.actions.syncing, disabled: true };
+      const srcState = sources[sourceId];
+      if (
+        srcState.status === 'disconnected' &&
+        srcState.reason === 'schema_uninitialized' &&
+        srcState.lastError !== null
+      ) {
+        if (
+          srcState.lastError.descriptor.kind === 'source_schema_invalid' &&
+          srcState.lastError.descriptor.issues.length > 0
+        ) {
+          const issues = srcState.lastError.descriptor.issues;
+          return {
+            kind: 'issues',
+            key: `${activeTab}-runtime-${issues.length <= 3 ? 'open' : 'closed'}`,
+            issues,
+          };
+        }
+        return {
+          kind: 'message',
+          key: `${activeTab}-runtime-msg`,
+          message: formatUserError(locale, srcState.lastError),
+        };
       }
-      if (readwiseState.status === 'importing') {
-        return { label: t.app.actions.importing, disabled: true };
-      }
-      return {
-        label:
-          readwiseState.status === 'disconnected'
-            ? t.zotero.connection.saveAndConnect
-            : t.app.actions.saveSourceSettings,
-        disabled: !canSubmitReadwise,
-      };
     }
 
-    if (isSubmitting) {
-      return { label: t.app.actions.saving, disabled: true };
+    return null;
+  }, [
+    isUnsupported,
+    activeTab,
+    isGraphReady,
+    sharedValidation,
+    readwiseValidation,
+    zoteroValidation,
+    graph,
+    sources,
+    locale,
+  ]);
+
+  const getSchemaFooterLabel = (): string => {
+    if (graph.status === 'initializing' || submittingAction === 'init_schema') {
+      return t.app.actions.initializing;
     }
-    if (zoteroState.status === 'syncing') {
-      return { label: t.app.actions.syncing, disabled: true };
+    if (submittingAction === 'save_schema') {
+      return t.app.actions.saving;
     }
-    if (zoteroState.status === 'importing') {
-      return { label: t.app.actions.importing, disabled: true };
+    if (graph.status === 'booting') {
+      return t.app.actions.booting;
     }
-    return {
-      label:
-        zoteroState.status === 'disconnected'
-          ? t.zotero.connection.saveAndConnect
-          : t.zotero.connection.saveSettings,
-      disabled: !canSubmitZotero,
-    };
+    if (anySourceSyncing) {
+      return t.app.actions.syncing;
+    }
+    if (anySourceImporting) {
+      return t.app.actions.importing;
+    }
+    return graph.status === 'uninitialized'
+      ? t.app.actions.initSchema
+      : t.app.actions.saveSchema;
+  };
+
+  const renderFooterActions = () => {
+    if (activeTab === 'schema') {
+      return (
+        <div class="folio-footer-actions">
+          <button
+            type="button"
+            class="folio-btn folio-btn--primary"
+            disabled={!canSubmitSchema}
+            onClick={() => void handleSchemaPrimaryClick()}
+          >
+            {getSchemaFooterLabel()}
+          </button>
+        </div>
+      );
+    }
+
+    const sourceId: SourceId = activeTab === 'zotero' ? 'zotero' : 'readwise-reader';
+    const stage = sourceId === 'zotero' ? zoteroStage : readwiseStage;
+    const srcState = sources[sourceId];
+    const canSubmit = sourceId === 'zotero' ? canSubmitZotero : canSubmitReadwise;
+
+    if (stage === 'uninitialized') {
+      const label =
+        submittingAction === 'init_source'
+          ? t.app.actions.initializing
+          : srcState.status === 'syncing'
+            ? t.app.actions.syncing
+            : srcState.status === 'importing'
+              ? t.app.actions.importing
+              : t.app.actions.initSchema;
+      return (
+        <div class="folio-footer-actions">
+          <button
+            type="button"
+            class="folio-btn folio-btn--primary"
+            disabled={!canSubmit}
+            onClick={() => void executeInitializeSourceSchema(sourceId)}
+          >
+            {label}
+          </button>
+        </div>
+      );
+    }
+
+    if (stage === 'disabled') {
+      return (
+        <div class="folio-footer-actions">
+          <button
+            type="button"
+            class="folio-btn"
+            disabled={!canSubmit}
+            onClick={() => void handleRequestSaveSource(sourceId)}
+          >
+            {submittingAction === 'save_source'
+              ? t.app.actions.saving
+              : t.app.actions.saveSourceSettings}
+          </button>
+          <button
+            type="button"
+            class="folio-btn folio-btn--primary"
+            disabled={!canSubmit}
+            onClick={() => void handleRequestEnableSource(sourceId)}
+          >
+            {submittingAction === 'enable_source'
+              ? t.app.actions.enabling
+              : t.app.actions.enableSource}
+          </button>
+        </div>
+      );
+    }
+
+    const saveLabel =
+      submittingAction === 'save_source'
+        ? t.app.actions.saving
+        : srcState.status === 'syncing'
+          ? t.app.actions.syncing
+          : srcState.status === 'importing'
+            ? t.app.actions.importing
+            : t.app.actions.saveSourceSettings;
+
+    return (
+      <div class="folio-footer-actions">
+        <button
+          type="button"
+          class="folio-btn folio-btn--danger"
+          disabled={!isGraphReady || isSubmitting || isGraphBusy || srcState.status === 'importing'}
+          onClick={() => void executeDisableSource(sourceId)}
+        >
+          {submittingAction === 'disable_source'
+            ? t.app.actions.disabling
+            : t.app.actions.disableSource}
+        </button>
+        <button
+          type="button"
+          class="folio-btn folio-btn--primary"
+          disabled={!canSubmit}
+          onClick={() => void handleRequestSaveSource(sourceId)}
+        >
+          {saveLabel}
+        </button>
+      </div>
+    );
   };
 
   const showFooter = activeTab !== 'sync' && !isUnsupported;
-  const footerAction = getFooterAction();
-  const hasValidationErrors =
-    activeTab === 'schema' && !isUnsupported && validation !== null && !validation.ok;
   const shortGraphName = formatShortGraphName(graph.graphKey, t.app.noGraphDetected);
   const sidebarDotClass = getSidebarDotClass(snapshot);
-  const footerMetaParts: string[] = [];
-  if (activeTab === 'schema' && pendingMultiClassCount > 0) {
-    footerMetaParts.push(t.app.pendingDefaultTags(pendingMultiClassCount));
-  }
-  if (isGraphReady && activeTabDirty) {
-    footerMetaParts.push(t.app.unsavedChanges);
-  }
-  const footerMetaText = footerMetaParts.join(t.app.footerMetaSeparator);
+  const footerMetaText =
+    pendingMultiClassCount > 0 ? t.app.pendingDefaultTags(pendingMultiClassCount) : '';
 
   const zoteroLocalState = (snapshot.localState ?? fallbackLocal).sources.zotero;
 
@@ -1093,16 +1700,6 @@ function AppContent(props: {
           <header class="folio-pane-header">
             <div class="folio-pane-title">{t.app.tabs[activeTab]}</div>
             <div class="folio-pane-header-right">
-              {activeTab === 'schema' && (
-                <button
-                  type="button"
-                  class="folio-btn folio-btn--sm"
-                  disabled={isUnsupported || isSubmitting || isGraphBusy || anySourceBusy || isRefreshingSchema}
-                  onClick={() => void handleRefreshSchema()}
-                >
-                  {isRefreshingSchema ? t.app.refreshingSchema : t.app.refreshSchema}
-                </button>
-              )}
               <button
                 type="button"
                 class="folio-close-btn"
@@ -1152,6 +1749,9 @@ function AppContent(props: {
                 pollIntervalMinutes={readwiseDraft.pollIntervalMinutes}
                 admission={readwiseDraft.admission}
                 importRules={readwiseDraft.importRules}
+                schemaDraftConfig={readwiseSchemaConfig}
+                persistedConfig={snapshot.graphConfig}
+                schemaCatalog={snapshot.schemaCatalog}
                 sourceState={readwiseState}
                 catalog={snapshot.catalogs['readwise-reader']}
                 disabled={isUnsupported || isSubmitting || isGraphBusy || readwiseBusy}
@@ -1173,6 +1773,9 @@ function AppContent(props: {
                   setIsReadwiseEdited(true);
                   setReadwiseDraft((prev) => ({ ...prev, importRules }));
                 }}
+                onPropEnabledChange={handleReadwisePropEnabledChange}
+                onPropBindingChange={handleReadwisePropBindingChange}
+                onMultiClassDefaultChange={handleReadwiseMultiClassDefaultChange}
                 onRebuildCatalogCache={() => controller.rebuildCatalogCache('readwise-reader')}
                 onGoToSchema={() => handleSelectTab('schema')}
                 onOpenExternalLink={onOpenExternalLink}
@@ -1183,10 +1786,14 @@ function AppContent(props: {
               <ZoteroTab
                 graphKey={graph.graphKey}
                 graphStatus={graph.status}
+                zoteroStage={zoteroStage}
                 apiKey={zoteroDraft.apiKey}
                 localState={zoteroLocalState}
                 pollIntervalMinutes={zoteroDraft.pollIntervalMinutes}
                 admission={zoteroDraft.admission}
+                schemaDraftConfig={zoteroSchemaConfig}
+                persistedConfig={snapshot.graphConfig}
+                schemaCatalog={snapshot.schemaCatalog}
                 sourceState={zoteroState}
                 catalog={snapshot.catalogs.zotero}
                 disabled={isUnsupported || isSubmitting || isGraphBusy || zoteroBusy}
@@ -1204,6 +1811,10 @@ function AppContent(props: {
                   setIsZoteroEdited(true);
                   setZoteroDraft((prev) => ({ ...prev, admission }));
                 }}
+                onPropEnabledChange={handleZoteroPropEnabledChange}
+                onPropBindingChange={handleZoteroPropBindingChange}
+                onMultiClassDefaultChange={handleZoteroMultiClassDefaultChange}
+                onPropOptionsChange={handleZoteroPropOptionsChange}
                 onLoadCollections={handleLoadZoteroCollections}
                 onRebuildCatalogCache={() => controller.rebuildCatalogCache('zotero')}
                 onGoToSchema={() => handleSelectTab('schema')}
@@ -1215,36 +1826,61 @@ function AppContent(props: {
             {activeTab === 'schema' && (
               <SchemaTab
                 draftConfig={schemaTabConfig}
+                persistedConfig={snapshot.graphConfig}
                 schemaCatalog={snapshot.schemaCatalog}
+                graphUninitialized={graph.status === 'uninitialized'}
                 disabled={isUnsupported || isSubmitting || isGraphBusy || anySourceBusy}
                 onTitleSanitizationChange={handleTitleSanitizationChange}
                 onTagEnabledChange={handleTagEnabledChange}
-                onPropEnabledChange={handlePropEnabledChange}
+                onPropEnabledChange={handleSharedPropEnabledChange}
                 onTagBindingChange={handleTagBindingChange}
-                onPropBindingChange={handlePropBindingChange}
-                onMultiClassDefaultChange={handleMultiClassDefaultChange}
-                onPropOptionsChange={handlePropOptionsChange}
+                onPropBindingChange={handleSharedPropBindingChange}
+                onMultiClassDefaultChange={handleSharedMultiClassDefaultChange}
+                onPropOptionsChange={handleSharedPropOptionsChange}
               />
             )}
           </main>
 
-          {(hasValidationErrors || feedback !== null) && (
+          {(scopedAlert !== null || feedback !== null) && (
             <div class="folio-alerts">
-              {hasValidationErrors && validation && !validation.ok && (
-                <AlertNotice tone="error" role="alert" title={t.app.validationFailedTitle}>
-                  <ul class="folio-err-list">
-                    {validation.issues.map((issue, idx) => (
-                      <li key={`${issue.code}-${issue.slot}-${idx}`}>
-                        {formatValidationIssue(locale, issue)}
-                      </li>
-                    ))}
-                  </ul>
-                </AlertNotice>
-              )}
+              {scopedAlert !== null &&
+                (scopedAlert.kind === 'issues' ? (
+                  <AlertNotice
+                    key={scopedAlert.key}
+                    tone="error"
+                    role="alert"
+                    title={t.app.validationFailedTitle}
+                    collapsible
+                    defaultOpen={scopedAlert.issues.length <= 3}
+                    bodyMaxHeight={120}
+                  >
+                    <ul class="folio-err-list">
+                      {scopedAlert.issues.map((issue, idx) => (
+                        <li key={`${issue.code}-${issue.slot}-${idx}`}>
+                          {formatValidationIssue(locale, issue)}
+                        </li>
+                      ))}
+                    </ul>
+                  </AlertNotice>
+                ) : (
+                  <AlertNotice
+                    key={scopedAlert.key}
+                    tone="error"
+                    role="alert"
+                    compact
+                    title={scopedAlert.message}
+                  />
+                ))}
 
               {feedback && (
                 <AlertNotice
-                  tone={feedback.tone === 'success' ? 'ok' : 'error'}
+                  tone={
+                    feedback.tone === 'success'
+                      ? 'ok'
+                      : feedback.tone === 'warn'
+                        ? 'warn'
+                        : 'error'
+                  }
                   role={feedback.tone === 'error' ? 'alert' : 'status'}
                   compact
                   title={formatActionFeedback(locale, feedback)}
@@ -1258,18 +1894,11 @@ function AppContent(props: {
               <span class="folio-footer-meta" role="status">
                 {footerMetaText}
               </span>
-              <button
-                type="button"
-                class="folio-btn folio-btn--primary"
-                disabled={footerAction.disabled}
-                onClick={() => void handlePrimarySubmit()}
-              >
-                {footerAction.label}
-              </button>
+              {renderFooterActions()}
             </footer>
           )}
 
-          {saveConfirmOpen && (
+          {pendingConfirmAction !== null && (
             <div
               class="folio-confirm-overlay"
               role="alertdialog"
@@ -1279,7 +1908,7 @@ function AppContent(props: {
                 if (e.key === 'Escape') {
                   e.preventDefault();
                   e.stopPropagation();
-                  setSaveConfirmOpen(false);
+                  setPendingConfirmAction(null);
                 }
               }}
             >
@@ -1290,7 +1919,7 @@ function AppContent(props: {
                   <button
                     type="button"
                     class="folio-btn"
-                    onClick={() => setSaveConfirmOpen(false)}
+                    onClick={() => setPendingConfirmAction(null)}
                   >
                     {t.app.saveConfirm.cancel}
                   </button>
@@ -1298,7 +1927,7 @@ function AppContent(props: {
                     type="button"
                     class="folio-btn folio-btn--primary"
                     disabled={isSubmitting}
-                    onClick={() => void executeSaveSchema()}
+                    onClick={() => void handleConfirmPendingAction()}
                   >
                     {t.app.saveConfirm.confirm}
                   </button>

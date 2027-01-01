@@ -1006,6 +1006,12 @@ input[type='checkbox'] {
   font-weight: 400;
 }
 
+.folio-schema-mark {
+  margin-left: 3px;
+  color: var(--folio-fg-muted);
+  font-weight: 400;
+}
+
 .folio-flat-meta {
   font-size: 12px;
   color: var(--folio-fg-subtle);
@@ -1307,6 +1313,13 @@ input[type='checkbox'] {
 .folio-footer-meta {
   font-size: 12px;
   color: var(--folio-fg-muted);
+}
+
+.folio-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .folio-confirm-overlay {

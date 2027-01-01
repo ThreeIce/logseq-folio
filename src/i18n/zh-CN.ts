@@ -155,12 +155,9 @@ export const zhCNMessages = {
         ? `设置已保存；凭据无效，来源已禁用：${detail}`
         : '设置已保存；凭据无效，来源已禁用',
     pendingDefaultTags: (count) => `${count} 项待选新建节点默认 Tag`,
-    unsavedChanges: '有未保存更改',
     footerMetaSeparator: ' · ',
     dialogAriaLabel: 'Logseq Folio 设置与同步',
     navAriaLabel: 'Logseq Folio 导航',
-    refreshingSchema: '刷新中...',
-    refreshSchema: '刷新 Schema',
     closePanel: '关闭面板',
     unsupportedGraphTitle: '仅支持 Logseq DB 图谱',
     validationFailedTitle: '配置校验未通过',

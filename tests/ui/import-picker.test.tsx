@@ -639,7 +639,8 @@ describe('ImportPicker (Variant A compact command palette)', () => {
     ];
 
     const onOpenSettings = vi.fn();
-    let mode: 'token_invalidated' | 'invalid_config' = 'token_invalidated';
+    let mode: 'token_invalidated' | 'source_schema_invalid' | 'invalid_config' =
+      'token_invalidated';
     const { controller, spies } = createFakePickerController({
       sourceId: 'zotero',
       entries,
@@ -651,12 +652,29 @@ describe('ImportPicker (Variant A compact command palette)', () => {
               descriptor: { kind: 'zotero_key_invalid' },
               message: 'invalid',
             }
-          : {
-              ok: false,
-              kind: 'invalid_config',
-              descriptor: { kind: 'config_malformed' },
-              message: 'bad config',
-            },
+          : mode === 'source_schema_invalid'
+            ? {
+                ok: false,
+                kind: 'source_schema_invalid',
+                descriptor: {
+                  kind: 'source_schema_invalid',
+                  sourceId: 'zotero',
+                  issues: [
+                    {
+                      code: 'MISSING_PROPERTY',
+                      slot: 'zoteroUrl',
+                      ident: ':plugin.property.logseq-folio/zotero-url',
+                    },
+                  ],
+                },
+                message: 'source schema invalid',
+              }
+            : {
+                ok: false,
+                kind: 'invalid_config',
+                descriptor: { kind: 'config_malformed' },
+                message: 'bad config',
+              },
     });
 
     const container = createContainer();
@@ -696,6 +714,18 @@ describe('ImportPicker (Variant A compact command palette)', () => {
     zoteroSettingsBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     expect(onOpenSettings).toHaveBeenCalledWith('zotero');
 
+    mode = 'source_schema_invalid';
+    inputText(input, 'PhD Thesis');
+    await flushUi();
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await flushUi();
+    const zoteroSchemaSettingsBtn = Array.from(
+      container.querySelectorAll('.folio-picker-alert-slot .folio-alert button'),
+    ).find((b) => b.textContent?.includes('前往 Zotero 设置'));
+    expect(zoteroSchemaSettingsBtn).toBeDefined();
+    zoteroSchemaSettingsBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    expect(onOpenSettings).toHaveBeenCalledWith('zotero');
+
     mode = 'invalid_config';
     inputText(input, 'Deep Learning');
     await flushUi();
@@ -724,7 +754,7 @@ describe('ImportPicker (Variant A compact command palette)', () => {
     ];
 
     const onOpenSettings = vi.fn();
-    let mode: 'not_found' | 'token_invalidated' = 'not_found';
+    let mode: 'not_found' | 'token_invalidated' | 'source_schema_invalid' = 'not_found';
     const { controller } = createFakePickerController({
       entries,
       confirmImport: async () =>
@@ -735,12 +765,29 @@ describe('ImportPicker (Variant A compact command palette)', () => {
               descriptor: { kind: 'import_not_found' },
               message: 'not found',
             }
-          : {
-              ok: false,
-              kind: 'token_invalidated',
-              descriptor: { kind: 'token_invalid' },
-              message: 'invalid',
-            },
+          : mode === 'token_invalidated'
+            ? {
+                ok: false,
+                kind: 'token_invalidated',
+                descriptor: { kind: 'token_invalid' },
+                message: 'invalid',
+              }
+            : {
+                ok: false,
+                kind: 'source_schema_invalid',
+                descriptor: {
+                  kind: 'source_schema_invalid',
+                  sourceId: 'readwise-reader',
+                  issues: [
+                    {
+                      code: 'MISSING_PROPERTY',
+                      slot: 'readerUrl',
+                      ident: ':plugin.property.logseq-folio/reader-url',
+                    },
+                  ],
+                },
+                message: 'source schema invalid',
+              },
     });
 
     const container = createContainer();
@@ -779,6 +826,21 @@ describe('ImportPicker (Variant A compact command palette)', () => {
     expect(settingsBtn).toBeDefined();
     settingsBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     expect(onOpenSettings).toHaveBeenCalledWith('readwise');
+
+    mode = 'source_schema_invalid';
+    inputText(input, 'Deleted');
+    await flushUi();
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await flushUi();
+
+    const schemaBanner = container.querySelector('.folio-picker-alert-slot .folio-alert');
+    expect(schemaBanner?.getAttribute('data-tone')).toBe('error');
+    const rwSchemaBtn = Array.from(schemaBanner?.querySelectorAll('button') ?? []).find((b) =>
+      b.textContent?.includes('前往 Readwise 设置'),
+    );
+    expect(rwSchemaBtn).toBeDefined();
+    rwSchemaBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    expect(onOpenSettings).toHaveBeenLastCalledWith('readwise');
   });
 
   it('re-focuses search input on focusToken increments and window focus, renders Variant A persistent footer and live import detail', async () => {

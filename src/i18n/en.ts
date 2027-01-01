@@ -156,12 +156,9 @@ export const enMessages = {
         : 'Settings saved; credentials are invalid, source disabled',
     pendingDefaultTags: (count) =>
       `${count} default new-node tag${count === 1 ? '' : 's'} pending`,
-    unsavedChanges: 'Unsaved changes',
     footerMetaSeparator: ' · ',
     dialogAriaLabel: 'Logseq Folio Settings and Sync',
     navAriaLabel: 'Logseq Folio Navigation',
-    refreshingSchema: 'Refreshing...',
-    refreshSchema: 'Refresh Schema',
     closePanel: 'Close panel',
     unsupportedGraphTitle: 'Only Logseq DB graphs are supported',
     validationFailedTitle: 'Configuration validation failed',

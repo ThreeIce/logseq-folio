@@ -158,12 +158,9 @@ export interface I18nDictionary {
     readonly sourceSavedAndDisabledEmptyCredentials: string;
     readonly sourceSavedAndDisabledInvalidCredentials: (detail: string) => string;
     readonly pendingDefaultTags: (count: number) => string;
-    readonly unsavedChanges: string;
     readonly footerMetaSeparator: string;
     readonly dialogAriaLabel: string;
     readonly navAriaLabel: string;
-    readonly refreshingSchema: string;
-    readonly refreshSchema: string;
     readonly closePanel: string;
     readonly unsupportedGraphTitle: string;
     readonly validationFailedTitle: string;

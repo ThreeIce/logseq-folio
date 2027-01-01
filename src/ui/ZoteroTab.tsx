@@ -1,10 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { CatalogSnapshotView } from '../catalog/types';
-import type { ZoteroAdmissionRules } from '../config/graph-config';
+import type {
+  GraphSharedConfigV3,
+  PropBindingTarget,
+  ZoteroAdmissionRules,
+} from '../config/graph-config';
 import { MIN_POLL_INTERVAL_MINUTES, type ZoteroLocalState } from '../config/local-config';
+import { SOURCE_PROP_SLOTS } from '../domain/schema-specs';
 import type {
   GraphLifecycleState,
+  GraphSchemaCatalog,
+  NodePropSlot,
+  PropSlotOptions,
+  PublicPropSlot,
   SourceLifecycleState,
+  SourceStage,
   UserFacingError,
 } from '../domain/types';
 import { formatUserError } from '../i18n/dictionary';
@@ -12,6 +22,7 @@ import type { SourceCredentialTestResult } from '../runtime/folio-controller';
 import type { SourceCollectionOption, VerifyCredentialsResult } from '../sources/types';
 import { AlertNotice } from './AlertNotice';
 import { useI18n } from './i18n';
+import { SchemaPropMappingList } from './SchemaFieldList';
 import { FlatSwitch, formatCacheTime, summarizeCatalogFreshness } from './source-controls';
 import { getProgressResumeAtMs, useCountdownNow } from './useCountdownNow';
 import {
@@ -24,10 +35,14 @@ const ZOTERO_API_KEY_URL = 'https://www.zotero.org/settings/keys/new';
 export interface ZoteroTabProps {
   readonly graphKey: string | null;
   readonly graphStatus: GraphLifecycleState['status'];
+  readonly zoteroStage: SourceStage;
   readonly apiKey: string;
   readonly localState: ZoteroLocalState;
   readonly pollIntervalMinutes: number;
   readonly admission: ZoteroAdmissionRules;
+  readonly schemaDraftConfig: GraphSharedConfigV3;
+  readonly persistedConfig: GraphSharedConfigV3 | null;
+  readonly schemaCatalog: GraphSchemaCatalog | null;
   readonly sourceState: SourceLifecycleState;
   readonly catalog: CatalogSnapshotView;
   readonly disabled?: boolean;
@@ -36,6 +51,10 @@ export interface ZoteroTabProps {
   readonly onPollIntervalChange: (next: number) => void;
   readonly onTestCredentials: (apiKey: string) => Promise<SourceCredentialTestResult>;
   readonly onAdmissionChange: (next: ZoteroAdmissionRules) => void;
+  readonly onPropEnabledChange: (slot: PublicPropSlot, enabled: boolean) => void;
+  readonly onPropBindingChange: (slot: PublicPropSlot, target: PropBindingTarget) => void;
+  readonly onMultiClassDefaultChange: (slot: NodePropSlot, tagIdent: string | null) => void;
+  readonly onPropOptionsChange: (next: PropSlotOptions) => void;
   readonly onLoadCollections: () => Promise<readonly SourceCollectionOption[]>;
   readonly onRebuildCatalogCache: () => Promise<void>;
   readonly onGoToSchema: () => void;
@@ -53,10 +72,14 @@ export function ZoteroTab(props: ZoteroTabProps) {
   const {
     graphKey,
     graphStatus,
+    zoteroStage,
     apiKey,
     localState,
     pollIntervalMinutes,
     admission,
+    schemaDraftConfig,
+    persistedConfig,
+    schemaCatalog,
     sourceState,
     catalog,
     disabled = false,
@@ -65,6 +88,10 @@ export function ZoteroTab(props: ZoteroTabProps) {
     onPollIntervalChange,
     onTestCredentials,
     onAdmissionChange,
+    onPropEnabledChange,
+    onPropBindingChange,
+    onMultiClassDefaultChange,
+    onPropOptionsChange,
     onLoadCollections,
     onRebuildCatalogCache,
     onGoToSchema,
@@ -432,6 +459,24 @@ export function ZoteroTab(props: ZoteroTabProps) {
         </div>
       </section>
 
+      <section class="folio-group" aria-label={t.schema.sourceSectionTitle}>
+        <div class="folio-group-head">
+          <span class="folio-group-title">{t.schema.sourceSectionTitle}</span>
+        </div>
+        <SchemaPropMappingList
+          slots={SOURCE_PROP_SLOTS.zotero}
+          draftConfig={schemaDraftConfig}
+          persistedConfig={persistedConfig}
+          schemaCatalog={schemaCatalog}
+          graphUninitialized={graphStatus === 'uninitialized'}
+          disabled={disabled}
+          onPropEnabledChange={onPropEnabledChange}
+          onPropBindingChange={onPropBindingChange}
+          onMultiClassDefaultChange={onMultiClassDefaultChange}
+          onPropOptionsChange={onPropOptionsChange}
+        />
+      </section>
+
       <section class="folio-group" aria-label={t.zotero.syncSettings.sectionTitle}>
         <div class="folio-group-head">
           <span class="folio-group-title">{t.zotero.syncSettings.sectionTitle}</span>
@@ -701,7 +746,7 @@ export function ZoteroTab(props: ZoteroTabProps) {
       <ZoteroLocalMigrationSection
         graphKey={graphKey}
         graphStatus={graphStatus}
-        zoteroConnected={sourceState.status !== 'disconnected'}
+        zoteroStage={zoteroStage}
         bindings={migration}
       />
     </div>
