@@ -37,6 +37,7 @@ import {
   type ZoteroRequestHooks,
 } from './http-client';
 import {
+  canZoteroAttachmentHaveChildren,
   classifyZoteroItem,
   extractZoteroCollections,
   getZoteroItemKey,
@@ -327,6 +328,14 @@ function fetchChildrenForDoc(
   hooks?: ZoteroRequestHooks,
 ): Effect.Effect<FetchedDocChildrenResult, SourceError> {
   return Effect.gen(function* () {
+    const isStandaloneAttachment = classifyZoteroItem(docItem) === 'standalone_attachment';
+    if (isStandaloneAttachment && !canZoteroAttachmentHaveChildren(docItem)) {
+      return { notFound: false, childNotes: [], annotations: [] };
+    }
+    if (readNumChildren(docItem) === 0) {
+      return { notFound: false, childNotes: [], annotations: [] };
+    }
+
     const directResult = yield* Effect.result(
       client.listItemChildren(apiKey, userId, docKey, { includeTrashed: false }, hooks),
     );
@@ -341,8 +350,6 @@ function fetchChildrenForDoc(
     const annotations: RawZoteroItem[] = [];
     const attachmentKeysToFetch: string[] = [];
 
-    const isStandaloneAttachment = classifyZoteroItem(docItem) === 'standalone_attachment';
-
     for (const child of directResult.success.items) {
       if (isZoteroTrashed(child)) {
         continue;
@@ -352,10 +359,14 @@ function fetchChildrenForDoc(
         childNotes.push(child);
       } else if (kind === 'annotation') {
         annotations.push(child);
-      } else if (kind === 'child_attachment' && !isStandaloneAttachment) {
+      } else if (
+        kind === 'child_attachment' &&
+        !isStandaloneAttachment &&
+        canZoteroAttachmentHaveChildren(child)
+      ) {
         const attKey = getZoteroItemKey(child);
         const numChildren = readNumChildren(child);
-        if (attKey !== null && (numChildren === null || numChildren > 0)) {
+        if (attKey !== null && numChildren !== 0) {
           attachmentKeysToFetch.push(attKey);
         }
       }

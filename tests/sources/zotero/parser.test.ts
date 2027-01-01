@@ -8,6 +8,7 @@ import {
 import {
   buildZoteroAnnotationUrl,
   buildZoteroItemUrl,
+  canZoteroAttachmentHaveChildren,
   isZoteroTrashed,
   normalizeAnnotationSortIndex,
   parseAnnotationPage,
@@ -351,5 +352,56 @@ describe('entity parsing', () => {
       'A',
       'E',
     ]);
+  });
+
+  it('allows /children only on PDF, EPUB, and non-linked_url HTML snapshot attachments', () => {
+    expect(
+      canZoteroAttachmentHaveChildren({
+        key: 'A1',
+        data: { itemType: 'attachment', linkMode: 'imported_file', contentType: 'application/pdf' },
+      }),
+    ).toBe(true);
+    expect(
+      canZoteroAttachmentHaveChildren({
+        key: 'A2',
+        data: { itemType: 'attachment', linkMode: 'linked_file', contentType: 'application/epub+zip' },
+      }),
+    ).toBe(true);
+    expect(
+      canZoteroAttachmentHaveChildren({
+        key: 'A3',
+        data: { itemType: 'attachment', linkMode: 'imported_url', contentType: 'text/html' },
+      }),
+    ).toBe(true);
+    expect(
+      canZoteroAttachmentHaveChildren({
+        key: 'A4',
+        data: { itemType: 'attachment', linkMode: 'linked_url', contentType: 'text/html' },
+      }),
+    ).toBe(false);
+    expect(
+      canZoteroAttachmentHaveChildren({
+        key: 'A5',
+        data: { itemType: 'attachment', linkMode: 'linked_url', contentType: '' },
+      }),
+    ).toBe(false);
+    expect(
+      canZoteroAttachmentHaveChildren({
+        key: 'A6',
+        data: { itemType: 'attachment', linkMode: 'imported_file', contentType: 'image/png' },
+      }),
+    ).toBe(false);
+    expect(
+      canZoteroAttachmentHaveChildren({
+        key: 'A7',
+        data: { itemType: 'attachment', linkMode: 'linked_file', contentType: 'text/html' },
+      }),
+    ).toBe(false);
+    expect(
+      canZoteroAttachmentHaveChildren({
+        key: 'D1',
+        data: { itemType: 'journalArticle' },
+      }),
+    ).toBe(false);
   });
 });

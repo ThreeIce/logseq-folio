@@ -1655,6 +1655,28 @@ function handleZoteroRequest(
         writeJson(res, 404, { error: `Item ${parentKey} not found` });
         return true;
       }
+      if (parentItem.data.itemType === 'attachment') {
+        const linkMode =
+          typeof parentItem.data.linkMode === 'string'
+            ? parentItem.data.linkMode.toLowerCase()
+            : null;
+        const contentType =
+          typeof parentItem.data.contentType === 'string'
+            ? parentItem.data.contentType.toLowerCase()
+            : '';
+        const isAnnotatable =
+          linkMode !== 'linked_url' &&
+          (contentType === 'application/pdf' ||
+            contentType === 'application/epub+zip' ||
+            (contentType === 'text/html' &&
+              (linkMode === null || linkMode === 'imported_url' || linkMode === 'imported_file')));
+        if (!isAnnotatable) {
+          yield* recordZoteroRequest(stateRef, method, reqUrl, 400, state.zoteroScenario);
+          res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('/children can only be called on PDF, EPUB, and snapshot attachments');
+          return true;
+        }
+      }
       if (ifUnmodifiedSince !== null && ifUnmodifiedSince < dataset.version) {
         yield* recordZoteroRequest(stateRef, method, reqUrl, 412, state.zoteroScenario);
         writeEmpty(res, 412, buildZoteroCommonHeaders(state, dataset.version));

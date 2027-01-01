@@ -8,6 +8,7 @@ import { createDefaultZoteroCursor, type ZoteroCursorState } from '../../../src/
 import {
   SourceAuthError,
   SourceNotFoundError,
+  SourceTransientError,
   type SourceError,
   type SourceSingleDocContext,
   type SourceSyncContext,
@@ -822,5 +823,109 @@ describe('fetchZoteroSingleDoc', () => {
     expect(bundle.doc.title).toBe('slides.pdf');
     expect(bundle.highlights.map((h) => h.remoteHighlightId)).toEqual(['A1']);
     expect(bundle.isCompleteChildrenSnapshot).toBe(true);
+  });
+
+  it('skips /children on linked_url and non-annotatable child attachments without triggering HTTP 400', async () => {
+    const doc = makeDoc('DOC_LINKED', 'Article with web link attachment');
+    const webLink = makeAttachment('ATT_LINK', 'DOC_LINKED', '', undefined, {
+      linkMode: 'linked_url',
+      contentType: 'text/html',
+      title: 'Original URL',
+    });
+    const imageAtt = makeAttachment('ATT_IMG', 'DOC_LINKED', 'diagram.png', undefined, {
+      linkMode: 'imported_file',
+      contentType: 'image/png',
+    });
+    const pdfAtt = makeAttachment('ATT_PDF', 'DOC_LINKED', 'paper.pdf', 1, {
+      linkMode: 'imported_file',
+      contentType: 'application/pdf',
+    });
+    const ann = makeAnnotation('ANN_PDF1', 'ATT_PDF', 'highlight', {
+      annotationText: 'Kept highlight',
+    });
+
+    const { client, spies } = createMockClient({
+      getItem: () => Effect.succeed(doc),
+      listItemChildren: (_k, _u, key) => {
+        if (key === 'DOC_LINKED') {
+          return Effect.succeed(makePaginated([webLink, imageAtt, pdfAtt], 10));
+        }
+        if (key === 'ATT_PDF') {
+          return Effect.succeed(makePaginated([ann], 10));
+        }
+        return Effect.fail(
+          new SourceTransientError({
+            sourceId: 'zotero',
+            code: 'ZOTERO_HTTP_400',
+            status: 400,
+            retryAfterMs: null,
+            message:
+              'Zotero API request failed (HTTP 400): /children can only be called on PDF, EPUB, and snapshot attachments',
+          }),
+        );
+      },
+    });
+    const { coordinator } = makeCoordinatorSpy();
+
+    const bundle = await runEffect(
+      fetchZoteroSingleDoc({
+        client,
+        context: makeSingleCtx('DOC_LINKED', coordinator),
+        getCachedCollections: () => [],
+      }),
+    );
+
+    expect(bundle.highlights.map((h) => h.remoteHighlightId)).toEqual(['ANN_PDF1']);
+    expect(spies.listItemChildren).toHaveBeenCalledTimes(2);
+    expect(spies.listItemChildren.mock.calls.map((c) => c[2])).toEqual(['DOC_LINKED', 'ATT_PDF']);
+  });
+
+  it('skips /children on non-annotatable standalone attachments and zero-child top items', async () => {
+    const standaloneLink = makeAttachment('SA_LINK', null, '', undefined, {
+      linkMode: 'linked_url',
+      contentType: 'text/html',
+      title: 'Standalone Web Link',
+    });
+    const zeroChildDoc: RawZoteroItem = {
+      ...makeDoc('DOC_ZERO', 'No children doc'),
+      meta: { numChildren: 0 },
+    };
+
+    const { client, spies } = createMockClient({
+      getItem: (_k, _u, key) => Effect.succeed(key === 'SA_LINK' ? standaloneLink : zeroChildDoc),
+      listItemChildren: () =>
+        Effect.fail(
+          new SourceTransientError({
+            sourceId: 'zotero',
+            code: 'ZOTERO_HTTP_400',
+            status: 400,
+            retryAfterMs: null,
+            message:
+              'Zotero API request failed (HTTP 400): /children can only be called on PDF, EPUB, and snapshot attachments',
+          }),
+        ),
+    });
+    const { coordinator } = makeCoordinatorSpy();
+
+    const linkBundle = await runEffect(
+      fetchZoteroSingleDoc({
+        client,
+        context: makeSingleCtx('SA_LINK', coordinator),
+        getCachedCollections: () => [],
+      }),
+    );
+    const zeroBundle = await runEffect(
+      fetchZoteroSingleDoc({
+        client,
+        context: makeSingleCtx('DOC_ZERO', coordinator),
+        getCachedCollections: () => [],
+      }),
+    );
+
+    expect(linkBundle.doc.title).toBe('Standalone Web Link');
+    expect(linkBundle.highlights).toEqual([]);
+    expect(zeroBundle.doc.title).toBe('No children doc');
+    expect(zeroBundle.documentNotes).toEqual([]);
+    expect(spies.listItemChildren).not.toHaveBeenCalled();
   });
 });

@@ -170,6 +170,48 @@ export function classifyZoteroItem(rawItem: RawZoteroItem): ZoteroItemKind {
   return parentItem === null ? 'top_item' : 'unknown';
 }
 
+const ANNOTATABLE_FILE_CONTENT_TYPES = new Set<string>([
+  'application/pdf',
+  'application/epub+zip',
+]);
+
+const SNAPSHOT_LINK_MODES = new Set<string>(['imported_url', 'imported_file']);
+
+export function canZoteroAttachmentHaveChildren(rawItem: RawZoteroItem): boolean {
+  const kind = classifyZoteroItem(rawItem);
+  if (kind !== 'child_attachment' && kind !== 'standalone_attachment') {
+    return false;
+  }
+  const data = getItemData(rawItem);
+  const linkMode = readNonEmptyString(data?.linkMode)?.toLowerCase() ?? null;
+  if (linkMode === 'linked_url') {
+    return false;
+  }
+  const contentType = readNonEmptyString(data?.contentType)?.toLowerCase() ?? null;
+  if (contentType !== null) {
+    if (ANNOTATABLE_FILE_CONTENT_TYPES.has(contentType)) {
+      return true;
+    }
+    if (contentType === 'text/html') {
+      return linkMode === null || SNAPSHOT_LINK_MODES.has(linkMode);
+    }
+    return false;
+  }
+  const filename = readNonEmptyString(data?.filename)?.toLowerCase() ?? null;
+  if (filename !== null) {
+    if (filename.endsWith('.pdf') || filename.endsWith('.epub')) {
+      return true;
+    }
+    if (
+      (filename.endsWith('.html') || filename.endsWith('.htm')) &&
+      (linkMode === null || SNAPSHOT_LINK_MODES.has(linkMode))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function parseSingleStrictDate(value: unknown): string | null {
   const trimmed = readNonEmptyString(value);
   if (trimmed === null) {
