@@ -20,24 +20,35 @@ import {
   parseLocalPluginSettings,
 } from '../../src/config/local-config';
 import {
+  deriveSourceStage,
+  evaluateSharedSchemaReadiness,
+  evaluateSourceSchemaReadiness,
   expandTagSubclasses,
+  findPendingDefaultPropertyConflict,
+  resolveDefaultPropTargetIdent,
   validateAndResolveConfig,
+  type SourceSchemaReadinessMap,
 } from '../../src/config/validator';
 import {
   BUILTIN_CLASS_IDENTS,
   DEFAULT_PROP_SLOT_OPTIONS,
+  DEFAULT_PROP_TARGETS,
   PROP_SPECS,
   PUBLIC_PROP_SLOTS,
   PUBLIC_TAG_SLOTS,
+  SHARED_PROP_SLOTS,
+  SOURCE_PROP_SLOTS,
   TAG_SPECS,
   createAllEnabledPropsMap,
   createAllEnabledTagsMap,
   getUniqueDefaultPropTargets,
 } from '../../src/domain/schema-specs';
 import type {
+  GraphLifecycleState,
   GraphSchemaCatalog,
   SnapshotPropertySchema,
   SnapshotTagSchema,
+  SourceLifecycleState,
 } from '../../src/domain/types';
 
 function createDefaultCatalog(overrides?: {
@@ -1142,5 +1153,481 @@ describe('validateAndResolveConfig', () => {
         ),
       ).toBe(false);
     }
+  });
+
+  it('isolates validation and resolved bindings across shared, source_only, and source_effective scopes', () => {
+    const fullCatalog = createDefaultCatalog();
+    const sharedOnlyProps = new Map(fullCatalog.propertiesByIdent);
+    for (const slot of [...SOURCE_PROP_SLOTS['readwise-reader'], ...SOURCE_PROP_SLOTS.zotero]) {
+      sharedOnlyProps.delete(DEFAULT_PROP_TARGETS[PROP_SPECS[slot].defaultKey].ident);
+    }
+    const sharedOnlyCatalog: GraphSchemaCatalog = {
+      tagsByIdent: new Map(fullCatalog.tagsByIdent),
+      propertiesByIdent: sharedOnlyProps,
+    };
+
+    const base = createDefaultGraphConfig('2027-01-01T00:00:00.000Z');
+    const sharedRes = validateAndResolveConfig(base, sharedOnlyCatalog, {
+      scope: { kind: 'shared' },
+      allowPendingDefaults: false,
+    });
+    expect(sharedRes.ok).toBe(true);
+    if (sharedRes.ok) {
+      for (const slot of PUBLIC_TAG_SLOTS) {
+        expect(sharedRes.resolved.tags[slot].enabled).toBe(true);
+      }
+      for (const slot of SHARED_PROP_SLOTS) {
+        expect(sharedRes.resolved.props[slot].enabled).toBe(true);
+      }
+      for (const slot of [...SOURCE_PROP_SLOTS['readwise-reader'], ...SOURCE_PROP_SLOTS.zotero]) {
+        expect(sharedRes.resolved.props[slot]).toEqual({ slot, enabled: false });
+      }
+      expect(Object.keys(sharedRes.resolved.nodeBindings)).toEqual(['author']);
+    }
+
+    const zoteroOnlyCatalog: GraphSchemaCatalog = {
+      tagsByIdent: new Map(),
+      propertiesByIdent: new Map<string, SnapshotPropertySchema>(
+        getUniqueDefaultPropTargets(SOURCE_PROP_SLOTS.zotero.map((slot) => PROP_SPECS[slot])).map(
+          (target, idx) => [
+            target.ident,
+            {
+              entityId: 900 + idx,
+              uuid: `zot-prop-${idx}`,
+              ident: target.ident,
+              title: target.displayName,
+              type: target.type,
+              cardinality: target.cardinality,
+              classes: [],
+            },
+          ],
+        ),
+      ),
+    };
+
+    const badSharedTitleCfg: GraphSharedConfigV3 = {
+      ...base,
+      titleSanitization: {
+        slashReplacement: '/',
+        hashReplacement: '#',
+        preserveTaxonomyHierarchy: true,
+      },
+    };
+    const zoteroOnlyRes = validateAndResolveConfig(badSharedTitleCfg, zoteroOnlyCatalog, {
+      scope: { kind: 'source_only', sourceId: 'zotero' },
+      allowPendingDefaults: false,
+    });
+    expect(zoteroOnlyRes.ok).toBe(true);
+    if (zoteroOnlyRes.ok) {
+      for (const slot of PUBLIC_TAG_SLOTS) {
+        expect(zoteroOnlyRes.resolved.tags[slot]).toEqual({ slot, enabled: false });
+      }
+      for (const slot of [...SHARED_PROP_SLOTS, ...SOURCE_PROP_SLOTS['readwise-reader']]) {
+        expect(zoteroOnlyRes.resolved.props[slot]).toEqual({ slot, enabled: false });
+      }
+      for (const slot of SOURCE_PROP_SLOTS.zotero) {
+        expect(zoteroOnlyRes.resolved.props[slot].enabled).toBe(true);
+      }
+      expect(Object.keys(zoteroOnlyRes.resolved.nodeBindings).sort()).toEqual([
+        'zoteroCollections',
+        'zoteroTags',
+      ]);
+    }
+
+    const sharedPlusZoteroCatalog: GraphSchemaCatalog = {
+      tagsByIdent: new Map(sharedOnlyCatalog.tagsByIdent),
+      propertiesByIdent: new Map([
+        ...sharedOnlyCatalog.propertiesByIdent,
+        ...zoteroOnlyCatalog.propertiesByIdent,
+      ]),
+    };
+
+    const zoteroEffective = validateAndResolveConfig(base, sharedPlusZoteroCatalog, {
+      scope: { kind: 'source_effective', sourceId: 'zotero' },
+      allowPendingDefaults: false,
+    });
+    expect(zoteroEffective.ok).toBe(true);
+    if (zoteroEffective.ok) {
+      expect(zoteroEffective.resolved.props.readerUrl).toEqual({
+        slot: 'readerUrl',
+        enabled: false,
+      });
+      expect(zoteroEffective.resolved.props.readwiseTags).toEqual({
+        slot: 'readwiseTags',
+        enabled: false,
+      });
+      expect(zoteroEffective.resolved.props.zoteroUrl.enabled).toBe(true);
+      expect(zoteroEffective.resolved.props.title.enabled).toBe(true);
+    }
+
+    const readwiseEffective = validateAndResolveConfig(base, sharedPlusZoteroCatalog, {
+      scope: { kind: 'source_effective', sourceId: 'readwise-reader' },
+      allowPendingDefaults: false,
+    });
+    expect(readwiseEffective.ok).toBe(false);
+    if (!readwiseEffective.ok) {
+      expect(readwiseEffective.issues).toEqual([
+        {
+          code: 'MISSING_PROPERTY',
+          slot: 'readerUrl',
+          ident: DEFAULT_PROP_TARGETS['reader-url'].ident,
+        },
+      ]);
+    }
+  });
+
+  it('enforces allowedPendingDefaultPropSlots to prevent silent recreation of deleted properties', () => {
+    const base = createDefaultGraphConfig('2027-01-01T00:00:00.000Z');
+    const catalogWithOnlyCollections: GraphSchemaCatalog = {
+      tagsByIdent: new Map(),
+      propertiesByIdent: new Map<string, SnapshotPropertySchema>([
+        [
+          DEFAULT_PROP_TARGETS.collections.ident,
+          {
+            entityId: 910,
+            uuid: 'zot-col',
+            ident: DEFAULT_PROP_TARGETS.collections.ident,
+            title: 'Collections',
+            type: 'node',
+            cardinality: 'many',
+            classes: [],
+          },
+        ],
+      ]),
+    };
+
+    const blocked = validateAndResolveConfig(base, catalogWithOnlyCollections, {
+      scope: { kind: 'source_only', sourceId: 'zotero' },
+      allowPendingDefaults: true,
+      allowedPendingDefaultPropSlots: new Set(['zoteroUrl']),
+    });
+    expect(blocked.ok).toBe(false);
+    if (!blocked.ok) {
+      expect(blocked.issues).toEqual([
+        {
+          code: 'MISSING_PROPERTY',
+          slot: 'zoteroTags',
+          ident: DEFAULT_PROP_TARGETS.tags.ident,
+        },
+      ]);
+    }
+
+    const allowed = validateAndResolveConfig(base, catalogWithOnlyCollections, {
+      scope: { kind: 'source_only', sourceId: 'zotero' },
+      allowPendingDefaults: true,
+      allowedPendingDefaultPropSlots: new Set(['zoteroTags', 'zoteroUrl']),
+    });
+    expect(allowed.ok).toBe(true);
+    if (allowed.ok) {
+      expect(allowed.resolved.props.zoteroTags.enabled && allowed.resolved.props.zoteroTags.existsInGraph).toBe(false);
+      expect(allowed.resolved.props.zoteroUrl.enabled && allowed.resolved.props.zoteroUrl.existsInGraph).toBe(false);
+      expect(allowed.resolved.props.zoteroCollections.enabled && allowed.resolved.props.zoteroCollections.existsInGraph).toBe(true);
+    }
+
+    const disallowAll = validateAndResolveConfig(base, catalogWithOnlyCollections, {
+      scope: { kind: 'source_only', sourceId: 'zotero' },
+      allowPendingDefaults: true,
+      allowedPendingDefaultPropSlots: new Set(),
+    });
+    expect(disallowAll.ok).toBe(false);
+    if (!disallowAll.ok) {
+      expect(disallowAll.issues.map((issue) => issue.slot)).toEqual(['zoteroTags', 'zoteroUrl']);
+    }
+
+    const strictIgnoresAllowedSet = validateAndResolveConfig(base, catalogWithOnlyCollections, {
+      scope: { kind: 'source_only', sourceId: 'zotero' },
+      allowPendingDefaults: false,
+      allowedPendingDefaultPropSlots: new Set(['zoteroTags', 'zoteroUrl']),
+    });
+    expect(strictIgnoresAllowedSet.ok).toBe(false);
+    if (!strictIgnoresAllowedSet.ok) {
+      expect(strictIgnoresAllowedSet.issues.map((issue) => issue.slot)).toEqual([
+        'zoteroTags',
+        'zoteroUrl',
+      ]);
+    }
+  });
+
+  it('reuses sibling resolvedIdent for shared default Tags even when sibling slot is disabled', () => {
+    const base = createDefaultGraphConfig('2027-01-01T00:00:00.000Z');
+    const customTagsIdent = ':plugin.property.logseq-folio/custom-shared-tags';
+    const catalog: GraphSchemaCatalog = {
+      tagsByIdent: new Map(),
+      propertiesByIdent: new Map<string, SnapshotPropertySchema>([
+        [
+          customTagsIdent,
+          {
+            entityId: 950,
+            uuid: 'p-custom-tags',
+            ident: customTagsIdent,
+            title: 'Tags',
+            type: 'node',
+            cardinality: 'many',
+            classes: [],
+          },
+        ],
+        [
+          ':user.property/user-tags',
+          {
+            entityId: 951,
+            uuid: 'p-user-tags',
+            ident: ':user.property/user-tags',
+            title: 'Tags',
+            type: 'node',
+            cardinality: 'many',
+            classes: [],
+          },
+        ],
+        [
+          DEFAULT_PROP_TARGETS.collections.ident,
+          {
+            entityId: 952,
+            uuid: 'p-col',
+            ident: DEFAULT_PROP_TARGETS.collections.ident,
+            title: 'Collections',
+            type: 'node',
+            cardinality: 'many',
+            classes: [],
+          },
+        ],
+        [
+          DEFAULT_PROP_TARGETS['zotero-url'].ident,
+          {
+            entityId: 953,
+            uuid: 'p-zurl',
+            ident: DEFAULT_PROP_TARGETS['zotero-url'].ident,
+            title: 'Zotero URL',
+            type: 'url',
+            cardinality: 'one',
+            classes: [],
+          },
+        ],
+      ]),
+    };
+
+    const disabledSiblingCfg: GraphSharedConfigV3 = {
+      ...base,
+      bindings: {
+        ...base.bindings,
+        props: {
+          ...base.bindings.props,
+          readwiseTags: {
+            enabled: false,
+            target: {
+              mode: 'default',
+              defaultKey: 'tags',
+              resolvedIdent: customTagsIdent,
+            },
+          },
+          zoteroTags: {
+            enabled: true,
+            target: {
+              mode: 'default',
+              defaultKey: 'tags',
+            },
+          },
+        },
+      },
+    };
+
+    expect(resolveDefaultPropTargetIdent('zoteroTags', disabledSiblingCfg, catalog)).toBe(
+      customTagsIdent,
+    );
+    expect(findPendingDefaultPropertyConflict('zoteroTags', disabledSiblingCfg, catalog)).toBeNull();
+
+    const strictZotero = validateAndResolveConfig(disabledSiblingCfg, catalog, {
+      scope: { kind: 'source_only', sourceId: 'zotero' },
+      allowPendingDefaults: false,
+    });
+    expect(strictZotero.ok).toBe(true);
+    if (strictZotero.ok) {
+      const zt = strictZotero.resolved.props.zoteroTags;
+      expect(zt.enabled && zt.ident).toBe(customTagsIdent);
+      expect(zt.enabled && zt.existsInGraph).toBe(true);
+    }
+
+    const emptyCatalog: GraphSchemaCatalog = {
+      tagsByIdent: new Map(),
+      propertiesByIdent: new Map(),
+    };
+    expect(resolveDefaultPropTargetIdent('zoteroTags', disabledSiblingCfg, emptyCatalog)).toBe(
+      DEFAULT_PROP_TARGETS.tags.ident,
+    );
+  });
+
+  it('evaluates shared/source schema readiness and derives three-stage source lifecycle', () => {
+    const base = createDefaultGraphConfig('2027-01-01T00:00:00.000Z');
+    const baseCatalog = createDefaultCatalog();
+    const sharedOnlyProps = new Map(baseCatalog.propertiesByIdent);
+    for (const slot of [...SOURCE_PROP_SLOTS['readwise-reader'], ...SOURCE_PROP_SLOTS.zotero]) {
+      sharedOnlyProps.delete(DEFAULT_PROP_TARGETS[PROP_SPECS[slot].defaultKey].ident);
+    }
+    const sharedOnlyCatalog: GraphSchemaCatalog = {
+      propertiesByIdent: sharedOnlyProps,
+      tagsByIdent: new Map(baseCatalog.tagsByIdent),
+    };
+
+    expect(evaluateSharedSchemaReadiness(base, sharedOnlyCatalog)).toEqual({
+      ready: true,
+      issues: [],
+    });
+
+    const missingRefTags = new Map(sharedOnlyCatalog.tagsByIdent);
+    missingRefTags.delete(TAG_SPECS.reference.defaultIdent);
+    const missingRefCatalog: GraphSchemaCatalog = {
+      propertiesByIdent: new Map(sharedOnlyCatalog.propertiesByIdent),
+      tagsByIdent: missingRefTags,
+    };
+    const sharedUnready = evaluateSharedSchemaReadiness(base, missingRefCatalog);
+    expect(sharedUnready.ready).toBe(false);
+    expect(sharedUnready.issues).toEqual([
+      {
+        code: 'MISSING_TAG',
+        slot: 'reference',
+        ident: TAG_SPECS.reference.defaultIdent,
+      },
+    ]);
+
+    expect(evaluateSourceSchemaReadiness('zotero', null, sharedOnlyCatalog)).toEqual({
+      status: 'unknown',
+    });
+    expect(evaluateSourceSchemaReadiness('zotero', base, null)).toEqual({
+      status: 'unknown',
+    });
+
+    const zoteroUnready = evaluateSourceSchemaReadiness('zotero', base, sharedOnlyCatalog);
+    expect(zoteroUnready.status).toBe('unready');
+    if (zoteroUnready.status === 'unready') {
+      expect(zoteroUnready.issues.map((issue) => issue.slot)).toEqual([
+        'zoteroTags',
+        'zoteroCollections',
+        'zoteroUrl',
+      ]);
+    }
+
+    const allZoteroDisabledCfg: GraphSharedConfigV3 = {
+      ...base,
+      bindings: {
+        ...base.bindings,
+        props: {
+          ...base.bindings.props,
+          zoteroTags: { ...base.bindings.props.zoteroTags, enabled: false },
+          zoteroCollections: { ...base.bindings.props.zoteroCollections, enabled: false },
+          zoteroUrl: { ...base.bindings.props.zoteroUrl, enabled: false },
+        },
+      },
+    };
+    expect(evaluateSourceSchemaReadiness('zotero', allZoteroDisabledCfg, sharedOnlyCatalog)).toEqual({
+      status: 'ready',
+      warnings: [],
+    });
+
+    const fullCatalog = createDefaultCatalog();
+    expect(evaluateSourceSchemaReadiness('readwise-reader', base, fullCatalog)).toEqual({
+      status: 'ready',
+      warnings: [],
+    });
+
+    const makeSnapshot = (
+      graph: GraphLifecycleState,
+      rwState: SourceLifecycleState,
+      zoteroState: SourceLifecycleState,
+      readiness: SourceSchemaReadinessMap,
+    ) => ({
+      graph,
+      sources: {
+        'readwise-reader': rwState,
+        zotero: zoteroState,
+      },
+      sourceSchemaReadiness: readiness,
+    });
+
+    const readyGraph: GraphLifecycleState = {
+      status: 'ready',
+      graphKey: 'g1',
+      configPageUuid: 'cfg-1',
+    };
+    const invalidGraph: GraphLifecycleState = {
+      status: 'invalid_config',
+      graphKey: 'g1',
+      configPageUuid: 'cfg-1',
+      error: {
+        code: 'INVALID',
+        descriptor: { kind: 'config_missing' },
+        recoverable: true,
+        occurredAt: '2027-01-01T00:00:00.000Z',
+      },
+    };
+    const idleSource: SourceLifecycleState = {
+      status: 'idle',
+      nextPollAt: null,
+      lastReport: null,
+    };
+    const disabledSource: SourceLifecycleState = {
+      status: 'disconnected',
+      reason: 'disabled',
+      lastError: null,
+    };
+    const pausedSource: SourceLifecycleState = {
+      status: 'disconnected',
+      reason: 'shared_schema_paused',
+      lastError: null,
+    };
+
+    expect(
+      deriveSourceStage(
+        makeSnapshot(readyGraph, idleSource, disabledSource, {
+          'readwise-reader': { status: 'unknown' },
+          zotero: { status: 'unready', issues: [] },
+        }),
+        'readwise-reader',
+      ),
+    ).toBe('uninitialized');
+    expect(
+      deriveSourceStage(
+        makeSnapshot(readyGraph, idleSource, disabledSource, {
+          'readwise-reader': { status: 'unknown' },
+          zotero: { status: 'unready', issues: [] },
+        }),
+        'zotero',
+      ),
+    ).toBe('uninitialized');
+
+    expect(
+      deriveSourceStage(
+        makeSnapshot(readyGraph, idleSource, disabledSource, {
+          'readwise-reader': { status: 'ready', warnings: [] },
+          zotero: { status: 'ready', warnings: [] },
+        }),
+        'readwise-reader',
+      ),
+    ).toBe('active');
+    expect(
+      deriveSourceStage(
+        makeSnapshot(readyGraph, idleSource, disabledSource, {
+          'readwise-reader': { status: 'ready', warnings: [] },
+          zotero: { status: 'ready', warnings: [] },
+        }),
+        'zotero',
+      ),
+    ).toBe('disabled');
+    expect(
+      deriveSourceStage(
+        makeSnapshot(invalidGraph, idleSource, pausedSource, {
+          'readwise-reader': { status: 'ready', warnings: [] },
+          zotero: { status: 'ready', warnings: [] },
+        }),
+        'readwise-reader',
+      ),
+    ).toBe('disabled');
+    expect(
+      deriveSourceStage(
+        makeSnapshot(readyGraph, pausedSource, disabledSource, {
+          'readwise-reader': { status: 'ready', warnings: [] },
+          zotero: { status: 'ready', warnings: [] },
+        }),
+        'readwise-reader',
+      ),
+    ).toBe('disabled');
   });
 });

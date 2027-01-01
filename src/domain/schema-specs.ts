@@ -530,6 +530,36 @@ export const NODE_PROP_SLOTS: readonly NodePropSlot[] = [
   'zoteroCollections',
 ];
 
+export const SHARED_PROP_SLOTS: readonly PublicPropSlot[] = PUBLIC_PROP_SLOTS.filter(
+  (slot) => PROP_SPECS[slot].ownerSource === null,
+);
+
+export const SHARED_NODE_PROP_SLOTS: readonly NodePropSlot[] = NODE_PROP_SLOTS.filter(
+  (slot) => PROP_SPECS[slot].ownerSource === null,
+);
+
+export const SOURCE_PROP_SLOTS: Readonly<Record<SourceId, readonly PublicPropSlot[]>> = {
+  'readwise-reader': PUBLIC_PROP_SLOTS.filter(
+    (slot) => PROP_SPECS[slot].ownerSource === 'readwise-reader',
+  ),
+  zotero: PUBLIC_PROP_SLOTS.filter((slot) => PROP_SPECS[slot].ownerSource === 'zotero'),
+};
+
+export const SOURCE_NODE_PROP_SLOTS: Readonly<Record<SourceId, readonly NodePropSlot[]>> = {
+  'readwise-reader': NODE_PROP_SLOTS.filter(
+    (slot) => PROP_SPECS[slot].ownerSource === 'readwise-reader',
+  ),
+  zotero: NODE_PROP_SLOTS.filter((slot) => PROP_SPECS[slot].ownerSource === 'zotero'),
+};
+
+export function getSourcePropSlots(sourceId: SourceId): readonly PublicPropSlot[] {
+  return SOURCE_PROP_SLOTS[sourceId];
+}
+
+export function getSourceNodePropSlots(sourceId: SourceId): readonly NodePropSlot[] {
+  return SOURCE_NODE_PROP_SLOTS[sourceId];
+}
+
 export const SCHEMA_SPECS = {
   pluginId: PLUGIN_ID,
   builtinClassIdents: BUILTIN_CLASS_IDENTS,

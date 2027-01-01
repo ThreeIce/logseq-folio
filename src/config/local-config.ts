@@ -290,7 +290,10 @@ function parseReadwiseLocalState(raw: unknown): ReadwiseLocalState {
   }
   return {
     accessToken: decodeOrDefault(decodeStringOption, raw.accessToken, defaults.accessToken),
-    connected: decodeOrDefault(decodeBooleanOption, raw.connected, defaults.connected),
+    connected:
+      typeof raw.enabled === 'boolean'
+        ? raw.enabled
+        : decodeOrDefault(decodeBooleanOption, raw.connected, defaults.connected),
     autoSyncEnabled: decodeOrDefault(
       decodeBooleanOption,
       raw.autoSyncEnabled,
@@ -318,7 +321,10 @@ function parseZoteroLocalState(raw: unknown): ZoteroLocalState {
   return {
     apiKey: decodeOrDefault(decodeStringOption, raw.apiKey, defaults.apiKey),
     keyInfo: parseZoteroKeyInfo(raw.keyInfo),
-    connected: decodeOrDefault(decodeBooleanOption, raw.connected, defaults.connected),
+    connected:
+      typeof raw.enabled === 'boolean'
+        ? raw.enabled
+        : decodeOrDefault(decodeBooleanOption, raw.connected, defaults.connected),
     autoSyncEnabled: decodeOrDefault(
       decodeBooleanOption,
       raw.autoSyncEnabled,

@@ -535,7 +535,14 @@ export type GraphLifecycleState =
     }
   | { readonly status: 'ready'; readonly graphKey: string; readonly configPageUuid: string };
 
-export type SourceDisconnectedReason = 'not_configured' | 'token_invalidated';
+export type SourceStage = 'uninitialized' | 'disabled' | 'active';
+
+export type SourceDisconnectedReason =
+  | 'not_configured'
+  | 'schema_uninitialized'
+  | 'disabled'
+  | 'shared_schema_paused'
+  | 'token_invalidated';
 
 export type SourceLifecycleState =
   | {

@@ -6,9 +6,14 @@ import {
   PROP_SPECS,
   PUBLIC_PROP_SLOTS,
   PUBLIC_TAG_SLOTS,
+  SHARED_NODE_PROP_SLOTS,
+  SHARED_PROP_SLOTS,
   TAG_SPECS,
+  getSourceNodePropSlots,
+  getSourcePropSlots,
 } from '../domain/schema-specs';
 import type {
+  GraphLifecycleState,
   GraphSchemaCatalog,
   NodePropSlot,
   PublicPropSlot,
@@ -17,6 +22,9 @@ import type {
   ResolvedNodeBinding,
   ResolvedPropBinding,
   ResolvedTagBinding,
+  SourceId,
+  SourceLifecycleState,
+  SourceStage,
 } from '../domain/types';
 import type {
   ValidationIssue,
@@ -35,9 +43,35 @@ export type ConfigValidationResult =
     }
   | { readonly ok: false; readonly issues: readonly ValidationIssue[] };
 
+export type SchemaValidationScope =
+  | { readonly kind: 'all' }
+  | { readonly kind: 'shared' }
+  | { readonly kind: 'source_only'; readonly sourceId: SourceId }
+  | { readonly kind: 'source_effective'; readonly sourceId: SourceId };
+
 export interface ValidateConfigOptions {
+  readonly scope?: SchemaValidationScope;
   readonly allowPendingDefaults: boolean;
   readonly allowMultiClassFallback?: boolean;
+  readonly allowedPendingDefaultPropSlots?: ReadonlySet<PublicPropSlot>;
+}
+
+export interface SharedSchemaReadiness {
+  readonly ready: boolean;
+  readonly issues: readonly ValidationIssue[];
+}
+
+export type SourceSchemaReadiness =
+  | { readonly status: 'unknown' }
+  | { readonly status: 'ready'; readonly warnings: readonly ValidationWarning[] }
+  | { readonly status: 'unready'; readonly issues: readonly ValidationIssue[] };
+
+export type SourceSchemaReadinessMap = Readonly<Record<SourceId, SourceSchemaReadiness>>;
+
+export interface SourceStageSnapshot {
+  readonly graph: GraphLifecycleState;
+  readonly sources: Readonly<Record<SourceId, SourceLifecycleState>>;
+  readonly sourceSchemaReadiness: SourceSchemaReadinessMap;
 }
 
 export type DefaultPropertyNameConflictIssue = Extract<
@@ -100,6 +134,36 @@ export function findPendingDefaultTagConflict(
   };
 }
 
+export function resolveDefaultPropTargetIdent(
+  slot: PublicPropSlot,
+  config: GraphSharedConfigV3,
+  catalog: GraphSchemaCatalog,
+): string {
+  const slotCfg = config.bindings.props[slot];
+  if (slotCfg.target.mode !== 'default') {
+    return slotCfg.target.ident;
+  }
+  const { defaultKey, resolvedIdent } = slotCfg.target;
+  if (resolvedIdent !== undefined && catalog.propertiesByIdent.has(resolvedIdent)) {
+    return resolvedIdent;
+  }
+  for (const siblingSlot of PUBLIC_PROP_SLOTS) {
+    if (siblingSlot === slot) {
+      continue;
+    }
+    const siblingCfg = config.bindings.props[siblingSlot];
+    if (
+      siblingCfg.target.mode === 'default' &&
+      siblingCfg.target.defaultKey === defaultKey &&
+      siblingCfg.target.resolvedIdent !== undefined &&
+      catalog.propertiesByIdent.has(siblingCfg.target.resolvedIdent)
+    ) {
+      return siblingCfg.target.resolvedIdent;
+    }
+  }
+  return DEFAULT_PROP_TARGETS[defaultKey].ident;
+}
+
 export function findPendingDefaultPropertyConflict(
   slot: PublicPropSlot,
   config: GraphSharedConfigV3,
@@ -112,24 +176,12 @@ export function findPendingDefaultPropertyConflict(
   const spec = PROP_SPECS[slot];
   const defaultKey = slotCfg.target.defaultKey;
   const defaultTarget = DEFAULT_PROP_TARGETS[defaultKey];
-  const targetIdent = slotCfg.target.resolvedIdent ?? defaultTarget.ident;
+  const targetIdent = resolveDefaultPropTargetIdent(slot, config, catalog);
   if (
     catalog.propertiesByIdent.has(targetIdent) ||
     catalog.propertiesByIdent.has(defaultTarget.ident)
   ) {
     return null;
-  }
-  for (const siblingSlot of PUBLIC_PROP_SLOTS) {
-    const siblingCfg = config.bindings.props[siblingSlot];
-    if (
-      siblingCfg.enabled &&
-      siblingCfg.target.mode === 'default' &&
-      siblingCfg.target.defaultKey === defaultKey &&
-      siblingCfg.target.resolvedIdent !== undefined &&
-      catalog.propertiesByIdent.has(siblingCfg.target.resolvedIdent)
-    ) {
-      return null;
-    }
   }
   const displayLower = defaultTarget.displayName.trim().toLowerCase();
   const keyLower = defaultTarget.key.trim().toLowerCase();
@@ -251,17 +303,49 @@ export function expandTagSubclasses(
   return expandFromIndex(targetTagIdents, subclassesIndex);
 }
 
+function getScopedPropSlots(scope: SchemaValidationScope): ReadonlySet<PublicPropSlot> {
+  switch (scope.kind) {
+    case 'all':
+      return new Set(PUBLIC_PROP_SLOTS);
+    case 'shared':
+      return new Set(SHARED_PROP_SLOTS);
+    case 'source_only':
+      return new Set(getSourcePropSlots(scope.sourceId));
+    case 'source_effective':
+      return new Set([...SHARED_PROP_SLOTS, ...getSourcePropSlots(scope.sourceId)]);
+  }
+}
+
+function getScopedNodePropSlots(scope: SchemaValidationScope): readonly NodePropSlot[] {
+  switch (scope.kind) {
+    case 'all':
+      return NODE_PROP_SLOTS;
+    case 'shared':
+      return SHARED_NODE_PROP_SLOTS;
+    case 'source_only':
+      return getSourceNodePropSlots(scope.sourceId);
+    case 'source_effective':
+      return [...SHARED_NODE_PROP_SLOTS, ...getSourceNodePropSlots(scope.sourceId)];
+  }
+}
+
 export function validateAndResolveConfig(
   config: GraphSharedConfigV3,
   catalog: GraphSchemaCatalog,
   opts: ValidateConfigOptions,
 ): ConfigValidationResult {
+  const scope: SchemaValidationScope = opts.scope ?? { kind: 'all' };
+  const includeShared = scope.kind !== 'source_only';
+  const activePropSlots = getScopedPropSlots(scope);
+  const activeNodePropSlots = getScopedNodePropSlots(scope);
+
   const issues: ValidationIssue[] = [];
   const warnings: ValidationWarning[] = [];
 
   if (
-    !isValidTitleReplacement(config.titleSanitization.slashReplacement) ||
-    !isValidTitleReplacement(config.titleSanitization.hashReplacement)
+    includeShared &&
+    (!isValidTitleReplacement(config.titleSanitization.slashReplacement) ||
+      !isValidTitleReplacement(config.titleSanitization.hashReplacement))
   ) {
     issues.push({
       code: 'INVALID_TITLE_SANITIZATION',
@@ -273,6 +357,14 @@ export function validateAndResolveConfig(
   const resolvedTags = {} as Record<PublicTagSlot, ResolvedTagBinding>;
 
   for (const slot of PUBLIC_TAG_SLOTS) {
+    if (!includeShared) {
+      resolvedTags[slot] = {
+        slot,
+        enabled: false,
+      };
+      continue;
+    }
+
     const slotCfg = config.bindings.tags[slot];
     if (!slotCfg.enabled) {
       resolvedTags[slot] = {
@@ -326,6 +418,14 @@ export function validateAndResolveConfig(
   const resolvedProps = {} as Record<PublicPropSlot, ResolvedPropBinding>;
 
   for (const slot of PUBLIC_PROP_SLOTS) {
+    if (!activePropSlots.has(slot)) {
+      resolvedProps[slot] = {
+        slot,
+        enabled: false,
+      };
+      continue;
+    }
+
     const slotCfg = config.bindings.props[slot];
     if (!slotCfg.enabled) {
       resolvedProps[slot] = {
@@ -370,8 +470,12 @@ export function validateAndResolveConfig(
     const targetIdent =
       target.mode === 'existing'
         ? target.ident
-        : (target.resolvedIdent ?? DEFAULT_PROP_TARGETS[target.defaultKey].ident);
+        : resolveDefaultPropTargetIdent(slot, config, catalog);
     const existingProp = catalog.propertiesByIdent.get(targetIdent);
+    const allowPendingProp =
+      opts.allowPendingDefaults &&
+      (opts.allowedPendingDefaultPropSlots === undefined ||
+        opts.allowedPendingDefaultPropSlots.has(slot));
 
     if (existingProp) {
       if (existingProp.type !== spec.type) {
@@ -419,7 +523,7 @@ export function validateAndResolveConfig(
               type: spec.type,
               cardinality: spec.cardinality,
             };
-    } else if (target.mode === 'default' && opts.allowPendingDefaults && defaultTarget !== null) {
+    } else if (target.mode === 'default' && allowPendingProp && defaultTarget !== null) {
       const propConflict = findPendingDefaultPropertyConflict(slot, config, catalog);
       if (propConflict !== null) {
         issues.push(propConflict);
@@ -449,7 +553,7 @@ export function validateAndResolveConfig(
   const nodeBindings: Partial<Record<NodePropSlot, ResolvedNodeBinding>> = {};
   let subclassesIndex: Map<string, string[]> | null = null;
 
-  for (const slot of NODE_PROP_SLOTS) {
+  for (const slot of activeNodePropSlots) {
     const resolvedProp = resolvedProps[slot];
     if (!resolvedProp || !resolvedProp.enabled) {
       continue;
@@ -550,4 +654,54 @@ export function validateAndResolveConfig(
     },
     warnings,
   };
+}
+
+export function evaluateSharedSchemaReadiness(
+  config: GraphSharedConfigV3,
+  catalog: GraphSchemaCatalog,
+): SharedSchemaReadiness {
+  const result = validateAndResolveConfig(config, catalog, {
+    scope: { kind: 'shared' },
+    allowPendingDefaults: false,
+    allowMultiClassFallback: true,
+  });
+  if (result.ok) {
+    return { ready: true, issues: [] };
+  }
+  return { ready: false, issues: result.issues };
+}
+
+export function evaluateSourceSchemaReadiness(
+  sourceId: SourceId,
+  config: GraphSharedConfigV3 | null,
+  catalog: GraphSchemaCatalog | null,
+): SourceSchemaReadiness {
+  if (config === null || catalog === null) {
+    return { status: 'unknown' };
+  }
+  const result = validateAndResolveConfig(config, catalog, {
+    scope: { kind: 'source_only', sourceId },
+    allowPendingDefaults: false,
+    allowMultiClassFallback: true,
+  });
+  if (result.ok) {
+    return { status: 'ready', warnings: result.warnings };
+  }
+  return { status: 'unready', issues: result.issues };
+}
+
+export function deriveSourceStage(
+  snapshot: SourceStageSnapshot,
+  sourceId: SourceId,
+): SourceStage {
+  if (snapshot.sourceSchemaReadiness[sourceId].status !== 'ready') {
+    return 'uninitialized';
+  }
+  if (
+    snapshot.graph.status === 'ready' &&
+    snapshot.sources[sourceId].status !== 'disconnected'
+  ) {
+    return 'active';
+  }
+  return 'disabled';
 }
