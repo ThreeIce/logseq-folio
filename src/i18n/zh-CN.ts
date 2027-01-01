@@ -155,7 +155,6 @@ export const zhCNMessages = {
         ? `设置已保存；凭据无效，来源已禁用：${detail}`
         : '设置已保存；凭据无效，来源已禁用',
     pendingDefaultTags: (count) => `${count} 项待选新建节点默认 Tag`,
-    footerMetaSeparator: ' · ',
     dialogAriaLabel: 'Logseq Folio 设置与同步',
     navAriaLabel: 'Logseq Folio 导航',
     closePanel: '关闭面板',
@@ -384,7 +383,6 @@ export const zhCNMessages = {
       connectedAs: (username, userId) =>
         username ? `已连接：${username} (userID: ${userId})` : `已连接（userID: ${userId}）`,
       notesPermissionWarning: '未授予笔记读取权限，HTML 子笔记将无法同步',
-      saveAndConnect: '验证并连接',
       saveSettings: '保存设置',
       notConnected: '未连接',
     },
@@ -437,7 +435,6 @@ export const zhCNMessages = {
       cancelButton: '取消迁移',
       hintNeedSchema: '请先在 Schema 页签初始化图谱。',
       hintNeedSourceSchema: '请先初始化 Zotero Schema。',
-      hintNeedZotero: '请先连接并验证 Zotero API Key。',
       hintNeedZoteroEnabled: '请先启用 Zotero。',
       hintBusy: '当前有其他主操作正在运行，请等待完成后再试。',
     },

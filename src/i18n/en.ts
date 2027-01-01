@@ -156,7 +156,6 @@ export const enMessages = {
         : 'Settings saved; credentials are invalid, source disabled',
     pendingDefaultTags: (count) =>
       `${count} default new-node tag${count === 1 ? '' : 's'} pending`,
-    footerMetaSeparator: ' · ',
     dialogAriaLabel: 'Logseq Folio Settings and Sync',
     navAriaLabel: 'Logseq Folio Navigation',
     closePanel: 'Close panel',
@@ -398,7 +397,6 @@ export const enMessages = {
       connectedAs: (username, userId) =>
         username ? `Connected as ${username} (userID: ${userId})` : `Connected (userID: ${userId})`,
       notesPermissionWarning: 'Notes read permission is not granted; HTML child notes will not be synced',
-      saveAndConnect: 'Verify & connect',
       saveSettings: 'Save settings',
       notConnected: 'Not connected',
     },
@@ -454,7 +452,6 @@ export const enMessages = {
       cancelButton: 'Cancel migration',
       hintNeedSchema: 'Initialize the graph schema in the Schema tab first.',
       hintNeedSourceSchema: 'Initialize Zotero schema first.',
-      hintNeedZotero: 'Connect and verify your Zotero API Key first.',
       hintNeedZoteroEnabled: 'Enable Zotero first.',
       hintBusy: 'Another main operation is currently running; please wait until it finishes.',
     },

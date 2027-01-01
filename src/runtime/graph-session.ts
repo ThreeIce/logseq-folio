@@ -1489,8 +1489,7 @@ export function makeGraphSession(
             }
           } else if (
             currentSource.status === 'disconnected' &&
-            currentSource.reason === 'schema_uninitialized' &&
-            currentSource.lastError === null
+            currentSource.reason === 'schema_uninitialized'
           ) {
             store.dispatchSource(sourceId, {
               type: 'SOURCE_DISCONNECTED',
@@ -2846,6 +2845,18 @@ export function makeGraphSession(
             }
           } else {
             yield* schedulers[sourceId].clear();
+            const latestSnap = store.getSnapshot();
+            const latestSource = latestSnap.sources[sourceId];
+            if (
+              latestSource.status === 'disconnected' &&
+              latestSource.reason === 'schema_uninitialized'
+            ) {
+              store.dispatchSource(sourceId, {
+                type: 'SOURCE_DISCONNECTED',
+                reason: 'disabled',
+                error: null,
+              });
+            }
           }
 
           lastSyncNotifySignature.delete(sourceId);
@@ -3343,6 +3354,18 @@ export function makeGraphSession(
             );
           } else {
             yield* schedulers[sourceId].clear();
+            const latestSnap = store.getSnapshot();
+            const latestSource = latestSnap.sources[sourceId];
+            if (
+              latestSource.status === 'disconnected' &&
+              latestSource.reason === 'schema_uninitialized'
+            ) {
+              store.dispatchSource(sourceId, {
+                type: 'SOURCE_DISCONNECTED',
+                reason: 'disabled',
+                error: null,
+              });
+            }
           }
 
           store.dispatchSource(sourceId, {
@@ -4508,18 +4531,18 @@ export function makeGraphSession(
 
                   const adapter = deps.sourceRegistry.get('zotero');
                   if (snap.sourceSchemaReadiness.zotero.status !== 'ready') {
-            return {
-              ok: false as const,
-              error: store.makeError(
-                SOURCE_ERROR_CODES.sourceSchemaNotInitialized,
-                { kind: 'source_schema_not_initialized', sourceId: 'zotero' },
-                true,
-                nowMs,
-              ),
-            };
-          }
+                    return {
+                      ok: false as const,
+                      error: store.makeError(
+                        SOURCE_ERROR_CODES.sourceSchemaNotInitialized,
+                        { kind: 'source_schema_not_initialized', sourceId: 'zotero' },
+                        true,
+                        nowMs,
+                      ),
+                    };
+                  }
 
-          const zoteroState = snap.sources.zotero;
+                  const zoteroState = snap.sources.zotero;
                   const localStateAtStart = snap.localState;
                   const token =
                     localStateAtStart !== null

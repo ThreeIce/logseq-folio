@@ -10,6 +10,7 @@ import type { CatalogSnapshotView } from '../catalog/types';
 import type { GraphSharedConfigV3 } from '../config/graph-config';
 import type { PerGraphLocalState } from '../config/local-config';
 import {
+  evaluateSharedSchemaReadiness,
   evaluateSourceSchemaReadiness,
   type SourceSchemaReadinessMap,
 } from '../config/validator';
@@ -62,6 +63,7 @@ export interface ControllerSnapshot {
   readonly configPageUuid: string | null;
   readonly localState: PerGraphLocalState | null;
   readonly schemaCatalog: GraphSchemaCatalog | null;
+  readonly sharedSchemaReady?: boolean;
   readonly sourceSchemaReadiness: SourceSchemaReadinessMap;
   readonly catalogs: Readonly<Record<SourceId, CatalogSnapshotView>>;
   readonly uiSurface: UiSurfaceState;
@@ -157,6 +159,7 @@ export function makeSessionStore(
       configPageUuid: null,
       localState: null,
       schemaCatalog: null,
+      sharedSchemaReady: false,
       sourceSchemaReadiness: deriveSourceSchemaReadinessMap(null, null),
       catalogs: createEmptyCatalogsMap(),
       uiSurface: { kind: 'closed' },
@@ -182,6 +185,10 @@ export function makeSessionStore(
         rawNext.schemaCatalog !== currentSnapshot.schemaCatalog
           ? {
               ...rawNext,
+              sharedSchemaReady:
+                rawNext.graphConfig !== null && rawNext.schemaCatalog !== null
+                  ? evaluateSharedSchemaReadiness(rawNext.graphConfig, rawNext.schemaCatalog).ready
+                  : false,
               sourceSchemaReadiness: deriveSourceSchemaReadinessMap(
                 rawNext.graphConfig,
                 rawNext.schemaCatalog,

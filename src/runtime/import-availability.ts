@@ -19,7 +19,10 @@ export function isSourceImportAvailable(
   ) {
     return false;
   }
-  if (!evaluateSharedSchemaReadiness(snapshot.graphConfig, snapshot.schemaCatalog).ready) {
+  const sharedReady =
+    snapshot.sharedSchemaReady ??
+    evaluateSharedSchemaReadiness(snapshot.graphConfig, snapshot.schemaCatalog).ready;
+  if (!sharedReady) {
     return false;
   }
   if (snapshot.sourceSchemaReadiness[sourceId].status !== 'ready') {

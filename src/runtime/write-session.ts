@@ -141,19 +141,22 @@ export function collectActiveBoundPropIdents(
       : PUBLIC_PROP_SLOTS;
   const idents: string[] = [];
   const seen = new Set<string>();
+  const pushIdent = (ident: string | undefined): void => {
+    if (ident !== undefined && ident.length > 0 && !seen.has(ident)) {
+      seen.add(ident);
+      idents.push(ident);
+    }
+  };
   for (const slot of slots) {
     const slotCfg = config.bindings.props[slot];
     if (!slotCfg.enabled) {
       continue;
     }
     const target = slotCfg.target;
-    let ident: string;
     if (target.mode === 'existing') {
-      ident = target.ident;
-    } else if (target.resolvedIdent !== undefined) {
-      ident = target.resolvedIdent;
+      pushIdent(target.ident);
     } else {
-      let siblingResolved: string | undefined;
+      pushIdent(target.resolvedIdent);
       for (const siblingSlot of PUBLIC_PROP_SLOTS) {
         if (siblingSlot === slot) {
           continue;
@@ -161,18 +164,12 @@ export function collectActiveBoundPropIdents(
         const siblingCfg = config.bindings.props[siblingSlot];
         if (
           siblingCfg.target.mode === 'default' &&
-          siblingCfg.target.defaultKey === target.defaultKey &&
-          siblingCfg.target.resolvedIdent !== undefined
+          siblingCfg.target.defaultKey === target.defaultKey
         ) {
-          siblingResolved = siblingCfg.target.resolvedIdent;
-          break;
+          pushIdent(siblingCfg.target.resolvedIdent);
         }
       }
-      ident = siblingResolved ?? DEFAULT_PROP_TARGETS[target.defaultKey].ident;
-    }
-    if (ident.length > 0 && !seen.has(ident)) {
-      seen.add(ident);
-      idents.push(ident);
+      pushIdent(DEFAULT_PROP_TARGETS[target.defaultKey].ident);
     }
   }
   return idents;

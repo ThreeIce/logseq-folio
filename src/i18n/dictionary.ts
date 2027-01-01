@@ -158,7 +158,6 @@ export interface I18nDictionary {
     readonly sourceSavedAndDisabledEmptyCredentials: string;
     readonly sourceSavedAndDisabledInvalidCredentials: (detail: string) => string;
     readonly pendingDefaultTags: (count: number) => string;
-    readonly footerMetaSeparator: string;
     readonly dialogAriaLabel: string;
     readonly navAriaLabel: string;
     readonly closePanel: string;
@@ -321,7 +320,6 @@ export interface I18nDictionary {
       readonly testError: (message: string) => string;
       readonly connectedAs: (username: string | null, userId: string) => string;
       readonly notesPermissionWarning: string;
-      readonly saveAndConnect: string;
       readonly saveSettings: string;
       readonly notConnected: string;
     };
@@ -373,7 +371,6 @@ export interface I18nDictionary {
       readonly cancelButton: string;
       readonly hintNeedSchema: string;
       readonly hintNeedSourceSchema: string;
-      readonly hintNeedZotero: string;
       readonly hintNeedZoteroEnabled: string;
       readonly hintBusy: string;
     };

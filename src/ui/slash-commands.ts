@@ -95,10 +95,12 @@ export function mountDynamicImportSlashCommands(
           spec.commandName,
           createHandler(spec),
         );
-        registered.set(
-          spec.sourceId,
-          typeof maybeUnregister === 'function' ? maybeUnregister : null,
-        );
+        if ((maybeUnregister as unknown) !== false) {
+          registered.set(
+            spec.sourceId,
+            typeof maybeUnregister === 'function' ? maybeUnregister : null,
+          );
+        }
       } else if (!available && isRegistered) {
         unregisterCommand(spec.sourceId);
       }
