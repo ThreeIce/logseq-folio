@@ -166,6 +166,7 @@ type PartialControllerSnapshot = {
   readonly catalogs?: Partial<Record<SourceId, CatalogSnapshotView>>;
   readonly uiSurface?: ControllerSnapshot['uiSurface'];
   readonly activeMainOp?: ControllerSnapshot['activeMainOp'];
+  readonly zoteroMigration?: ControllerSnapshot['zoteroMigration'];
 };
 
 function completeSnapshot(partial: PartialControllerSnapshot): ControllerSnapshot {
@@ -183,6 +184,11 @@ function completeSnapshot(partial: PartialControllerSnapshot): ControllerSnapsho
     },
     uiSurface: partial.uiSurface ?? { kind: 'closed' },
     activeMainOp: partial.activeMainOp ?? null,
+    zoteroMigration: partial.zoteroMigration ?? {
+      status: 'idle',
+      progress: null,
+      lastReport: null,
+    },
   };
 }
 

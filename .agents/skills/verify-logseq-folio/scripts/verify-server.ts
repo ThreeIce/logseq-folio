@@ -34,6 +34,7 @@ const ZoteroScenarioNameSchema = Schema.Literals([
   'notes_denied',
   'rate_limit_429',
   'backoff',
+  'migration',
 ]);
 
 type ZoteroScenarioName = typeof ZoteroScenarioNameSchema.Type;
@@ -756,9 +757,176 @@ function buildZoteroRawItems(userId: string, scenario: ZoteroScenarioName, curre
     );
   }
 
+  if (scenario === 'migration') {
+    baseItems.push(
+      {
+        key: 'MIGDOC01',
+        version: baseItemVersion,
+        library,
+        data: {
+          key: 'MIGDOC01',
+          version: baseItemVersion,
+          itemType: 'journalArticle',
+          title: 'Migration Target Paper One',
+          creators: [
+            { creatorType: 'author', firstName: 'Ada', lastName: 'Lovelace' },
+            { creatorType: 'author', firstName: 'Alan', lastName: 'Turing' },
+          ],
+          abstractNote: 'Primary fixture for Zotero Local in-place migration.',
+          date: '2024-03-15',
+          url: 'https://example.org/migdoc01',
+          DOI: '10.1000/migdoc01',
+          ISBN: '',
+          citationKey: 'lovelace2024migration',
+          publicationTitle: 'Journal of Computing',
+          dateAdded: '2026-12-01T10:00:00Z',
+          dateModified: '2026-12-15T10:00:00Z',
+          tags: [
+            { tag: 'ZoteroTagA', type: 0 },
+            { tag: 'SharedTopic', type: 0 },
+            { tag: 'auto-generated-tag', type: 1 },
+          ],
+          collections: ['COL_AI'],
+        },
+      },
+      {
+        key: 'MIGNOT01',
+        version: baseItemVersion,
+        library,
+        data: {
+          key: 'MIGNOT01',
+          version: baseItemVersion,
+          itemType: 'note',
+          parentItem: 'MIGDOC01',
+          note: '<p>Migrated child note for MIGDOC01.</p>',
+          dateAdded: '2026-12-01T10:05:00Z',
+          dateModified: '2026-12-15T10:05:00Z',
+          tags: [],
+        },
+      },
+      {
+        key: 'MIGATT01',
+        version: baseItemVersion,
+        library,
+        data: {
+          key: 'MIGATT01',
+          version: baseItemVersion,
+          itemType: 'attachment',
+          parentItem: 'MIGDOC01',
+          contentType: 'application/pdf',
+          filename: 'migdoc01.pdf',
+          title: 'migdoc01.pdf',
+          dateAdded: '2026-12-01T10:01:00Z',
+          dateModified: '2026-12-15T10:01:00Z',
+          tags: [],
+          collections: [],
+        },
+      },
+      {
+        key: 'MIGHLT01',
+        version: baseItemVersion,
+        library,
+        data: {
+          key: 'MIGHLT01',
+          version: baseItemVersion,
+          itemType: 'annotation',
+          parentItem: 'MIGATT01',
+          annotationType: 'highlight',
+          annotationText: 'In-place migration preserves original page UUID and local blocks.',
+          annotationComment: 'Migration highlight note',
+          annotationPosition: JSON.stringify({ pageIndex: 1 }),
+          annotationSortIndex: '00001|000000|00001',
+          annotationColor: '#ffd400',
+          dateAdded: '2026-12-01T10:10:00Z',
+          dateModified: '2026-12-15T10:10:00Z',
+          tags: [{ tag: 'HighlightTag', type: 0 }],
+        },
+      },
+      {
+        key: 'MIGDOC02',
+        version: baseItemVersion,
+        library,
+        data: {
+          key: 'MIGDOC02',
+          version: baseItemVersion,
+          itemType: 'book',
+          title: 'Migration Target Book Two',
+          creators: [{ creatorType: 'author', firstName: 'Ada', lastName: 'Lovelace' }],
+          abstractNote: 'Second migration fixture sharing author and collection.',
+          date: '2025-07-01',
+          url: 'https://example.org/migdoc02',
+          DOI: '',
+          ISBN: '978-0-12-345678-9',
+          citationKey: 'lovelace2025book',
+          publisher: 'Analytical Press',
+          dateAdded: '2026-12-02T10:00:00Z',
+          dateModified: '2026-12-15T11:00:00Z',
+          tags: [
+            { tag: 'ZoteroTagB', type: 0 },
+            { tag: 'SharedTopic', type: 0 },
+          ],
+          collections: ['COL_UIUX'],
+        },
+      },
+      {
+        key: 'MIGNOT02',
+        version: baseItemVersion,
+        library,
+        data: {
+          key: 'MIGNOT02',
+          version: baseItemVersion,
+          itemType: 'note',
+          parentItem: 'MIGDOC02',
+          note: '<p>Migrated child note for MIGDOC02.</p>',
+          dateAdded: '2026-12-02T10:05:00Z',
+          dateModified: '2026-12-15T11:05:00Z',
+          tags: [],
+        },
+      },
+      {
+        key: 'MIGTRASH',
+        version: baseItemVersion,
+        library,
+        data: {
+          key: 'MIGTRASH',
+          version: baseItemVersion,
+          itemType: 'journalArticle',
+          title: 'Trashed Migration Item',
+          creators: [{ creatorType: 'author', firstName: 'Grace', lastName: 'Hopper' }],
+          date: '2020-01-01',
+          dateAdded: '2026-12-03T10:00:00Z',
+          dateModified: '2026-12-15T12:00:00Z',
+          tags: [],
+          collections: [],
+          deleted: 1,
+        },
+      },
+      {
+        key: 'MIGNOTE1',
+        version: baseItemVersion,
+        library,
+        data: {
+          key: 'MIGNOTE1',
+          version: baseItemVersion,
+          itemType: 'note',
+          note: '<p>Standalone note unsupported for migration.</p>',
+          dateAdded: '2026-12-04T10:00:00Z',
+          dateModified: '2026-12-15T12:30:00Z',
+          tags: [],
+          collections: [],
+        },
+      },
+    );
+  }
+
   return {
     items: baseItems,
-    parsedDates: { DOC_PAPER_1: '2017-06-12' },
+    parsedDates: {
+      DOC_PAPER_1: '2017-06-12',
+      ...(scenario === 'migration'
+        ? { MIGDOC01: '2024-03-15', MIGDOC02: '2025-07-01' }
+        : {}),
+    },
     deletedItems: isTrashedAndDeleted ? ['ATT_STANDALONE'] : [],
   };
 }
@@ -1644,7 +1812,7 @@ function handleRequest(
         writeJson(res, 400, {
           ok: false,
           error:
-            'Expected JSON body {"scenario":"default|updated|trashed_and_deleted|mid_scan_drift|account_switched|auth_403|notes_denied|rate_limit_429|backoff"}',
+            'Expected JSON body {"scenario":"default|updated|trashed_and_deleted|mid_scan_drift|account_switched|auth_403|notes_denied|rate_limit_429|backoff|migration"}',
         });
         return;
       }

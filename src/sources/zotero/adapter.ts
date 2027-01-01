@@ -101,6 +101,8 @@ export class ZoteroSourceAdapter implements SourceAdapter {
                 context.credentials.token,
                 context.configPageUuid,
               ),
+            onCollectionsRefreshed: (collections, libraryVersion) =>
+              this.catalog!.updateCachedCollections(collections, libraryVersion),
           }
         : {}),
     });

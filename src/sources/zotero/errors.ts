@@ -6,6 +6,7 @@ import {
   SourceRateLimitError,
   SourceTransientError,
   type SourceError,
+  type SourceNotFoundReason,
 } from '../types';
 
 export {
@@ -14,6 +15,7 @@ export {
   SourceRateLimitError,
   SourceTransientError,
   type SourceError,
+  type SourceNotFoundReason,
 };
 
 export const ZOTERO_SOURCE_ID = 'zotero' as const;
@@ -132,10 +134,12 @@ export function makeZoteroNotFoundError(
   remoteDocId: string,
   message = `Zotero item not found: ${remoteDocId}`,
   secrets: readonly string[] = [],
+  reason?: SourceNotFoundReason,
 ): SourceNotFoundError {
   return new SourceNotFoundError({
     sourceId: ZOTERO_SOURCE_ID,
     remoteDocId,
     message: redactText(message, secrets),
+    ...(reason !== undefined ? { reason } : {}),
   });
 }

@@ -26,6 +26,13 @@ import { SOURCE_ERROR_CODES } from '../i18n/descriptors';
 import type { SupportedLocale } from '../i18n/locale';
 import { LogseqSdk } from '../logseq/logseq-sdk';
 import { loadAnchoredReferenceIndex, loadSchemaCatalog } from '../logseq/snapshot-loader';
+import type {
+  MigrationPageFailure,
+  MigrationPrescanResult,
+  MigrationProgress,
+  MigrationReport,
+  ZoteroMigrationSessionState,
+} from '../migration/legacy-zotero-domain';
 import { createSourceRegistry, type SourceRegistryShape } from '../sources/registry';
 import {
   SourceAuthError,
@@ -53,6 +60,8 @@ import {
   type GraphSessionShape,
   type LocalSettingsAdapter,
   type OpenImportPickerResult,
+  type PrescanZoteroLocalMigrationResult,
+  type StartZoteroLocalMigrationResult,
 } from './graph-session';
 import {
   createEmptyCatalogsMap,
@@ -78,7 +87,12 @@ export type {
   ControllerSnapshot,
   ExclusiveMainOpKind,
   LocalSettingsAdapter,
+  MigrationPageFailure,
+  MigrationPrescanResult,
+  MigrationProgress,
+  MigrationReport,
   OpenImportPickerResult,
+  PrescanZoteroLocalMigrationResult,
   SaveReadwiseSourceSettingsInput,
   SaveSchemaResult,
   SaveSourceSettingsInput,
@@ -86,7 +100,9 @@ export type {
   SaveZoteroSourceSettingsInput,
   SettingsTabId,
   SourceCredentialTestResult,
+  StartZoteroLocalMigrationResult,
   UiSurfaceState,
+  ZoteroMigrationSessionState,
 };
 export { createLogseqSettingsAdapter, MainOperationBusyError };
 
@@ -121,6 +137,9 @@ export interface FolioController {
   ): Promise<ConfirmImportResult>;
   rebuildCatalogCache(sourceId: SourceId): Promise<void>;
   loadSourceCollections(sourceId: SourceId): Promise<readonly SourceCollectionOption[]>;
+  prescanZoteroLocalMigration(): Promise<PrescanZoteroLocalMigrationResult>;
+  startZoteroLocalMigration(): Promise<StartZoteroLocalMigrationResult>;
+  cancelZoteroLocalMigration(): boolean;
   dispose(): Promise<void>;
 }
 
@@ -657,6 +676,117 @@ export function createPluginController(options: PluginControllerOptions): FolioC
       return session
         ? runOrThrow(session.loadSourceCollections(sourceId), () => [])
         : Promise.resolve([]);
+    },
+
+    async prescanZoteroLocalMigration() {
+      if (disposed) {
+        return {
+          ok: false as const,
+          error: app.store.makeError(
+            SOURCE_ERROR_CODES.migrationFailed,
+            { kind: 'raw', detail: 'Controller disposed' },
+            true,
+            nowMs(),
+          ),
+        };
+      }
+      const session = app.getSession();
+      if (!session) {
+        return {
+          ok: false as const,
+          error: app.store.makeError(
+            SOURCE_ERROR_CODES.schemaNotInitialized,
+            { kind: 'schema_not_initialized' },
+            true,
+            nowMs(),
+          ),
+        };
+      }
+      const exit = await runExit(session.prescanZoteroLocalMigration());
+      if (Exit.isSuccess(exit)) {
+        return exit.value;
+      }
+      if (Exit.hasInterrupts(exit)) {
+        return {
+          ok: false as const,
+          error: app.store.makeError(
+            SOURCE_ERROR_CODES.migrationFailed,
+            { kind: 'raw', detail: 'Migration prescan interrupted' },
+            true,
+            nowMs(),
+          ),
+        };
+      }
+      const detail = redactError(Cause.squash(exit.cause));
+      return {
+        ok: false as const,
+        error: app.store.makeError(
+          SOURCE_ERROR_CODES.migrationFailed,
+          { kind: 'raw', detail },
+          true,
+          nowMs(),
+          [],
+          detail,
+        ),
+      };
+    },
+
+    async startZoteroLocalMigration() {
+      if (disposed) {
+        return {
+          ok: false as const,
+          error: app.store.makeError(
+            SOURCE_ERROR_CODES.migrationFailed,
+            { kind: 'raw', detail: 'Controller disposed' },
+            true,
+            nowMs(),
+          ),
+        };
+      }
+      const session = app.getSession();
+      if (!session) {
+        return {
+          ok: false as const,
+          error: app.store.makeError(
+            SOURCE_ERROR_CODES.schemaNotInitialized,
+            { kind: 'schema_not_initialized' },
+            true,
+            nowMs(),
+          ),
+        };
+      }
+      const exit = await runExit(session.startZoteroLocalMigration());
+      if (Exit.isSuccess(exit)) {
+        return exit.value;
+      }
+      if (Exit.hasInterrupts(exit)) {
+        return {
+          ok: false as const,
+          error: app.store.makeError(
+            SOURCE_ERROR_CODES.migrationFailed,
+            { kind: 'raw', detail: 'Migration interrupted' },
+            true,
+            nowMs(),
+          ),
+        };
+      }
+      const detail = redactError(Cause.squash(exit.cause));
+      return {
+        ok: false as const,
+        error: app.store.makeError(
+          SOURCE_ERROR_CODES.migrationFailed,
+          { kind: 'raw', detail },
+          true,
+          nowMs(),
+          [],
+          detail,
+        ),
+      };
+    },
+
+    cancelZoteroLocalMigration: () => {
+      const session = disposed ? null : app.getSession();
+      return session ? session.cancelZoteroLocalMigration() : false;
     },
 
     dispose() {

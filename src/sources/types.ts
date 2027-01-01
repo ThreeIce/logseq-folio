@@ -36,12 +36,22 @@ export class SourceTransientError extends Schema.TaggedError<SourceTransientErro
   },
 ) {}
 
+export const SourceNotFoundReasonSchema = Schema.Literals([
+  'not_found',
+  'trashed',
+  'child_item',
+  'unsupported_item_type',
+]);
+
+export type SourceNotFoundReason = typeof SourceNotFoundReasonSchema.Type;
+
 export class SourceNotFoundError extends Schema.TaggedError<SourceNotFoundError>()(
   'SourceNotFoundError',
   {
     sourceId: Schema.String,
     remoteDocId: Schema.String,
     message: Schema.String,
+    reason: Schema.optional(SourceNotFoundReasonSchema),
   },
 ) {}
 

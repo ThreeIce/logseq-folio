@@ -121,6 +121,7 @@ export default tseslint.config(
       'src/reconcile/**/*.ts',
       'src/domain/**/*.ts',
       'src/i18n/**/*.ts',
+      'src/migration/**/*.ts',
     ],
     rules: {
       'no-restricted-imports': [

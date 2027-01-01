@@ -22,6 +22,10 @@ import { redactDescriptor, type ErrorDescriptor } from '../i18n/descriptors';
 import { DEFAULT_LOCALE, resolveLocale, type SupportedLocale } from '../i18n/locale';
 import type { CapturedEditorContext } from '../logseq/reference-inserter';
 import {
+  createInitialZoteroMigrationSessionState,
+  type ZoteroMigrationSessionState,
+} from '../migration/legacy-zotero-domain';
+import {
   createInitialGraphLifecycleState,
   createInitialSourceLifecycleState,
   reduceGraphLifecycle,
@@ -53,6 +57,7 @@ export interface ControllerSnapshot {
   readonly catalogs: Readonly<Record<SourceId, CatalogSnapshotView>>;
   readonly uiSurface: UiSurfaceState;
   readonly activeMainOp: ActiveMainOperation | null;
+  readonly zoteroMigration: ZoteroMigrationSessionState;
 }
 
 export type ControllerListener = (snapshot: ControllerSnapshot) => void;
@@ -67,6 +72,7 @@ export type GraphStatePatch = Partial<
     | 'catalogs'
     | 'uiSurface'
     | 'activeMainOp'
+    | 'zoteroMigration'
   >
 >;
 
@@ -133,6 +139,7 @@ export function makeSessionStore(
       catalogs: createEmptyCatalogsMap(),
       uiSurface: { kind: 'closed' },
       activeMainOp: null,
+      zoteroMigration: createInitialZoteroMigrationSessionState(),
     };
 
     const snapshotRef = yield* SubscriptionRef.make<ControllerSnapshot>(initialSnapshot);
@@ -161,11 +168,23 @@ export function makeSessionStore(
       }
       disposed = true;
       listeners.clear();
-      if (currentSnapshot.uiSurface.kind !== 'closed' || currentSnapshot.activeMainOp !== null) {
+      if (
+        currentSnapshot.uiSurface.kind !== 'closed' ||
+        currentSnapshot.activeMainOp !== null ||
+        currentSnapshot.zoteroMigration.status === 'running'
+      ) {
         const closedSnapshot: ControllerSnapshot = {
           ...currentSnapshot,
           uiSurface: { kind: 'closed' },
           activeMainOp: null,
+          zoteroMigration:
+            currentSnapshot.zoteroMigration.status === 'running'
+              ? {
+                  ...currentSnapshot.zoteroMigration,
+                  status: 'idle',
+                  progress: null,
+                }
+              : currentSnapshot.zoteroMigration,
         };
         currentSnapshot = closedSnapshot;
         Effect.runSync(SubscriptionRef.set(snapshotRef, closedSnapshot));
@@ -257,6 +276,7 @@ export function makeSessionStore(
           catalogs,
           uiSurface: { kind: 'closed' },
           activeMainOp: null,
+          zoteroMigration: createInitialZoteroMigrationSessionState(),
         }));
       if (isGraphChanged) {
         resetWith('GRAPH_CHANGED');

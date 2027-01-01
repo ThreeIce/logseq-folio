@@ -17,6 +17,7 @@ import {
   SourceNotFoundError,
   type SourceCredentials,
   type SourceError,
+  type SourceNotFoundReason,
   type SourceSingleDocContext,
   type SourceSyncBatch,
   type SourceSyncContext,
@@ -84,6 +85,10 @@ export interface FetchZoteroSingleDocParams {
   readonly context: SourceSingleDocContext;
   readonly getCachedCollections?: () => readonly RawZoteroCollection[] | null;
   readonly ensureCollectionsLoaded?: () => Effect.Effect<void>;
+  readonly onCollectionsRefreshed?: (
+    collections: readonly RawZoteroCollection[],
+    libraryVersion?: number | null,
+  ) => Effect.Effect<void>;
 }
 
 interface AssembledBundleResult {
@@ -980,12 +985,18 @@ export function fetchZoteroSyncBatch(
 export function fetchZoteroSingleDoc(
   params: FetchZoteroSingleDocParams,
 ): Effect.Effect<RemoteDocBundle, SourceError> {
-  const { client, context, getCachedCollections, ensureCollectionsLoaded } = params;
+  const {
+    client,
+    context,
+    getCachedCollections,
+    ensureCollectionsLoaded,
+    onCollectionsRefreshed,
+  } = params;
   const apiKey = context.credentials.token;
   const secrets = buildZoteroTokenSecrets(apiKey);
   const remoteDocId = context.remoteDocId;
 
-  const evictAndFail = (): Effect.Effect<never, SourceError> =>
+  const evictAndFail = (reason: SourceNotFoundReason): Effect.Effect<never, SourceError> =>
     Effect.gen(function* () {
       const gate = context.beforeCommit ? yield* context.beforeCommit : { commit: true };
       if (gate.commit && context.catalogCoordinator) {
@@ -1000,7 +1011,7 @@ export function fetchZoteroSingleDoc(
           ),
         );
       }
-      return yield* Effect.fail(makeZoteroNotFoundError(remoteDocId, undefined, secrets));
+      return yield* Effect.fail(makeZoteroNotFoundError(remoteDocId, undefined, secrets, reason));
     });
 
   return Effect.gen(function* () {
@@ -1010,15 +1021,21 @@ export function fetchZoteroSingleDoc(
     const itemResult = yield* Effect.result(client.getItem(apiKey, userId, remoteDocId, fetchHooks));
     if (itemResult._tag === 'Failure') {
       if (itemResult.failure instanceof SourceNotFoundError) {
-        return yield* evictAndFail();
+        return yield* evictAndFail(itemResult.failure.reason ?? 'not_found');
       }
       return yield* Effect.fail(itemResult.failure);
     }
 
     const rawDoc = itemResult.success;
+    if (isZoteroTrashed(rawDoc)) {
+      return yield* evictAndFail('trashed');
+    }
     const kind = classifyZoteroItem(rawDoc);
-    if (isZoteroTrashed(rawDoc) || (kind !== 'top_item' && kind !== 'standalone_attachment')) {
-      return yield* evictAndFail();
+    if (kind === 'child_attachment' || kind === 'child_note' || kind === 'annotation') {
+      return yield* evictAndFail('child_item');
+    }
+    if (kind !== 'top_item' && kind !== 'standalone_attachment') {
+      return yield* evictAndFail('unsupported_item_type');
     }
 
     if (ensureCollectionsLoaded) {
@@ -1041,14 +1058,19 @@ export function fetchZoteroSingleDoc(
       [
         cachedCollections !== null && !hasUnknownCachedCollection
           ? Effect.succeed(cachedCollections)
-          : Effect.map(
+          : Effect.flatMap(
               client.listCollections(
                 apiKey,
                 userId,
                 {},
                 createRequestHooks({ kind: 'collections' }, secrets, context.onProgress),
               ),
-              (res) => res.items,
+              (res) =>
+                onCollectionsRefreshed
+                  ? onCollectionsRefreshed(res.items, res.libraryVersion).pipe(
+                      Effect.as(res.items),
+                    )
+                  : Effect.succeed(res.items),
             ),
         fetchChildrenForDoc(client, apiKey, userId, rawDoc, remoteDocId, childrenHooks),
       ],
@@ -1056,7 +1078,7 @@ export function fetchZoteroSingleDoc(
     );
 
     if (children.notFound) {
-      return yield* evictAndFail();
+      return yield* evictAndFail('not_found');
     }
 
     const collectionTree = buildCollectionTree(collections);
@@ -1067,7 +1089,7 @@ export function fetchZoteroSingleDoc(
       collectionTree,
     );
     if (assembled === null) {
-      return yield* evictAndFail();
+      return yield* evictAndFail('unsupported_item_type');
     }
 
     return assembled.bundle;

@@ -693,20 +693,111 @@ describe('fetchZoteroSingleDoc', () => {
   }
 
   it.each([
-    ['404', 'MISSING', () => Effect.fail(new SourceNotFoundError({ sourceId: 'zotero', remoteDocId: 'MISSING', message: '404' }))],
-    ['trashed', 'TRASHED', () => Effect.succeed(makeDoc('TRASHED', 'Old', { deleted: 1 }))],
-    ['standalone note', 'NOTE1', () => Effect.succeed(makeNote('NOTE1', null, '<p>hi</p>'))],
-  ])('fails with SourceNotFoundError and evicts for %s', async (_label, docId, getItemFn) => {
-    const { client } = createMockClient({ getItem: getItemFn });
+    [
+      '404',
+      'MISSING',
+      'not_found',
+      () =>
+        Effect.fail(
+          new SourceNotFoundError({ sourceId: 'zotero', remoteDocId: 'MISSING', message: '404' }),
+        ),
+    ],
+    ['trashed', 'TRASHED', 'trashed', () => Effect.succeed(makeDoc('TRASHED', 'Old', { deleted: 1 }))],
+    [
+      'child attachment',
+      'ATT_CHILD',
+      'child_item',
+      () => Effect.succeed(makeAttachment('ATT_CHILD', 'DOC1', 'child.pdf')),
+    ],
+    [
+      'child note',
+      'NOTE_CHILD',
+      'child_item',
+      () => Effect.succeed(makeNote('NOTE_CHILD', 'DOC1', '<p>child</p>')),
+    ],
+    [
+      'annotation',
+      'ANN_CHILD',
+      'child_item',
+      () => Effect.succeed(makeAnnotation('ANN_CHILD', 'ATT1', 'highlight', { annotationText: 'q' })),
+    ],
+    [
+      'standalone note',
+      'NOTE1',
+      'unsupported_item_type',
+      () => Effect.succeed(makeNote('NOTE1', null, '<p>hi</p>')),
+    ],
+  ])(
+    'fails with SourceNotFoundError(reason=%s) and evicts for %s',
+    async (_label, docId, expectedReason, getItemFn) => {
+      const { client } = createMockClient({ getItem: getItemFn });
+      const { coordinator, evictDoc } = makeCoordinatorSpy();
+
+      const exit = await runEffect(
+        Effect.exit(fetchZoteroSingleDoc({ client, context: makeSingleCtx(docId, coordinator) })),
+      );
+
+      const error = unwrapFailure(exit);
+      expect(error).toBeInstanceOf(SourceNotFoundError);
+      expect((error as SourceNotFoundError).reason).toBe(expectedReason);
+      expect(evictDoc).toHaveBeenCalledWith(docId);
+    },
+  );
+
+  it('skips catalog eviction when beforeCommit returns commit=false', async () => {
+    const { client } = createMockClient({
+      getItem: () =>
+        Effect.fail(
+          new SourceNotFoundError({ sourceId: 'zotero', remoteDocId: 'NOEVICT1', message: '404' }),
+        ),
+    });
     const { coordinator, evictDoc } = makeCoordinatorSpy();
 
     const exit = await runEffect(
-      Effect.exit(fetchZoteroSingleDoc({ client, context: makeSingleCtx(docId, coordinator) })),
+      Effect.exit(
+        fetchZoteroSingleDoc({
+          client,
+          context: {
+            ...makeSingleCtx('NOEVICT1', coordinator),
+            beforeCommit: Effect.succeed({ commit: false }),
+          },
+        }),
+      ),
     );
 
     const error = unwrapFailure(exit);
     expect(error).toBeInstanceOf(SourceNotFoundError);
-    expect(evictDoc).toHaveBeenCalledWith(docId);
+    expect((error as SourceNotFoundError).reason).toBe('not_found');
+    expect(evictDoc).not.toHaveBeenCalled();
+  });
+
+  it('invokes onCollectionsRefreshed when doc references an unknown cached collection key', async () => {
+    const staleCollections = [makeCollection('COL_OLD', 'Old')];
+    const freshCollections = [
+      makeCollection('COL_OLD', 'Old'),
+      makeCollection('COL_NEW', 'Fresh'),
+    ];
+    const doc = makeDoc('DOC_COL1', 'Doc with new col', { collections: ['COL_NEW'] });
+    const { client, spies } = createMockClient({
+      getItem: () => Effect.succeed(doc),
+      listCollections: () => Effect.succeed(makePaginated(freshCollections, 19)),
+      listItemChildren: () => Effect.succeed(makePaginated([], 19)),
+    });
+    const { coordinator } = makeCoordinatorSpy();
+    const onCollectionsRefreshed = vi.fn(() => Effect.void);
+
+    const bundle = await runEffect(
+      fetchZoteroSingleDoc({
+        client,
+        context: makeSingleCtx('DOC_COL1', coordinator),
+        getCachedCollections: () => staleCollections,
+        onCollectionsRefreshed,
+      }),
+    );
+
+    expect(spies.listCollections).toHaveBeenCalledTimes(1);
+    expect(onCollectionsRefreshed).toHaveBeenCalledWith(freshCollections, 19);
+    expect(bundle.doc.collections).toEqual([{ segments: ['Fresh'] }]);
   });
 
   it('fetches standalone attachment and its direct annotations', async () => {

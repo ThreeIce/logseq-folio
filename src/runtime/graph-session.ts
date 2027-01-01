@@ -58,6 +58,10 @@ import {
   type ReferenceInsertOutcome,
 } from '../logseq/reference-inserter';
 import { loadAnchoredReferenceIndex, loadSchemaCatalog } from '../logseq/snapshot-loader';
+import type {
+  MigrationPrescanResult,
+  MigrationReport,
+} from '../migration/legacy-zotero-domain';
 import type { SourceRegistryShape } from '../sources/registry';
 import {
   SourceAuthError,
@@ -76,6 +80,10 @@ import {
   type SaveZoteroSourceSettingsInput,
 } from './config-actions';
 import { executeImportRun } from './import-runner';
+import {
+  executeZoteroLocalMigration,
+  prescanZoteroLocalMigration as runZoteroLocalMigrationPrescan,
+} from './migration-runner';
 import type { ControllerSnapshot, SessionStoreShape } from './session-store';
 import {
   makeSyncScheduler,
@@ -136,6 +144,27 @@ export type OpenImportPickerResult =
       readonly descriptor: ErrorDescriptor;
       readonly rawDetail?: string;
       readonly message: string;
+    };
+
+export type PrescanZoteroLocalMigrationResult =
+  | {
+      readonly ok: true;
+      readonly result: MigrationPrescanResult;
+    }
+  | {
+      readonly ok: false;
+      readonly error: UserFacingError;
+    };
+
+export type StartZoteroLocalMigrationResult =
+  | {
+      readonly ok: true;
+      readonly report: MigrationReport;
+    }
+  | {
+      readonly ok: false;
+      readonly error: UserFacingError;
+      readonly report?: MigrationReport;
     };
 
 export interface LocalSettingsAdapter {
@@ -399,6 +428,9 @@ export interface GraphSessionShape {
   readonly loadSourceCollections: (
     sourceId: SourceId,
   ) => Effect.Effect<readonly SourceCollectionOption[], unknown>;
+  readonly prescanZoteroLocalMigration: () => Effect.Effect<PrescanZoteroLocalMigrationResult>;
+  readonly startZoteroLocalMigration: () => Effect.Effect<StartZoteroLocalMigrationResult>;
+  readonly cancelZoteroLocalMigration: () => boolean;
 }
 
 export function makeGraphSession(
@@ -2564,6 +2596,368 @@ export function makeGraphSession(
         }),
       );
 
+    const prescanZoteroLocalMigration = (): Effect.Effect<PrescanZoteroLocalMigrationResult> =>
+      runInSession(
+        Effect.gen(function* () {
+          const snap = store.getSnapshot();
+          const nowMs = yield* Clock.currentTimeMillis;
+
+          if (
+            snap.graph.status !== 'ready' ||
+            snap.configPageUuid === null ||
+            snap.graphConfig === null
+          ) {
+            return {
+              ok: false as const,
+              error: store.makeError(
+                SOURCE_ERROR_CODES.schemaNotInitialized,
+                { kind: 'schema_not_initialized' },
+                true,
+                nowMs,
+              ),
+            };
+          }
+
+          const zoteroState = snap.sources.zotero;
+          const token =
+            snap.localState !== null ? getSourceLocalToken(snap.localState, 'zotero') : '';
+          if (zoteroState.status === 'disconnected' || token.trim().length === 0) {
+            if (zoteroState.status === 'disconnected' && zoteroState.reason === 'token_invalidated') {
+              return {
+                ok: false as const,
+                error:
+                  zoteroState.lastError ??
+                  store.makeError(
+                    SOURCE_ERROR_CODES.zoteroKeyInvalid,
+                    { kind: 'zotero_key_invalid' },
+                    true,
+                    nowMs,
+                  ),
+              };
+            }
+            return {
+              ok: false as const,
+              error: store.makeError(
+                SOURCE_ERROR_CODES.sourceNotConfigured,
+                { kind: 'source_not_configured', sourceId: 'zotero' },
+                true,
+                nowMs,
+              ),
+            };
+          }
+
+          const outcome = yield* provideSdk(runZoteroLocalMigrationPrescan({ token }));
+          if (outcome.ok) {
+            return {
+              ok: true as const,
+              result: outcome.result,
+            };
+          }
+          if ('failure' in outcome) {
+            if (outcome.failure.kind === 'unsupported_graph') {
+              return {
+                ok: false as const,
+                error: store.makeError(
+                  'UNSUPPORTED_GRAPH',
+                  { kind: 'picker_unsupported_graph' },
+                  true,
+                  yield* Clock.currentTimeMillis,
+                ),
+              };
+            }
+            return {
+              ok: false as const,
+              error: outcome.failure.error,
+            };
+          }
+          return {
+            ok: false as const,
+            error: outcome.error,
+          };
+        }),
+      );
+
+    const startZoteroLocalMigration = (): Effect.Effect<StartZoteroLocalMigrationResult> =>
+      runInSession(
+        Effect.gen(function* () {
+          const initialSnap = store.getSnapshot();
+          const zoteroAdapter = deps.sourceRegistry.get('zotero');
+
+          if (writeLane.getState().kind === 'idle') {
+            const nowMs = yield* Clock.currentTimeMillis;
+            if (
+              initialSnap.graph.status !== 'ready' ||
+              initialSnap.configPageUuid === null ||
+              initialSnap.graphConfig === null
+            ) {
+              return {
+                ok: false as const,
+                error: store.makeError(
+                  SOURCE_ERROR_CODES.schemaNotInitialized,
+                  { kind: 'schema_not_initialized' },
+                  true,
+                  nowMs,
+                ),
+              };
+            }
+
+            const zoteroState = initialSnap.sources.zotero;
+            const initialToken =
+              initialSnap.localState !== null
+                ? getSourceLocalToken(initialSnap.localState, 'zotero')
+                : '';
+            if (!zoteroAdapter || zoteroState.status === 'disconnected' || initialToken.trim().length === 0) {
+              if (
+                zoteroState.status === 'disconnected' &&
+                zoteroState.reason === 'token_invalidated'
+              ) {
+                return {
+                  ok: false as const,
+                  error:
+                    zoteroState.lastError ??
+                    store.makeError(
+                      SOURCE_ERROR_CODES.zoteroKeyInvalid,
+                      { kind: 'zotero_key_invalid' },
+                      true,
+                      nowMs,
+                    ),
+                };
+              }
+              return {
+                ok: false as const,
+                error: store.makeError(
+                  SOURCE_ERROR_CODES.sourceNotConfigured,
+                  { kind: 'source_not_configured', sourceId: 'zotero' },
+                  true,
+                  nowMs,
+                ),
+              };
+            }
+          }
+
+          runSequence += 1;
+          const opNowMs = yield* Clock.currentTimeMillis;
+          const opId = `migration-${opNowMs.toString(36)}-${runSequence.toString(36)}`;
+
+          const exclusiveExit = yield* Effect.exit(
+            writeLane.runExclusive<StartZoteroLocalMigrationResult>({
+              opKind: 'migration',
+              opId,
+              task: (control) =>
+                Effect.gen(function* () {
+                  const snap = store.getSnapshot();
+                  const nowMs = yield* Clock.currentTimeMillis;
+                  if (
+                    snap.graph.status !== 'ready' ||
+                    snap.configPageUuid === null ||
+                    snap.graphConfig === null
+                  ) {
+                    return {
+                      ok: false as const,
+                      error: store.makeError(
+                        SOURCE_ERROR_CODES.schemaNotInitialized,
+                        { kind: 'schema_not_initialized' },
+                        true,
+                        nowMs,
+                      ),
+                    };
+                  }
+
+                  const adapter = deps.sourceRegistry.get('zotero');
+                  const zoteroState = snap.sources.zotero;
+                  const localStateAtStart = snap.localState;
+                  const token =
+                    localStateAtStart !== null
+                      ? getSourceLocalToken(localStateAtStart, 'zotero')
+                      : '';
+                  if (
+                    !adapter ||
+                    zoteroState.status === 'disconnected' ||
+                    localStateAtStart === null ||
+                    token.trim().length === 0
+                  ) {
+                    return {
+                      ok: false as const,
+                      error: store.makeError(
+                        SOURCE_ERROR_CODES.sourceNotConfigured,
+                        { kind: 'source_not_configured', sourceId: 'zotero' },
+                        true,
+                        nowMs,
+                      ),
+                    };
+                  }
+
+                  const configPageUuid = snap.configPageUuid;
+                  const userId = getSourceUserId(localStateAtStart, 'zotero');
+
+                  store.patch({
+                    zoteroMigration: {
+                      status: 'running',
+                      progress: {
+                        totalPages: 0,
+                        processedPages: 0,
+                        succeededCount: 0,
+                        failedCount: 0,
+                        currentPageTitle: null,
+                        currentZoteroKey: null,
+                      },
+                      lastReport: store.getSnapshot().zoteroMigration.lastReport,
+                    },
+                  });
+
+                  const outcome = yield* provideSdk(
+                    executeZoteroLocalMigration({
+                      zoteroAdapter: adapter,
+                      token,
+                      ...(userId !== null ? { userId } : {}),
+                      runId: opId,
+                      control,
+                      onProgress: (progress) => {
+                        if (!active) {
+                          return;
+                        }
+                        store.patch({
+                          zoteroMigration: {
+                            status: 'running',
+                            progress,
+                            lastReport: store.getSnapshot().zoteroMigration.lastReport,
+                          },
+                        });
+                      },
+                    }),
+                  ).pipe(
+                    Effect.onInterrupt(() =>
+                      Effect.sync(() => {
+                        if (!active) {
+                          return;
+                        }
+                        const current = store.getSnapshot().zoteroMigration;
+                        if (current.status === 'running') {
+                          store.patch({
+                            zoteroMigration: {
+                              status: 'idle',
+                              progress: null,
+                              lastReport: current.lastReport,
+                            },
+                          });
+                        }
+                      }),
+                    ),
+                  );
+
+                  if (!active) {
+                    return yield* Effect.interrupt;
+                  }
+
+                  switch (outcome.kind) {
+                    case 'completed': {
+                      store.patch({
+                        zoteroMigration: {
+                          status: 'idle',
+                          progress: null,
+                          lastReport: outcome.report,
+                        },
+                      });
+                      return {
+                        ok: true as const,
+                        report: outcome.report,
+                      };
+                    }
+
+                    case 'token_invalidated': {
+                      store.patch({
+                        zoteroMigration: {
+                          status: 'idle',
+                          progress: null,
+                          lastReport: outcome.report,
+                        },
+                      });
+                      yield* applyJobTerminalFailure(
+                        {
+                          kind: 'token_invalidated',
+                          sourceId: 'zotero',
+                          error: outcome.error,
+                        },
+                        configPageUuid,
+                        localStateAtStart,
+                      );
+                      return {
+                        ok: false as const,
+                        error: outcome.error,
+                        report: outcome.report,
+                      };
+                    }
+
+                    case 'config_missing':
+                    case 'invalid_config':
+                    case 'unsupported_graph': {
+                      store.patch({
+                        zoteroMigration: {
+                          status: 'idle',
+                          progress: null,
+                          lastReport: store.getSnapshot().zoteroMigration.lastReport,
+                        },
+                      });
+                      yield* applyJobTerminalFailure(outcome, configPageUuid, localStateAtStart);
+                      if (outcome.kind === 'unsupported_graph') {
+                        return {
+                          ok: false as const,
+                          error: store.makeError(
+                            'UNSUPPORTED_GRAPH',
+                            { kind: 'picker_unsupported_graph' },
+                            true,
+                            yield* Clock.currentTimeMillis,
+                          ),
+                        };
+                      }
+                      return {
+                        ok: false as const,
+                        error: outcome.error,
+                      };
+                    }
+                  }
+                }),
+            }),
+          );
+
+          if (Exit.isSuccess(exclusiveExit)) {
+            return exclusiveExit.value;
+          }
+          if (Exit.hasInterrupts(exclusiveExit)) {
+            return yield* Effect.interrupt;
+          }
+          const error = Cause.squash(exclusiveExit.cause);
+          if (error instanceof MainOperationBusyError) {
+            const nowMs = yield* Clock.currentTimeMillis;
+            return {
+              ok: false as const,
+              error: store.makeError(
+                error.code,
+                makeMainOpBusyDescriptor(error.activeOp),
+                true,
+                nowMs,
+              ),
+            };
+          }
+          return yield* Effect.die(error);
+        }),
+      );
+
+    const cancelZoteroLocalMigration = (): boolean => {
+      const state = writeLane.getState();
+      if (state.kind !== 'running_exclusive' || state.opKind !== 'migration') {
+        return false;
+      }
+      Effect.runFork(
+        Effect.provideService(
+          forkBg(Effect.asVoid(writeLane.cancelExclusive('migration', 'user'))),
+          Clock.Clock,
+          clock,
+        ),
+      );
+      return true;
+    };
+
     const close = (reason: 'graph_changed' | 'dispose'): Effect.Effect<void> =>
       Effect.uninterruptible(
         Effect.gen(function* () {
@@ -2599,6 +2993,9 @@ export function makeGraphSession(
       confirmImport,
       rebuildCatalogCache,
       loadSourceCollections,
+      prescanZoteroLocalMigration,
+      startZoteroLocalMigration,
+      cancelZoteroLocalMigration,
     };
   });
 }

@@ -45,6 +45,8 @@ export const SOURCE_ERROR_CODES = {
   schemaNotInitialized: 'SCHEMA_NOT_INITIALIZED',
   sourceNotConfigured: 'SOURCE_NOT_CONFIGURED',
   duplicateSourceAnchor: 'DUPLICATE_SOURCE_ANCHOR',
+  migrationFailed: 'MIGRATION_FAILED',
+  migrationRateLimited: 'MIGRATION_RATE_LIMITED',
 } as const;
 
 export type UnsupportedGraphReason = 'not_db_graph' | 'no_active_graph';

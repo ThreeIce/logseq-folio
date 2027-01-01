@@ -190,6 +190,7 @@ export class ZoteroCatalogDriver implements SourceCatalogDriver {
   private collectionsCache: ZoteroCollectionsCacheV2 | null = null;
   private collectionTree: ZoteroCollectionTree | null = null;
   private trackedConfigPageUuid: string | null = null;
+  private lastTokenFingerprint = '';
   private rawCollectionKeysComplete = false;
   private readonly rawCollectionKeysByDocId = new Map<string, readonly string[]>();
 
@@ -200,6 +201,31 @@ export class ZoteroCatalogDriver implements SourceCatalogDriver {
 
   getCachedCollections(): readonly RawZoteroCollection[] | null {
     return this.collectionsCache?.collections ?? null;
+  }
+
+  updateCachedCollections(
+    collections: readonly RawZoteroCollection[],
+    libraryVersion?: number | null,
+  ): Effect.Effect<void> {
+    return Effect.sync(() => {
+      const tokenFingerprint =
+        this.collectionsCache?.tokenFingerprint || this.lastTokenFingerprint;
+      const resolvedVersion =
+        libraryVersion !== undefined
+          ? libraryVersion
+          : (this.collectionsCache?.collectionsVersion ?? null);
+      this.collectionsCache = {
+        version: 2,
+        tokenFingerprint,
+        collections,
+        collectionsVersion: resolvedVersion,
+        ...(this.rawCollectionKeysComplete
+          ? { rawCollectionKeysByDocId: this.snapshotRawCollectionKeys() }
+          : {}),
+      };
+      this.collectionTree = buildCollectionTree(collections);
+      this.collectionsLoaded = true;
+    });
   }
 
   getKnownCollectionDocKeys(targetCollectionKeys?: ReadonlySet<string>): readonly string[] | null {
@@ -280,6 +306,9 @@ export class ZoteroCatalogDriver implements SourceCatalogDriver {
     expectedFingerprint: string,
   ): Effect.Effect<ZoteroCollectionsCacheV2 | null> {
     return Effect.gen({ self: this }, function* () {
+      if (expectedFingerprint.length > 0) {
+        this.lastTokenFingerprint = expectedFingerprint;
+      }
       const normalizedUuid =
         configPageUuid !== null && configPageUuid.trim().length > 0 ? configPageUuid : null;
       if (normalizedUuid !== null && this.trackedConfigPageUuid !== normalizedUuid) {
@@ -873,6 +902,7 @@ export class ZoteroCatalogDriver implements SourceCatalogDriver {
       this.rawCollectionKeysComplete = false;
       this.rawCollectionKeysByDocId.clear();
       this.trackedConfigPageUuid = null;
+      this.lastTokenFingerprint = '';
     });
   }
 
