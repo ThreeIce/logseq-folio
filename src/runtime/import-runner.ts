@@ -7,6 +7,7 @@ import * as Fiber from 'effect/Fiber';
 import type { CatalogCoordinator } from '../catalog/catalog-coordinator';
 import { redactError, redactText } from '../dev/redact';
 import type {
+  DuplicateAnchorConflict,
   ReferencePageIdentity,
   RemoteDocBundle,
   SourceId,
@@ -21,6 +22,7 @@ import {
 } from '../i18n/descriptors';
 import type { LogseqSdk } from '../logseq/logseq-sdk';
 import { executeDocumentMutationPlan } from '../logseq/mutation-executor';
+import { redactDuplicateConflict } from '../reconcile/duplicate-conflicts';
 import { reconcileDocument } from '../reconcile/reconcile-doc';
 import {
   SourceAuthError,
@@ -55,6 +57,12 @@ export type ImportExecutionOutcome =
       readonly page: ReferencePageIdentity;
       readonly action: 'created' | 'updated' | 'noop';
       readonly warnings: readonly SyncWarning[];
+      readonly duplicateConflicts?: readonly DuplicateAnchorConflict[];
+    }
+  | {
+      readonly kind: 'duplicate_page';
+      readonly remoteDocId: string;
+      readonly conflict: DuplicateAnchorConflict;
     }
   | { readonly kind: 'not_found'; readonly remoteDocId: string }
   | { readonly kind: 'cancelled' }
@@ -292,6 +300,14 @@ export function executeImportRun(
       warnings.push(redactWarning(warning, secrets));
     }
 
+    if (plan.rejectedByDuplicatePage !== undefined) {
+      return {
+        kind: 'duplicate_page' as const,
+        remoteDocId: params.remoteDocId,
+        conflict: redactDuplicateConflict(plan.rejectedByDuplicatePage, secrets),
+      };
+    }
+
     const execCtx = buildMutationExecutionContext(snapshot, bindings);
     const execExit = yield* Effect.exit(executeDocumentMutationPlan(plan, execCtx));
     if (Exit.isFailure(execExit)) {
@@ -350,12 +366,18 @@ export function executeImportRun(
         ? 'created'
         : 'updated';
 
+    const duplicateConflicts =
+      plan.duplicateConflicts && plan.duplicateConflicts.length > 0
+        ? plan.duplicateConflicts.map((conflict) => redactDuplicateConflict(conflict, secrets))
+        : undefined;
+
     return {
       kind: 'imported' as const,
       remoteDocId: params.remoteDocId,
       page,
       action,
       warnings,
+      ...(duplicateConflicts !== undefined ? { duplicateConflicts } : {}),
     };
   });
 }

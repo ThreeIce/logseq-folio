@@ -10,6 +10,8 @@ import type { PerGraphLocalState, SourceCursor } from '../config/local-config';
 import { redactError, redactText, redactValue } from '../dev/redact';
 import type {
   DocumentSyncError,
+  DuplicateAnchorConflict,
+  GraphSnapshot,
   SourceId,
   SyncReport,
   SyncRunPhase,
@@ -19,11 +21,18 @@ import type {
 import {
   redactDescriptor,
   redactWarning,
+  SOURCE_ERROR_CODES,
   type ProgressDescriptor,
   type SyncWarning,
 } from '../i18n/descriptors';
+import { getMessages } from '../i18n/dictionary';
+import type { SupportedLocale } from '../i18n/locale';
 import type { LogseqSdk } from '../logseq/logseq-sdk';
 import { executeDocumentMutationPlan, MutationStepError } from '../logseq/mutation-executor';
+import {
+  collectSnapshotDuplicateConflicts,
+  redactDuplicateConflict,
+} from '../reconcile/duplicate-conflicts';
 import { reconcileBatch } from '../reconcile/reconcile-batch';
 import {
   SourceAuthError,
@@ -60,6 +69,7 @@ export interface ExecuteSyncRunParams {
   readonly sourceAdapter: Pick<SourceAdapter, 'sourceId' | 'fetchSyncBatch' | 'advanceCursor'>;
   readonly localState: PerGraphLocalState;
   readonly trigger: SyncTrigger;
+  readonly locale?: SupportedLocale;
   readonly runId?: string;
   readonly control?: SyncControl;
   readonly catalogCoordinator?: CatalogCoordinator;
@@ -173,6 +183,7 @@ function buildTerminalReport(params: {
   readonly warnings?: readonly SyncWarning[];
   readonly docErrors?: readonly DocumentSyncError[];
   readonly fatalError?: UserFacingError | null;
+  readonly duplicateConflicts?: readonly DuplicateAnchorConflict[];
 }): SyncReport {
   return {
     runId: params.runId,
@@ -192,6 +203,9 @@ function buildTerminalReport(params: {
     warnings: params.warnings ?? [],
     docErrors: params.docErrors ?? [],
     fatalError: params.fatalError ?? null,
+    ...(params.duplicateConflicts && params.duplicateConflicts.length > 0
+      ? { duplicateConflicts: params.duplicateConflicts }
+      : {}),
   };
 }
 
@@ -216,15 +230,31 @@ export function executeSyncRun(
     let fullRescan = false;
     let catalogIngest: CatalogIngestSyncParams | undefined;
     let evictedDocIds: readonly string[] | undefined;
+    let loadedSnapshot: GraphSnapshot | null = null;
+    const locale: SupportedLocale = params.locale ?? 'zh-CN';
+
+    const collectRedactedDuplicateConflicts = (
+      touched?: ReadonlyMap<string, DuplicateAnchorConflict>,
+    ): readonly DuplicateAnchorConflict[] => {
+      if (loadedSnapshot === null) {
+        return [];
+      }
+      return collectSnapshotDuplicateConflicts(loadedSnapshot, sourceId, touched).map((conflict) =>
+        redactDuplicateConflict(conflict, secrets),
+      );
+    };
 
     const cancelledOutcome = (extras?: {
       readonly fetchedDocCount?: number;
       readonly admittedDocCount?: number;
       readonly warnings?: readonly SyncWarning[];
+      readonly duplicateConflicts?: readonly DuplicateAnchorConflict[];
     }): Effect.Effect<SyncExecutionOutcome> =>
       Effect.gen(function* () {
         const finishedAt = new Date(yield* Clock.currentTimeMillis).toISOString();
         const preempted = yield* isPreempted();
+        const duplicateConflicts =
+          extras?.duplicateConflicts ?? collectRedactedDuplicateConflicts();
         return {
           kind: 'completed' as const,
           report: buildTerminalReport({
@@ -235,6 +265,7 @@ export function executeSyncRun(
             status: 'cancelled',
             fullRescan,
             ...extras,
+            duplicateConflicts,
           }),
           nextCursor: prevCursor,
           preempted,
@@ -256,6 +287,7 @@ export function executeSyncRun(
             finishedAt: new Date(nowMs).toISOString(),
             status: 'failed',
             fullRescan,
+            duplicateConflicts: collectRedactedDuplicateConflicts(),
             fatalError: createRedactedUserError(
               'SYNC_UNEXPECTED_ERROR',
               { kind: 'raw', detail: unexpectedDetail },
@@ -310,6 +342,7 @@ export function executeSyncRun(
     }
 
     const { sharedConfig, snapshot, bindings } = sessionResult.session;
+    loadedSnapshot = snapshot;
     const warnings: SyncWarning[] = [...sessionResult.session.warnings];
 
     if (yield* control.shouldStopBeforeNextDoc) {
@@ -373,6 +406,7 @@ export function executeSyncRun(
             status: 'failed',
             fullRescan,
             warnings,
+            duplicateConflicts: collectRedactedDuplicateConflicts(),
             fatalError: createRedactedUserError(
               error.code,
               { kind: 'rate_limited' },
@@ -398,6 +432,7 @@ export function executeSyncRun(
             status: 'failed',
             fullRescan,
             warnings,
+            duplicateConflicts: collectRedactedDuplicateConflicts(),
             fatalError: createRedactedUserError(
               error.code,
               error.status === 429 ? { kind: 'rate_limited' } : { kind: 'raw', detail },
@@ -422,6 +457,7 @@ export function executeSyncRun(
           status: 'failed',
           fullRescan,
           warnings,
+          duplicateConflicts: collectRedactedDuplicateConflicts(),
           fatalError: createRedactedUserError(
             'SOURCE_SYNC_ERROR',
             { kind: 'raw', detail: unexpectedDetail },
@@ -558,6 +594,7 @@ export function executeSyncRun(
     const succeededDocIds = new Set<string>();
     const failedDocIds: string[] = [];
     const docErrors: DocumentSyncError[] = [];
+    const touchedConflictsByKey = new Map<string, DuplicateAnchorConflict>();
 
     let createdPages = 0;
     let updatedPages = 0;
@@ -576,6 +613,48 @@ export function executeSyncRun(
 
       for (const warning of plan.warnings) {
         warnings.push(redactWarning(warning, secrets));
+      }
+
+      if (plan.duplicateConflicts) {
+        for (const conflict of plan.duplicateConflicts) {
+          const redacted = redactDuplicateConflict({ ...conflict, touchedInRun: true }, secrets);
+          touchedConflictsByKey.set(redacted.key, redacted);
+        }
+      }
+
+      if (plan.rejectedByDuplicatePage !== undefined) {
+        const redactedPageConflict = redactDuplicateConflict(
+          { ...plan.rejectedByDuplicatePage, touchedInRun: true },
+          secrets,
+        );
+        touchedConflictsByKey.set(redactedPageConflict.key, redactedPageConflict);
+        failedDocIds.push(plan.remoteDocId);
+        const rawTitle =
+          bundleTitleByDocId.get(plan.remoteDocId) ??
+          plan.rejectedByDuplicatePage.docTitle ??
+          null;
+        const errNowMs = yield* Clock.currentTimeMillis;
+        docErrors.push({
+          sourceId: plan.sourceId,
+          remoteDocId: plan.remoteDocId,
+          title: rawTitle !== null ? redactText(rawTitle, secrets) : null,
+          code: SOURCE_ERROR_CODES.duplicateSourceAnchor,
+          rawMessage: redactText(
+            getMessages(locale).duplicateConflicts.docDuplicateErrorSummary(
+              plan.rejectedByDuplicatePage.copies.length,
+            ),
+            secrets,
+          ),
+          occurredAt: new Date(errNowMs).toISOString(),
+        });
+        processedDocs += 1;
+        params.onProgress?.({
+          phase: 'applying_mutations',
+          processedDocs,
+          totalDocs: totalPlans,
+          cancellable: true,
+        });
+        continue;
       }
 
       const execExit = yield* Effect.exit(executeDocumentMutationPlan(plan, execCtx));
@@ -650,6 +729,8 @@ export function executeSyncRun(
       failedDocIds,
     );
 
+    const duplicateConflicts = collectRedactedDuplicateConflicts(touchedConflictsByKey);
+
     if (wasCancelled) {
       const preempted = yield* isPreempted();
       return {
@@ -671,6 +752,7 @@ export function executeSyncRun(
           totalWriteCalls,
           warnings,
           docErrors,
+          duplicateConflicts,
         }),
         nextCursor: {
           ...prevCursor,
@@ -720,6 +802,7 @@ export function executeSyncRun(
         totalWriteCalls,
         warnings,
         docErrors,
+        duplicateConflicts,
       }),
       nextCursor,
       preempted: false,

@@ -28,7 +28,7 @@ import {
   serializeGraphSharedConfig,
   type GraphSharedConfigV3,
 } from '../../src/config/graph-config';
-import { makeAnchorKey } from '../../src/domain/anchors';
+import { CONTAINER_ROLES, makeAnchorKey } from '../../src/domain/anchors';
 import {
   BUILTIN_CLASS_IDENTS,
   DEFAULT_PROP_TARGETS,
@@ -1427,5 +1427,261 @@ describe('runtime/import-runner', () => {
     expect(upsertedPropKeys).toContain(DEFAULT_PROP_TARGETS.title.ident);
     expect(upsertedPropKeys).not.toContain(DEFAULT_PROP_TARGETS.publication.ident);
     expect(upsertedPropKeys).not.toContain(DEFAULT_PROP_TARGETS.summary.ident);
+  });
+
+  it('rejects duplicate page during import with 0 DB writes and returns redacted duplicate_page outcome', async () => {
+    const config = buildProvisionedConfig();
+    const dupDocAnchor = makeAnchorKey('readwise-reader', 'doc', 'doc-dup-import');
+
+    const { sdk, writeCalls } = createMockSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: CONFIG_PAGE_UUID,
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [
+        {
+          ':db/id': 801,
+          ':block/uuid': 'dup-import-page-1',
+          ':block/title': `Dup Import Page A ${TEST_TOKEN}`,
+          ':block/created-at': 1000,
+          ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.page }],
+          [INTERNAL_PROPS.sourceAnchors.ident]: [dupDocAnchor],
+        },
+        {
+          ':db/id': 802,
+          ':block/uuid': 'dup-import-page-2',
+          ':block/title': 'Dup Import Page B',
+          ':block/created-at': 2000,
+          ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.page }],
+          [INTERNAL_PROPS.sourceAnchors.ident]: [dupDocAnchor],
+        },
+      ],
+      allPages: [
+        { ':db/id': 801, ':block/uuid': 'dup-import-page-1', ':block/title': `Dup Import Page A ${TEST_TOKEN}` },
+        { ':db/id': 802, ':block/uuid': 'dup-import-page-2', ':block/title': 'Dup Import Page B' },
+      ],
+      pageTagPairs: [
+        [801, BUILTIN_CLASS_IDENTS.page],
+        [802, BUILTIN_CLASS_IDENTS.page],
+      ],
+    });
+
+    const { port } = createMemoryStoragePort();
+    const listPage = mockListPage(
+      async (_token: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
+        if (params.id === 'doc-dup-import') {
+          return {
+            count: 1,
+            nextPageCursor: null,
+            results: [
+              makeRawDoc({
+                id: 'doc-dup-import',
+                title: `Dup Import Title ${TEST_TOKEN}`,
+                notes: 'Should never be written',
+              }),
+            ],
+          };
+        }
+        return { count: 0, nextPageCursor: null, results: [] };
+      },
+    );
+
+    const stack = createTestImportStack({ listPage }, port);
+    const outcome = await executeImportRun({
+      sdk,
+      sourceAdapter: stack.sourceAdapter,
+      token: TEST_TOKEN,
+      remoteDocId: 'doc-dup-import',
+    });
+
+    expect(outcome.kind).toBe('duplicate_page');
+    if (outcome.kind === 'duplicate_page') {
+      expect(outcome.remoteDocId).toBe('doc-dup-import');
+      expect(outcome.conflict.kind).toBe('page');
+      expect(outcome.conflict.key).toBe(dupDocAnchor);
+      expect(outcome.conflict.copies.map((c) => c.uuid)).toEqual([
+        'dup-import-page-1',
+        'dup-import-page-2',
+      ]);
+      expect(outcome.conflict.docTitle).not.toContain(TEST_TOKEN);
+      expect(outcome.conflict.docTitle).toContain('[REDACTED]');
+      expect(outcome.conflict.copies[0]?.title).not.toContain(TEST_TOKEN);
+    }
+    expect(writeCalls).toHaveLength(0);
+  });
+
+  it('imports page with duplicate block and container by updating rest of page and returning redacted duplicateConflicts', async () => {
+    const config = buildProvisionedConfig();
+    const docAnchor = makeAnchorKey('readwise-reader', 'doc', 'doc-block-dup');
+    const dupHlAnchor = makeAnchorKey('readwise-reader', 'highlight', 'hl-dup-imp');
+    const okHlAnchor = makeAnchorKey('readwise-reader', 'highlight', 'hl-ok-imp');
+
+    const { sdk, writeCalls } = createMockSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: CONFIG_PAGE_UUID,
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [
+        {
+          ':db/id': 900,
+          ':block/uuid': 'imp-page-uuid',
+          ':block/title': 'Import Block Dup Page',
+          ':block/created-at': 1000,
+          ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.page }],
+          [INTERNAL_PROPS.sourceAnchors.ident]: [docAnchor],
+        },
+        {
+          ':db/id': 901,
+          ':block/uuid': 'imp-container-1',
+          ':block/title': 'Highlights',
+          ':block/created-at': 1010,
+          ':block/page': { ':db/id': 900 },
+          ':block/parent': { ':db/id': 900 },
+          [INTERNAL_PROPS.containerRole.ident]: CONTAINER_ROLES.highlights,
+        },
+        {
+          ':db/id': 902,
+          ':block/uuid': 'imp-container-2',
+          ':block/title': 'Highlights Dup',
+          ':block/created-at': 1020,
+          ':block/page': { ':db/id': 900 },
+          ':block/parent': { ':db/id': 900 },
+          [INTERNAL_PROPS.containerRole.ident]: CONTAINER_ROLES.highlights,
+        },
+        {
+          ':db/id': 910,
+          ':block/uuid': 'imp-hl-dup-1',
+          ':block/title': 'Dup HL 1',
+          ':block/created-at': 1030,
+          ':block/page': { ':db/id': 900 },
+          ':block/parent': { ':db/id': 901 },
+          [INTERNAL_PROPS.sourceAnchors.ident]: [dupHlAnchor],
+        },
+        {
+          ':db/id': 911,
+          ':block/uuid': 'imp-hl-dup-2',
+          ':block/title': 'Dup HL 2',
+          ':block/created-at': 1040,
+          ':block/page': { ':db/id': 900 },
+          ':block/parent': { ':db/id': 902 },
+          [INTERNAL_PROPS.sourceAnchors.ident]: [dupHlAnchor],
+        },
+        {
+          ':db/id': 912,
+          ':block/uuid': 'imp-hl-ok',
+          ':block/title': 'Old OK HL',
+          ':block/created-at': 1050,
+          ':block/page': { ':db/id': 900 },
+          ':block/parent': { ':db/id': 901 },
+          [INTERNAL_PROPS.sourceAnchors.ident]: [okHlAnchor],
+        },
+      ],
+      allPages: [
+        { ':db/id': 900, ':block/uuid': 'imp-page-uuid', ':block/title': 'Import Block Dup Page' },
+      ],
+      pageTagPairs: [[900, BUILTIN_CLASS_IDENTS.page]],
+    });
+
+    const { port } = createMemoryStoragePort();
+    const listPage = mockListPage(
+      async (_token: string, params: ReaderListParams = {}): Promise<ReaderListPageResponse> => {
+        if (params.id === 'doc-block-dup') {
+          return {
+            count: 1,
+            nextPageCursor: null,
+            results: [
+              makeRawDoc({
+                id: 'doc-block-dup',
+                title: 'Import Block Dup Page',
+                summary: 'Fresh summary',
+              }),
+            ],
+          };
+        }
+        if (params.category === 'highlight') {
+          return {
+            count: 3,
+            nextPageCursor: null,
+            results: [
+              {
+                id: 'hl-dup-imp',
+                category: 'highlight',
+                parent_id: 'doc-block-dup',
+                content: `Dup highlight text ${TEST_TOKEN}`,
+                notes: '',
+                tags: {},
+                url: 'https://read.readwise.io/read/hl-dup-imp',
+                location_offset: 10,
+                created_at: '2026-12-07T09:00:00.000Z',
+                updated_at: '2026-12-07T10:00:00.000Z',
+              },
+              {
+                id: 'hl-ok-imp',
+                category: 'highlight',
+                parent_id: 'doc-block-dup',
+                content: 'Updated OK HL',
+                notes: '',
+                tags: {},
+                url: 'https://read.readwise.io/read/hl-ok-imp',
+                location_offset: 20,
+                created_at: '2026-12-07T09:01:00.000Z',
+                updated_at: '2026-12-07T10:00:00.000Z',
+              },
+              {
+                id: 'hl-new-imp',
+                category: 'highlight',
+                parent_id: 'doc-block-dup',
+                content: 'Blocked New HL',
+                notes: '',
+                tags: {},
+                url: 'https://read.readwise.io/read/hl-new-imp',
+                location_offset: 30,
+                created_at: '2026-12-07T09:02:00.000Z',
+                updated_at: '2026-12-07T10:00:00.000Z',
+              },
+            ],
+          };
+        }
+        return { count: 0, nextPageCursor: null, results: [] };
+      },
+    );
+
+    const stack = createTestImportStack({ listPage }, port);
+    const outcome = await executeImportRun({
+      sdk,
+      sourceAdapter: stack.sourceAdapter,
+      token: TEST_TOKEN,
+      remoteDocId: 'doc-block-dup',
+    });
+
+    expect(outcome.kind).toBe('imported');
+    if (outcome.kind !== 'imported') {
+      return;
+    }
+
+    expect(outcome.action).toBe('updated');
+    expect(outcome.page.uuid).toBe('imp-page-uuid');
+    expect(outcome.duplicateConflicts).toHaveLength(2);
+    expect(outcome.duplicateConflicts?.map((c) => c.kind)).toEqual(['block', 'container']);
+    expect(outcome.duplicateConflicts?.[0]?.snippet).not.toContain(TEST_TOKEN);
+    expect(outcome.duplicateConflicts?.[0]?.snippet).toContain('[REDACTED]');
+
+    expect(
+      writeCalls.some(
+        (c) => c.method === 'updateBlock' && c.args[0] === 'imp-hl-ok' && c.args[1] === 'Updated OK HL',
+      ),
+    ).toBe(true);
+    expect(
+      writeCalls.some((c) => c.args[0] === 'imp-hl-dup-1' || c.args[0] === 'imp-hl-dup-2'),
+    ).toBe(false);
+    expect(
+      writeCalls.some((c) => c.method === 'insertBlock' && c.args[1] === 'Blocked New HL'),
+    ).toBe(false);
   });
 });

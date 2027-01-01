@@ -33,7 +33,13 @@ import {
   PUBLIC_TAG_SLOTS,
   TAG_SPECS,
 } from '../../src/domain/schema-specs';
-import { formatUserError } from '../../src/i18n/dictionary';
+import type { DuplicateAnchorConflict } from '../../src/domain/types';
+import { SOURCE_ERROR_CODES } from '../../src/i18n/descriptors';
+import { formatUserError, getMessages } from '../../src/i18n/dictionary';
+import {
+  createInitialSourceLifecycleState,
+  reduceSourceLifecycle,
+} from '../../src/runtime/fsm';
 import {
   createLogseqSettingsAdapter,
   createPluginController,
@@ -1844,5 +1850,637 @@ describe('runtime/controller', () => {
     expect(snapAfter.graph.status).toBe('unsupported_graph');
     expect(snapAfter.sources['readwise-reader'].status).toBe('disconnected');
     await controller.dispose();
+  });
+
+  it('notifies closed-panel sync summaries with poll dedup, manual always-notify, severity distinction, and panel-open suppression', async () => {
+    const { fixture } = createProvisionedGraphFixture('graph-sync-notify');
+    const cfgUuid = fixture.configPage!.uuid;
+    const dupPageAnchor = makeAnchorKey('readwise-reader', 'doc', 'doc-dup-page');
+    const dupBlockAnchor = makeAnchorKey('readwise-reader', 'highlight', 'hl-dup-block');
+    const okPageAnchor = makeAnchorKey('readwise-reader', 'doc', 'doc-ok-page');
+
+    fixture.anchoredEntities = [
+      {
+        ':db/id': 700,
+        ':block/uuid': 'ok-page-uuid',
+        ':block/title': 'OK Page',
+        ':block/created-at': 1000,
+        ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.page }],
+        [INTERNAL_PROPS.sourceAnchors.ident]: [okPageAnchor],
+      },
+      {
+        ':db/id': 710,
+        ':block/uuid': 'hl-dup-1',
+        ':block/title': 'HL Copy 1',
+        ':block/created-at': 1010,
+        ':block/page': { ':db/id': 700 },
+        ':block/parent': { ':db/id': 700 },
+        [INTERNAL_PROPS.sourceAnchors.ident]: [dupBlockAnchor],
+      },
+      {
+        ':db/id': 711,
+        ':block/uuid': 'hl-dup-2',
+        ':block/title': 'HL Copy 2',
+        ':block/created-at': 1020,
+        ':block/page': { ':db/id': 700 },
+        ':block/parent': { ':db/id': 700 },
+        [INTERNAL_PROPS.sourceAnchors.ident]: [dupBlockAnchor],
+      },
+    ];
+
+    const local = makeLocalGraphState({
+      readwise: { accessToken: 'rw_notify_token', connected: true },
+    });
+    const env = createMockControllerEnv(fixture, makeSettingsV2({ [cfgUuid]: local }));
+    env.sdk.App.getUserConfigs = vi.fn(async () => ({ preferredLanguage: 'zh-CN' }) as never);
+    const showMsgSpy = env.sdk.UI.showMsg as ReturnType<typeof vi.fn>;
+
+    let mode: 'empty' | 'fatal' | 'auth' | 'doc_and_dup' = 'empty';
+    const listPage = mockListPage(async (_token: string, params?: ReaderListParams): Promise<ReaderListPageResponse> => {
+      if (mode === 'fatal') {
+        throw makeReadwiseTransientError('Temporary 503', { status: 503 });
+      }
+      if (mode === 'auth') {
+        throw makeReadwiseAuthError('Invalid token');
+      }
+      if (mode === 'doc_and_dup' && params?.updatedAfter) {
+        return {
+          count: 2,
+          nextPageCursor: null,
+          results: [
+            {
+              id: 'doc-dup-page',
+              category: 'article',
+              location: 'later',
+              parent_id: null,
+              title: 'Dup Page Doc',
+              notes: 'Note',
+              tags: {},
+              saved_at: '2026-12-05T10:00:00.000Z',
+              updated_at: '2026-12-05T10:01:00.000Z',
+            },
+            {
+              id: 'doc-fail-write',
+              category: 'article',
+              location: 'later',
+              parent_id: null,
+              title: 'Write Fail Doc',
+              notes: 'Note',
+              tags: {},
+              saved_at: '2026-12-05T10:00:00.000Z',
+              updated_at: '2026-12-05T10:02:00.000Z',
+            },
+          ],
+        };
+      }
+      return { count: 0, nextPageCursor: null, results: [] };
+    });
+
+    const origCreatePage = env.sdk.Editor.createPage;
+    env.sdk.Editor.createPage = vi.fn(async (title: string, props?: unknown, opts?: unknown) => {
+      if (title === 'Write Fail Doc') {
+        throw new Error('Write failure');
+      }
+      return origCreatePage(title, props as never, opts as never);
+    }) as typeof env.sdk.Editor.createPage;
+
+    const controller = createTestController({
+      sdk: env.sdk,
+      readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
+      settingsAdapter: env.settingsAdapter,
+    });
+
+    await controller.boot();
+
+    controller.openSettingsPanel('sync');
+    await controller.triggerSync('readwise-reader', 'poll');
+    expect(showMsgSpy).not.toHaveBeenCalled();
+
+    controller.closeUiSurface();
+    await controller.triggerSync('readwise-reader', 'poll');
+    expect(showMsgSpy).toHaveBeenCalledTimes(1);
+    expect(showMsgSpy).toHaveBeenLastCalledWith(
+      getMessages('zh-CN').duplicateConflicts.syncSummaryOnlyDuplicates('Readwise', 1),
+      'warning',
+    );
+
+    await controller.triggerSync('readwise-reader', 'poll');
+    expect(showMsgSpy).toHaveBeenCalledTimes(1);
+
+    await controller.triggerSync('readwise-reader', 'manual');
+    expect(showMsgSpy).toHaveBeenCalledTimes(2);
+    expect(showMsgSpy).toHaveBeenLastCalledWith(
+      getMessages('zh-CN').duplicateConflicts.syncSummaryOnlyDuplicates('Readwise', 1),
+      'warning',
+    );
+
+    fixture.anchoredEntities.push(
+      {
+        ':db/id': 720,
+        ':block/uuid': 'dup-page-1',
+        ':block/title': 'Dup Page A',
+        ':block/created-at': 1000,
+        ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.page }],
+        [INTERNAL_PROPS.sourceAnchors.ident]: [dupPageAnchor],
+      },
+      {
+        ':db/id': 721,
+        ':block/uuid': 'dup-page-2',
+        ':block/title': 'Dup Page B',
+        ':block/created-at': 2000,
+        ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.page }],
+        [INTERNAL_PROPS.sourceAnchors.ident]: [dupPageAnchor],
+      },
+    );
+    mode = 'doc_and_dup';
+    await controller.triggerSync('readwise-reader', 'poll');
+    expect(showMsgSpy).toHaveBeenCalledTimes(3);
+    expect(showMsgSpy).toHaveBeenLastCalledWith(
+      getMessages('zh-CN').duplicateConflicts.syncSummaryMixed('Readwise', 1, 2),
+      'error',
+    );
+
+    mode = 'fatal';
+    await controller.triggerSync('readwise-reader', 'poll');
+    expect(showMsgSpy).toHaveBeenCalledTimes(4);
+    expect(showMsgSpy).toHaveBeenLastCalledWith(
+      getMessages('zh-CN').duplicateConflicts.syncSummaryFatal('Readwise'),
+      'error',
+    );
+
+    mode = 'empty';
+    fixture.anchoredEntities = [];
+    await controller.triggerSync('readwise-reader', 'poll');
+    expect(showMsgSpy).toHaveBeenCalledTimes(4);
+
+    mode = 'auth';
+    await controller.triggerSync('readwise-reader', 'poll');
+    expect(showMsgSpy).toHaveBeenCalledTimes(5);
+    expect(showMsgSpy).toHaveBeenLastCalledWith(
+      getMessages('zh-CN').duplicateConflicts.syncSummaryFatal('Readwise'),
+      'error',
+    );
+    expect(controller.getSnapshot().sources['readwise-reader'].status).toBe('disconnected');
+
+    await controller.dispose();
+  });
+
+  it('handles confirmImport duplicate_page (picker stays open, 0 writes, no extra toast) and block duplicate (closes picker, inserts ref, fires T1 toast, records importDuplicateConflicts)', async () => {
+    const { fixture } = createProvisionedGraphFixture('graph-import-dups');
+    const cfgUuid = fixture.configPage!.uuid;
+    const dupPageAnchor = makeAnchorKey('readwise-reader', 'doc', 'doc-imp-dup-page');
+    const okPageAnchor = makeAnchorKey('readwise-reader', 'doc', 'doc-imp-block-dup');
+    const dupHlAnchor = makeAnchorKey('readwise-reader', 'highlight', 'hl-imp-dup-1');
+
+    fixture.anchoredEntities = [
+      {
+        ':db/id': 801,
+        ':block/uuid': 'imp-dup-page-1',
+        ':block/title': 'Dup Page One',
+        ':block/created-at': 1000,
+        ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.page }],
+        [INTERNAL_PROPS.sourceAnchors.ident]: [dupPageAnchor],
+      },
+      {
+        ':db/id': 802,
+        ':block/uuid': 'imp-dup-page-2',
+        ':block/title': 'Dup Page Two',
+        ':block/created-at': 2000,
+        ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.page }],
+        [INTERNAL_PROPS.sourceAnchors.ident]: [dupPageAnchor],
+      },
+      {
+        ':db/id': 810,
+        ':block/uuid': 'imp-ok-page-uuid',
+        ':block/title': 'Page With Dup Block',
+        ':block/created-at': 1000,
+        ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.page }],
+        [INTERNAL_PROPS.sourceAnchors.ident]: [okPageAnchor],
+      },
+      {
+        ':db/id': 811,
+        ':block/uuid': 'imp-hl-copy-1',
+        ':block/title': 'HL Copy 1',
+        ':block/created-at': 1010,
+        ':block/page': { ':db/id': 810 },
+        ':block/parent': { ':db/id': 810 },
+        [INTERNAL_PROPS.sourceAnchors.ident]: [dupHlAnchor],
+      },
+      {
+        ':db/id': 812,
+        ':block/uuid': 'imp-hl-copy-2',
+        ':block/title': 'HL Copy 2',
+        ':block/created-at': 1020,
+        ':block/page': { ':db/id': 810 },
+        ':block/parent': { ':db/id': 810 },
+        [INTERNAL_PROPS.sourceAnchors.ident]: [dupHlAnchor],
+      },
+    ];
+
+    const local = makeLocalGraphState({
+      readwise: { accessToken: 'rw_import_dups_token', connected: true },
+    });
+    const env = createMockControllerEnv(fixture, makeSettingsV2({ [cfgUuid]: local }));
+    env.sdk.App.getUserConfigs = vi.fn(async () => ({ preferredLanguage: 'zh-CN' }) as never);
+    const showMsgSpy = env.sdk.UI.showMsg as ReturnType<typeof vi.fn>;
+
+    const listPage = mockListPage(async (_token: string, params?: ReaderListParams): Promise<ReaderListPageResponse> => {
+      if (params?.id === 'doc-imp-dup-page') {
+        return {
+          count: 1,
+          nextPageCursor: null,
+          results: [
+            {
+              id: 'doc-imp-dup-page',
+              category: 'article',
+              location: 'later',
+              parent_id: null,
+              title: 'Dup Page Remote',
+              notes: '',
+              tags: {},
+              saved_at: '2026-12-07T09:00:00.000Z',
+              updated_at: '2026-12-07T10:00:00.000Z',
+            },
+          ],
+        };
+      }
+      if (params?.id === 'doc-imp-block-dup') {
+        return {
+          count: 1,
+          nextPageCursor: null,
+          results: [
+            {
+              id: 'doc-imp-block-dup',
+              category: 'article',
+              location: 'later',
+              parent_id: null,
+              title: 'Page With Dup Block',
+              summary: 'Fresh summary',
+              notes: '',
+              tags: {},
+              saved_at: '2026-12-07T09:00:00.000Z',
+              updated_at: '2026-12-07T10:00:00.000Z',
+            },
+          ],
+        };
+      }
+      if (params?.category === 'highlight') {
+        return {
+          count: 1,
+          nextPageCursor: null,
+          results: [
+            {
+              id: 'hl-imp-dup-1',
+              category: 'highlight',
+              parent_id: 'doc-imp-block-dup',
+              content: 'Updated duplicate highlight',
+              notes: '',
+              tags: {},
+              url: 'https://read.readwise.io/read/hl-imp-dup-1',
+              location_offset: 10,
+              created_at: '2026-12-07T09:00:00.000Z',
+              updated_at: '2026-12-07T10:00:00.000Z',
+            },
+          ],
+        };
+      }
+      return { count: 0, nextPageCursor: null, results: [] };
+    });
+
+    const controller = createTestController({
+      sdk: env.sdk,
+      readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
+      settingsAdapter: env.settingsAdapter,
+    });
+
+    await controller.boot();
+    expect((await controller.openImportPicker('readwise-reader')).ok).toBe(true);
+    expect(controller.getSnapshot().uiSurface.kind).toBe('import_picker');
+
+    env.graphWriteCalls.length = 0;
+    const dupPageRes = await controller.confirmImport('readwise-reader', 'doc-imp-dup-page');
+    expect(dupPageRes.ok).toBe(false);
+    if (!dupPageRes.ok) {
+      expect(dupPageRes.kind).toBe('duplicate_page');
+      expect(dupPageRes.descriptor.kind).toBe('import_duplicate_page');
+    }
+    expect(controller.getSnapshot().uiSurface.kind).toBe('import_picker');
+    expect(env.graphWriteCalls).toHaveLength(0);
+    expect(showMsgSpy).not.toHaveBeenCalled();
+
+    const sourceAfterPageDup = controller.getSnapshot().sources['readwise-reader'];
+    expect(sourceAfterPageDup.status).toBe('idle');
+    if (sourceAfterPageDup.status === 'idle') {
+      expect(sourceAfterPageDup.importDuplicateConflicts?.map((c) => c.key)).toEqual([
+        dupPageAnchor,
+      ]);
+    }
+
+    const blockDupRes = await controller.confirmImport('readwise-reader', 'doc-imp-block-dup');
+    expect(blockDupRes.ok).toBe(true);
+    if (blockDupRes.ok) {
+      expect(blockDupRes.duplicateConflicts).toHaveLength(1);
+      expect(blockDupRes.duplicateConflicts?.[0]?.key).toBe(dupHlAnchor);
+    }
+    expect(controller.getSnapshot().uiSurface).toEqual({ kind: 'closed' });
+    expect(env.graphWriteCalls.some((c) => c.startsWith('insertAtEditingCursor:'))).toBe(true);
+    expect(showMsgSpy).toHaveBeenCalledTimes(1);
+    expect(showMsgSpy).toHaveBeenLastCalledWith(
+      getMessages('zh-CN').duplicateConflicts.importBlockSkipToast('Page With Dup Block', 1),
+      'warning',
+    );
+
+    const sourceAfterBlockDup = controller.getSnapshot().sources['readwise-reader'];
+    if (sourceAfterBlockDup.status === 'idle') {
+      expect(sourceAfterBlockDup.importDuplicateConflicts?.map((c) => c.key)).toEqual([
+        dupPageAnchor,
+        dupHlAnchor,
+      ]);
+    }
+
+    fixture.anchoredEntities = fixture.anchoredEntities.filter((e) => e[':db/id'] !== 802);
+    expect((await controller.openImportPicker('readwise-reader')).ok).toBe(true);
+    const resolvedPageImport = await controller.confirmImport(
+      'readwise-reader',
+      'doc-imp-dup-page',
+    );
+    expect(resolvedPageImport.ok).toBe(true);
+    const sourceAfterResolve = controller.getSnapshot().sources['readwise-reader'];
+    if (sourceAfterResolve.status === 'idle') {
+      expect(sourceAfterResolve.importDuplicateConflicts?.map((c) => c.key)).toEqual([dupHlAnchor]);
+    }
+
+    fixture.anchoredEntities = fixture.anchoredEntities.filter((e) => e[':db/id'] !== 812);
+    await controller.triggerSync('readwise-reader', 'manual');
+    const sourceAfterSync = controller.getSnapshot().sources['readwise-reader'];
+    if (sourceAfterSync.status === 'idle') {
+      expect(sourceAfterSync.importDuplicateConflicts).toBeUndefined();
+      expect(sourceAfterSync.lastReport?.duplicateConflicts).toBeUndefined();
+    }
+
+    await controller.dispose();
+  });
+
+  it('preserves, merges, resolves, and clears importDuplicateConflicts across FSM source transitions', () => {
+    const conflictA: DuplicateAnchorConflict = {
+      kind: 'page',
+      sourceId: 'readwise-reader',
+      key: makeAnchorKey('readwise-reader', 'doc', 'doc-a'),
+      remoteDocId: 'doc-a',
+      docTitle: 'Doc A',
+      copies: [
+        { entityId: 1, uuid: 'u1', title: 'Doc A 1', isPage: true },
+        { entityId: 2, uuid: 'u2', title: 'Doc A 2', isPage: true },
+      ],
+    };
+    const conflictB: DuplicateAnchorConflict = {
+      kind: 'block',
+      sourceId: 'readwise-reader',
+      key: makeAnchorKey('readwise-reader', 'highlight', 'hl-b'),
+      blockRole: 'highlight',
+      copies: [
+        { entityId: 3, uuid: 'u3', title: 'HL 1', isPage: false },
+        { entityId: 4, uuid: 'u4', title: 'HL 2', isPage: false },
+      ],
+    };
+
+    let state = createInitialSourceLifecycleState();
+    state = reduceSourceLifecycle(state, { type: 'SOURCE_CONNECTED', nextPollAt: null });
+    state = reduceSourceLifecycle(state, {
+      type: 'SOURCE_IMPORT_STARTED',
+      activeImport: {
+        importId: 'imp-1',
+        remoteDocId: 'doc-a',
+        title: 'Doc A',
+        phase: 'fetching_doc',
+        startedAt: '2026-12-07T10:00:00.000Z',
+      },
+    });
+    state = reduceSourceLifecycle(state, {
+      type: 'SOURCE_IMPORT_COMPLETED',
+      nextPollAt: null,
+      duplicateConflicts: [conflictA],
+    });
+    expect(state.status).toBe('idle');
+    if (state.status !== 'idle') {
+      return;
+    }
+    expect(state.importDuplicateConflicts).toEqual([conflictA]);
+
+    state = reduceSourceLifecycle(state, { type: 'SOURCE_QUEUED', trigger: 'poll' });
+    expect(state.status === 'queued' && state.importDuplicateConflicts).toEqual([conflictA]);
+    state = reduceSourceLifecycle(state, { type: 'SOURCE_DEQUEUED', nextPollAt: null });
+    expect(state.status === 'idle' && state.importDuplicateConflicts).toEqual([conflictA]);
+    state = reduceSourceLifecycle(state, {
+      type: 'SOURCE_SCHEDULE_UPDATED',
+      nextPollAt: '2026-12-07T10:30:00.000Z',
+    });
+    expect(state.status === 'idle' && state.importDuplicateConflicts).toEqual([conflictA]);
+    state = reduceSourceLifecycle(state, {
+      type: 'SOURCE_SYNC_STARTED',
+      run: {
+        runId: 's1',
+        trigger: 'poll',
+        phase: 'loading_snapshot',
+        startedAt: '2026-12-07T10:01:00.000Z',
+        processedDocs: 0,
+        totalDocs: 0,
+        cancellable: true,
+      },
+    });
+    expect(state.status === 'syncing' && state.importDuplicateConflicts).toEqual([conflictA]);
+    state = reduceSourceLifecycle(state, { type: 'SOURCE_SYNC_PROGRESS', processedDocs: 1 });
+    expect(state.status === 'syncing' && state.importDuplicateConflicts).toEqual([conflictA]);
+    state = reduceSourceLifecycle(state, { type: 'SOURCE_SYNC_PREEMPTED' });
+    expect(state.status === 'idle' && state.importDuplicateConflicts).toEqual([conflictA]);
+
+    state = reduceSourceLifecycle(state, {
+      type: 'SOURCE_IMPORT_STARTED',
+      activeImport: {
+        importId: 'imp-2',
+        remoteDocId: 'doc-b',
+        title: 'Doc B',
+        phase: 'fetching_doc',
+        startedAt: '2026-12-07T10:02:00.000Z',
+      },
+    });
+    state = reduceSourceLifecycle(state, {
+      type: 'SOURCE_IMPORT_PROGRESS',
+      phase: 'writing_graph',
+    });
+    expect(state.status === 'importing' && state.importDuplicateConflicts).toEqual([conflictA]);
+    state = reduceSourceLifecycle(state, {
+      type: 'SOURCE_IMPORT_COMPLETED',
+      nextPollAt: null,
+      duplicateConflicts: [conflictB],
+      resolvedDocKey: makeAnchorKey('readwise-reader', 'doc', 'doc-a'),
+    });
+    expect(state.status === 'idle' && state.importDuplicateConflicts).toEqual([conflictB]);
+
+    state = reduceSourceLifecycle(state, {
+      type: 'SOURCE_SYNC_STARTED',
+      run: {
+        runId: 's2',
+        trigger: 'manual',
+        phase: 'loading_snapshot',
+        startedAt: '2026-12-07T10:03:00.000Z',
+        processedDocs: 0,
+        totalDocs: 0,
+        cancellable: true,
+      },
+    });
+    state = reduceSourceLifecycle(state, {
+      type: 'SOURCE_SYNC_COMPLETED',
+      nextPollAt: null,
+      report: {
+        runId: 's2',
+        trigger: 'manual',
+        startedAt: '2026-12-07T10:03:00.000Z',
+        finishedAt: '2026-12-07T10:03:01.000Z',
+        status: 'success',
+        fullRescan: false,
+        fetchedDocCount: 0,
+        admittedDocCount: 0,
+        createdPages: 0,
+        updatedPages: 0,
+        noOpDocs: 0,
+        createdBlocks: 0,
+        updatedBlocks: 0,
+        totalWriteCalls: 0,
+        warnings: [],
+        docErrors: [],
+        fatalError: null,
+      },
+    });
+    expect(state.status === 'idle' && state.importDuplicateConflicts).toBeUndefined();
+
+    state = reduceSourceLifecycle(state, {
+      type: 'SOURCE_IMPORT_STARTED',
+      activeImport: {
+        importId: 'imp-3',
+        remoteDocId: 'doc-a',
+        title: 'Doc A',
+        phase: 'fetching_doc',
+        startedAt: '2026-12-07T10:04:00.000Z',
+      },
+    });
+    state = reduceSourceLifecycle(state, {
+      type: 'SOURCE_IMPORT_COMPLETED',
+      nextPollAt: null,
+      duplicateConflicts: [conflictA],
+    });
+    expect(state.status === 'idle' && state.importDuplicateConflicts).toEqual([conflictA]);
+    state = reduceSourceLifecycle(state, {
+      type: 'SOURCE_SYNC_STARTED',
+      run: {
+        runId: 's-cancel',
+        trigger: 'manual',
+        phase: 'checking_auth',
+        startedAt: '2026-12-07T10:04:10.000Z',
+        processedDocs: 0,
+        totalDocs: 0,
+        cancellable: true,
+      },
+    });
+    state = reduceSourceLifecycle(state, {
+      type: 'SOURCE_SYNC_COMPLETED',
+      nextPollAt: null,
+      report: {
+        runId: 's-cancel',
+        trigger: 'manual',
+        startedAt: '2026-12-07T10:04:10.000Z',
+        finishedAt: '2026-12-07T10:04:11.000Z',
+        status: 'cancelled',
+        fullRescan: false,
+        fetchedDocCount: 0,
+        admittedDocCount: 0,
+        createdPages: 0,
+        updatedPages: 0,
+        noOpDocs: 0,
+        createdBlocks: 0,
+        updatedBlocks: 0,
+        totalWriteCalls: 0,
+        warnings: [],
+        docErrors: [],
+        fatalError: null,
+      },
+    });
+    expect(state.status === 'idle' && state.importDuplicateConflicts).toEqual([conflictA]);
+
+    const blockConflictForDocA = {
+      kind: 'block' as const,
+      sourceId: 'readwise-reader' as const,
+      key: makeAnchorKey('readwise-reader', 'highlight', 'hl-a1'),
+      remoteDocId: 'doc-a',
+      blockRole: 'highlight' as const,
+      docTitle: 'Doc A',
+      copies: [
+        { entityId: 21, uuid: 'b1', title: 'H1', isPage: false, pageTitle: 'Doc A' },
+        { entityId: 22, uuid: 'b2', title: 'H1', isPage: false, pageTitle: 'Other' },
+      ],
+    };
+    state = reduceSourceLifecycle(state, {
+      type: 'SOURCE_IMPORT_STARTED',
+      activeImport: {
+        importId: 'imp-3b',
+        remoteDocId: 'doc-a',
+        title: 'Doc A',
+        phase: 'fetching_doc',
+        startedAt: '2026-12-07T10:04:20.000Z',
+      },
+    });
+    state = reduceSourceLifecycle(state, {
+      type: 'SOURCE_IMPORT_COMPLETED',
+      nextPollAt: null,
+      duplicateConflicts: [blockConflictForDocA],
+      resolvedDocKey: makeAnchorKey('readwise-reader', 'doc', 'doc-a'),
+    });
+    expect(state.status === 'idle' && state.importDuplicateConflicts).toEqual([blockConflictForDocA]);
+    state = reduceSourceLifecycle(state, {
+      type: 'SOURCE_IMPORT_STARTED',
+      activeImport: {
+        importId: 'imp-3c',
+        remoteDocId: 'doc-a',
+        title: 'Doc A',
+        phase: 'fetching_doc',
+        startedAt: '2026-12-07T10:04:30.000Z',
+      },
+    });
+    state = reduceSourceLifecycle(state, {
+      type: 'SOURCE_IMPORT_COMPLETED',
+      nextPollAt: null,
+      resolvedDocKey: makeAnchorKey('readwise-reader', 'doc', 'doc-a'),
+    });
+    expect(state.status === 'idle' && state.importDuplicateConflicts).toBeUndefined();
+
+    state = reduceSourceLifecycle(state, {
+      type: 'SOURCE_IMPORT_STARTED',
+      activeImport: {
+        importId: 'imp-3d',
+        remoteDocId: 'doc-a',
+        title: 'Doc A',
+        phase: 'fetching_doc',
+        startedAt: '2026-12-07T10:04:40.000Z',
+      },
+    });
+    state = reduceSourceLifecycle(state, {
+      type: 'SOURCE_IMPORT_COMPLETED',
+      nextPollAt: null,
+      duplicateConflicts: [conflictA],
+    });
+    expect(state.status === 'idle' && state.importDuplicateConflicts).toEqual([conflictA]);
+    state = reduceSourceLifecycle(state, { type: 'SOURCE_CONNECTED', nextPollAt: null });
+    expect(state.status === 'idle' && state.importDuplicateConflicts).toBeUndefined();
+
+    state = reduceSourceLifecycle(state, {
+      type: 'SOURCE_TOKEN_INVALIDATED',
+      error: {
+        code: SOURCE_ERROR_CODES.duplicateSourceAnchor,
+        descriptor: { kind: 'token_invalid' },
+        recoverable: true,
+        occurredAt: '2026-12-07T10:05:00.000Z',
+      },
+    });
+    expect(state.status).toBe('disconnected');
   });
 });

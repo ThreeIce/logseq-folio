@@ -1,6 +1,8 @@
+import { parseAnchorKey } from '../domain/anchors';
 import type {
   ActiveImportState,
   ActiveSyncRunState,
+  DuplicateAnchorConflict,
   GraphLifecycleState,
   ImportRunPhase,
   SourceDisconnectedReason,
@@ -94,8 +96,59 @@ export type SourceLifecycleEvent =
       readonly title?: string;
       readonly detail?: ProgressDescriptor;
     }
-  | { readonly type: 'SOURCE_IMPORT_COMPLETED'; readonly nextPollAt: string | null }
+  | {
+      readonly type: 'SOURCE_IMPORT_COMPLETED';
+      readonly nextPollAt: string | null;
+      readonly duplicateConflicts?: readonly DuplicateAnchorConflict[];
+      readonly resolvedDocKey?: string;
+    }
   | { readonly type: 'SOURCE_SCHEDULE_UPDATED'; readonly nextPollAt: string | null };
+
+function preserveImportDuplicateConflicts(
+  conflicts: readonly DuplicateAnchorConflict[] | undefined,
+): { readonly importDuplicateConflicts?: readonly DuplicateAnchorConflict[] } {
+  return conflicts !== undefined && conflicts.length > 0
+    ? { importDuplicateConflicts: conflicts }
+    : {};
+}
+
+function matchesResolvedDocKey(
+  conflict: DuplicateAnchorConflict,
+  resolvedDocKey: string,
+): boolean {
+  if (conflict.key === resolvedDocKey || conflict.remoteDocId === resolvedDocKey) {
+    return true;
+  }
+  const parsed = parseAnchorKey(resolvedDocKey);
+  return (
+    parsed !== null &&
+    parsed.kind === 'doc' &&
+    conflict.sourceId === parsed.source &&
+    conflict.remoteDocId === parsed.remoteId
+  );
+}
+
+function mergeImportDuplicateConflicts(
+  existing: readonly DuplicateAnchorConflict[] | undefined,
+  incoming: readonly DuplicateAnchorConflict[] | undefined,
+  resolvedDocKey: string | undefined,
+): readonly DuplicateAnchorConflict[] | undefined {
+  const merged = new Map<string, DuplicateAnchorConflict>();
+  if (existing) {
+    for (const conflict of existing) {
+      if (resolvedDocKey !== undefined && matchesResolvedDocKey(conflict, resolvedDocKey)) {
+        continue;
+      }
+      merged.set(conflict.key, conflict);
+    }
+  }
+  if (incoming) {
+    for (const conflict of incoming) {
+      merged.set(conflict.key, conflict);
+    }
+  }
+  return merged.size > 0 ? Array.from(merged.values()) : undefined;
+}
 
 export function createInitialGraphLifecycleState(): GraphLifecycleState {
   return { status: 'booting', graphKey: null };
@@ -259,6 +312,7 @@ export function reduceSourceLifecycle(
         status: 'queued',
         trigger: event.trigger,
         lastReport: state.lastReport,
+        ...preserveImportDuplicateConflicts(state.importDuplicateConflicts),
       };
 
     case 'SOURCE_DEQUEUED':
@@ -269,6 +323,7 @@ export function reduceSourceLifecycle(
         status: 'idle',
         nextPollAt: event.nextPollAt,
         lastReport: state.lastReport,
+        ...preserveImportDuplicateConflicts(state.importDuplicateConflicts),
       };
 
     case 'SOURCE_SYNC_STARTED':
@@ -279,6 +334,7 @@ export function reduceSourceLifecycle(
         status: 'syncing',
         run: event.run,
         lastReport: state.lastReport,
+        ...preserveImportDuplicateConflicts(state.importDuplicateConflicts),
       };
 
     case 'SOURCE_SYNC_PROGRESS':
@@ -305,6 +361,9 @@ export function reduceSourceLifecycle(
         status: 'idle',
         nextPollAt: event.nextPollAt,
         lastReport: event.report,
+        ...(event.report.status === 'cancelled' && event.report.duplicateConflicts === undefined
+          ? preserveImportDuplicateConflicts(state.importDuplicateConflicts)
+          : {}),
       };
 
     case 'SOURCE_SYNC_PREEMPTED':
@@ -315,6 +374,7 @@ export function reduceSourceLifecycle(
         status: 'idle',
         nextPollAt: null,
         lastReport: state.lastReport,
+        ...preserveImportDuplicateConflicts(state.importDuplicateConflicts),
       };
 
     case 'SOURCE_IMPORT_STARTED':
@@ -325,6 +385,7 @@ export function reduceSourceLifecycle(
         status: 'importing',
         activeImport: event.activeImport,
         lastReport: state.lastReport,
+        ...preserveImportDuplicateConflicts(state.importDuplicateConflicts),
       };
 
     case 'SOURCE_IMPORT_PROGRESS': {
@@ -349,15 +410,22 @@ export function reduceSourceLifecycle(
       };
     }
 
-    case 'SOURCE_IMPORT_COMPLETED':
+    case 'SOURCE_IMPORT_COMPLETED': {
       if (state.status !== 'importing') {
         return state;
       }
+      const nextConflicts = mergeImportDuplicateConflicts(
+        state.importDuplicateConflicts,
+        event.duplicateConflicts,
+        event.resolvedDocKey,
+      );
       return {
         status: 'idle',
         nextPollAt: event.nextPollAt,
         lastReport: state.lastReport,
+        ...preserveImportDuplicateConflicts(nextConflicts),
       };
+    }
 
     case 'SOURCE_SCHEDULE_UPDATED':
       if (state.status !== 'idle') {

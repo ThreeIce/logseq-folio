@@ -19,7 +19,7 @@ import {
   type PerGraphLocalState,
   type ReadwiseLocalState,
 } from '../../src/config/local-config';
-import { makeAnchorKey } from '../../src/domain/anchors';
+import { CONTAINER_ROLES, makeAnchorKey } from '../../src/domain/anchors';
 import {
   BUILTIN_CLASS_IDENTS,
   DEFAULT_PROP_TARGETS,
@@ -30,6 +30,8 @@ import {
   TAG_SPECS,
 } from '../../src/domain/schema-specs';
 import type { GraphSnapshot, RemoteDocumentMeta } from '../../src/domain/types';
+import { SOURCE_ERROR_CODES } from '../../src/i18n/descriptors';
+import type { SupportedLocale } from '../../src/i18n/locale';
 import type { ReadwiseSyncCatalogPayload } from '../../src/sources/readwise/catalog-driver';
 import {
   makeReadwiseAuthError,
@@ -90,6 +92,7 @@ function executeSyncRun(params: {
   readonly readerClient: Pick<ReaderHttpClient, 'listPage'>;
   readonly localState: PerGraphLocalState;
   readonly trigger: ExecuteSyncRunParams['trigger'];
+  readonly locale?: SupportedLocale;
   readonly runId?: string;
   readonly control?: SyncControl;
   readonly now?: () => number;
@@ -103,6 +106,7 @@ function executeSyncRun(params: {
     sourceAdapter,
     localState: params.localState,
     trigger: params.trigger,
+    ...(params.locale !== undefined ? { locale: params.locale } : {}),
     runId: params.runId,
     control: params.control,
     onProgress: params.onProgress,
@@ -1428,5 +1432,347 @@ describe('runtime/sync-runner', () => {
       (c) => c.args[1] === DEFAULT_PROP_TARGETS['reader-url'].ident,
     );
     expect(readerUrlWrites).toHaveLength(0);
+  });
+
+  it('rejects duplicate page with 0 writes, records DUPLICATE_SOURCE_ANCHOR and pendingRetryDocIds, and isolates healthy docs', async () => {
+    const config = buildDefaultProvisionedConfig();
+    const ruleHash = computeAdmissionRuleHash('readwise-reader', config);
+    const dupDocAnchor = makeAnchorKey('readwise-reader', 'doc', 'doc-dup');
+
+    const { sdk, writeCalls } = createMockRuntimeSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: 'cfg-page-uuid',
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [
+        {
+          ':db/id': 501,
+          ':block/uuid': 'dup-page-uuid-1',
+          ':block/title': 'Duplicate Page Copy A rw_secret_abc123456789',
+          ':block/created-at': 1000,
+          ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.page }],
+          [INTERNAL_PROPS.sourceAnchors.ident]: [dupDocAnchor],
+        },
+        {
+          ':db/id': 502,
+          ':block/uuid': 'dup-page-uuid-2',
+          ':block/title': 'Duplicate Page Copy B',
+          ':block/created-at': 2000,
+          ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.page }],
+          [INTERNAL_PROPS.sourceAnchors.ident]: [dupDocAnchor],
+        },
+      ],
+      allPages: [
+        { ':db/id': 501, ':block/uuid': 'dup-page-uuid-1', ':block/title': 'Duplicate Page Copy A rw_secret_abc123456789' },
+        { ':db/id': 502, ':block/uuid': 'dup-page-uuid-2', ':block/title': 'Duplicate Page Copy B' },
+      ],
+      pageTagPairs: [
+        [501, BUILTIN_CLASS_IDENTS.page],
+        [502, BUILTIN_CLASS_IDENTS.page],
+      ],
+    });
+
+    const docs: RawReaderItem[] = [
+      makeRawDoc({
+        id: 'doc-dup',
+        title: 'Duplicate Doc rw_secret_abc123456789',
+        notes: 'Should not write',
+        updated_at: '2026-12-05T10:01:00.000Z',
+      }),
+      makeRawDoc({
+        id: 'doc-healthy',
+        title: 'Healthy Doc',
+        notes: 'Healthy note',
+        updated_at: '2026-12-05T10:02:00.000Z',
+      }),
+    ];
+
+    const listPage = mockListPage(async (_token: string, params?: ReaderListParams): Promise<ReaderListPageResponse> => {
+      if (params?.updatedAfter) {
+        return { count: docs.length, nextPageCursor: null, results: docs };
+      }
+      return { count: 0, nextPageCursor: null, results: [] };
+    });
+
+    const outcome = await executeSyncRun({
+      sdk,
+      readerClient: { listPage },
+      localState: makeLocalState({
+        cursor: {
+          kind: 'readwise-reader',
+          lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
+          lastAdmissionRuleHash: ruleHash,
+          pendingRetryDocIds: [],
+          lastSuccessAt: '2026-12-05T09:00:00.000Z',
+        },
+      }),
+      trigger: 'manual',
+      locale: 'en',
+      now: () => Date.parse('2026-12-05T10:10:00.000Z'),
+    });
+
+    expect(outcome.kind).toBe('completed');
+    if (outcome.kind !== 'completed' || outcome.nextCursor.kind !== 'readwise-reader') {
+      return;
+    }
+
+    expect(outcome.report.status).toBe('partial_failure');
+    expect(outcome.report.docErrors).toHaveLength(1);
+    expect(outcome.report.docErrors[0]?.code).toBe(SOURCE_ERROR_CODES.duplicateSourceAnchor);
+    expect(outcome.report.docErrors[0]?.remoteDocId).toBe('doc-dup');
+    expect(outcome.report.docErrors[0]?.title).toContain('[REDACTED]');
+    expect(outcome.report.docErrors[0]?.title).not.toContain('rw_secret_abc123456789');
+    expect(outcome.report.docErrors[0]?.rawMessage).toContain('2 duplicate pages');
+    expect(outcome.nextCursor.pendingRetryDocIds).toEqual(['doc-dup']);
+    expect(outcome.nextCursor.lastUpdatedAfter).toBe('2026-12-05T10:02:00.000Z');
+
+    expect(outcome.report.duplicateConflicts).toHaveLength(1);
+    const conflict = outcome.report.duplicateConflicts?.[0];
+    expect(conflict?.kind).toBe('page');
+    expect(conflict?.key).toBe(dupDocAnchor);
+    expect(conflict?.touchedInRun).toBe(true);
+    expect(conflict?.docTitle).not.toContain('rw_secret_abc123456789');
+    expect(conflict?.copies.map((c) => c.uuid)).toEqual(['dup-page-uuid-1', 'dup-page-uuid-2']);
+    expect(conflict?.copies[0]?.title).toContain('[REDACTED]');
+
+    const touchedDupTargets = writeCalls.filter((call) =>
+      call.args.some(
+        (arg) => arg === 'dup-page-uuid-1' || arg === 'dup-page-uuid-2' || arg === 501 || arg === 502,
+      ),
+    );
+    expect(touchedDupTargets).toHaveLength(0);
+    expect(writeCalls.some((c) => c.method === 'createPage' && c.args[0] === 'Healthy Doc')).toBe(
+      true,
+    );
+  });
+
+  it('skips duplicate block and container while updating rest of page and surfaces untouched full-graph duplicates', async () => {
+    const config = buildDefaultProvisionedConfig();
+    const ruleHash = computeAdmissionRuleHash('readwise-reader', config);
+    const activeDocAnchor = makeAnchorKey('readwise-reader', 'doc', 'doc-active');
+    const dupHlAnchor = makeAnchorKey('readwise-reader', 'highlight', 'hl-dup');
+    const healthyHlAnchor = makeAnchorKey('readwise-reader', 'highlight', 'hl-ok');
+    const untouchedPageAnchor = makeAnchorKey('readwise-reader', 'doc', 'doc-untouched');
+    const untouchedBlockAnchor = makeAnchorKey('readwise-reader', 'doc-note', 'note-untouched');
+
+    const { sdk, writeCalls } = createMockRuntimeSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: 'cfg-page-uuid',
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [
+        {
+          ':db/id': 600,
+          ':block/uuid': 'active-page-uuid',
+          ':block/title': 'Active Page',
+          ':block/created-at': 1000,
+          ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.page }],
+          [INTERNAL_PROPS.sourceAnchors.ident]: [activeDocAnchor],
+        },
+        {
+          ':db/id': 601,
+          ':block/uuid': 'container-hl-1',
+          ':block/title': 'Highlights',
+          ':block/created-at': 1010,
+          ':block/page': { ':db/id': 600 },
+          ':block/parent': { ':db/id': 600 },
+          [INTERNAL_PROPS.containerRole.ident]: CONTAINER_ROLES.highlights,
+        },
+        {
+          ':db/id': 602,
+          ':block/uuid': 'container-hl-2',
+          ':block/title': 'Highlights Copy',
+          ':block/created-at': 1020,
+          ':block/page': { ':db/id': 600 },
+          ':block/parent': { ':db/id': 600 },
+          [INTERNAL_PROPS.containerRole.ident]: CONTAINER_ROLES.highlights,
+        },
+        {
+          ':db/id': 610,
+          ':block/uuid': 'hl-dup-uuid-1',
+          ':block/title': 'Old Dup Highlight A',
+          ':block/created-at': 1030,
+          ':block/page': { ':db/id': 600 },
+          ':block/parent': { ':db/id': 601 },
+          [INTERNAL_PROPS.sourceAnchors.ident]: [dupHlAnchor],
+        },
+        {
+          ':db/id': 611,
+          ':block/uuid': 'hl-dup-uuid-2',
+          ':block/title': 'Old Dup Highlight B',
+          ':block/created-at': 1040,
+          ':block/page': { ':db/id': 600 },
+          ':block/parent': { ':db/id': 602 },
+          [INTERNAL_PROPS.sourceAnchors.ident]: [dupHlAnchor],
+        },
+        {
+          ':db/id': 612,
+          ':block/uuid': 'hl-ok-uuid',
+          ':block/title': 'Old Healthy Highlight',
+          ':block/created-at': 1050,
+          ':block/page': { ':db/id': 600 },
+          ':block/parent': { ':db/id': 601 },
+          [INTERNAL_PROPS.sourceAnchors.ident]: [healthyHlAnchor],
+        },
+        {
+          ':db/id': 701,
+          ':block/uuid': 'untouched-page-1',
+          ':block/title': 'Untouched Page A',
+          ':block/created-at': 1000,
+          ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.page }],
+          [INTERNAL_PROPS.sourceAnchors.ident]: [untouchedPageAnchor],
+        },
+        {
+          ':db/id': 702,
+          ':block/uuid': 'untouched-page-2',
+          ':block/title': 'Untouched Page B',
+          ':block/created-at': 2000,
+          ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.page }],
+          [INTERNAL_PROPS.sourceAnchors.ident]: [untouchedPageAnchor],
+        },
+        {
+          ':db/id': 710,
+          ':block/uuid': 'untouched-block-1',
+          ':block/title': 'Untouched Note Copy A',
+          ':block/created-at': 1000,
+          ':block/page': { ':db/id': 701 },
+          ':block/parent': { ':db/id': 701 },
+          [INTERNAL_PROPS.sourceAnchors.ident]: [untouchedBlockAnchor],
+        },
+        {
+          ':db/id': 711,
+          ':block/uuid': 'untouched-block-2',
+          ':block/title': 'Untouched Note Copy B',
+          ':block/created-at': 2000,
+          ':block/page': { ':db/id': 701 },
+          ':block/parent': { ':db/id': 701 },
+          [INTERNAL_PROPS.sourceAnchors.ident]: [untouchedBlockAnchor],
+        },
+      ],
+      allPages: [
+        { ':db/id': 600, ':block/uuid': 'active-page-uuid', ':block/title': 'Active Page' },
+        { ':db/id': 701, ':block/uuid': 'untouched-page-1', ':block/title': 'Untouched Page A' },
+        { ':db/id': 702, ':block/uuid': 'untouched-page-2', ':block/title': 'Untouched Page B' },
+      ],
+      pageTagPairs: [
+        [600, BUILTIN_CLASS_IDENTS.page],
+        [701, BUILTIN_CLASS_IDENTS.page],
+        [702, BUILTIN_CLASS_IDENTS.page],
+      ],
+    });
+
+    const listPage = mockListPage(async (_token: string, params?: ReaderListParams): Promise<ReaderListPageResponse> => {
+      if (params?.updatedAfter) {
+        return {
+          count: 4,
+          nextPageCursor: null,
+          results: [
+            makeRawDoc({
+              id: 'doc-active',
+              title: 'Active Page Updated',
+              summary: 'Updated summary',
+              notes: '',
+              updated_at: '2026-12-05T10:05:00.000Z',
+            }),
+            {
+              id: 'hl-dup',
+              category: 'highlight',
+              parent_id: 'doc-active',
+              content: 'Updated Dup Highlight',
+              notes: '',
+              tags: {},
+              url: 'https://read.readwise.io/read/hl-dup',
+              location_offset: 10,
+              created_at: '2026-12-05T10:00:00.000Z',
+              updated_at: '2026-12-05T10:05:00.000Z',
+            },
+            {
+              id: 'hl-ok',
+              category: 'highlight',
+              parent_id: 'doc-active',
+              content: 'Updated Healthy Highlight',
+              notes: '',
+              tags: {},
+              url: 'https://read.readwise.io/read/hl-ok',
+              location_offset: 20,
+              created_at: '2026-12-05T10:01:00.000Z',
+              updated_at: '2026-12-05T10:05:00.000Z',
+            },
+            {
+              id: 'hl-new',
+              category: 'highlight',
+              parent_id: 'doc-active',
+              content: 'New Highlight Blocked By Dup Container',
+              notes: '',
+              tags: {},
+              url: 'https://read.readwise.io/read/hl-new',
+              location_offset: 30,
+              created_at: '2026-12-05T10:02:00.000Z',
+              updated_at: '2026-12-05T10:05:00.000Z',
+            },
+          ],
+        };
+      }
+      return { count: 0, nextPageCursor: null, results: [] };
+    });
+
+    const outcome = await executeSyncRun({
+      sdk,
+      readerClient: { listPage },
+      localState: makeLocalState({
+        cursor: {
+          kind: 'readwise-reader',
+          lastUpdatedAfter: '2026-12-05T09:00:00.000Z',
+          lastAdmissionRuleHash: ruleHash,
+          pendingRetryDocIds: [],
+          lastSuccessAt: '2026-12-05T09:00:00.000Z',
+        },
+      }),
+      trigger: 'manual',
+    });
+
+    expect(outcome.kind).toBe('completed');
+    if (outcome.kind !== 'completed') {
+      return;
+    }
+
+    expect(outcome.report.status).toBe('success');
+    expect(outcome.report.docErrors).toHaveLength(0);
+
+    const conflicts = outcome.report.duplicateConflicts ?? [];
+    expect(conflicts.map((c) => c.key)).toEqual([
+      untouchedPageAnchor,
+      'readwise-reader:container:600:highlights',
+      untouchedBlockAnchor,
+      dupHlAnchor,
+    ]);
+    expect(conflicts.find((c) => c.key === dupHlAnchor)?.touchedInRun).toBe(true);
+    expect(
+      conflicts.find((c) => c.key === 'readwise-reader:container:600:highlights')?.touchedInRun,
+    ).toBe(true);
+    expect(conflicts.find((c) => c.key === untouchedPageAnchor)?.touchedInRun).toBeUndefined();
+    expect(conflicts.find((c) => c.key === untouchedBlockAnchor)?.touchedInRun).toBeUndefined();
+
+    expect(
+      writeCalls.some(
+        (c) => c.method === 'updateBlock' && c.args[0] === 'hl-ok-uuid' && c.args[1] === 'Updated Healthy Highlight',
+      ),
+    ).toBe(true);
+    expect(
+      writeCalls.some(
+        (c) => c.args[0] === 'hl-dup-uuid-1' || c.args[0] === 'hl-dup-uuid-2',
+      ),
+    ).toBe(false);
+    expect(
+      writeCalls.some(
+        (c) => c.method === 'insertBlock' && c.args[1] === 'New Highlight Blocked By Dup Container',
+      ),
+    ).toBe(false);
   });
 });

@@ -7,13 +7,14 @@ import type {
 import { describe, expect, it, vi } from 'vitest';
 import { createDefaultGraphConfig, type GraphSharedConfigV3 } from '../../src/config/graph-config';
 import type { LocalPluginSettingsV2 } from '../../src/config/local-config';
-import { makeAnchorKey } from '../../src/domain/anchors';
+import { CONTAINER_ROLES, makeAnchorKey } from '../../src/domain/anchors';
 import {
   BUILTIN_CLASS_IDENTS,
   DEFAULT_PROP_TARGETS,
   INTERNAL_PROPS,
   TAG_SPECS,
 } from '../../src/domain/schema-specs';
+import { SOURCE_ERROR_CODES } from '../../src/i18n/descriptors';
 import * as Clock from 'effect/Clock';
 import * as Duration from 'effect/Duration';
 import * as Effect from 'effect/Effect';
@@ -2569,5 +2570,198 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
     expect(syncHl.props.get(DEFAULT_PROP_TARGETS['reader-url'].ident)).toBe(
       'https://read.readwise.io/read/hl_sync_toggle',
     );
+  });
+
+  it('7. Duplicate anchor protection across Sync & Import: isolates failures, notifies closed panel, and self-heals after deleting extra copy', async () => {
+    const db = new InMemoryLogseqDb('graph-v2-dup-anchors');
+    const reader = new MockReaderServer();
+    reader.upsert({
+      id: 'doc_dup_target',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Duplicate Target Article',
+      summary: 'Summary v1',
+      notes: 'Note v1',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+    reader.upsert({
+      id: 'hl_dup_target',
+      parent_id: 'doc_dup_target',
+      category: 'highlight',
+      content: 'Highlight v1',
+      notes: '',
+      url: 'https://read.readwise.io/read/hl_dup_target',
+      location_offset: 10,
+      created_at: '2026-12-05T09:00:00.000Z',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+    reader.upsert({
+      id: 'hl_healthy',
+      parent_id: 'doc_dup_target',
+      category: 'highlight',
+      content: 'Healthy Highlight v1',
+      notes: '',
+      url: 'https://read.readwise.io/read/hl_healthy',
+      location_offset: 20,
+      created_at: '2026-12-05T09:01:00.000Z',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+    reader.upsert({
+      id: 'doc_other_healthy',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Other Healthy Article',
+      summary: 'Other v1',
+      notes: 'Other note',
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+
+    const harness = createE2eHarness(db, reader);
+    await bootAndInitDefault(harness);
+    await harness.controller.triggerSync('readwise-reader', 'manual');
+
+    const docAnchor = makeAnchorKey('readwise-reader', 'doc', 'doc_dup_target');
+    const hlAnchor = makeAnchorKey('readwise-reader', 'highlight', 'hl_dup_target');
+    const okHlAnchor = makeAnchorKey('readwise-reader', 'highlight', 'hl_healthy');
+    const originalPage = db.findByAnchor(docAnchor)[0]!;
+    const duplicatePage = db.createUserPage('Duplicate Target Article (Copy)', {
+      tagIdents: [TAG_SPECS.reference.defaultIdent],
+    });
+    duplicatePage.props.set(INTERNAL_PROPS.sourceAnchors.ident, [docAnchor]);
+
+    reader.upsert({
+      id: 'doc_dup_target',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Duplicate Target Article',
+      summary: 'Summary v2',
+      notes: 'Note v1',
+      updated_at: '2026-12-05T10:05:00.000Z',
+    });
+    reader.upsert({
+      id: 'doc_other_healthy',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Other Healthy Article',
+      summary: 'Other v2',
+      notes: 'Other note',
+      updated_at: '2026-12-05T10:05:00.000Z',
+    });
+
+    db.uiMessages.length = 0;
+    const dupPageSync = await harness.controller.triggerSync('readwise-reader', 'poll');
+    expect(dupPageSync?.kind).toBe('completed');
+    if (dupPageSync?.kind === 'completed' && dupPageSync.nextCursor.kind === 'readwise-reader') {
+      expect(dupPageSync.report.status).toBe('partial_failure');
+      expect(dupPageSync.report.docErrors).toHaveLength(1);
+      expect(dupPageSync.report.docErrors[0]?.code).toBe(SOURCE_ERROR_CODES.duplicateSourceAnchor);
+      expect(dupPageSync.report.duplicateConflicts?.map((c) => c.key)).toEqual([docAnchor]);
+      expect(dupPageSync.nextCursor.pendingRetryDocIds).toEqual(['doc_dup_target']);
+    }
+    expect(originalPage.props.get(DEFAULT_PROP_TARGETS.summary.ident)).toBe('Summary v1');
+    expect(duplicatePage.props.has(DEFAULT_PROP_TARGETS.summary.ident)).toBe(false);
+    expect(
+      db
+        .findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_other_healthy'))[0]
+        ?.props.get(DEFAULT_PROP_TARGETS.summary.ident),
+    ).toBe('Other v2');
+    expect(db.uiMessages).toHaveLength(1);
+    expect(db.uiMessages[0]?.status).toBe('error');
+
+    const editorPage = db.createUserPage('Daily Notes');
+    const editorBlock = db.addLocalBlock(editorPage.uuid, 'Reading ');
+    db.editingBlockUuid = editorBlock.uuid;
+    db.editingCursorPos = editorBlock.title.length;
+
+    expect((await harness.controller.openImportPicker('readwise-reader')).ok).toBe(true);
+    db.resetCounters();
+    const dupPageImport = await harness.controller.confirmImport(
+      'readwise-reader',
+      'doc_dup_target',
+    );
+    expect(dupPageImport.ok).toBe(false);
+    if (!dupPageImport.ok) {
+      expect(dupPageImport.kind).toBe('duplicate_page');
+      expect(dupPageImport.descriptor.kind).toBe('import_duplicate_page');
+    }
+    expect(db.counters.total).toBe(0);
+    expect(harness.controller.getSnapshot().uiSurface.kind).toBe('import_picker');
+    expect(db.uiMessages).toHaveLength(1);
+
+    db.entitiesById.delete(duplicatePage.id);
+    db.entitiesByUuid.delete(duplicatePage.uuid);
+
+    const healSync = await harness.controller.triggerSync('readwise-reader', 'manual');
+    expect(healSync?.kind).toBe('completed');
+    if (healSync?.kind === 'completed' && healSync.nextCursor.kind === 'readwise-reader') {
+      expect(healSync.report.status).toBe('success');
+      expect(healSync.report.duplicateConflicts).toBeUndefined();
+      expect(healSync.nextCursor.pendingRetryDocIds).toEqual([]);
+    }
+    expect(originalPage.props.get(DEFAULT_PROP_TARGETS.summary.ident)).toBe('Summary v2');
+
+    const hlContainer = db.findContainersOnPage(originalPage.id, CONTAINER_ROLES.highlights)[0]!;
+    const dupHlCopy = db.addLocalBlock(hlContainer.uuid, 'Highlight v1 copy');
+    dupHlCopy.props.set(INTERNAL_PROPS.sourceAnchors.ident, [hlAnchor]);
+
+    reader.upsert({
+      id: 'hl_dup_target',
+      parent_id: 'doc_dup_target',
+      category: 'highlight',
+      content: 'Highlight v2',
+      notes: '',
+      url: 'https://read.readwise.io/read/hl_dup_target',
+      location_offset: 10,
+      created_at: '2026-12-05T09:00:00.000Z',
+      updated_at: '2026-12-05T10:10:00.000Z',
+    });
+    reader.upsert({
+      id: 'hl_healthy',
+      parent_id: 'doc_dup_target',
+      category: 'highlight',
+      content: 'Healthy Highlight v2',
+      notes: '',
+      url: 'https://read.readwise.io/read/hl_healthy',
+      location_offset: 20,
+      created_at: '2026-12-05T09:01:00.000Z',
+      updated_at: '2026-12-05T10:10:00.000Z',
+    });
+
+    db.uiMessages.length = 0;
+    expect((await harness.controller.openImportPicker('readwise-reader')).ok).toBe(true);
+    const blockDupImport = await harness.controller.confirmImport(
+      'readwise-reader',
+      'doc_dup_target',
+    );
+    expect(blockDupImport.ok).toBe(true);
+    if (blockDupImport.ok) {
+      expect(blockDupImport.duplicateConflicts?.map((c) => c.key)).toEqual([hlAnchor]);
+    }
+    expect(harness.controller.getSnapshot().uiSurface).toEqual({ kind: 'closed' });
+    expect(editorBlock.title).toContain(`[[${originalPage.uuid}]]`);
+    expect(db.findByAnchor(okHlAnchor)[0]?.title).toBe('Healthy Highlight v2');
+    expect(db.findByAnchor(hlAnchor).map((b) => b.title)).toEqual([
+      'Highlight v1',
+      'Highlight v1 copy',
+    ]);
+    expect(db.uiMessages).toHaveLength(1);
+    expect(db.uiMessages[0]?.status).toBe('warning');
+
+    db.deleteBlockSubtree(dupHlCopy.uuid);
+    const finalSync = await harness.controller.triggerSync('readwise-reader', 'manual');
+    expect(finalSync?.kind).toBe('completed');
+    if (finalSync?.kind === 'completed') {
+      expect(finalSync.report.status).toBe('success');
+      expect(finalSync.report.duplicateConflicts).toBeUndefined();
+    }
+    const finalSource = harness.controller.getSnapshot().sources['readwise-reader'];
+    if (finalSource.status === 'idle') {
+      expect(finalSource.importDuplicateConflicts).toBeUndefined();
+    }
+    await harness.controller.dispose();
   });
 });

@@ -27,11 +27,14 @@ import {
   type ZoteroLocalState,
 } from '../config/local-config';
 import { redactError } from '../dev/redact';
+import { makeAnchorKey } from '../domain/anchors';
 import {
   SOURCE_IDS,
+  type DuplicateAnchorConflict,
   type GraphSchemaCatalog,
   type ReferencePageIdentity,
   type SourceId,
+  type SyncReport,
   type SyncTrigger,
   type UserFacingError,
 } from '../domain/types';
@@ -44,6 +47,7 @@ import {
   formatErrorDescriptor,
   formatUnsupportedGraphReason,
   formatUserError,
+  getMessages,
 } from '../i18n/dictionary';
 import type { SupportedLocale } from '../i18n/locale';
 import { loadSharedConfig, saveSharedConfig } from '../logseq/config-page-repo';
@@ -98,6 +102,7 @@ export type ConfirmImportResult =
       readonly action: 'created' | 'updated' | 'noop';
       readonly insertOutcome: ReferenceInsertOutcome;
       readonly warnings: readonly SyncWarning[];
+      readonly duplicateConflicts?: readonly DuplicateAnchorConflict[];
     }
   | {
       readonly ok: false;
@@ -106,6 +111,7 @@ export type ConfirmImportResult =
         | 'cancelled'
         | 'transient_error'
         | 'unavailable'
+        | 'duplicate_page'
         | GraphJobTerminalFailure['kind'];
       readonly descriptor: ErrorDescriptor;
       readonly rawDetail?: string;
@@ -384,6 +390,7 @@ export function makeGraphSession(
 
     let active = true;
     let runSequence = 0;
+    const lastSyncNotifySignature = new Map<SourceId, string>();
     const activeSyncDeferreds: Partial<
       Record<SourceId, Deferred.Deferred<SyncExecutionOutcome | null>>
     > = {};
@@ -518,6 +525,98 @@ export function makeGraphSession(
       Effect.sync(() => {
         console.error(label, redactError(error, secrets));
       });
+
+    const maybeNotifySyncIssue = (
+      sourceId: SourceId,
+      trigger: SyncTrigger,
+      subject:
+        | { readonly kind: 'report'; readonly report: SyncReport }
+        | {
+            readonly kind: 'terminal_failure';
+            readonly failure: Extract<
+              GraphJobTerminalFailure,
+              { readonly kind: 'token_invalidated' | 'config_missing' | 'invalid_config' }
+            >;
+          },
+    ): Effect.Effect<void> => {
+      const snap = store.getSnapshot();
+      const messages = getMessages(snap.locale);
+      const sourceLabel = messages.syncStatus.sources[sourceId];
+
+      let summary: string;
+      let severity: 'error' | 'warning';
+      let signature: string;
+
+      if (subject.kind === 'terminal_failure') {
+        summary = messages.duplicateConflicts.syncSummaryFatal(sourceLabel);
+        severity = 'error';
+        signature = `terminal|${subject.failure.kind}|${subject.failure.error.code}`;
+      } else {
+        const { report } = subject;
+        if (report.status === 'cancelled') {
+          return Effect.void;
+        }
+        const fatalError = report.fatalError;
+        const duplicateConflicts = report.duplicateConflicts ?? [];
+        const nonDupDocErrors = report.docErrors.filter(
+          (e) => e.code !== SOURCE_ERROR_CODES.duplicateSourceAnchor,
+        );
+        const dupCount = duplicateConflicts.length;
+        const failedCount =
+          nonDupDocErrors.length > 0
+            ? nonDupDocErrors.length
+            : dupCount === 0
+              ? report.docErrors.length
+              : 0;
+
+        if (fatalError === null && report.docErrors.length === 0 && dupCount === 0) {
+          lastSyncNotifySignature.delete(sourceId);
+          return Effect.void;
+        }
+
+        if (fatalError !== null) {
+          summary = messages.duplicateConflicts.syncSummaryFatal(sourceLabel);
+        } else if (failedCount > 0 && dupCount > 0) {
+          summary = messages.duplicateConflicts.syncSummaryMixed(
+            sourceLabel,
+            failedCount,
+            dupCount,
+          );
+        } else if (failedCount > 0) {
+          summary = messages.duplicateConflicts.syncSummaryOnlyFailures(sourceLabel, failedCount);
+        } else {
+          summary = messages.duplicateConflicts.syncSummaryOnlyDuplicates(sourceLabel, dupCount);
+        }
+
+        const hasPageDuplicate = duplicateConflicts.some((conflict) => conflict.kind === 'page');
+        severity =
+          fatalError !== null || failedCount > 0 || hasPageDuplicate ? 'error' : 'warning';
+
+        const nonDupErrorIds = nonDupDocErrors
+          .map((e) => `${e.remoteDocId}:${e.code}`)
+          .sort()
+          .join(',');
+        const dupSignature = duplicateConflicts
+          .map((c) => `${c.key}#${c.copies.length}`)
+          .sort()
+          .join(',');
+        signature = [report.status, fatalError?.code ?? '', nonDupErrorIds, dupSignature].join('|');
+      }
+
+      if (snap.uiSurface.kind === 'panel') {
+        return Effect.void;
+      }
+      if (typeof deps.sdk.UI?.showMsg !== 'function') {
+        return Effect.void;
+      }
+      if (trigger === 'manual' || lastSyncNotifySignature.get(sourceId) !== signature) {
+        lastSyncNotifySignature.set(sourceId, signature);
+        return Effect.promise(() =>
+          Promise.resolve(deps.sdk.UI.showMsg(summary, severity)).catch(() => undefined),
+        );
+      }
+      return Effect.void;
+    };
 
     const updateGraphLocalState = (
       configPageUuid: string,
@@ -1057,6 +1156,8 @@ export function makeGraphSession(
             );
           }
 
+          lastSyncNotifySignature.clear();
+
           return {
             ok: true as const,
             config: pipelineResult.config,
@@ -1149,6 +1250,8 @@ export function makeGraphSession(
               );
             }
           }
+
+          lastSyncNotifySignature.clear();
 
           return {
             ok: true as const,
@@ -1410,6 +1513,8 @@ export function makeGraphSession(
             }
           }
 
+          lastSyncNotifySignature.delete(sourceId);
+
           const latestSnap = store.getSnapshot();
           const currentSourceStatus = latestSnap.sources[sourceId].status;
           if (nextSlice.connected && nextToken.length > 0 && latestSnap.graph.status === 'ready') {
@@ -1598,6 +1703,7 @@ export function makeGraphSession(
                   const outcome = (yield* executeSyncRun({
                     sourceAdapter: adapter,
                     localState: localStateAtStart,
+                    locale: store.getSnapshot().locale,
                     trigger,
                     runId,
                     control,
@@ -1629,6 +1735,12 @@ export function makeGraphSession(
                     case 'invalid_config':
                     case 'unsupported_graph': {
                       yield* applyJobTerminalFailure(outcome, configPageUuid, localStateAtStart);
+                      if (outcome.kind !== 'unsupported_graph') {
+                        yield* maybeNotifySyncIssue(sourceId, trigger, {
+                          kind: 'terminal_failure',
+                          failure: outcome,
+                        });
+                      }
                       return 'failed';
                     }
 
@@ -1704,6 +1816,12 @@ export function makeGraphSession(
                         report: outcome.report,
                         nextPollAt,
                       });
+                      if (outcome.report.status !== 'cancelled') {
+                        yield* maybeNotifySyncIssue(sourceId, trigger, {
+                          kind: 'report',
+                          report: outcome.report,
+                        });
+                      }
                       return outcome.report.status === 'cancelled' ? 'cancelled' : 'completed';
                     }
                   }
@@ -2039,7 +2157,29 @@ export function makeGraphSession(
                       store.dispatchSource(sourceId, {
                         type: 'SOURCE_IMPORT_COMPLETED',
                         nextPollAt: schedulers[sourceId].getNextPollAt(),
+                        ...(outcome.duplicateConflicts !== undefined
+                          ? { duplicateConflicts: outcome.duplicateConflicts }
+                          : {}),
+                        resolvedDocKey: makeAnchorKey(sourceId, 'doc', outcome.remoteDocId),
                       });
+
+                      if (
+                        outcome.duplicateConflicts &&
+                        outcome.duplicateConflicts.length > 0 &&
+                        typeof deps.sdk.UI?.showMsg === 'function'
+                      ) {
+                        const skipMessage = getMessages(
+                          store.getSnapshot().locale,
+                        ).duplicateConflicts.importBlockSkipToast(
+                          outcome.page.title,
+                          outcome.duplicateConflicts.length,
+                        );
+                        yield* Effect.promise(() =>
+                          Promise.resolve(deps.sdk.UI.showMsg(skipMessage, 'warning')).catch(
+                            () => undefined,
+                          ),
+                        );
+                      }
 
                       return {
                         ok: true as const,
@@ -2048,7 +2188,22 @@ export function makeGraphSession(
                         action: outcome.action,
                         insertOutcome,
                         warnings: outcome.warnings,
+                        ...(outcome.duplicateConflicts !== undefined
+                          ? { duplicateConflicts: outcome.duplicateConflicts }
+                          : {}),
                       };
+                    }
+
+                    case 'duplicate_page': {
+                      store.dispatchSource(sourceId, {
+                        type: 'SOURCE_IMPORT_COMPLETED',
+                        nextPollAt: schedulers[sourceId].getNextPollAt(),
+                        duplicateConflicts: [outcome.conflict],
+                      });
+                      return confirmImportError('duplicate_page', {
+                        kind: 'import_duplicate_page',
+                        conflict: outcome.conflict,
+                      });
                     }
 
                     case 'token_invalidated':
