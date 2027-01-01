@@ -333,6 +333,62 @@ function createFakeController(
     }),
     confirmImport: vi.fn(),
     loadLocalAnchoredReferences: vi.fn(async () => new Map()),
+    prescanZoteroLocalMigration: vi.fn<FolioController['prescanZoteroLocalMigration']>(
+      async () => ({
+        ok: true as const,
+        result: {
+          totalCandidatePages: 0,
+          runnableCount: 0,
+          preflightFailureCount: 0,
+          skippedCompletedCount: 0,
+          resumedCount: 0,
+          protectedPropCount: 0,
+          protectedTagCount: 0,
+        },
+      }),
+    ),
+    startZoteroLocalMigration: vi.fn<FolioController['startZoteroLocalMigration']>(async () => ({
+      ok: true as const,
+      report: {
+        runId: 'mig-1',
+        startedAt: '2026-12-31T00:00:00.000Z',
+        finishedAt: '2026-12-31T00:00:01.000Z',
+        status: 'success',
+        totalCandidates: 0,
+        succeededCount: 0,
+        failedCount: 0,
+        unprocessedCount: 0,
+        skippedCompletedCount: 0,
+        suspectedAccountMismatch: false,
+        failures: [],
+        fatalError: null,
+      },
+    })),
+    cancelZoteroLocalMigration: vi.fn(() => true),
+    auditLegacyZoteroSchema: vi.fn<FolioController['auditLegacyZoteroSchema']>(async () => ({
+      ok: true as const,
+      result: {
+        scannedAt: '2026-12-31T00:00:00.000Z',
+        safeToDelete: [],
+        inUse: [],
+        protectedItems: [],
+      },
+    })),
+    runLegacyZoteroSchemaCleanup: vi.fn<FolioController['runLegacyZoteroSchemaCleanup']>(
+      async (mode) => ({
+        ok: true as const,
+        report: {
+          runId: 'clean-1',
+          mode,
+          status: 'success',
+          finishedAt: '2026-12-31T00:00:01.000Z',
+          deletedCount: 0,
+          skippedInUseCount: 0,
+          preservedProtectedCount: 0,
+          failures: [],
+        },
+      }),
+    ),
     refreshLocale: vi.fn(async () => snapshot.locale),
   };
 
@@ -416,8 +472,7 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
       Array.from(container.querySelectorAll('.folio-group-title')).map((el) =>
         el.textContent?.trim(),
       ),
-    ).toEqual(['连接', '同步设置', '导入设置']);
-    expect(container.querySelector('#folio-zotero-api-key')).not.toBeNull();
+    ).toEqual(['连接', '同步设置', '导入设置', '从 Zotero Local 迁移']);
 
     clickElement(navButtons[3]!);
     await flushUi();

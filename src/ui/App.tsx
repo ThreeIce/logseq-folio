@@ -227,7 +227,7 @@ function getSidebarDotClass(snapshot: ControllerSnapshot): string {
   if (graph.status === 'unsupported_graph' || graph.status === 'invalid_config') {
     return 'folio-dot--err';
   }
-  if (graph.status === 'initializing') {
+  if (graph.status === 'initializing' || snapshot.activeMainOp !== null) {
     return 'folio-dot--run';
   }
   for (const sourceId of SOURCE_IDS) {
@@ -1186,6 +1186,15 @@ function AppContent(props: {
                 onRebuildCatalogCache={() => controller.rebuildCatalogCache('zotero')}
                 onGoToSchema={() => handleSelectTab('schema')}
                 onOpenExternalLink={onOpenExternalLink}
+                activeMainOp={snapshot.activeMainOp}
+                zoteroMigration={snapshot.zoteroMigration}
+                legacySchemaCleanup={snapshot.legacySchemaCleanup}
+                onPrescanMigration={() => controller.prescanZoteroLocalMigration()}
+                onStartMigration={() => controller.startZoteroLocalMigration()}
+                onCancelMigration={() => controller.cancelZoteroLocalMigration()}
+                onAuditLegacySchema={() => controller.auditLegacyZoteroSchema()}
+                onRunLegacySchemaCleanup={(mode) => controller.runLegacyZoteroSchemaCleanup(mode)}
+                onOpenNodeRef={onOpenNodeRef}
               />
             )}
 

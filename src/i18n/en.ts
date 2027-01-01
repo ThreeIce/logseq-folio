@@ -33,6 +33,9 @@ export const enMessages = {
     importingSource: (sourceLabel, title) =>
       `Logseq Folio: Importing "${title}" from ${sourceLabel}...`,
     initializing: 'Logseq Folio: Initializing configuration...',
+    savingSchema: 'Logseq Folio: Saving schema configuration...',
+    migratingZotero: 'Logseq Folio: Migrating from Zotero Local...',
+    cleaningLegacySchema: 'Logseq Folio: Cleaning up legacy schema...',
     booting: 'Logseq Folio: Loading...',
     uninitialized: 'Logseq Folio: Graph not initialized (click to open settings)',
     invalidConfig: 'Logseq Folio: Invalid graph config (click to open settings)',
@@ -427,6 +430,136 @@ export const enMessages = {
       rebuildingFallback: 'Fetching full Zotero catalog cache...',
       rebuildError: (message) => `Failed to rebuild local cache: ${message}`,
       cacheError: (message) => `Cache update error: ${message}`,
+    },
+  },
+  zoteroMigration: {
+    sectionTitle: 'Migrate from Zotero Local',
+    migrateRow: {
+      title: 'Migrate legacy Zotero pages',
+      desc: 'Adopt legacy Zotero Local pages in place, keeping UUIDs, backlinks, and body blocks, refreshing fields from Zotero cloud, and clearing unprotected legacy fields.',
+      button: 'Migrate legacy Zotero pages',
+      scanningButton: 'Scanning...',
+      runningTitle: 'Migrating legacy Zotero pages',
+      progressCount: (processed, total) => `${processed} / ${total}`,
+      progressCurrent: (title) => `Processing: ${title}`,
+      cancelButton: 'Cancel migration',
+      hintNeedSchema: 'Initialize the graph schema in the Schema tab first.',
+      hintNeedZotero: 'Connect and verify your Zotero API Key first.',
+      hintBusy: 'Another main operation is currently running; please wait until it finishes.',
+    },
+    cleanupRow: {
+      title: 'Clean up legacy schema',
+      desc: 'Audit active references to legacy logseq-zoterolocal-plugin properties and tags while preserving items directly bound by enabled Folio slots.',
+      button: 'Clean up legacy schema',
+      auditingButton: 'Auditing...',
+      runningTitle: 'Cleaning up legacy schema',
+      hintNeedSchema: 'Initialize the graph schema in the Schema tab first.',
+      hintBusy: 'Another main operation is currently running; please wait until it finishes.',
+    },
+    migrationReport: {
+      countsLine: (succeeded, failed, unprocessed) =>
+        `Migrated ${succeeded} · Failed ${failed} · Unprocessed ${unprocessed}`,
+      skippedCompletedSuffix: (count) => ` · ${count} already completed`,
+      subtitleOk: 'All candidate pages migrated and will join future Sync runs.',
+      subtitleWithFailures:
+        'Failed pages were left unchanged. Click a page or related link to inspect (Shift + Click opens in right sidebar).',
+      subtitleCancelled:
+        'Migration was cancelled at a page boundary; unprocessed pages remain unchanged and can be resumed.',
+      subtitleAuthAborted:
+        'Migration aborted due to invalid Zotero credentials or insufficient permission. Update your API Key and rerun.',
+      subtitleRateLimitAborted:
+        'Migration aborted due to Zotero rate limiting (items were not marked missing). Please rerun later.',
+      subtitleAccountMismatch:
+        'An unusually high share of items were not found remotely. Please verify the connected Zotero account.',
+      untitledPage: 'Untitled page',
+      relatedPrefix: 'Related pages',
+      moreRelated: (rest) => `+${rest} more ▾`,
+      collapseRelated: 'Show less ▴',
+      linkTitle: 'Click to open · Shift + Click for right sidebar',
+      reasonText: (reason, subReason) => {
+        switch (reason) {
+          case 'duplicate_folio_page':
+            return 'Another Folio page in the active graph already points to this item; merge or remove the extra page and rerun.';
+          case 'duplicate_legacy_pages':
+            return 'Multiple legacy pages in the active graph resolve to the same item; keep one page and rerun.';
+          case 'same_page_key_conflict':
+            return 'Locator properties on this page contain multiple conflicting identifiers; review and clean them up before rerunning.';
+          case 'same_page_anchor_conflict':
+            return 'This page is already linked to a different Zotero item; resolve the conflict before rerunning.';
+          case 'invalid_or_unsupported':
+            if (subReason === 'group_library') {
+              return 'The locator link points to a Zotero group library, which is not supported.';
+            }
+            if (subReason === 'child_item') {
+              return 'The locator points to a child attachment, note, or annotation instead of a top-level item.';
+            }
+            return 'The locator format is invalid and cannot be parsed into a valid personal library item.';
+          case 'not_found_remote':
+            if (subReason === 'trashed') {
+              return 'This item is in the Zotero Trash; the original page was left unchanged.';
+            }
+            if (subReason === 'unsupported_item_type') {
+              return 'This Zotero item type is not supported; the original page was left unchanged.';
+            }
+            return 'This item was not found in the connected Zotero personal library; check whether it exists or verify your account.';
+          case 'resumed_duplicate_conflict':
+            return 'Duplicate managed blocks or containers were detected during resumed refresh; legacy fields were kept for inspection.';
+          case 'fetch_or_write_error':
+            return 'A fetch or write error occurred and legacy fields were kept; resolve the issue and rerun to resume.';
+        }
+      },
+    },
+    cleanupReport: {
+      countsLine: (deleted, skippedInUse, preservedProtected) =>
+        `Deleted ${deleted} · Skipped in-use ${skippedInUse} · Preserved protected ${preservedProtected}`,
+      subtitleOk: 'Legacy schema cleanup completed.',
+      subtitlePartial:
+        'Some items failed to delete (not counted as succeeded). Expand to inspect reasons and rerun if needed.',
+      subtitleFailed: 'Legacy schema cleanup failed. Expand to view failure details.',
+      kindLabels: {
+        tag: 'Tag',
+        property: 'Prop',
+      },
+    },
+    migrationModal: {
+      ariaLabel: 'Confirm Zotero Local migration',
+      title: 'Migrate from Zotero Local',
+      backupNotice:
+        'Back up your Logseq DB graph manually before migrating. We recommend disabling logseq-zoterolocal-plugin and pausing Zotero auto-sync on other devices to avoid concurrent writes.',
+      summaryHeading: 'Pre-scan summary',
+      candidateCount: (count) => `Candidate pages to migrate: ${count}`,
+      runnableDetail: (runnable, preflightFailures, resumed) =>
+        `${runnable} runnable (${resumed} resuming) · ${preflightFailures} preflight failures`,
+      zeroCandidates: 'No legacy Zotero Local pages were found to migrate in the active graph.',
+      preserveNote:
+        'Existing page UUIDs, backlinks, and body blocks (including Local Blocks and legacy content blocks) will be preserved. Migrated pages will join future Sync.',
+      cancel: 'Cancel',
+      confirm: 'Start migration',
+      close: 'Close',
+    },
+    cleanupModal: {
+      ariaLabel: 'Confirm legacy Zotero Local schema cleanup',
+      title: 'Clean up legacy schema',
+      emptySummary: 'No cleanable legacy Zotero Local properties or tags were found.',
+      allSafeSummary: (count) => `All ${count} items can be safely cleaned up right now.`,
+      hasInUseSummary: (safeCount, inUseCount) =>
+        `${safeCount} ready to clean safely, and ${inUseCount} still used in the graph. Click a name to inspect (Shift + Click opens in right sidebar).`,
+      inUseCardTitle: (count) => `Still used in graph (${count})`,
+      inUseCardSubtitle:
+        'Click an item name to open its Property/Tag page (Shift + Click opens in right sidebar)',
+      protectedCardTitle: (count) => `Will keep ${count} items currently used by Folio config`,
+      protectedCardSubtitle:
+        'Directly bound by enabled Folio slots; cleanup (including force delete) will never remove these',
+      refCount: (count) => `${count} ${count === 1 ? 'ref' : 'refs'}`,
+      confirmCheckboxLabel: (hasInUse) =>
+        hasInUse
+          ? 'I have manually backed up my graph and understand this action cannot be undone (force deleting will also clear data on in-use items)'
+          : 'I have manually backed up my graph and understand this action cannot be undone',
+      cancel: 'Cancel',
+      close: 'Close',
+      confirmCleanup: 'Confirm cleanup',
+      cleanUnusedOnly: 'Clean unused only',
+      forceDeleteAll: 'Force delete all',
     },
   },
   schema: {

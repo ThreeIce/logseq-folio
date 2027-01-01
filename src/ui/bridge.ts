@@ -10,7 +10,11 @@ import {
 } from '../domain/types';
 import { getMessages } from '../i18n/dictionary';
 import { DEFAULT_LOCALE, type SupportedLocale } from '../i18n/locale';
-import type { FolioController, UiSurfaceState } from '../runtime/folio-controller';
+import type {
+  ActiveMainOperation,
+  FolioController,
+  UiSurfaceState,
+} from '../runtime/folio-controller';
 import { App } from './App';
 import { mergeDuplicateConflicts } from './DuplicateConflictList';
 import { ImportPicker } from './ImportPicker';
@@ -133,6 +137,7 @@ export function getToolbarBadgeState(
   graph: GraphLifecycleState,
   sources: Readonly<Record<SourceId, SourceLifecycleState>>,
   locale: SupportedLocale = DEFAULT_LOCALE,
+  activeMainOp: ActiveMainOperation | null = null,
 ): ToolbarBadgeState {
   const messages = getMessages(locale);
   const { toolbar } = messages;
@@ -167,7 +172,28 @@ export function getToolbarBadgeState(
     }
   }
 
-  if (graph.status === 'initializing') {
+  if (activeMainOp?.kind === 'migration') {
+    return {
+      status: 'syncing',
+      tooltip: toolbar.migratingZotero,
+    };
+  }
+
+  if (activeMainOp?.kind === 'legacy_schema_cleanup') {
+    return {
+      status: 'syncing',
+      tooltip: toolbar.cleaningLegacySchema,
+    };
+  }
+
+  if (activeMainOp?.kind === 'schema_save') {
+    return {
+      status: 'syncing',
+      tooltip: toolbar.savingSchema,
+    };
+  }
+
+  if (graph.status === 'initializing' || activeMainOp?.kind === 'schema_init') {
     return {
       status: 'syncing',
       tooltip: toolbar.initializing,
@@ -509,11 +535,12 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: FolioController): 
     graph: GraphLifecycleState,
     sources: Readonly<Record<SourceId, SourceLifecycleState>>,
     locale: SupportedLocale,
+    activeMainOp: ActiveMainOperation | null,
   ) => {
     if (typeof sdk.App?.registerUIItem !== 'function') {
       return;
     }
-    const badge = getToolbarBadgeState(graph, sources, locale);
+    const badge = getToolbarBadgeState(graph, sources, locale, activeMainOp);
     const nextKey = `${locale}|${badge.status}|${badge.tooltip}`;
     if (nextKey === lastBadgeKey) {
       return;
@@ -559,11 +586,16 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: FolioController): 
   };
 
   syncDocumentLang(initialSnapshot.locale);
-  syncToolbar(initialSnapshot.graph, initialSnapshot.sources, initialSnapshot.locale);
+  syncToolbar(
+    initialSnapshot.graph,
+    initialSnapshot.sources,
+    initialSnapshot.locale,
+    initialSnapshot.activeMainOp,
+  );
 
   const unsubscribeController = controller.subscribe((snapshot) => {
     syncDocumentLang(snapshot.locale);
-    syncToolbar(snapshot.graph, snapshot.sources, snapshot.locale);
+    syncToolbar(snapshot.graph, snapshot.sources, snapshot.locale, snapshot.activeMainOp);
     const nextKind = snapshot.uiSurface.kind;
     if (nextKind === prevSurfaceKind) {
       return;

@@ -7,6 +7,13 @@ import type {
   SyncRunPhase,
 } from '../domain/types';
 import type {
+  LegacySchemaItemKind,
+} from '../migration/legacy-schema-audit';
+import type {
+  MigrationFailureReason,
+  MigrationFailureSubReason,
+} from '../migration/legacy-zotero-domain';
+import type {
   ErrorDescriptor,
   LifecycleStatusName,
   MainOperationKind,
@@ -50,6 +57,9 @@ export interface I18nDictionary {
     readonly importing: (title: string) => string;
     readonly importingSource: (sourceLabel: string, title: string) => string;
     readonly initializing: string;
+    readonly savingSchema: string;
+    readonly migratingZotero: string;
+    readonly cleaningLegacySchema: string;
     readonly booting: string;
     readonly uninitialized: string;
     readonly invalidConfig: string;
@@ -342,6 +352,96 @@ export interface I18nDictionary {
       readonly rebuildingFallback: string;
       readonly rebuildError: (message: string) => string;
       readonly cacheError: (message: string) => string;
+    };
+  };
+  readonly zoteroMigration: {
+    readonly sectionTitle: string;
+    readonly migrateRow: {
+      readonly title: string;
+      readonly desc: string;
+      readonly button: string;
+      readonly scanningButton: string;
+      readonly runningTitle: string;
+      readonly progressCount: (processed: number, total: number) => string;
+      readonly progressCurrent: (title: string) => string;
+      readonly cancelButton: string;
+      readonly hintNeedSchema: string;
+      readonly hintNeedZotero: string;
+      readonly hintBusy: string;
+    };
+    readonly cleanupRow: {
+      readonly title: string;
+      readonly desc: string;
+      readonly button: string;
+      readonly auditingButton: string;
+      readonly runningTitle: string;
+      readonly hintNeedSchema: string;
+      readonly hintBusy: string;
+    };
+    readonly migrationReport: {
+      readonly countsLine: (succeeded: number, failed: number, unprocessed: number) => string;
+      readonly skippedCompletedSuffix: (count: number) => string;
+      readonly subtitleOk: string;
+      readonly subtitleWithFailures: string;
+      readonly subtitleCancelled: string;
+      readonly subtitleAuthAborted: string;
+      readonly subtitleRateLimitAborted: string;
+      readonly subtitleAccountMismatch: string;
+      readonly untitledPage: string;
+      readonly relatedPrefix: string;
+      readonly moreRelated: (rest: number) => string;
+      readonly collapseRelated: string;
+      readonly linkTitle: string;
+      readonly reasonText: (
+        reason: MigrationFailureReason,
+        subReason?: MigrationFailureSubReason,
+      ) => string;
+    };
+    readonly cleanupReport: {
+      readonly countsLine: (
+        deleted: number,
+        skippedInUse: number,
+        preservedProtected: number,
+      ) => string;
+      readonly subtitleOk: string;
+      readonly subtitlePartial: string;
+      readonly subtitleFailed: string;
+      readonly kindLabels: Readonly<Record<LegacySchemaItemKind, string>>;
+    };
+    readonly migrationModal: {
+      readonly ariaLabel: string;
+      readonly title: string;
+      readonly backupNotice: string;
+      readonly summaryHeading: string;
+      readonly candidateCount: (count: number) => string;
+      readonly runnableDetail: (
+        runnable: number,
+        preflightFailures: number,
+        resumed: number,
+      ) => string;
+      readonly zeroCandidates: string;
+      readonly preserveNote: string;
+      readonly cancel: string;
+      readonly confirm: string;
+      readonly close: string;
+    };
+    readonly cleanupModal: {
+      readonly ariaLabel: string;
+      readonly title: string;
+      readonly emptySummary: string;
+      readonly allSafeSummary: (count: number) => string;
+      readonly hasInUseSummary: (safeCount: number, inUseCount: number) => string;
+      readonly inUseCardTitle: (count: number) => string;
+      readonly inUseCardSubtitle: string;
+      readonly protectedCardTitle: (count: number) => string;
+      readonly protectedCardSubtitle: string;
+      readonly refCount: (count: number) => string;
+      readonly confirmCheckboxLabel: (hasInUse: boolean) => string;
+      readonly cancel: string;
+      readonly close: string;
+      readonly confirmCleanup: string;
+      readonly cleanUnusedOnly: string;
+      readonly forceDeleteAll: string;
     };
   };
   readonly schema: {

@@ -8,12 +8,26 @@ import type {
   UserFacingError,
 } from '../domain/types';
 import { formatUserError } from '../i18n/dictionary';
-import type { SourceCredentialTestResult } from '../runtime/folio-controller';
+import type {
+  LegacySchemaCleanupMode,
+  LegacySchemaCleanupSessionState,
+} from '../migration/legacy-schema-audit';
+import type { ZoteroMigrationSessionState } from '../migration/legacy-zotero-domain';
+import type {
+  ActiveMainOperation,
+  AuditLegacyZoteroSchemaResult,
+  PrescanZoteroLocalMigrationResult,
+  RunLegacyZoteroSchemaCleanupResult,
+  SourceCredentialTestResult,
+  StartZoteroLocalMigrationResult,
+} from '../runtime/folio-controller';
 import type { SourceCollectionOption, VerifyCredentialsResult } from '../sources/types';
 import { AlertNotice } from './AlertNotice';
 import { useI18n } from './i18n';
+import type { OpenNodeRefHandler } from './node-navigation';
 import { FlatSwitch, formatCacheTime, summarizeCatalogFreshness } from './source-controls';
 import { getProgressResumeAtMs, useCountdownNow } from './useCountdownNow';
+import { ZoteroLocalMigrationSection } from './ZoteroLocalMigrationSection';
 
 const ZOTERO_API_KEY_URL = 'https://www.zotero.org/settings/keys/new';
 
@@ -36,6 +50,17 @@ export interface ZoteroTabProps {
   readonly onRebuildCatalogCache: () => Promise<void>;
   readonly onGoToSchema: () => void;
   readonly onOpenExternalLink?: (url: string) => void;
+  readonly activeMainOp: ActiveMainOperation | null;
+  readonly zoteroMigration: ZoteroMigrationSessionState;
+  readonly legacySchemaCleanup: LegacySchemaCleanupSessionState;
+  readonly onPrescanMigration: () => Promise<PrescanZoteroLocalMigrationResult>;
+  readonly onStartMigration: () => Promise<StartZoteroLocalMigrationResult>;
+  readonly onCancelMigration: () => boolean;
+  readonly onAuditLegacySchema: () => Promise<AuditLegacyZoteroSchemaResult>;
+  readonly onRunLegacySchemaCleanup: (
+    mode: LegacySchemaCleanupMode,
+  ) => Promise<RunLegacyZoteroSchemaCleanupResult>;
+  readonly onOpenNodeRef?: OpenNodeRefHandler;
 }
 
 type CredentialTestState =
@@ -64,6 +89,15 @@ export function ZoteroTab(props: ZoteroTabProps) {
     onRebuildCatalogCache,
     onGoToSchema,
     onOpenExternalLink,
+    activeMainOp,
+    zoteroMigration,
+    legacySchemaCleanup,
+    onPrescanMigration,
+    onStartMigration,
+    onCancelMigration,
+    onAuditLegacySchema,
+    onRunLegacySchemaCleanup,
+    onOpenNodeRef,
   } = props;
   const { locale, t } = useI18n();
 
@@ -691,6 +725,21 @@ export function ZoteroTab(props: ZoteroTabProps) {
           )}
         </div>
       </section>
+
+      <ZoteroLocalMigrationSection
+        graphKey={graphKey}
+        graphStatus={graphStatus}
+        zoteroConnected={sourceState.status !== 'disconnected'}
+        activeMainOp={activeMainOp}
+        zoteroMigration={zoteroMigration}
+        legacySchemaCleanup={legacySchemaCleanup}
+        onPrescanMigration={onPrescanMigration}
+        onStartMigration={onStartMigration}
+        onCancelMigration={onCancelMigration}
+        onAuditLegacySchema={onAuditLegacySchema}
+        onRunLegacySchemaCleanup={onRunLegacySchemaCleanup}
+        onOpenNodeRef={onOpenNodeRef}
+      />
     </div>
   );
 }

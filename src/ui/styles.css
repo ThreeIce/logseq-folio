@@ -1683,3 +1683,164 @@ input[type='checkbox'] {
   color: var(--folio-fg-muted);
   margin-top: 2px;
 }
+
+.folio-modal--compact {
+  width: min(460px, 92vw);
+  max-width: 460px;
+  max-height: calc(100% - 24px);
+  overflow-y: auto;
+  gap: 12px;
+}
+
+.folio-modal-section {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border: 1px solid var(--folio-border);
+  border-radius: 7px;
+  background: var(--folio-bg-sidebar);
+}
+
+.folio-modal-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--folio-fg-muted);
+}
+
+.folio-modal-text {
+  font-size: 13px;
+  color: var(--folio-fg);
+  line-height: 1.5;
+}
+
+.folio-modal-text--strong {
+  font-weight: 600;
+}
+
+.folio-modal-sub {
+  font-size: 12px;
+  color: var(--folio-fg-muted);
+  line-height: 1.5;
+}
+
+.folio-modal-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.folio-modal-checkbox {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--folio-fg);
+  cursor: pointer;
+}
+
+.folio-modal-checkbox input[type='checkbox'] {
+  margin-top: 2px;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.folio-legacy-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.folio-legacy-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+  min-width: 0;
+}
+
+.folio-legacy-item + .folio-legacy-item {
+  border-top: 1px solid color-mix(in srgb, var(--folio-border) 70%, transparent);
+}
+
+.folio-legacy-item-left {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.folio-legacy-link {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.folio-legacy-suffix {
+  font-size: 11px;
+  color: var(--folio-fg-subtle);
+  flex-shrink: 1;
+  max-width: 140px;
+}
+
+.folio-legacy-meta {
+  font-size: 11.5px;
+  color: var(--folio-fg-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.folio-legacy-failure-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 11px;
+  font-size: 12.5px;
+}
+
+.folio-legacy-failure-item + .folio-legacy-failure-item {
+  border-top: 1px solid color-mix(in srgb, var(--folio-border) 70%, transparent);
+}
+
+.folio-legacy-failure-title {
+  font-weight: 500;
+  color: var(--folio-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.folio-migration-hint {
+  color: var(--folio-warn-fg);
+}
+
+.folio-migration-progress {
+  margin-top: 2px;
+}
+
+.folio-migration-alerts {
+  margin-top: 8px;
+}
+
+.folio-migration-key {
+  margin-left: 6px;
+  font-size: 11.5px;
+  color: var(--folio-fg-subtle);
+  background: var(--folio-bg-sidebar);
+  border: 1px solid var(--folio-border);
+  border-radius: 4px;
+  padding: 0 5px;
+  flex-shrink: 0;
+}
+
+.folio-migration-dup-wrap {
+  margin-top: 4px;
+  border: 1px solid var(--folio-border);
+  border-radius: 6px;
+  overflow: hidden;
+}

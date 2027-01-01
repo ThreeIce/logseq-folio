@@ -33,6 +33,9 @@ export const zhCNMessages = {
     importingSource: (sourceLabel, title) =>
       `Logseq Folio: 正在从 ${sourceLabel} 导入《${title}》...`,
     initializing: 'Logseq Folio: 正在初始化配置...',
+    savingSchema: 'Logseq Folio: 正在保存 Schema 配置...',
+    migratingZotero: 'Logseq Folio: 正在从 Zotero Local 迁移...',
+    cleaningLegacySchema: 'Logseq Folio: 正在清理旧 Schema...',
     booting: 'Logseq Folio: 正在加载...',
     uninitialized: 'Logseq Folio: 图谱尚未初始化（点击打开设置面板）',
     invalidConfig: 'Logseq Folio: 图谱共享配置无效（点击打开设置面板）',
@@ -410,6 +413,129 @@ export const zhCNMessages = {
       rebuildingFallback: '正在全量重获取 Zotero 目录缓存...',
       rebuildError: (message) => `重建本地缓存失败：${message}`,
       cacheError: (message) => `缓存更新异常：${message}`,
+    },
+  },
+  zoteroMigration: {
+    sectionTitle: '从 Zotero Local 迁移',
+    migrateRow: {
+      title: '迁移旧 Zotero 页面',
+      desc: '原地过继带旧插件 Zotero 定位标识的页面，保留 UUID、反向链接与正文，并以 Zotero 云端数据刷新字段后清理旧字段。',
+      button: '迁移旧 Zotero 页面',
+      scanningButton: '扫描中...',
+      runningTitle: '正在迁移旧 Zotero 页面',
+      progressCount: (processed, total) => `${processed} / ${total}`,
+      progressCurrent: (title) => `正在处理：${title}`,
+      cancelButton: '取消迁移',
+      hintNeedSchema: '请先在 Schema 页签初始化图谱。',
+      hintNeedZotero: '请先连接并验证 Zotero API Key。',
+      hintBusy: '当前有其他主操作正在运行，请等待完成后再试。',
+    },
+    cleanupRow: {
+      title: '清理旧 Schema',
+      desc: '扫描活跃图谱中遗留的 logseq-zoterolocal-plugin 属性与标签引用，自动保留已启用 Folio 槽位直接绑定的项。',
+      button: '清理旧 Schema',
+      auditingButton: '检查中...',
+      runningTitle: '正在清理旧 Schema',
+      hintNeedSchema: '请先在 Schema 页签初始化图谱。',
+      hintBusy: '当前有其他主操作正在运行，请等待完成后再试。',
+    },
+    migrationReport: {
+      countsLine: (succeeded, failed, unprocessed) =>
+        `已迁移 ${succeeded} 篇 · 失败 ${failed} 篇 · 未处理 ${unprocessed} 篇`,
+      skippedCompletedSuffix: (count) => ` · 已跳过 ${count} 篇已完成`,
+      subtitleOk: '所有待迁移页面均已完成迁移，并已纳入后续 Sync。',
+      subtitleWithFailures:
+        '失败页面已保留原样。点击页面名或关联链接可跳转核对（Shift + 点击在右侧栏打开）。',
+      subtitleCancelled: '迁移已在页面边界取消，未处理页面保持原样；重跑可继续。',
+      subtitleAuthAborted: 'Zotero 凭证失效或权限不足，迁移已中止。请更新 API Key 后重跑。',
+      subtitleRateLimitAborted: '触发 Zotero 限流，迁移已中止（未误判为未找到）。请稍后重跑。',
+      subtitleAccountMismatch: '远端未找到比例异常偏高，请核对当前连接的 Zotero 账户是否正确。',
+      untitledPage: '未命名页面',
+      relatedPrefix: '关联页面',
+      moreRelated: (rest) => `+${rest} 个页面 ▾`,
+      collapseRelated: '收起 ▴',
+      linkTitle: '点击打开 · Shift + 点击在右侧栏打开',
+      reasonText: (reason, subReason) => {
+        switch (reason) {
+          case 'duplicate_folio_page':
+            return '活跃图谱中已有其他 Folio 页面指向同一条目；请手动合并或移除多余页面后重跑。';
+          case 'duplicate_legacy_pages':
+            return '活跃图谱中存在多张旧页面指向同一条目；请保留一页后重跑。';
+          case 'same_page_key_conflict':
+            return '同一页面的定位属性存在多个不同的标识；请核对并清理冲突属性后重跑。';
+          case 'same_page_anchor_conflict':
+            return '该页面已绑定其他不同的 Zotero 条目；请核对冲突属性后重跑。';
+          case 'invalid_or_unsupported':
+            if (subReason === 'group_library') {
+              return '定位链接指向 Zotero 群组库，暂不支持迁移群组库条目。';
+            }
+            if (subReason === 'child_item') {
+              return '定位标识指向子附件、子笔记或批注，而非顶层文献。';
+            }
+            return '定位标识格式非法，无法解析出有效的个人库条目。';
+          case 'not_found_remote':
+            if (subReason === 'trashed') {
+              return '该条目在 Zotero 中位于回收站，已保留原页面不变。';
+            }
+            if (subReason === 'unsupported_item_type') {
+              return '该 Zotero 条目类型暂不支持迁移，已保留原页面不变。';
+            }
+            return '在当前连接的 Zotero 个人库中未找到该条目，请核对条目是否存在或账户是否正确。';
+          case 'resumed_duplicate_conflict':
+            return '续跑刷新时检测到页内存在重复的受管块或容器，已保留旧字段以便核对。';
+          case 'fetch_or_write_error':
+            return '拉取或写入出错，已保留旧字段；排除故障后重跑可续齐。';
+        }
+      },
+    },
+    cleanupReport: {
+      countsLine: (deleted, skippedInUse, preservedProtected) =>
+        `已删除 ${deleted} 项 · 跳过在用 ${skippedInUse} 项 · 保留受保护 ${preservedProtected} 项`,
+      subtitleOk: '旧 Schema 清理已完成。',
+      subtitlePartial: '部分项清理失败（未计入成功），请展开查看原因；排除问题后可重跑。',
+      subtitleFailed: '旧 Schema 清理未能完成，请展开查看失败详情。',
+      kindLabels: {
+        tag: 'Tag',
+        property: 'Prop',
+      },
+    },
+    migrationModal: {
+      ariaLabel: '确认从 Zotero Local 迁移',
+      title: '从 Zotero Local 迁移',
+      backupNotice:
+        '迁移前请先手动备份 Logseq DB 图谱。建议先停用 logseq-zoterolocal-plugin，并暂停其他设备的 Zotero 自动同步，以避免并发写入冲突。',
+      summaryHeading: '预扫描摘要',
+      candidateCount: (count) => `预计待迁移页面：${count} 篇`,
+      runnableDetail: (runnable, preflightFailures, resumed) =>
+        `可执行 ${runnable} 篇（含续跑 ${resumed} 篇）· 预检失败 ${preflightFailures} 篇`,
+      zeroCandidates: '未在活跃图谱中检测到待迁移的旧 Zotero Local 页面。',
+      preserveNote:
+        '已有页面 UUID、反向链接与全部正文块（含 Local Block 与旧插件内容块）将完整保留。迁移成功的页面将纳入后续 Sync。',
+      cancel: '取消',
+      confirm: '开始迁移',
+      close: '关闭',
+    },
+    cleanupModal: {
+      ariaLabel: '确认清理旧 Zotero Local Schema',
+      title: '清理旧 Schema',
+      emptySummary: '未发现可清理的旧 Zotero Local 属性或标签。',
+      allSafeSummary: (count) => `当前均可安全清理（共 ${count} 项）。`,
+      hasInUseSummary: (safeCount, inUseCount) =>
+        `可安全清理 ${safeCount} 项，另有 ${inUseCount} 项仍在图谱中被使用。点击名称可跳转核对（Shift + 点击在右侧栏打开）。`,
+      inUseCardTitle: (count) => `仍在图谱中被使用（${count} 项）`,
+      inUseCardSubtitle: '点击名称打开对应 Property/Tag 页面查看引用（Shift + 点击在右侧栏打开）',
+      protectedCardTitle: (count) => `本次将保留 ${count} 个当前 Folio 配置正在使用的项`,
+      protectedCardSubtitle: '已启用 Folio 槽位直接绑定，清理（含强制删除）不会移除这些项',
+      refCount: (count) => `${count} 处引用`,
+      confirmCheckboxLabel: (hasInUse) =>
+        hasInUse
+          ? '我已手动备份图谱，并知晓此操作不可撤销（选择强制删除时会一并清除在用项的数据）'
+          : '我已手动备份图谱，并知晓此操作不可撤销',
+      cancel: '取消',
+      close: '关闭',
+      confirmCleanup: '确认清理',
+      cleanUnusedOnly: '仅清理未使用',
+      forceDeleteAll: '强制删除全部',
     },
   },
   schema: {

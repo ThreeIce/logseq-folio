@@ -531,6 +531,47 @@ describe('i18n dictionaries and formatters', () => {
     );
     expect(zh.importPicker.goToZotero).toBe('前往 Zotero 设置');
     expect(en.importPicker.goToZotero).toBe('Open Zotero settings');
+
+    expect(zh.zoteroMigration.sectionTitle).toBe('从 Zotero Local 迁移');
+    expect(en.zoteroMigration.sectionTitle).toBe('Migrate from Zotero Local');
+    expect(zh.zoteroMigration.migrateRow.cancelButton).toBe('取消迁移');
+    expect(en.zoteroMigration.migrateRow.cancelButton).toBe('Cancel migration');
+    expect(zh.zoteroMigration.cleanupModal.allSafeSummary(3)).toContain('当前均可安全清理');
+    expect(zh.zoteroMigration.cleanupModal.protectedCardTitle(2)).toBe(
+      '本次将保留 2 个当前 Folio 配置正在使用的项',
+    );
+    expect(en.zoteroMigration.cleanupModal.protectedCardTitle(2)).toBe(
+      'Will keep 2 items currently used by Folio config',
+    );
+    expect(zh.zoteroMigration.cleanupModal.cleanUnusedOnly).toBe('仅清理未使用');
+    expect(zh.zoteroMigration.cleanupModal.forceDeleteAll).toBe('强制删除全部');
+    expect(zh.zoteroMigration.cleanupModal.confirmCleanup).toBe('确认清理');
+
+    const reasons = [
+      'duplicate_folio_page',
+      'duplicate_legacy_pages',
+      'same_page_key_conflict',
+      'same_page_anchor_conflict',
+      'invalid_or_unsupported',
+      'not_found_remote',
+      'resumed_duplicate_conflict',
+      'fetch_or_write_error',
+    ] as const;
+    const subReasons = [
+      undefined,
+      'invalid_key_format',
+      'group_library',
+      'child_item',
+      'not_found',
+      'trashed',
+      'unsupported_item_type',
+    ] as const;
+    for (const reason of reasons) {
+      for (const subReason of subReasons) {
+        expect(zh.zoteroMigration.migrationReport.reasonText(reason, subReason).trim().length).toBeGreaterThan(0);
+        expect(en.zoteroMigration.migrationReport.reasonText(reason, subReason).trim().length).toBeGreaterThan(0);
+      }
+    }
   });
 
   it.each(LOCALES)(
