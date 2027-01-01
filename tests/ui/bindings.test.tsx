@@ -473,7 +473,7 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
       Array.from(container.querySelectorAll('.folio-group-title')).map((el) =>
         el.textContent?.trim(),
       ),
-    ).toEqual(['连接', '同步设置', '导入设置', '从 Zotero Local 迁移']);
+    ).toEqual(['连接', '同步设置', '导入设置', '从 Logseq Zotero Local 迁移']);
 
     clickElement(navButtons[3]!);
     await flushUi();

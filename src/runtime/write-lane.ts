@@ -238,7 +238,7 @@ function describeBusyActiveOp(activeOp: ActiveMainOperation): string {
     case 'schema_save':
       return 'Cannot start operation while schema save is active';
     case 'migration':
-      return 'Cannot start operation while Zotero Local migration is active';
+      return 'Cannot start operation while Logseq Zotero Local migration is active';
     case 'legacy_schema_cleanup':
       return 'Cannot start operation while legacy schema cleanup is active';
   }

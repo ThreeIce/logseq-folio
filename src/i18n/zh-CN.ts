@@ -34,7 +34,7 @@ export const zhCNMessages = {
       `Logseq Folio: 正在从 ${sourceLabel} 导入《${title}》...`,
     initializing: 'Logseq Folio: 正在初始化配置...',
     savingSchema: 'Logseq Folio: 正在保存 Schema 配置...',
-    migratingZotero: 'Logseq Folio: 正在从 Zotero Local 迁移...',
+    migratingZotero: 'Logseq Folio: 正在从 Logseq Zotero Local 迁移...',
     cleaningLegacySchema: 'Logseq Folio: 正在清理旧 Schema...',
     booting: 'Logseq Folio: 正在加载...',
     uninitialized: 'Logseq Folio: 图谱尚未初始化（点击打开设置面板）',
@@ -416,7 +416,7 @@ export const zhCNMessages = {
     },
   },
   zoteroMigration: {
-    sectionTitle: '从 Zotero Local 迁移',
+    sectionTitle: '从 Logseq Zotero Local 迁移',
     migrateRow: {
       title: '迁移旧 Zotero 页面',
       desc: '原地过继带旧插件 Zotero 定位标识的页面，保留 UUID、反向链接与正文，并以 Zotero 云端数据刷新字段后清理旧字段。',
@@ -504,9 +504,9 @@ export const zhCNMessages = {
       },
     },
     migrationModal: {
-      ariaLabel: '确认从 Zotero Local 迁移',
-      title: '从 Zotero Local 迁移',
-      emptySummary: '未在活跃图谱中检测到待迁移的旧 Zotero Local 页面。',
+      ariaLabel: '确认从 Logseq Zotero Local 迁移',
+      title: '从 Logseq Zotero Local 迁移',
+      emptySummary: '未在活跃图谱中检测到待迁移的旧 Logseq Zotero Local 页面。',
       allBlockedSummary: (total) =>
         `共检测到 ${total} 篇旧 Zotero 页面，当前均无法迁移，请先处理以下问题后重试。`,
       mixedSummary: (total, runnable, blocked) =>
@@ -520,9 +520,9 @@ export const zhCNMessages = {
       close: '关闭',
     },
     cleanupModal: {
-      ariaLabel: '确认清理旧 Zotero Local Schema',
-      title: '清理旧 Zotero Local Schema',
-      emptySummary: '未发现可清理的旧 Zotero Local 属性或标签。',
+      ariaLabel: '确认清理旧 Logseq Zotero Local Schema',
+      title: '清理旧 Logseq Zotero Local Schema',
+      emptySummary: '未发现可清理的旧 Logseq Zotero Local 属性或标签。',
       allSafeSummary: (totalCleanable) =>
         `共发现 ${totalCleanable} 个旧插件属性与标签，当前均可安全清理。`,
       hasInUseSummary: (totalCleanable) => `共发现 ${totalCleanable} 个可清理项。`,
@@ -893,7 +893,7 @@ export const zhCNMessages = {
           case 'schema_save':
             return '当前正在保存 Schema 配置，请等待完成后再试';
           case 'migration':
-            return '当前正在执行 Zotero Local 迁移，请等待完成后再试';
+            return '当前正在执行 Logseq Zotero Local 迁移，请等待完成后再试';
           case 'legacy_schema_cleanup':
             return '当前正在清理旧 Schema，请等待完成后再试';
         }

@@ -407,12 +407,12 @@ describe('ZoteroLocalMigrationSection & modals', () => {
     click(migrateBtn);
     await flushUi();
     const emptyDialog = container.querySelector(
-      '[role="dialog"][aria-label="确认从 Zotero Local 迁移"]',
+      '[role="dialog"][aria-label="确认从 Logseq Zotero Local 迁移"]',
     )!;
     expect(emptyDialog.getAttribute('aria-modal')).toBe('true');
     expect(emptyDialog.querySelectorAll('.folio-confirm-title')).toHaveLength(1);
     expect(emptyDialog.querySelector('.folio-modal-sub')?.textContent).toBe(
-      '未在活跃图谱中检测到待迁移的旧 Zotero Local 页面。',
+      '未在活跃图谱中检测到待迁移的旧 Logseq Zotero Local 页面。',
     );
     expect(emptyDialog.querySelector('.folio-alert')).toBeNull();
     expect(emptyDialog.querySelector('.folio-modal-warn-line')).toBeNull();
@@ -422,13 +422,13 @@ describe('ZoteroLocalMigrationSection & modals', () => {
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     await flushUi();
     expect(
-      container.querySelector('[role="dialog"][aria-label="确认从 Zotero Local 迁移"]'),
+      container.querySelector('[role="dialog"][aria-label="确认从 Logseq Zotero Local 迁移"]'),
     ).toBeNull();
 
     click(migrateBtn);
     await flushUi();
     const blockedDialog = container.querySelector(
-      '[role="dialog"][aria-label="确认从 Zotero Local 迁移"]',
+      '[role="dialog"][aria-label="确认从 Logseq Zotero Local 迁移"]',
     )!;
     expect(blockedDialog.querySelector('.folio-modal-sub')?.textContent).toBe(
       '共检测到 4 篇旧 Zotero 页面，当前均无法迁移，请先处理以下问题后重试。',
@@ -467,7 +467,7 @@ describe('ZoteroLocalMigrationSection & modals', () => {
     click(migrateBtn);
     await flushUi();
     const mixedDialog = container.querySelector(
-      '[role="dialog"][aria-label="确认从 Zotero Local 迁移"]',
+      '[role="dialog"][aria-label="确认从 Logseq Zotero Local 迁移"]',
     )!;
     expect(mixedDialog.querySelector('.folio-modal-sub')?.textContent).toBe(
       '共检测到 8 篇旧 Zotero 页面，其中 4 篇可迁移，4 篇暂时无法迁移。',
@@ -521,13 +521,13 @@ describe('ZoteroLocalMigrationSection & modals', () => {
     await flushUi();
     expect(spies.startZoteroLocalMigration).toHaveBeenCalledTimes(1);
     expect(
-      container.querySelector('[role="dialog"][aria-label="确认从 Zotero Local 迁移"]'),
+      container.querySelector('[role="dialog"][aria-label="确认从 Logseq Zotero Local 迁移"]'),
     ).toBeNull();
 
     click(migrateBtn);
     await flushUi();
     const okDialog = container.querySelector(
-      '[role="dialog"][aria-label="确认从 Zotero Local 迁移"]',
+      '[role="dialog"][aria-label="确认从 Logseq Zotero Local 迁移"]',
     )!;
     expect(okDialog.querySelector('.folio-modal-sub')?.textContent).toBe(
       '共检测到 7 篇旧 Zotero 页面，确认后将原地刷新数据并清理非受保护旧字段。',
@@ -658,7 +658,7 @@ describe('ZoteroLocalMigrationSection & modals', () => {
     await flushUi();
 
     const dialog = container.querySelector(
-      '[role="dialog"][aria-label="Confirm Zotero Local migration"]',
+      '[role="dialog"][aria-label="Confirm Logseq Zotero Local migration"]',
     )!;
     expect(dialog.querySelector('.folio-modal-sub')?.textContent).toBe(
       'Found 6 legacy Zotero pages: 3 ready to migrate, 3 cannot be migrated yet.',
@@ -910,7 +910,7 @@ describe('ZoteroLocalMigrationSection & modals', () => {
     click(cleanupBtn);
     await flushUi();
 
-    let dialog = container.querySelector('[role="dialog"][aria-label="确认清理旧 Zotero Local Schema"]')!;
+    let dialog = container.querySelector('[role="dialog"][aria-label="确认清理旧 Logseq Zotero Local Schema"]')!;
     expect(dialog.textContent).toContain('共发现 1 个旧插件属性与标签，当前均可安全清理。');
     expect(dialog.querySelectorAll('.folio-modal-cards .folio-alert')).toHaveLength(0);
     expect(dialog.querySelector('.folio-modal-foot')).not.toBeNull();
@@ -966,7 +966,7 @@ describe('ZoteroLocalMigrationSection & modals', () => {
     click(cleanupBtn);
     await flushUi();
 
-    dialog = container.querySelector('[role="dialog"][aria-label="确认清理旧 Zotero Local Schema"]')!;
+    dialog = container.querySelector('[role="dialog"][aria-label="确认清理旧 Logseq Zotero Local Schema"]')!;
     expect(dialog.querySelector('.folio-modal-sub')?.textContent).toBe('共发现 2 个可清理项。');
     expect(dialog.textContent).not.toContain('Shift + 点击');
     const cards = dialog.querySelectorAll('.folio-modal-cards .folio-alert');
@@ -1025,7 +1025,7 @@ describe('ZoteroLocalMigrationSection & modals', () => {
     await flushUi();
     expect(spies.runLegacyZoteroSchemaCleanup).toHaveBeenLastCalledWith('force_all_unprotected');
     expect(container.querySelector('[role="alertdialog"]')).toBeNull();
-    expect(container.querySelector('[role="dialog"][aria-label="确认清理旧 Zotero Local Schema"]')).toBeNull();
+    expect(container.querySelector('[role="dialog"][aria-label="确认清理旧 Logseq Zotero Local Schema"]')).toBeNull();
   });
 
   it('displays cleanup failures and inline busy errors, and reflects activeMainOp in toolbar badge', async () => {
@@ -1098,7 +1098,7 @@ describe('ZoteroLocalMigrationSection & modals', () => {
       }),
     ).toEqual({
       status: 'syncing',
-      tooltip: 'Logseq Folio: 正在从 Zotero Local 迁移...',
+      tooltip: 'Logseq Folio: 正在从 Logseq Zotero Local 迁移...',
     });
     expect(
       getToolbarBadgeState(readyGraph, makeSources(), 'en', {
@@ -1211,7 +1211,7 @@ describe('ZoteroLocalMigrationSection & modals', () => {
     });
     await flushUi();
     expect(
-      container.querySelector('[role="dialog"][aria-label="确认从 Zotero Local 迁移"]'),
+      container.querySelector('[role="dialog"][aria-label="确认从 Logseq Zotero Local 迁移"]'),
     ).toBeNull();
 
     const cleanupBtn = Array.from(container.querySelectorAll('button')).find(
@@ -1238,7 +1238,7 @@ describe('ZoteroLocalMigrationSection & modals', () => {
     });
     await flushUi();
     expect(
-      container.querySelector('[role="dialog"][aria-label="确认清理旧 Zotero Local Schema"]'),
+      container.querySelector('[role="dialog"][aria-label="确认清理旧 Logseq Zotero Local Schema"]'),
     ).toBeNull();
   });
 });

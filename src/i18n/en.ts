@@ -34,7 +34,7 @@ export const enMessages = {
       `Logseq Folio: Importing "${title}" from ${sourceLabel}...`,
     initializing: 'Logseq Folio: Initializing configuration...',
     savingSchema: 'Logseq Folio: Saving schema configuration...',
-    migratingZotero: 'Logseq Folio: Migrating from Zotero Local...',
+    migratingZotero: 'Logseq Folio: Migrating from Logseq Zotero Local...',
     cleaningLegacySchema: 'Logseq Folio: Cleaning up legacy schema...',
     booting: 'Logseq Folio: Loading...',
     uninitialized: 'Logseq Folio: Graph not initialized (click to open settings)',
@@ -433,10 +433,10 @@ export const enMessages = {
     },
   },
   zoteroMigration: {
-    sectionTitle: 'Migrate from Zotero Local',
+    sectionTitle: 'Migrate from Logseq Zotero Local',
     migrateRow: {
       title: 'Migrate legacy Zotero pages',
-      desc: 'Adopt legacy Zotero Local pages in place, keeping UUIDs, backlinks, and body blocks, refreshing fields from Zotero cloud, and clearing unprotected legacy fields.',
+      desc: 'Adopt legacy Logseq Zotero Local pages in place, keeping UUIDs, backlinks, and body blocks, refreshing fields from Zotero cloud, and clearing unprotected legacy fields.',
       button: 'Migrate legacy Zotero pages',
       scanningButton: 'Scanning...',
       runningTitle: 'Migrating legacy Zotero pages',
@@ -527,9 +527,9 @@ export const enMessages = {
       },
     },
     migrationModal: {
-      ariaLabel: 'Confirm Zotero Local migration',
-      title: 'Migrate from Zotero Local',
-      emptySummary: 'No legacy Zotero Local pages were found to migrate in the active graph.',
+      ariaLabel: 'Confirm Logseq Zotero Local migration',
+      title: 'Migrate from Logseq Zotero Local',
+      emptySummary: 'No legacy Logseq Zotero Local pages were found to migrate in the active graph.',
       allBlockedSummary: (total) =>
         `Found ${total} legacy Zotero pages. None can be migrated yet; resolve the issues below and retry.`,
       mixedSummary: (total, runnable, blocked) =>
@@ -543,9 +543,9 @@ export const enMessages = {
       close: 'Close',
     },
     cleanupModal: {
-      ariaLabel: 'Confirm legacy Zotero Local schema cleanup',
-      title: 'Clean up legacy Zotero Local schema',
-      emptySummary: 'No cleanable legacy Zotero Local properties or tags were found.',
+      ariaLabel: 'Confirm legacy Logseq Zotero Local schema cleanup',
+      title: 'Clean up legacy Logseq Zotero Local schema',
+      emptySummary: 'No cleanable legacy Logseq Zotero Local properties or tags were found.',
       allSafeSummary: (totalCleanable) =>
         `Found ${totalCleanable} legacy properties and tags. All can be safely cleaned up.`,
       hasInUseSummary: (totalCleanable) => `Found ${totalCleanable} cleanable items.`,
@@ -932,7 +932,7 @@ export const enMessages = {
           case 'schema_save':
             return 'Saving schema configuration; please wait until it finishes';
           case 'migration':
-            return 'Zotero Local migration is currently in progress; please wait until it finishes';
+            return 'Logseq Zotero Local migration is currently in progress; please wait until it finishes';
           case 'legacy_schema_cleanup':
             return 'Legacy schema cleanup is currently in progress; please wait until it finishes';
         }

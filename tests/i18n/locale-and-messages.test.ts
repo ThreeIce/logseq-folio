@@ -532,8 +532,8 @@ describe('i18n dictionaries and formatters', () => {
     expect(zh.importPicker.goToZotero).toBe('前往 Zotero 设置');
     expect(en.importPicker.goToZotero).toBe('Open Zotero settings');
 
-    expect(zh.zoteroMigration.sectionTitle).toBe('从 Zotero Local 迁移');
-    expect(en.zoteroMigration.sectionTitle).toBe('Migrate from Zotero Local');
+    expect(zh.zoteroMigration.sectionTitle).toBe('从 Logseq Zotero Local 迁移');
+    expect(en.zoteroMigration.sectionTitle).toBe('Migrate from Logseq Zotero Local');
     expect(zh.zoteroMigration.migrateRow.cancelButton).toBe('取消迁移');
     expect(en.zoteroMigration.migrateRow.cancelButton).toBe('Cancel migration');
     expect(zh.zoteroMigration.migrationReport.subtitleWithFailures).toBe(
@@ -571,10 +571,10 @@ describe('i18n dictionaries and formatters', () => {
       duplicateLegacyAdvice: 'keep one page and rerun',
     });
     expect(zh.zoteroMigration.migrationModal.emptySummary).toBe(
-      '未在活跃图谱中检测到待迁移的旧 Zotero Local 页面。',
+      '未在活跃图谱中检测到待迁移的旧 Logseq Zotero Local 页面。',
     );
     expect(en.zoteroMigration.migrationModal.emptySummary).toBe(
-      'No legacy Zotero Local pages were found to migrate in the active graph.',
+      'No legacy Logseq Zotero Local pages were found to migrate in the active graph.',
     );
     expect(zh.zoteroMigration.migrationModal.allBlockedSummary(4)).toBe(
       '共检测到 4 篇旧 Zotero 页面，当前均无法迁移，请先处理以下问题后重试。',
