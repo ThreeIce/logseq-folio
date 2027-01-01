@@ -127,7 +127,7 @@ function SourceStatusSection(props: {
         <div class="folio-group-head folio-source-head">
           <span class="folio-group-title">{sourceLabel}</span>
         </div>
-        <div class="folio-row">
+        <div class="folio-item">
           <div class="folio-row-text">
             <div class="folio-row-title">
               <span class={`folio-dot ${hasError ? 'folio-dot--err' : 'folio-dot--idle'}`} />
@@ -218,7 +218,7 @@ function SourceStatusSection(props: {
           : phaseLabel;
 
       return (
-        <div class="folio-row folio-row--stack">
+        <div class="folio-item folio-item--stack">
           <div class="folio-row-head">
             <div class="folio-row-text">
               <div class="folio-row-title">
@@ -267,7 +267,7 @@ function SourceStatusSection(props: {
             : t.syncStatus.autoSyncPausedDesc(effectivePollMinutes);
 
     return (
-      <div class="folio-row">
+      <div class="folio-item">
         <div class="folio-row-text">
           <div class="folio-row-title">
             <span class={`folio-dot ${dotClass}`} />
@@ -340,7 +340,7 @@ function SourceStatusSection(props: {
 
       {renderPrimaryRow()}
 
-      <div class="folio-row folio-row--stack">
+      <div class="folio-item folio-item--stack">
         <div class="folio-row-text">
           <div class="folio-row-title">{t.syncStatus.lastSyncTitle}</div>
           <div class="folio-row-desc">{lastSyncDesc}</div>
@@ -437,7 +437,7 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
 
   if (graph.status === 'booting') {
     return (
-      <div class="folio-row">
+      <div class="folio-item">
         <div class="folio-row-text">
           <div class="folio-row-title">
             <span class="folio-dot folio-dot--idle" />
@@ -461,7 +461,7 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
 
   if (graph.status === 'initializing') {
     return (
-      <div class="folio-row">
+      <div class="folio-item">
         <div class="folio-row-text">
           <div class="folio-row-title">
             <span class="folio-dot folio-dot--run" />
@@ -475,7 +475,7 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
 
   if (graph.status === 'uninitialized') {
     return (
-      <div class="folio-row">
+      <div class="folio-item">
         <div class="folio-row-text">
           <div class="folio-row-title">
             <span class="folio-dot folio-dot--idle" />
@@ -506,7 +506,7 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
 
   if (graph.status === 'invalid_config') {
     return (
-      <div class="folio-row">
+      <div class="folio-item">
         <div class="folio-row-text">
           <div class="folio-row-title">
             <span class="folio-dot folio-dot--err" />

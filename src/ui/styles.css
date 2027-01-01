@@ -488,29 +488,6 @@ input[type='checkbox'] {
   background: var(--folio-bg-active);
 }
 
-.folio-import-banner {
-  margin-top: 4px;
-}
-
-.folio-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 12px 0;
-  border-bottom: 1px solid var(--folio-border);
-}
-
-.folio-row:last-child {
-  border-bottom: none;
-}
-
-.folio-row--stack {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 8px;
-}
-
 .folio-row-head {
   display: flex;
   align-items: center;

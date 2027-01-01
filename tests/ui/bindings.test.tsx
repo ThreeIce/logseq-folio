@@ -1760,7 +1760,7 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     await flushUi();
 
     const rwSection = container.querySelector('[data-source-id="readwise-reader"]')!;
-    const lastSyncRow = rwSection.querySelector('.folio-row--stack')!;
+    const lastSyncRow = rwSection.querySelector('.folio-item--stack')!;
     expect(lastSyncRow).not.toBeNull();
     expect(lastSyncRow.querySelector('.folio-row-title')?.textContent).toBe('上次同步');
     expect(lastSyncRow.querySelector('.folio-row-desc')?.textContent).toContain(
@@ -1817,13 +1817,13 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     await flushUi();
 
     const dupOnlyRw = dupOnlyContainer.querySelector('[data-source-id="readwise-reader"]')!;
-    expect(dupOnlyRw.querySelector('.folio-row--stack .folio-row-desc')?.textContent).toContain(
+    expect(dupOnlyRw.querySelector('.folio-item--stack .folio-row-desc')?.textContent).toContain(
       '部分跳过 · 跳过 2 处重复',
     );
-    expect(dupOnlyRw.querySelectorAll('.folio-row--stack .folio-alert')).toHaveLength(1);
+    expect(dupOnlyRw.querySelectorAll('.folio-item--stack .folio-alert')).toHaveLength(1);
 
     const fatalZt = dupOnlyContainer.querySelector('[data-source-id="zotero"]')!;
-    const fatalDesc = fatalZt.querySelector('.folio-row--stack .folio-row-desc')?.textContent ?? '';
+    const fatalDesc = fatalZt.querySelector('.folio-item--stack .folio-row-desc')?.textContent ?? '';
     expect(fatalDesc).toContain('失败');
     expect(fatalDesc).not.toContain('无新增或变更');
     expect(fatalZt.querySelector('.folio-alert-title')?.textContent).toBe('同步中断');
