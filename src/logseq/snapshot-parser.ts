@@ -16,11 +16,13 @@ import type {
   SnapshotConfigPage,
   SnapshotContainerBlock,
   SnapshotManagedBlock,
+  SnapshotNodeRef,
   SnapshotPageCandidate,
   SnapshotPropertySchema,
   SnapshotTagSchema,
   SourceId,
 } from '../domain/types';
+import { parseSyncBaseline } from '../reconcile/multi-value-merge';
 import {
   type ActiveDatalogQuery,
   buildActiveEntityQuery,
@@ -328,7 +330,11 @@ function isTextRefProperty(ident: string, schema: GraphSchemaCatalog): boolean {
   return prop.valueType === ':db.type/ref';
 }
 
-function formatPullAttr(ident: string, schema: GraphSchemaCatalog): string {
+export function formatPullAttr(ident: string, schema: GraphSchemaCatalog): string {
+  const prop = schema.propertiesByIdent.get(ident);
+  if (prop?.type === 'node') {
+    return `{${ident} [:db/id :block/uuid :logseq.property/deleted-at]}`;
+  }
   if (isTextRefProperty(ident, schema)) {
     return `{${ident} [:db/id :block/title :block/content]}`;
   }
@@ -355,6 +361,7 @@ export function buildManagedEntitiesActiveQuery(
     INTERNAL_PROPS.sourceAnchors.ident,
     INTERNAL_PROPS.containerRole.ident,
     INTERNAL_PROPS.syncFingerprint.ident,
+    INTERNAL_PROPS.syncBaseline.ident,
   ];
   const seen = new Set<string>([...baseAttrs, ':block/page', ...propIdents]);
   for (const rawIdent of activePropIdents) {
@@ -446,6 +453,43 @@ function parseValidAnchors(raw: unknown): readonly AnchorKey[] {
   return anchors;
 }
 
+function decodeNodePropRefs(raw: unknown): readonly number[] | readonly SnapshotNodeRef[] {
+  if (raw === null || raw === undefined) {
+    return [];
+  }
+  const items = Array.isArray(raw) ? raw : [raw];
+  const seen = new Set<number>();
+  const refs: SnapshotNodeRef[] = [];
+  let hasAnyUuid = false;
+
+  for (const item of items) {
+    if (isPlainRecord(item) && isRecycledRecord(item)) {
+      continue;
+    }
+    let entityId: number | null = null;
+    let uuid: string | null = null;
+    if (typeof item === 'number' && Number.isInteger(item)) {
+      entityId = item;
+    } else if (isPlainRecord(item)) {
+      entityId = readEntityId(item);
+      const rawUuid = readUuid(item);
+      if (rawUuid.length > 0) {
+        uuid = rawUuid;
+        hasAnyUuid = true;
+      }
+    }
+    if (entityId !== null && !seen.has(entityId)) {
+      seen.add(entityId);
+      refs.push({ entityId, uuid });
+    }
+  }
+
+  if (!hasAnyUuid) {
+    return refs.map((ref) => ref.entityId);
+  }
+  return refs;
+}
+
 function decodePublicPropValue(
   raw: unknown,
   propSchema: SnapshotPropertySchema | undefined,
@@ -471,20 +515,20 @@ function decodePublicPropValue(
     return decoded !== null ? decoded : raw;
   }
   if (type === 'node') {
-    return extractEntityIds(raw);
+    return decodeNodePropRefs(raw);
   }
   if (type === 'json') {
     const decoded = decodeJsonPropertyValue(raw);
     return decoded !== null ? decoded : raw;
   }
-  if (propSchema?.cardinality === 'many' && Array.isArray(raw)) {
+  if (propSchema?.cardinality === 'many') {
     return extractStringArray(raw);
   }
   const textValue = extractStringValue(raw);
   return textValue !== null ? textValue : raw;
 }
 
-function extractPublicProps(
+export function extractPublicProps(
   record: RawRecord,
   activePropIdents: readonly string[],
   schema: GraphSchemaCatalog,
@@ -1023,6 +1067,7 @@ export function parseGraphSnapshot(
       const syncFingerprint = extractStringValue(
         readAttr(row, INTERNAL_PROPS.syncFingerprint.ident),
       );
+      const syncBaseline = parseSyncBaseline(readAttr(row, INTERNAL_PROPS.syncBaseline.ident));
       const publicProps = extractPublicProps(
         row,
         activePropIdents,
@@ -1044,6 +1089,7 @@ export function parseGraphSnapshot(
           sourceAnchors,
           tagIdents,
           syncFingerprint,
+          syncBaseline,
           publicProps,
         });
       } else if (pageRefId !== undefined) {
@@ -1057,6 +1103,7 @@ export function parseGraphSnapshot(
           sourceAnchors,
           tagIdents,
           syncFingerprint,
+          syncBaseline,
           publicProps,
         });
       }

@@ -934,6 +934,14 @@ describe('runtime/sync-runner', () => {
           ],
           [INTERNAL_PROPS.sourceAnchors.ident]: [docAnchor],
           [INTERNAL_PROPS.syncFingerprint.ident]: docFp,
+          [INTERNAL_PROPS.syncBaseline.ident]: JSON.stringify({
+            v: 1,
+            sources: {
+              'readwise-reader': {
+                [DEFAULT_PROP_TARGETS.author.ident]: ['author-jane-uuid'],
+              },
+            },
+          }),
           [DEFAULT_PROP_TARGETS.title.ident]: docMeta.title,
           [DEFAULT_PROP_TARGETS.author.ident]: [{ ':db/id': 601 }],
           [DEFAULT_PROP_TARGETS['source-url'].ident]: docMeta.sourceUrl,

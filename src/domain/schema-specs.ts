@@ -66,6 +66,14 @@ export const INTERNAL_PROPS = {
     hide: true,
     public: false,
   },
+  syncBaseline: {
+    key: 'sync-baseline',
+    ident: `:plugin.property.${PLUGIN_ID}/sync-baseline`,
+    type: 'json',
+    cardinality: 'one',
+    hide: true,
+    public: false,
+  },
 } as const satisfies Record<string, InternalPropSpec>;
 
 export interface TagSpec {

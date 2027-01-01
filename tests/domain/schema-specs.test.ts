@@ -28,7 +28,7 @@ import type {
 } from '../../src/domain/types';
 
 describe('SCHEMA_SPECS registry', () => {
-  it('defines plugin constants and all 4 hidden internal properties', () => {
+  it('defines plugin constants and all 5 hidden internal properties', () => {
     expect(PLUGIN_ID).toBe('logseq-folio');
     expect(BUILTIN_CLASS_IDENTS).toEqual({
       page: ':logseq.class/Page',
@@ -37,7 +37,7 @@ describe('SCHEMA_SPECS registry', () => {
     });
 
     const internalList = Object.values(INTERNAL_PROPS);
-    expect(internalList).toHaveLength(4);
+    expect(internalList).toHaveLength(5);
     for (const prop of internalList) {
       expect(prop.hide).toBe(true);
       expect(prop.public).toBe(false);
@@ -52,6 +52,8 @@ describe('SCHEMA_SPECS registry', () => {
     expect(INTERNAL_PROPS.containerRole.cardinality).toBe('one');
     expect(INTERNAL_PROPS.syncFingerprint.type).toBe('default');
     expect(INTERNAL_PROPS.syncFingerprint.cardinality).toBe('one');
+    expect(INTERNAL_PROPS.syncBaseline.type).toBe('json');
+    expect(INTERNAL_PROPS.syncBaseline.cardinality).toBe('one');
   });
 
   it('defines all 3 flat public tag slots without inheritance', () => {

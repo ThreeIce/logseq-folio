@@ -72,12 +72,13 @@ describe('schema-manager', () => {
     expect(upsertedKeys).toContain('source-anchors');
     expect(upsertedKeys).toContain('container-role');
     expect(upsertedKeys).toContain('sync-fingerprint');
+    expect(upsertedKeys).toContain('sync-baseline');
 
     expect(upsertedKeys.filter((k) => k === 'tags')).toHaveLength(1);
     expect(upsertedKeys.filter((k) => k === 'collections')).toHaveLength(1);
     expect(upsertedKeys.filter((k) => k === 'reader-url')).toHaveLength(1);
     expect(upsertedKeys.filter((k) => k === 'zotero-url')).toHaveLength(1);
-    expect(upsertedKeys).toHaveLength(4 + 14);
+    expect(upsertedKeys).toHaveLength(5 + 14);
 
     expect(updateBlock).toHaveBeenCalledTimes(14);
     const hideEmptyCalls = upsertBlockProperty.mock.calls.filter(
@@ -134,8 +135,8 @@ describe('schema-manager', () => {
         resolvedIdent: DEFAULT_PROP_TARGETS.tags.ident,
       },
     });
-    expect(result.createdCount).toBe(4 + 14 + 3);
-    expect(result.writeCalls).toBe(4 + 14 * 3 + 3 + 3);
+    expect(result.createdCount).toBe(5 + 14 + 3);
+    expect(result.writeCalls).toBe(5 + 14 * 3 + 3 + 3);
   });
 
   it('deduplicates by target.defaultKey so unused collections is not created when zoteroCollections targets tags', async () => {
@@ -544,13 +545,14 @@ describe('schema-manager', () => {
       'source-anchors',
       'container-role',
       'sync-fingerprint',
+      'sync-baseline',
     ]);
     expect(createTag).not.toHaveBeenCalled();
     expect(addTagProperty).not.toHaveBeenCalled();
     expect(
       upsertBlockProperty.mock.calls.filter((c) => c[1] === ':logseq.property.class/properties'),
     ).toHaveLength(0);
-    expect(zeroResult.createdCount).toBe(4);
+    expect(zeroResult.createdCount).toBe(5);
 
     upsertProperty.mockClear();
     upsertBlockProperty.mockClear();
@@ -712,6 +714,6 @@ describe('schema-manager', () => {
     );
     expect(upsertProperty.mock.calls.map((c) => c[0])).toContain('title');
     expect(createTag).toHaveBeenCalledWith('Reference');
-    expect(result.createdCount).toBe(4 + 1 + 1);
+    expect(result.createdCount).toBe(5 + 1 + 1);
   });
 });

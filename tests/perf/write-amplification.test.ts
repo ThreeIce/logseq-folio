@@ -161,7 +161,11 @@ class BenchLogseqDb {
     }
     if (prop.type === 'node') {
       const ids = Array.isArray(rawValue) ? rawValue : [rawValue];
-      return ids.map((id) => ({ id }));
+      const pullsUuid = query.includes(`{${ident} [:db/id :block/uuid :logseq.property/deleted-at]}`);
+      return ids.map((id) => {
+        const entity = typeof id === 'number' ? this.entitiesById.get(id) : undefined;
+        return pullsUuid && entity ? { id, uuid: entity.uuid } : { id };
+      });
     }
     if (prop.type === 'date') {
       return typeof rawValue === 'number' ? { id: rawValue } : rawValue;
@@ -968,6 +972,14 @@ function buildScaleFixture(docCount: number, highlightsPerDoc: number): {
       sourceAnchors: [docAnchor],
       tagIdents: [BUILTIN_CLASS_IDENTS.page, TAG_SPECS.reference.defaultIdent],
       syncFingerprint: docFp,
+      syncBaseline: {
+        v: 1,
+        sources: {
+          'readwise-reader': {
+            [DEFAULT_PROP_TARGETS.author.ident]: ['author-shared-uuid'],
+          },
+        },
+      },
       publicProps,
     });
 
@@ -1221,6 +1233,41 @@ describe('write-amplification and scale regression suite', () => {
 
     console.info(
       `[perf] reconcile-scale-500x2500: plans=${result.plans.length}, totalOps=${totalOps}, elapsed=${elapsedMs.toFixed(2)}ms`,
+    );
+  });
+
+  it('performs one-time upgrade sync-baseline backfill at <= 1 write per upgraded page and 0 writes on next sync', async () => {
+    const { db, controller } = await setupControllerWithDocs(5, 2);
+
+    for (let d = 0; d < 5; d += 1) {
+      const docId = `doc_${String(d).padStart(3, '0')}`;
+      const page = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', docId))!;
+      page.props.delete(INTERNAL_PROPS.syncBaseline.ident);
+    }
+
+    db.resetCounters();
+    const upgradeSync = await controller.triggerSync('readwise-reader', 'manual');
+    expect(upgradeSync?.kind).toBe('completed');
+    if (upgradeSync?.kind === 'completed') {
+      expect(upgradeSync.report.status).toBe('success');
+      expect(upgradeSync.report.totalWriteCalls).toBeLessThanOrEqual(5);
+      expect(upgradeSync.report.totalWriteCalls).toBe(5);
+    }
+    expect(db.writeCalls).toBe(5);
+    expect(db.writeCallsByOp).toEqual({ upsertBlockProperty: 5 });
+
+    db.resetCounters();
+    const followUpSync = await controller.triggerSync('readwise-reader', 'manual');
+    expect(followUpSync?.kind).toBe('completed');
+    if (followUpSync?.kind === 'completed') {
+      expect(followUpSync.report.status).toBe('success');
+      expect(followUpSync.report.noOpDocs).toBe(5);
+      expect(followUpSync.report.totalWriteCalls).toBe(0);
+    }
+    expect(db.writeCalls).toBe(0);
+
+    console.info(
+      `[perf] upgrade-baseline-backfill-5-docs: upgradeWrites=5, nextSyncWrites=${db.writeCalls}`,
     );
   });
 });

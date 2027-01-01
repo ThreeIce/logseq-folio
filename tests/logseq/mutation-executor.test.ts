@@ -1032,4 +1032,243 @@ describe('mutation-executor', () => {
       { entityId: true, reset: true },
     );
   });
+
+  it('writes sync-baseline after public props and before sync-fingerprint on create-reference-page and PlannedBlockNode (single & batch)', async () => {
+    const callLog: string[] = [];
+    let nextId = 200;
+
+    const sdk = {
+      Editor: {
+        createPage: vi.fn(async (title: string, _props: unknown, opts?: { customUUID?: string }) => {
+          nextId += 1;
+          callLog.push(`createPage:${title}`);
+          return {
+            id: nextId,
+            uuid: opts?.customUUID ?? `uuid-${title.toLowerCase()}-${nextId}`,
+            title,
+          } as unknown as PageEntity;
+        }),
+        insertBlock: vi.fn(async (_parent: string, content: string, opts?: { customUUID?: string }) => {
+          nextId += 1;
+          callLog.push(`insertBlock:${content}`);
+          return {
+            id: nextId,
+            uuid: opts?.customUUID ?? `blk-uuid-${nextId}`,
+            title: content,
+          } as unknown as BlockEntity;
+        }),
+        insertBatchBlock: vi.fn(async (_parent: string, batch: IBatchBlock | IBatchBlock[]) => {
+          const list = Array.isArray(batch) ? batch : [batch];
+          return list.map((item) => {
+            nextId += 1;
+            return {
+              id: nextId,
+              uuid: `batch-blk-${nextId}`,
+              title: item.content,
+            } as unknown as BlockEntity;
+          });
+        }),
+        addBlockTag: vi.fn(async () => undefined),
+        upsertBlockProperty: vi.fn(
+          async (uuid: string, key: string, value: unknown, opts?: Record<string, unknown>) => {
+            callLog.push(`upsert:${uuid}:${key}:${JSON.stringify(value)}:${JSON.stringify(opts ?? null)}`);
+          },
+        ),
+        removeBlockProperty: vi.fn(async (uuid: string, key: string) => {
+          callLog.push(`remove:${uuid}:${key}`);
+        }),
+        createJournalPage: vi.fn(),
+      },
+    } as unknown as ILSPluginUser;
+
+    const plan: DocumentMutationPlan = {
+      sourceId: 'readwise-reader',
+      remoteDocId: 'doc-bl',
+      docAnchor: 'readwise-reader:doc:doc-bl',
+      targetPage: { kind: 'created', tempId: 'ref-bl', title: 'Baseline Doc' },
+      isNoOp: false,
+      warnings: [],
+      ops: [
+        {
+          kind: 'create-node-page',
+          tempId: 'node-author',
+          title: 'AuthorA',
+          tagIdents: [],
+        },
+        {
+          kind: 'create-reference-page',
+          tempId: 'ref-bl',
+          customUuid: 'bbbbbbbb-bbbb-5bbb-8bbb-000000000001',
+          title: 'Baseline Doc',
+          sourceAnchor: 'readwise-reader:doc:doc-bl',
+          tagIdents: [],
+          propertyWrites: [
+            {
+              propIdent: DEFAULT_PROP_TARGETS.author.ident,
+              value: [],
+              mode: 'node-entity-ids',
+              nodeRefs: [{ kind: 'temp', tempId: 'node-author' }],
+              reset: true,
+            },
+            {
+              propIdent: ':user.property/scalar-many',
+              value: ['alpha', 'beta'],
+              mode: 'scalar',
+              reset: true,
+            },
+          ],
+          syncBaseline: {
+            sourceId: 'readwise-reader',
+            existingRaw: null,
+            activeMultiValuePropIdents: new Set([
+              DEFAULT_PROP_TARGETS.author.ident,
+              ':user.property/scalar-many',
+            ]),
+            entriesByPropIdent: new Map([
+              [
+                DEFAULT_PROP_TARGETS.author.ident,
+                [{ kind: 'node-ref', ref: { kind: 'temp', tempId: 'node-author' } }],
+              ],
+              [
+                ':user.property/scalar-many',
+                [
+                  { kind: 'literal', value: 'alpha' },
+                  { kind: 'literal', value: 'beta' },
+                ],
+              ],
+            ]),
+          },
+          syncFingerprint: 'readwise-reader=v2:1111222233334444:2',
+        },
+        {
+          kind: 'insert-block-tree',
+          parent: { kind: 'temp', tempId: 'ref-bl' },
+          position: 'last',
+          nodes: [
+            {
+              tempId: 'hl-single-bl',
+              customUuid: 'bbbbbbbb-bbbb-5bbb-8bbb-000000000002',
+              title: 'Tagged HL',
+              sourceAnchor: 'readwise-reader:highlight:hl-bl-1',
+              containerRole: null,
+              tagIdents: [],
+              propertyWrites: [
+                {
+                  propIdent: DEFAULT_PROP_TARGETS.tags.ident,
+                  value: [],
+                  mode: 'node-entity-ids',
+                  nodeRefs: [{ kind: 'existing', entityId: 50, uuid: 'TAG-UUID-50' }],
+                  reset: true,
+                },
+              ],
+              syncBaseline: {
+                sourceId: 'readwise-reader',
+                existingRaw: null,
+                activeMultiValuePropIdents: new Set([DEFAULT_PROP_TARGETS.tags.ident]),
+                entriesByPropIdent: new Map([
+                  [
+                    DEFAULT_PROP_TARGETS.tags.ident,
+                    [{ kind: 'node-ref', ref: { kind: 'existing', entityId: 50, uuid: 'TAG-UUID-50' } }],
+                  ],
+                ]),
+              },
+              syncFingerprint: 'v2:aaaa1111bbbb2222:400',
+              children: [],
+            },
+          ],
+        },
+      ],
+    };
+
+    await runPlan(sdk, plan);
+
+    const refPropIdx = callLog.findIndex((entry) =>
+      entry.includes(':user.property/scalar-many:["alpha","beta"]:{"reset":true}'),
+    );
+    const refBaselineIdx = callLog.findIndex((entry) =>
+      entry.includes(`bbbbbbbb-bbbb-5bbb-8bbb-000000000001:${INTERNAL_PROPS.syncBaseline.ident}`),
+    );
+    const refFpIdx = callLog.findIndex((entry) =>
+      entry.includes(`bbbbbbbb-bbbb-5bbb-8bbb-000000000001:${INTERNAL_PROPS.syncFingerprint.ident}`),
+    );
+    expect(refPropIdx).toBeGreaterThan(-1);
+    expect(refBaselineIdx).toBeGreaterThan(refPropIdx);
+    expect(refFpIdx).toBeGreaterThan(refBaselineIdx);
+    expect(callLog[refBaselineIdx]).toContain('uuid-authora-201');
+    expect(callLog[refBaselineIdx]).toContain('alpha');
+
+    const hlBaselineIdx = callLog.findIndex((entry) =>
+      entry.includes(`bbbbbbbb-bbbb-5bbb-8bbb-000000000002:${INTERNAL_PROPS.syncBaseline.ident}`),
+    );
+    const hlFpIdx = callLog.findIndex((entry) =>
+      entry.includes(`bbbbbbbb-bbbb-5bbb-8bbb-000000000002:${INTERNAL_PROPS.syncFingerprint.ident}`),
+    );
+    expect(hlBaselineIdx).toBeGreaterThan(-1);
+    expect(hlFpIdx).toBeGreaterThan(hlBaselineIdx);
+    expect(callLog[hlBaselineIdx]).toContain('tag-uuid-50');
+  });
+
+  it('handles commit-sync-baseline upsert, remove when emptied, and 0-write skip when unchanged', async () => {
+    const upsertBlockProperty = vi.fn(async () => undefined);
+    const removeBlockProperty = vi.fn(async () => undefined);
+    const sdk = {
+      Editor: {
+        upsertBlockProperty,
+        removeBlockProperty,
+        createJournalPage: vi.fn(),
+      },
+    } as unknown as ILSPluginUser;
+
+    const removePlan: DocumentMutationPlan = {
+      sourceId: 'readwise-reader',
+      remoteDocId: 'doc-rm-bl',
+      docAnchor: 'readwise-reader:doc:doc-rm-bl',
+      targetPage: { kind: 'existing', entityId: 10, uuid: 'page-10', title: 'Page 10' },
+      isNoOp: false,
+      warnings: [],
+      ops: [
+        {
+          kind: 'commit-sync-baseline',
+          target: { kind: 'existing', entityId: 10, uuid: 'page-10' },
+          update: {
+            sourceId: 'readwise-reader',
+            existingRaw: {
+              v: 1,
+              sources: {
+                'readwise-reader': { [DEFAULT_PROP_TARGETS.tags.ident]: ['tag-1'] },
+              },
+            },
+            activeMultiValuePropIdents: new Set([DEFAULT_PROP_TARGETS.tags.ident]),
+            entriesByPropIdent: new Map(),
+          },
+        },
+        {
+          kind: 'commit-sync-baseline',
+          target: { kind: 'existing', entityId: 11, uuid: 'page-11' },
+          update: {
+            sourceId: 'readwise-reader',
+            existingRaw: {
+              v: 1,
+              sources: {
+                'readwise-reader': { [DEFAULT_PROP_TARGETS.tags.ident]: ['tag-1'] },
+              },
+            },
+            activeMultiValuePropIdents: new Set([DEFAULT_PROP_TARGETS.tags.ident]),
+            entriesByPropIdent: new Map([
+              [
+                DEFAULT_PROP_TARGETS.tags.ident,
+                [{ kind: 'node-ref', ref: { kind: 'existing', entityId: 1, uuid: 'tag-1' } }],
+              ],
+            ]),
+          },
+        },
+      ],
+    };
+
+    const res = await runPlan(sdk, removePlan);
+    expect(removeBlockProperty).toHaveBeenCalledTimes(1);
+    expect(removeBlockProperty).toHaveBeenCalledWith('page-10', INTERNAL_PROPS.syncBaseline.ident);
+    expect(upsertBlockProperty).not.toHaveBeenCalled();
+    expect(res.writeCalls).toBe(1);
+  });
 });

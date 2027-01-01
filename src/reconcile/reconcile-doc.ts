@@ -26,8 +26,10 @@ import type {
   GraphSnapshot,
   MutationOp,
   NodePropSlot,
+  PlannedBaselineItem,
   PlannedBlockNode,
   PlannedPropertyWrite,
+  PlannedSourceBaselineUpdate,
   PlannedTargetPage,
   PropEnablementMap,
   PropSlotOptions,
@@ -38,6 +40,8 @@ import type {
   ResolvedBindings,
   ResolvedNodeBinding,
   SnapshotManagedBlock,
+  SourceId,
+  SyncBaselineV1,
   TaxonomyTerm,
 } from '../domain/types';
 import { escapeBlockContent } from './block-content';
@@ -57,6 +61,13 @@ import {
   parseSingleFingerprint,
   upsertPageFingerprintSegment,
 } from './fingerprint';
+import {
+  collectOtherSourcesHeldKeys,
+  computeMultiValueMerge,
+  getSourceBaselineKeys,
+  needsSyncBaselineCommit,
+  normalizeNodeBaselineKey,
+} from './multi-value-merge';
 import {
   createNodePageBatchState,
   resolveNodeRefs,
@@ -149,14 +160,99 @@ function normalizeCurrentDateTimeValue(raw: unknown): number | null {
   return null;
 }
 
+interface NodeMergeItem {
+  readonly ref: EntityRef;
+  readonly key: string;
+}
+
+const SNAPSHOT_UUID_CACHE = new WeakMap<GraphSnapshot, ReadonlyMap<number, string>>();
+const SNAPSHOT_PAGE_TITLE_CACHE = new WeakMap<GraphSnapshot, ReadonlyMap<number, string>>();
+
+function getPageTitleByEntityId(snapshot: GraphSnapshot): ReadonlyMap<number, string> {
+  const cached = SNAPSHOT_PAGE_TITLE_CACHE.get(snapshot);
+  if (cached) {
+    return cached;
+  }
+  const map = new Map<number, string>();
+  for (const page of snapshot.allPages) {
+    map.set(page.entityId, page.title);
+  }
+  for (const page of snapshot.pagesBySourceAnchor.values()) {
+    if (!map.has(page.entityId)) {
+      map.set(page.entityId, page.title);
+    }
+  }
+  if (snapshot.duplicatePagesByAnchor) {
+    for (const pages of snapshot.duplicatePagesByAnchor.values()) {
+      for (const page of pages) {
+        if (!map.has(page.entityId)) {
+          map.set(page.entityId, page.title);
+        }
+      }
+    }
+  }
+  SNAPSHOT_PAGE_TITLE_CACHE.set(snapshot, map);
+  return map;
+}
+
+function getEntityUuidById(snapshot: GraphSnapshot): ReadonlyMap<number, string> {
+  const cached = SNAPSHOT_UUID_CACHE.get(snapshot);
+  if (cached) {
+    return cached;
+  }
+  const map = new Map<number, string>();
+  for (const page of snapshot.allPages) {
+    if (page.uuid.length > 0) {
+      map.set(page.entityId, page.uuid);
+    }
+  }
+  for (const page of snapshot.pagesBySourceAnchor.values()) {
+    if (page.uuid.length > 0 && !map.has(page.entityId)) {
+      map.set(page.entityId, page.uuid);
+    }
+  }
+  SNAPSHOT_UUID_CACHE.set(snapshot, map);
+  return map;
+}
+
+function isRecycledNodeRecord(record: Record<string, unknown>): boolean {
+  const deletedAt =
+    record[':logseq.property/deleted-at'] ??
+    record['logseq.property/deleted-at'] ??
+    record['deleted-at'];
+  return deletedAt !== undefined && deletedAt !== null && deletedAt !== false;
+}
+
 function extractSingleEntityId(item: unknown): number | null {
-  if (typeof item === 'number' && Number.isFinite(item)) {
+  if (typeof item === 'number' && Number.isInteger(item)) {
     return item;
   }
-  if (typeof item === 'object' && item !== null && 'id' in item) {
-    const id = (item as Record<string, unknown>)['id'];
-    if (typeof id === 'number' && Number.isFinite(id)) {
-      return id;
+  if (typeof item === 'object' && item !== null && !Array.isArray(item)) {
+    const record = item as Record<string, unknown>;
+    if (isRecycledNodeRecord(record)) {
+      return null;
+    }
+    const candidate = record['entityId'] ?? record['id'] ?? record[':db/id'] ?? record['db/id'];
+    if (typeof candidate === 'number' && Number.isInteger(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function extractSingleEntityUuid(item: unknown): string | null {
+  if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+    return null;
+  }
+  const record = item as Record<string, unknown>;
+  const raw = record['uuid'] ?? record[':block/uuid'] ?? record['block/uuid'];
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    return raw.trim();
+  }
+  if (typeof raw === 'object' && raw !== null && !Array.isArray(raw)) {
+    const nested = (raw as Record<string, unknown>)['$uuid$'] ?? (raw as Record<string, unknown>)['uuid'];
+    if (typeof nested === 'string' && nested.trim().length > 0) {
+      return nested.trim();
     }
   }
   return null;
@@ -178,6 +274,102 @@ function extractCurrentNodeEntityIds(raw: unknown): number[] | null {
   }
   ids.sort((a, b) => a - b);
   return ids;
+}
+
+function extractCurrentNodeMergeItems(
+  raw: unknown,
+  entityUuidById: ReadonlyMap<number, string>,
+): NodeMergeItem[] {
+  if (raw === null || raw === undefined) {
+    return [];
+  }
+  const items = Array.isArray(raw) ? raw : [raw];
+  const seenKeys = new Set<string>();
+  const result: NodeMergeItem[] = [];
+  for (const item of items) {
+    const entityId = extractSingleEntityId(item);
+    if (entityId === null) {
+      continue;
+    }
+    const rawUuid = extractSingleEntityUuid(item);
+    const uuid = rawUuid ?? entityUuidById.get(entityId) ?? null;
+    const key = normalizeNodeBaselineKey(uuid, entityId);
+    if (key === null || seenKeys.has(key)) {
+      continue;
+    }
+    seenKeys.add(key);
+    result.push({
+      ref: { kind: 'existing', entityId, uuid: uuid ?? '' },
+      key,
+    });
+  }
+  return result;
+}
+
+function extractScalarTextItem(item: unknown): string | null {
+  if (typeof item === 'string') {
+    return item.length > 0 ? item : null;
+  }
+  if (typeof item === 'object' && item !== null && !Array.isArray(item)) {
+    const record = item as Record<string, unknown>;
+    const candidate =
+      record[':block/title'] ??
+      record['block/title'] ??
+      record['title'] ??
+      record[':block/content'] ??
+      record['block/content'] ??
+      record['content'];
+    if (typeof candidate === 'string' && candidate.length > 0) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function extractCurrentScalarManyItems(raw: unknown): string[] {
+  if (raw === null || raw === undefined) {
+    return [];
+  }
+  const items = Array.isArray(raw) ? raw : [raw];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of items) {
+    const text = extractScalarTextItem(item);
+    if (text !== null && !seen.has(text)) {
+      seen.add(text);
+      result.push(text);
+    }
+  }
+  return result;
+}
+
+function extractRemoteScalarManyItems(
+  specs: readonly PropSpec[],
+  extractValue: (spec: PropSpec) => ExtractedPropValue,
+): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const spec of specs) {
+    const extracted = extractValue(spec);
+    if (extracted === null || !isExtractedValueNonEmpty(extracted)) {
+      continue;
+    }
+    if (typeof extracted === 'string') {
+      if (!seen.has(extracted)) {
+        seen.add(extracted);
+        result.push(extracted);
+      }
+      continue;
+    }
+    for (const item of extracted) {
+      const value = typeof item === 'string' ? item : item.segments.join('/');
+      if (value.length > 0 && !seen.has(value)) {
+        seen.add(value);
+        result.push(value);
+      }
+    }
+  }
+  return result;
 }
 
 function reserveNodePageTitles(
@@ -257,10 +449,6 @@ interface TargetPropGroup {
   readonly specs: PropSpec[];
 }
 
-function refKey(ref: EntityRef): string {
-  return ref.kind === 'existing' ? `e:${ref.entityId}` : `t:${ref.tempId}`;
-}
-
 function groupSpecsByTargetProp(
   specs: readonly PropSpec[],
   bindings: ResolvedBindings,
@@ -276,8 +464,8 @@ function groupSpecsByTargetProp(
     if (!group) {
       group = {
         propIdent: boundProp.ident,
-        type: spec.type,
-        cardinality: spec.cardinality,
+        type: boundProp.type,
+        cardinality: boundProp.cardinality,
         specs: [],
       };
       byIdent.set(boundProp.ident, group);
@@ -317,73 +505,88 @@ function buildScalarPropertyWrite(
   };
 }
 
-function buildGroupPropertyWrite(params: {
+function resolveRemoteNodeMergeItems(params: {
   readonly group: TargetPropGroup;
   readonly extractValue: (spec: PropSpec) => ExtractedPropValue;
+  readonly entityUuidById: ReadonlyMap<number, string>;
   readonly ctx: ReconcileContext;
   readonly sanitization: TitleSanitizationConfig;
   readonly nodePageState: NodePageBatchState;
   readonly nodePageCreateOps: CreateNodePageOp[];
   readonly nodePageAddTagOps: AddTagsOp[];
-  readonly warnings: SyncWarning[];
-}): PlannedPropertyWrite | null {
-  const { group } = params;
-
-  if (group.type === 'node' && group.cardinality === 'many') {
-    const mergedRefs: EntityRef[] = [];
-    const seenRefKeys = new Set<string>();
-    for (const spec of group.specs) {
-      const extracted = params.extractValue(spec);
-      if (!isExtractedValueNonEmpty(extracted)) {
-        continue;
-      }
-      const items: readonly (string | TaxonomyTerm)[] = Array.isArray(extracted)
-        ? extracted
-        : [extracted as string];
-      const nodeBinding = getNodeBindingOrDefault(
-        spec.slot as NodePropSlot,
-        group.propIdent,
-        params.ctx.bindings,
-      );
-      const resolved = resolveNodeRefs(
-        items,
-        nodeBinding,
-        params.ctx.snapshot,
-        params.nodePageState,
-        params.sanitization,
-      );
-      if (resolved.createOps.length > 0) {
-        params.nodePageCreateOps.push(...resolved.createOps);
-      }
-      if (resolved.addTagOps.length > 0) {
-        params.nodePageAddTagOps.push(...resolved.addTagOps);
-      }
-      for (const ref of resolved.refs) {
-        const key = refKey(ref);
-        if (!seenRefKeys.has(key)) {
-          seenRefKeys.add(key);
-          mergedRefs.push(ref);
-        }
-      }
-    }
-    if (mergedRefs.length === 0) {
-      return null;
-    }
-    return {
-      propIdent: group.propIdent,
-      value: mergedRefs,
-      mode: 'node-entity-ids',
-      nodeRefs: mergedRefs,
-      reset: true,
-    };
-  }
+}): NodeMergeItem[] {
+  const { group, entityUuidById } = params;
+  const mergedItems: NodeMergeItem[] = [];
+  const seenKeys = new Set<string>();
 
   for (const spec of group.specs) {
     const extracted = params.extractValue(spec);
     if (!isExtractedValueNonEmpty(extracted)) {
       continue;
     }
-    const write = buildScalarPropertyWrite(spec, group.propIdent, extracted as string, params.warnings);
+    const items: readonly (string | TaxonomyTerm)[] = Array.isArray(extracted)
+      ? extracted
+      : [extracted as string];
+    const nodeBinding = getNodeBindingOrDefault(
+      spec.slot as NodePropSlot,
+      group.propIdent,
+      params.ctx.bindings,
+    );
+    const resolved = resolveNodeRefs(
+      items,
+      nodeBinding,
+      params.ctx.snapshot,
+      params.nodePageState,
+      params.sanitization,
+    );
+    if (resolved.createOps.length > 0) {
+      params.nodePageCreateOps.push(...resolved.createOps);
+    }
+    if (resolved.addTagOps.length > 0) {
+      params.nodePageAddTagOps.push(...resolved.addTagOps);
+    }
+    for (const ref of resolved.refs) {
+      if (ref.kind === 'existing') {
+        const uuid = ref.uuid.length > 0 ? ref.uuid : (entityUuidById.get(ref.entityId) ?? null);
+        const key = normalizeNodeBaselineKey(uuid, ref.entityId);
+        if (key === null || seenKeys.has(key)) {
+          continue;
+        }
+        seenKeys.add(key);
+        mergedItems.push({
+          ref: { kind: 'existing', entityId: ref.entityId, uuid: uuid ?? '' },
+          key,
+        });
+      } else {
+        const key = `temp:${ref.tempId}`;
+        if (seenKeys.has(key)) {
+          continue;
+        }
+        seenKeys.add(key);
+        mergedItems.push({ ref, key });
+      }
+    }
+  }
+
+  return mergedItems;
+}
+
+function buildSingleValueGroupWrite(params: {
+  readonly group: TargetPropGroup;
+  readonly extractValue: (spec: PropSpec) => ExtractedPropValue;
+  readonly warnings: SyncWarning[];
+}): PlannedPropertyWrite | null {
+  for (const spec of params.group.specs) {
+    const extracted = params.extractValue(spec);
+    if (!isExtractedValueNonEmpty(extracted)) {
+      continue;
+    }
+    const write = buildScalarPropertyWrite(
+      spec,
+      params.group.propIdent,
+      extracted as string,
+      params.warnings,
+    );
     if (write !== null) {
       return write;
     }
@@ -392,32 +595,91 @@ function buildGroupPropertyWrite(params: {
 }
 
 function buildNewEntityPropertyWrites(params: {
+  readonly sourceId: SourceId;
   readonly specs: readonly PropSpec[];
   readonly extractValue: (spec: PropSpec) => ExtractedPropValue;
+  readonly entityUuidById: ReadonlyMap<number, string>;
   readonly ctx: ReconcileContext;
   readonly sanitization: TitleSanitizationConfig;
   readonly nodePageState: NodePageBatchState;
   readonly nodePageCreateOps: CreateNodePageOp[];
   readonly nodePageAddTagOps: AddTagsOp[];
   readonly warnings: SyncWarning[];
-}): PlannedPropertyWrite[] {
+}): {
+  readonly writes: PlannedPropertyWrite[];
+  readonly syncBaseline: PlannedSourceBaselineUpdate | null;
+} {
   const writes: PlannedPropertyWrite[] = [];
+  const activeMultiValuePropIdents = new Set<string>();
+  const entriesByPropIdent = new Map<string, readonly PlannedBaselineItem[]>();
+
   for (const group of groupSpecsByTargetProp(params.specs, params.ctx.bindings)) {
-    const write = buildGroupPropertyWrite({
+    if (group.cardinality === 'many') {
+      activeMultiValuePropIdents.add(group.propIdent);
+      if (group.type === 'node') {
+        const remoteItems = resolveRemoteNodeMergeItems({
+          group,
+          extractValue: params.extractValue,
+          entityUuidById: params.entityUuidById,
+          ctx: params.ctx,
+          sanitization: params.sanitization,
+          nodePageState: params.nodePageState,
+          nodePageCreateOps: params.nodePageCreateOps,
+          nodePageAddTagOps: params.nodePageAddTagOps,
+        });
+        if (remoteItems.length > 0) {
+          const refs = remoteItems.map((item) => item.ref);
+          writes.push({
+            propIdent: group.propIdent,
+            value: refs,
+            mode: 'node-entity-ids',
+            nodeRefs: refs,
+            reset: true,
+          });
+          entriesByPropIdent.set(
+            group.propIdent,
+            remoteItems.map((item) => ({ kind: 'node-ref', ref: item.ref })),
+          );
+        }
+      } else {
+        const remoteValues = extractRemoteScalarManyItems(group.specs, params.extractValue);
+        if (remoteValues.length > 0) {
+          writes.push({
+            propIdent: group.propIdent,
+            value: remoteValues,
+            mode: 'scalar',
+            reset: true,
+          });
+          entriesByPropIdent.set(
+            group.propIdent,
+            remoteValues.map((value) => ({ kind: 'literal', value })),
+          );
+        }
+      }
+      continue;
+    }
+
+    const write = buildSingleValueGroupWrite({
       group,
       extractValue: params.extractValue,
-      ctx: params.ctx,
-      sanitization: params.sanitization,
-      nodePageState: params.nodePageState,
-      nodePageCreateOps: params.nodePageCreateOps,
-      nodePageAddTagOps: params.nodePageAddTagOps,
       warnings: params.warnings,
     });
     if (write !== null) {
       writes.push(write);
     }
   }
-  return writes;
+
+  const syncBaseline: PlannedSourceBaselineUpdate | null =
+    entriesByPropIdent.size > 0
+      ? {
+          sourceId: params.sourceId,
+          existingRaw: null,
+          activeMultiValuePropIdents,
+          entriesByPropIdent,
+        }
+      : null;
+
+  return { writes, syncBaseline };
 }
 
 function isPropertyWriteEqualToCurrent(
@@ -439,11 +701,22 @@ function isPropertyWriteEqualToCurrent(
   return typeof rawCurrent === 'string' && rawCurrent === write.value;
 }
 
+function hasStoredBaselineForSource(
+  baseline: SyncBaselineV1 | null | undefined,
+  sourceId: SourceId,
+): boolean {
+  const sourceEntries = baseline?.sources[sourceId];
+  return sourceEntries !== undefined && Object.keys(sourceEntries).length > 0;
+}
+
 function reconcileExistingProps(params: {
+  readonly sourceId: SourceId;
   readonly specs: readonly PropSpec[];
   readonly extractValue: (spec: PropSpec) => ExtractedPropValue;
   readonly existingPublicProps: ReadonlyMap<string, unknown>;
   readonly existingSourceAnchors: readonly AnchorKey[];
+  readonly existingBaseline: SyncBaselineV1 | null;
+  readonly entityUuidById: ReadonlyMap<number, string>;
   readonly prevMask: number;
   readonly isRebindOnly: boolean;
   readonly ctx: ReconcileContext;
@@ -452,12 +725,113 @@ function reconcileExistingProps(params: {
   readonly nodePageCreateOps: CreateNodePageOp[];
   readonly nodePageAddTagOps: AddTagsOp[];
   readonly warnings: SyncWarning[];
-}): { readonly writes: PlannedPropertyWrite[]; readonly removals: string[] } {
+}): {
+  readonly writes: PlannedPropertyWrite[];
+  readonly removals: string[];
+  readonly syncBaselineUpdate: PlannedSourceBaselineUpdate | null;
+} {
   const writes: PlannedPropertyWrite[] = [];
   const removals: string[] = [];
+  const activeMultiValuePropIdents = new Set<string>();
+  const entriesByPropIdent = new Map<string, readonly PlannedBaselineItem[]>();
 
   for (const group of groupSpecsByTargetProp(params.specs, params.ctx.bindings)) {
     const currentVal = params.existingPublicProps.get(group.propIdent);
+
+    if (group.cardinality === 'many') {
+      activeMultiValuePropIdents.add(group.propIdent);
+      const prevBaselineForSource = getSourceBaselineKeys(
+        params.existingBaseline,
+        params.sourceId,
+        group.propIdent,
+      );
+      const anyNonEmptyRemote = group.specs.some((spec) =>
+        isExtractedValueNonEmpty(params.extractValue(spec)),
+      );
+      if (!anyNonEmptyRemote && prevBaselineForSource.size === 0) {
+        continue;
+      }
+      const otherSourcesHeldKeys = collectOtherSourcesHeldKeys(
+        params.existingBaseline,
+        params.sourceId,
+        group.propIdent,
+      );
+
+      if (group.type === 'node') {
+        const currentItems = extractCurrentNodeMergeItems(currentVal, params.entityUuidById);
+        const remoteItems = resolveRemoteNodeMergeItems({
+          group,
+          extractValue: params.extractValue,
+          entityUuidById: params.entityUuidById,
+          ctx: params.ctx,
+          sanitization: params.sanitization,
+          nodePageState: params.nodePageState,
+          nodePageCreateOps: params.nodePageCreateOps,
+          nodePageAddTagOps: params.nodePageAddTagOps,
+        });
+        const mergeResult = computeMultiValueMerge({
+          current: currentItems,
+          remoteNow: remoteItems,
+          prevBaselineForSource,
+          otherSourcesHeldKeys,
+          getKey: (item) => item.key,
+        });
+        if (mergeResult.nextBaselineItems.length > 0) {
+          entriesByPropIdent.set(
+            group.propIdent,
+            mergeResult.nextBaselineItems.map((item) => ({ kind: 'node-ref', ref: item.ref })),
+          );
+        }
+        if (mergeResult.changed) {
+          if (mergeResult.merged.length === 0) {
+            if (currentItems.length > 0) {
+              removals.push(group.propIdent);
+            }
+          } else {
+            const mergedRefs = mergeResult.merged.map((item) => item.ref);
+            writes.push({
+              propIdent: group.propIdent,
+              value: mergedRefs,
+              mode: 'node-entity-ids',
+              nodeRefs: mergedRefs,
+              reset: true,
+            });
+          }
+        }
+      } else {
+        const currentValues = extractCurrentScalarManyItems(currentVal);
+        const remoteValues = extractRemoteScalarManyItems(group.specs, params.extractValue);
+        const mergeResult = computeMultiValueMerge({
+          current: currentValues,
+          remoteNow: remoteValues,
+          prevBaselineForSource,
+          otherSourcesHeldKeys,
+          getKey: (item) => item,
+        });
+        if (mergeResult.nextBaselineItems.length > 0) {
+          entriesByPropIdent.set(
+            group.propIdent,
+            mergeResult.nextBaselineItems.map((value) => ({ kind: 'literal', value })),
+          );
+        }
+        if (mergeResult.changed) {
+          if (mergeResult.merged.length === 0) {
+            if (currentValues.length > 0) {
+              removals.push(group.propIdent);
+            }
+          } else {
+            writes.push({
+              propIdent: group.propIdent,
+              value: mergeResult.merged,
+              mode: 'scalar',
+              reset: true,
+            });
+          }
+        }
+      }
+      continue;
+    }
+
     const anyNonEmpty = group.specs.some((spec) =>
       isExtractedValueNonEmpty(params.extractValue(spec)),
     );
@@ -467,28 +841,18 @@ function reconcileExistingProps(params: {
         if (hasExistingPropValue(currentVal, group.type)) {
           continue;
         }
-        const write = buildGroupPropertyWrite({
+        const write = buildSingleValueGroupWrite({
           group,
           extractValue: params.extractValue,
-          ctx: params.ctx,
-          sanitization: params.sanitization,
-          nodePageState: params.nodePageState,
-          nodePageCreateOps: params.nodePageCreateOps,
-          nodePageAddTagOps: params.nodePageAddTagOps,
           warnings: params.warnings,
         });
         if (write !== null) {
           writes.push(write);
         }
       } else {
-        const write = buildGroupPropertyWrite({
+        const write = buildSingleValueGroupWrite({
           group,
           extractValue: params.extractValue,
-          ctx: params.ctx,
-          sanitization: params.sanitization,
-          nodePageState: params.nodePageState,
-          nodePageCreateOps: params.nodePageCreateOps,
-          nodePageAddTagOps: params.nodePageAddTagOps,
           warnings: params.warnings,
         });
         if (write !== null && !isPropertyWriteEqualToCurrent(group.type, write, currentVal)) {
@@ -509,24 +873,40 @@ function reconcileExistingProps(params: {
     }
   }
 
-  return { writes, removals };
+  const baselineUpdate: PlannedSourceBaselineUpdate = {
+    sourceId: params.sourceId,
+    existingRaw: params.existingBaseline,
+    activeMultiValuePropIdents,
+    entriesByPropIdent,
+  };
+  const syncBaselineUpdate = needsSyncBaselineCommit(baselineUpdate) ? baselineUpdate : null;
+
+  return { writes, removals, syncBaselineUpdate };
 }
 
-function hasAnyMissingBoundProp(
+function shouldCheckExistingPropsOnFpMatch(
+  sourceId: SourceId,
   specs: readonly PropSpec[],
   extractValue: (spec: PropSpec) => ExtractedPropValue,
   bindings: ResolvedBindings,
   existingPublicProps: ReadonlyMap<string, unknown>,
+  existingBaseline: SyncBaselineV1 | null,
 ): boolean {
+  if (hasStoredBaselineForSource(existingBaseline, sourceId)) {
+    return true;
+  }
   for (const spec of specs) {
-    if (!isExtractedValueNonEmpty(extractValue(spec))) {
-      continue;
-    }
     const boundProp = bindings.props[spec.slot];
     if (!boundProp.enabled) {
       continue;
     }
-    if (!hasExistingPropValue(existingPublicProps.get(boundProp.ident), spec.type)) {
+    if (boundProp.cardinality === 'many') {
+      return true;
+    }
+    if (
+      isExtractedValueNonEmpty(extractValue(spec)) &&
+      !hasExistingPropValue(existingPublicProps.get(boundProp.ident), boundProp.type)
+    ) {
       return true;
     }
   }
@@ -583,12 +963,14 @@ function reconcileExistingTextBlock(
 }
 
 function reconcileExistingTextWithPropsBlock(params: {
+  readonly sourceId: SourceId;
   readonly block: SnapshotManagedBlock;
   readonly targetText: string;
   readonly requiredTagIdent: string | null;
   readonly desiredFp: string;
   readonly specs: readonly PropSpec[];
   readonly extractValue: (spec: PropSpec) => ExtractedPropValue;
+  readonly entityUuidById: ReadonlyMap<number, string>;
   readonly ctx: ReconcileContext;
   readonly sanitization: TitleSanitizationConfig;
   readonly nodePageState: NodePageBatchState;
@@ -597,22 +979,17 @@ function reconcileExistingTextWithPropsBlock(params: {
   readonly warnings: SyncWarning[];
   readonly ops: MutationOp[];
 }): void {
-  const { block, requiredTagIdent, desiredFp, specs, extractValue, ops } = params;
+  const { sourceId, block, requiredTagIdent, desiredFp, specs, extractValue, ops } = params;
   const blockRef: EntityRef = {
     kind: 'existing',
     entityId: block.entityId,
     uuid: block.uuid,
   };
+  const existingBaseline = block.syncBaseline ?? null;
   const needsTag = requiredTagIdent !== null && !block.tagIdents.includes(requiredTagIdent);
   const fpMatches = block.syncFingerprint === desiredFp;
 
   if (fpMatches) {
-    const hasMissingProp = hasAnyMissingBoundProp(
-      specs,
-      extractValue,
-      params.ctx.bindings,
-      block.publicProps,
-    );
     if (needsTag && requiredTagIdent !== null) {
       ops.push({
         kind: 'add-tags',
@@ -620,12 +997,23 @@ function reconcileExistingTextWithPropsBlock(params: {
         tagIdents: [requiredTagIdent],
       });
     }
-    if (hasMissingProp) {
-      const { writes } = reconcileExistingProps({
+    const needsPropCheck = shouldCheckExistingPropsOnFpMatch(
+      sourceId,
+      specs,
+      extractValue,
+      params.ctx.bindings,
+      block.publicProps,
+      existingBaseline,
+    );
+    if (needsPropCheck) {
+      const { writes, removals, syncBaselineUpdate } = reconcileExistingProps({
+        sourceId,
         specs,
         extractValue,
         existingPublicProps: block.publicProps,
         existingSourceAnchors: block.sourceAnchors,
+        existingBaseline,
+        entityUuidById: params.entityUuidById,
         prevMask: 0,
         isRebindOnly: true,
         ctx: params.ctx,
@@ -640,6 +1028,20 @@ function reconcileExistingTextWithPropsBlock(params: {
           kind: 'upsert-properties',
           target: blockRef,
           writes,
+        });
+      }
+      if (removals.length > 0) {
+        ops.push({
+          kind: 'remove-properties',
+          target: blockRef,
+          propIdents: removals,
+        });
+      }
+      if (syncBaselineUpdate !== null) {
+        ops.push({
+          kind: 'commit-sync-baseline',
+          target: blockRef,
+          update: syncBaselineUpdate,
         });
       }
     }
@@ -662,12 +1064,15 @@ function reconcileExistingTextWithPropsBlock(params: {
       title: escapedTitle,
     });
   }
-  if (specs.length > 0) {
-    const { writes, removals } = reconcileExistingProps({
+  if (specs.length > 0 || hasStoredBaselineForSource(existingBaseline, sourceId)) {
+    const { writes, removals, syncBaselineUpdate } = reconcileExistingProps({
+      sourceId,
       specs,
       extractValue,
       existingPublicProps: block.publicProps,
       existingSourceAnchors: block.sourceAnchors,
+      existingBaseline,
+      entityUuidById: params.entityUuidById,
       prevMask,
       isRebindOnly: false,
       ctx: params.ctx,
@@ -689,6 +1094,13 @@ function reconcileExistingTextWithPropsBlock(params: {
         kind: 'remove-properties',
         target: blockRef,
         propIdents: removals,
+      });
+    }
+    if (syncBaselineUpdate !== null) {
+      ops.push({
+        kind: 'commit-sync-baseline',
+        target: blockRef,
+        update: syncBaselineUpdate,
       });
     }
   }
@@ -737,24 +1149,7 @@ export async function reconcileDocument(
     };
   }
 
-  const pageTitleByEntityId = new Map<number, string>();
-  for (const page of ctx.snapshot.allPages) {
-    pageTitleByEntityId.set(page.entityId, page.title);
-  }
-  for (const page of ctx.snapshot.pagesBySourceAnchor.values()) {
-    if (!pageTitleByEntityId.has(page.entityId)) {
-      pageTitleByEntityId.set(page.entityId, page.title);
-    }
-  }
-  if (ctx.snapshot.duplicatePagesByAnchor) {
-    for (const pages of ctx.snapshot.duplicatePagesByAnchor.values()) {
-      for (const page of pages) {
-        if (!pageTitleByEntityId.has(page.entityId)) {
-          pageTitleByEntityId.set(page.entityId, page.title);
-        }
-      }
-    }
-  }
+  const pageTitleByEntityId = getPageTitleByEntityId(ctx.snapshot);
 
   const duplicateConflictsByKey = new Map<string, DuplicateAnchorConflict>();
   const recordDuplicateConflict = (conflict: DuplicateAnchorConflict | null): void => {
@@ -775,6 +1170,7 @@ export async function reconcileDocument(
   const docOps: MutationOp[] = [];
   const warnings: SyncWarning[] = [];
 
+  const entityUuidById = getEntityUuidById(ctx.snapshot);
   const existingPage = ctx.snapshot.pagesBySourceAnchor.get(docAnchor);
   const enabledProps = getPropEnablementFromBindings(ctx.bindings);
   const activeDocSpecs = getApplicablePropSpecs(sourceId, 'reference', enabledProps);
@@ -788,9 +1184,11 @@ export async function reconcileDocument(
 
   if (!existingPage) {
     const customUuid = await generateDeterministicUuidV5(docAnchor);
-    const propertyWrites = buildNewEntityPropertyWrites({
+    const { writes: propertyWrites, syncBaseline } = buildNewEntityPropertyWrites({
+      sourceId,
       specs: activeDocSpecs,
       extractValue: extractDocProp,
+      entityUuidById,
       ctx,
       sanitization,
       nodePageState: state.nodePageState,
@@ -822,6 +1220,7 @@ export async function reconcileDocument(
       sourceAnchor: docAnchor,
       tagIdents: refTagIdent !== null ? [refTagIdent] : [],
       propertyWrites,
+      ...(syncBaseline !== null ? { syncBaseline } : {}),
       syncFingerprint: pageFingerprint,
     });
     refPageRef = { kind: 'temp', tempId: pageTempId };
@@ -842,6 +1241,7 @@ export async function reconcileDocument(
       uuid: existingPage.uuid,
       title: existingPage.title,
     };
+    const existingBaseline = existingPage.syncBaseline ?? null;
     const existingFpMap = parsePageFingerprints(existingPage.syncFingerprint);
     const storedSourceFp = existingFpMap.get(sourceId);
     const fpMatches = storedSourceFp === desiredDocFp;
@@ -849,43 +1249,59 @@ export async function reconcileDocument(
       refTagIdent !== null && !existingPage.tagIdents.includes(refTagIdent);
 
     if (fpMatches) {
-      const hasMissingProp = hasAnyMissingBoundProp(
+      if (needsRefTag && refTagIdent !== null) {
+        docOps.push({
+          kind: 'add-tags',
+          target: refPageRef,
+          tagIdents: [refTagIdent],
+        });
+      }
+      const needsPropCheck = shouldCheckExistingPropsOnFpMatch(
+        sourceId,
         activeDocSpecs,
         extractDocProp,
         ctx.bindings,
         existingPage.publicProps,
+        existingBaseline,
       );
-
-      if (needsRefTag || hasMissingProp) {
-        if (needsRefTag && refTagIdent !== null) {
+      if (needsPropCheck) {
+        const { writes, removals, syncBaselineUpdate } = reconcileExistingProps({
+          sourceId,
+          specs: activeDocSpecs,
+          extractValue: extractDocProp,
+          existingPublicProps: existingPage.publicProps,
+          existingSourceAnchors: existingPage.sourceAnchors,
+          existingBaseline,
+          entityUuidById,
+          prevMask: 0,
+          isRebindOnly: true,
+          ctx,
+          sanitization,
+          nodePageState: state.nodePageState,
+          nodePageCreateOps,
+          nodePageAddTagOps,
+          warnings,
+        });
+        if (writes.length > 0) {
           docOps.push({
-            kind: 'add-tags',
+            kind: 'upsert-properties',
             target: refPageRef,
-            tagIdents: [refTagIdent],
+            writes,
           });
         }
-        if (hasMissingProp) {
-          const { writes } = reconcileExistingProps({
-            specs: activeDocSpecs,
-            extractValue: extractDocProp,
-            existingPublicProps: existingPage.publicProps,
-            existingSourceAnchors: existingPage.sourceAnchors,
-            prevMask: 0,
-            isRebindOnly: true,
-            ctx,
-            sanitization,
-            nodePageState: state.nodePageState,
-            nodePageCreateOps,
-            nodePageAddTagOps,
-            warnings,
+        if (removals.length > 0) {
+          docOps.push({
+            kind: 'remove-properties',
+            target: refPageRef,
+            propIdents: removals,
           });
-          if (writes.length > 0) {
-            docOps.push({
-              kind: 'upsert-properties',
-              target: refPageRef,
-              writes,
-            });
-          }
+        }
+        if (syncBaselineUpdate !== null) {
+          docOps.push({
+            kind: 'commit-sync-baseline',
+            target: refPageRef,
+            update: syncBaselineUpdate,
+          });
         }
       }
     } else {
@@ -897,11 +1313,14 @@ export async function reconcileDocument(
           tagIdents: [refTagIdent],
         });
       }
-      const { writes, removals } = reconcileExistingProps({
+      const { writes, removals, syncBaselineUpdate } = reconcileExistingProps({
+        sourceId,
         specs: activeDocSpecs,
         extractValue: extractDocProp,
         existingPublicProps: existingPage.publicProps,
         existingSourceAnchors: existingPage.sourceAnchors,
+        existingBaseline,
+        entityUuidById,
         prevMask,
         isRebindOnly: false,
         ctx,
@@ -923,6 +1342,13 @@ export async function reconcileDocument(
           kind: 'remove-properties',
           target: refPageRef,
           propIdents: removals,
+        });
+      }
+      if (syncBaselineUpdate !== null) {
+        docOps.push({
+          kind: 'commit-sync-baseline',
+          target: refPageRef,
+          update: syncBaselineUpdate,
         });
       }
       docOps.push({
@@ -993,12 +1419,14 @@ export async function reconcileDocument(
     );
     if (existingNote) {
       reconcileExistingTextWithPropsBlock({
+        sourceId,
         block: existingNote,
         targetText: note.text,
         requiredTagIdent: docNoteTagIdent,
         desiredFp: desiredNoteFp,
         specs: activeDocNoteSpecs,
         extractValue: extractDocNoteProp,
+        entityUuidById,
         ctx,
         sanitization,
         nodePageState: state.nodePageState,
@@ -1020,9 +1448,11 @@ export async function reconcileDocument(
         );
         continue;
       }
-      const notePropWrites = buildNewEntityPropertyWrites({
+      const { writes: notePropWrites, syncBaseline: noteSyncBaseline } = buildNewEntityPropertyWrites({
+        sourceId,
         specs: activeDocNoteSpecs,
         extractValue: extractDocNoteProp,
+        entityUuidById,
         ctx,
         sanitization,
         nodePageState: state.nodePageState,
@@ -1038,6 +1468,7 @@ export async function reconcileDocument(
         containerRole: null,
         tagIdents: docNoteTagIdent !== null ? [docNoteTagIdent] : [],
         propertyWrites: notePropWrites,
+        ...(noteSyncBaseline !== null ? { syncBaseline: noteSyncBaseline } : {}),
         syncFingerprint: desiredNoteFp,
         children: [],
       });
@@ -1066,6 +1497,7 @@ export async function reconcileDocument(
           updatedAt: '',
         };
         reconcileExistingTextWithPropsBlock({
+          sourceId,
           block: existingFallbackNote,
           targetText: '',
           requiredTagIdent: docNoteTagIdent,
@@ -1077,6 +1509,7 @@ export async function reconcileDocument(
           ),
           specs: activeDocNoteSpecs,
           extractValue: (spec) => spec.extractFromDocNote?.(emptyNote, propOptions) ?? null,
+          entityUuidById,
           ctx,
           sanitization,
           nodePageState: state.nodePageState,
@@ -1137,12 +1570,14 @@ export async function reconcileDocument(
         uuid: existingHl.uuid,
       };
       reconcileExistingTextWithPropsBlock({
+        sourceId,
         block: existingHl,
         targetText: hl.text,
         requiredTagIdent: hlTagIdent,
         desiredFp: desiredHlFp,
         specs: activeHlSpecs,
         extractValue: extractHlProp,
+        entityUuidById,
         ctx,
         sanitization,
         nodePageState: state.nodePageState,
@@ -1208,9 +1643,11 @@ export async function reconcileDocument(
         continue;
       }
 
-      const hlPropWrites = buildNewEntityPropertyWrites({
+      const { writes: hlPropWrites, syncBaseline: hlSyncBaseline } = buildNewEntityPropertyWrites({
+        sourceId,
         specs: activeHlSpecs,
         extractValue: extractHlProp,
+        entityUuidById,
         ctx,
         sanitization,
         nodePageState: state.nodePageState,
@@ -1253,6 +1690,7 @@ export async function reconcileDocument(
         containerRole: null,
         tagIdents: hlTagIdent !== null ? [hlTagIdent] : [],
         propertyWrites: hlPropWrites,
+        ...(hlSyncBaseline !== null ? { syncBaseline: hlSyncBaseline } : {}),
         syncFingerprint: desiredHlFp,
         children,
       });

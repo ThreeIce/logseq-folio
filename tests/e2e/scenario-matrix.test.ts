@@ -390,7 +390,11 @@ class InMemoryLogseqDb {
     }
     if (prop.type === 'node') {
       const ids = Array.isArray(rawValue) ? rawValue : [rawValue];
-      return ids.map((id) => ({ id }));
+      const pullsUuid = query.includes(`{${ident} [:db/id :block/uuid :logseq.property/deleted-at]}`);
+      return ids.map((id) => {
+        const entity = typeof id === 'number' ? this.entitiesById.get(id) : undefined;
+        return pullsUuid && entity ? { id, uuid: entity.uuid } : { id };
+      });
     }
     if (prop.type === 'date') {
       return typeof rawValue === 'number' ? { id: rawValue } : rawValue;
@@ -2762,6 +2766,114 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
     if (finalSource.status === 'idle') {
       expect(finalSource.importDuplicateConflicts).toBeUndefined();
     }
+    await harness.controller.dispose();
+  });
+
+  it('Multi-value merged incremental sync: preserves manual additions, recovers local deletions, syncs remote removals, keeps manual on remote clear, and lazily provisions sync-baseline', async () => {
+    const db = new InMemoryLogseqDb('graph-multi-value-merge');
+    db.createUserProperty(':user.property/topic', {
+      title: 'Topic',
+      type: 'node',
+      cardinality: 'many',
+    });
+    const manualTopic = db.createUserPage('ManualTopic');
+
+    const reader = new MockReaderServer();
+    reader.upsert({
+      id: 'doc_mv_1',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Multi Value Paper',
+      author: 'Author MV',
+      notes: 'Doc note for admission',
+      tags: { tag_a: { name: 'TagA' }, tag_b: { name: 'TagB' } },
+      updated_at: '2026-12-05T10:00:00.000Z',
+    });
+
+    const harness = createE2eHarness(db, reader);
+    await bootAndInitDefault(harness, (base) => ({
+      ...base,
+      bindings: {
+        ...base.bindings,
+        props: {
+          ...base.bindings.props,
+          readwiseTags: {
+            enabled: true,
+            target: { mode: 'existing', ident: ':user.property/topic' },
+          },
+        },
+      },
+    }));
+
+    db.propsByIdent.delete(INTERNAL_PROPS.syncBaseline.ident);
+
+    const first = await harness.controller.triggerSync('readwise-reader', 'manual');
+    expect(first?.kind).toBe('completed');
+    expect(db.propsByIdent.has(INTERNAL_PROPS.syncBaseline.ident)).toBe(true);
+
+    const refPage = db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'doc_mv_1'))[0]!;
+    const initialTopicIds = refPage.props.get(':user.property/topic') as number[];
+    expect(initialTopicIds).toHaveLength(2);
+    const topicTitleById = (ids: number[]) =>
+      ids.map((id) => db.entitiesById.get(id)?.title).sort();
+    expect(topicTitleById(initialTopicIds)).toEqual(['TagA', 'TagB']);
+
+    const tagBId = initialTopicIds.find((id) => db.entitiesById.get(id)?.title === 'TagB')!;
+    refPage.props.set(':user.property/topic', [tagBId, manualTopic.id]);
+
+    db.resetCounters();
+    const recover = await harness.controller.triggerSync('readwise-reader', 'manual');
+    expect(recover?.kind).toBe('completed');
+    expect(topicTitleById(refPage.props.get(':user.property/topic') as number[])).toEqual([
+      'ManualTopic',
+      'TagA',
+      'TagB',
+    ]);
+
+    db.resetCounters();
+    const noop = await harness.controller.triggerSync('readwise-reader', 'manual');
+    expect(noop?.kind).toBe('completed');
+    expect(db.counters.total).toBe(0);
+
+    reader.upsert({
+      id: 'doc_mv_1',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Multi Value Paper',
+      author: 'Author MV',
+      notes: 'Doc note for admission',
+      tags: { tag_b: { name: 'TagB' } },
+      updated_at: '2026-12-05T10:05:00.000Z',
+    });
+
+    const removeOne = await harness.controller.triggerSync('readwise-reader', 'manual');
+    expect(removeOne?.kind).toBe('completed');
+    expect(topicTitleById(refPage.props.get(':user.property/topic') as number[])).toEqual([
+      'ManualTopic',
+      'TagB',
+    ]);
+
+    reader.upsert({
+      id: 'doc_mv_1',
+      parent_id: null,
+      category: 'article',
+      location: 'later',
+      title: 'Multi Value Paper',
+      author: 'Author MV',
+      notes: 'Doc note for admission',
+      tags: {},
+      updated_at: '2026-12-05T10:10:00.000Z',
+    });
+
+    const clearRemote = await harness.controller.triggerSync('readwise-reader', 'manual');
+    expect(clearRemote?.kind).toBe('completed');
+    expect(refPage.props.has(':user.property/topic')).toBe(true);
+    expect(topicTitleById(refPage.props.get(':user.property/topic') as number[])).toEqual([
+      'ManualTopic',
+    ]);
+
     await harness.controller.dispose();
   });
 });

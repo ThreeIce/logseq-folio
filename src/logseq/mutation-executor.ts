@@ -8,9 +8,11 @@ import type {
   EntityRef,
   PlannedBlockNode,
   PlannedPropertyWrite,
+  PlannedSourceBaselineUpdate,
   PropValueType,
   SourceId,
 } from '../domain/types';
+import { resolveAndSerializeSyncBaseline } from '../reconcile/multi-value-merge';
 import { findExistingUuids } from './active-graph';
 import {
   encodeDateTimeValue,
@@ -345,7 +347,67 @@ function applyPropertyWrite(
     yield* runWriteStep(
       `upsert-property(${write.propIdent})`,
       propDetail(),
-      () => sdk.Editor.upsertBlockProperty(targetUuid, write.propIdent, write.value),
+      () =>
+        write.reset === true
+          ? sdk.Editor.upsertBlockProperty(targetUuid, write.propIdent, write.value, {
+              reset: true,
+            })
+          : sdk.Editor.upsertBlockProperty(targetUuid, write.propIdent, write.value),
+    );
+    counters.writeCalls += 1;
+  });
+}
+
+function applySyncBaseline(
+  targetUuid: string,
+  update: PlannedSourceBaselineUpdate,
+  tempRefs: ReadonlyMap<string, ResolvedTempRef>,
+  counters: MutableExecutionCounters,
+): Effect.Effect<void, MutationStepError, LogseqSdk> {
+  return Effect.gen(function* () {
+    const sdk = yield* LogseqSdk;
+    const resolved = yield* Effect.try({
+      try: () =>
+        resolveAndSerializeSyncBaseline(update, (ref) => resolveEntityRef(ref, tempRefs).uuid),
+      catch: (error) =>
+        makeMutationStepError(
+          'commit-sync-baseline',
+          { targetUuid, sourceId: update.sourceId },
+          error,
+        ),
+    });
+
+    if (!resolved.changed) {
+      return;
+    }
+
+    if (resolved.serialized === null) {
+      yield* runWriteStep(
+        'commit-sync-baseline',
+        () => ({
+          targetUuid,
+          propIdent: INTERNAL_PROPS.syncBaseline.ident,
+          action: 'remove',
+        }),
+        () => sdk.Editor.removeBlockProperty(targetUuid, INTERNAL_PROPS.syncBaseline.ident),
+      );
+      counters.writeCalls += 1;
+      return;
+    }
+
+    yield* runWriteStep(
+      'commit-sync-baseline',
+      () => ({
+        targetUuid,
+        propIdent: INTERNAL_PROPS.syncBaseline.ident,
+        valuePreview: previewValue(resolved.serialized),
+      }),
+      () =>
+        sdk.Editor.upsertBlockProperty(
+          targetUuid,
+          INTERNAL_PROPS.syncBaseline.ident,
+          resolved.serialized,
+        ),
     );
     counters.writeCalls += 1;
   });
@@ -407,6 +469,9 @@ function applyBlockContentMetadata(
     yield* applyAddTags(uuid, node.tagIdents, ctx, counters);
     for (const write of node.propertyWrites) {
       yield* applyPropertyWrite(uuid, write, ctx, tempRefs, counters);
+    }
+    if (node.syncBaseline) {
+      yield* applySyncBaseline(uuid, node.syncBaseline, tempRefs, counters);
     }
     if (node.syncFingerprint !== null) {
       yield* runWriteStep(
@@ -762,6 +827,10 @@ export function executeDocumentMutationPlan(
             yield* applyPropertyWrite(page.uuid, write, ctx, tempRefs, counters);
           }
 
+          if (op.syncBaseline) {
+            yield* applySyncBaseline(page.uuid, op.syncBaseline, tempRefs, counters);
+          }
+
           yield* runWriteStep(
             'commit-fingerprint',
             () => ({
@@ -853,6 +922,16 @@ export function executeDocumentMutationPlan(
           );
           counters.writeCalls += 1;
           recordExistingMutation(op.target, 'block', ctx, counters);
+          break;
+        }
+
+        case 'commit-sync-baseline': {
+          const target = yield* resolveEntityRefEffect('commit-sync-baseline', op.target, tempRefs);
+          const beforeWrites = counters.writeCalls;
+          yield* applySyncBaseline(target.uuid, op.update, tempRefs, counters);
+          if (counters.writeCalls > beforeWrites) {
+            recordExistingMutation(op.target, 'auto', ctx, counters);
+          }
           break;
         }
 

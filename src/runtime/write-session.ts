@@ -4,7 +4,7 @@ import type { GraphSharedConfigV3 } from '../config/graph-config';
 import { validateAndResolveConfig } from '../config/validator';
 import { redactText } from '../dev/redact';
 import { parseAnchorKey } from '../domain/anchors';
-import { DEFAULT_PROP_TARGETS, PUBLIC_PROP_SLOTS } from '../domain/schema-specs';
+import { DEFAULT_PROP_TARGETS, INTERNAL_PROPS, PUBLIC_PROP_SLOTS } from '../domain/schema-specs';
 import type {
   GraphSnapshot,
   PropValueType,
@@ -22,8 +22,9 @@ import {
 } from '../i18n/descriptors';
 import { JournalDateResolver } from '../logseq/codecs';
 import { loadSharedConfig } from '../logseq/config-page-repo';
-import { checkDbGraph, type LogseqSdk, type LogseqSdkError } from '../logseq/logseq-sdk';
+import { checkDbGraph, LogseqSdk, type LogseqSdkError } from '../logseq/logseq-sdk';
 import type { MutationExecutionContext, ResolvedTempRef } from '../logseq/mutation-executor';
+import { ensureInternalProperty } from '../logseq/schema-manager';
 import { loadGraphSnapshot } from '../logseq/snapshot-loader';
 import type { SourceAuthError } from '../sources/types';
 
@@ -327,6 +328,15 @@ export function prepareGraphWriteSession(
           ),
         },
       };
+    }
+
+    const sdk = yield* LogseqSdk;
+    if (
+      !snapshot.schema.propertiesByIdent.has(INTERNAL_PROPS.syncBaseline.ident) &&
+      typeof sdk.Editor?.upsertProperty === 'function' &&
+      typeof sdk.Editor?.getProperty === 'function'
+    ) {
+      yield* ensureInternalProperty(INTERNAL_PROPS.syncBaseline, snapshot.schema);
     }
 
     return {

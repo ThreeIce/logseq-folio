@@ -848,6 +848,14 @@ describe('runtime/import-runner', () => {
           ],
           [INTERNAL_PROPS.sourceAnchors.ident]: [docAnchor],
           [INTERNAL_PROPS.syncFingerprint.ident]: docFp,
+          [INTERNAL_PROPS.syncBaseline.ident]: JSON.stringify({
+            v: 1,
+            sources: {
+              'readwise-reader': {
+                [DEFAULT_PROP_TARGETS.author.ident]: ['author-ada-uuid'],
+              },
+            },
+          }),
           [DEFAULT_PROP_TARGETS.title.ident]: docMeta.title,
           [DEFAULT_PROP_TARGETS.author.ident]: [{ ':db/id': 888 }],
           [DEFAULT_PROP_TARGETS['source-url'].ident]: docMeta.sourceUrl,
@@ -978,6 +986,14 @@ describe('runtime/import-runner', () => {
           ],
           [INTERNAL_PROPS.sourceAnchors.ident]: [docAnchor],
           [INTERNAL_PROPS.syncFingerprint.ident]: docFp,
+          [INTERNAL_PROPS.syncBaseline.ident]: JSON.stringify({
+            v: 1,
+            sources: {
+              'readwise-reader': {
+                [DEFAULT_PROP_TARGETS.author.ident]: ['author-ada-uuid'],
+              },
+            },
+          }),
           [DEFAULT_PROP_TARGETS.title.ident]: docMeta.title,
           [DEFAULT_PROP_TARGETS.author.ident]: [{ ':db/id': 888 }],
           [DEFAULT_PROP_TARGETS['source-url'].ident]: docMeta.sourceUrl,

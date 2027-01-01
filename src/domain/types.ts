@@ -181,6 +181,29 @@ export interface GraphSchemaCatalog {
   readonly tagsByIdent: ReadonlyMap<string, SnapshotTagSchema>;
 }
 
+export interface SyncBaselineV1 {
+  readonly v: 1;
+  readonly sources: Readonly<
+    Partial<Record<SourceId, Readonly<Record<string, readonly string[]>>>>
+  >;
+}
+
+export type PlannedBaselineItem =
+  | { readonly kind: 'literal'; readonly value: string }
+  | { readonly kind: 'node-ref'; readonly ref: EntityRef };
+
+export interface PlannedSourceBaselineUpdate {
+  readonly sourceId: SourceId;
+  readonly existingRaw: SyncBaselineV1 | null;
+  readonly activeMultiValuePropIdents: ReadonlySet<string>;
+  readonly entriesByPropIdent: ReadonlyMap<string, readonly PlannedBaselineItem[]>;
+}
+
+export interface SnapshotNodeRef {
+  readonly entityId: number;
+  readonly uuid: string | null;
+}
+
 export interface SnapshotAnchoredPage {
   readonly entityId: number;
   readonly uuid: string;
@@ -189,6 +212,7 @@ export interface SnapshotAnchoredPage {
   readonly sourceAnchors: readonly AnchorKey[];
   readonly tagIdents: readonly string[];
   readonly syncFingerprint: string | null;
+  readonly syncBaseline?: SyncBaselineV1 | null;
   readonly publicProps: ReadonlyMap<string, unknown>;
 }
 
@@ -212,6 +236,7 @@ export interface SnapshotManagedBlock {
   readonly sourceAnchors: readonly AnchorKey[];
   readonly tagIdents: readonly string[];
   readonly syncFingerprint: string | null;
+  readonly syncBaseline?: SyncBaselineV1 | null;
   readonly publicProps: ReadonlyMap<string, unknown>;
 }
 
@@ -329,6 +354,7 @@ export interface PlannedBlockNode {
   readonly containerRole: ContainerRole | null;
   readonly tagIdents: readonly string[];
   readonly propertyWrites: readonly PlannedPropertyWrite[];
+  readonly syncBaseline?: PlannedSourceBaselineUpdate | null;
   readonly syncFingerprint: string | null;
   readonly children: readonly PlannedBlockNode[];
 }
@@ -348,6 +374,7 @@ export type MutationOp =
       readonly sourceAnchor: AnchorKey;
       readonly tagIdents: readonly string[];
       readonly propertyWrites: readonly PlannedPropertyWrite[];
+      readonly syncBaseline?: PlannedSourceBaselineUpdate | null;
       readonly syncFingerprint: string;
     }
   | {
@@ -375,6 +402,11 @@ export type MutationOp =
       readonly parent: EntityRef;
       readonly position: 'first' | 'last';
       readonly nodes: readonly PlannedBlockNode[];
+    }
+  | {
+      readonly kind: 'commit-sync-baseline';
+      readonly target: EntityRef;
+      readonly update: PlannedSourceBaselineUpdate;
     }
   | {
       readonly kind: 'commit-fingerprint';

@@ -32,6 +32,7 @@ import type {
   SnapshotContainerBlock,
   SnapshotManagedBlock,
   SnapshotPageCandidate,
+  SyncBaselineV1,
   TagEnablementMap,
 } from '../../src/domain/types';
 import {
@@ -196,7 +197,30 @@ function identOfTag(binding: ResolvedTagBinding): string {
   return binding.enabled ? binding.ident : TAG_SPECS[binding.slot].defaultIdent;
 }
 
+const DEFAULT_SYNCED_AUTHOR_PAGE: SnapshotPageCandidate = {
+  entityId: 501,
+  uuid: 'author-501',
+  title: 'Martin Kleppmann',
+  aliases: [],
+  tagIdents: [],
+  effectiveTagIdents: new Set(),
+};
+
 function makeEmptySnapshot(partial: Partial<GraphSnapshot> = {}): GraphSnapshot {
+  const hasAnchoredPages = (partial.pagesBySourceAnchor?.size ?? 0) > 0;
+  const defaultAllPages =
+    partial.allPages !== undefined
+      ? partial.allPages
+      : hasAnchoredPages
+        ? [DEFAULT_SYNCED_AUTHOR_PAGE]
+        : [];
+  const defaultPagesByLowerTitle =
+    partial.pagesByLowerTitle !== undefined
+      ? partial.pagesByLowerTitle
+      : hasAnchoredPages
+        ? new Map([['martin kleppmann', [DEFAULT_SYNCED_AUTHOR_PAGE]]])
+        : new Map();
+
   return {
     schema: {
       propertiesByIdent: new Map(),
@@ -206,10 +230,10 @@ function makeEmptySnapshot(partial: Partial<GraphSnapshot> = {}): GraphSnapshot 
     pagesBySourceAnchor: new Map(),
     managedBlocksBySourceAnchor: new Map(),
     containersByPageAndRole: new Map(),
-    allPages: [],
-    pagesByLowerTitle: new Map(),
-    pagesByLowerAlias: new Map(),
     ...partial,
+    allPages: defaultAllPages,
+    pagesByLowerTitle: defaultPagesByLowerTitle,
+    pagesByLowerAlias: partial.pagesByLowerAlias ?? new Map(),
   };
 }
 
@@ -263,6 +287,7 @@ function makeSyncedPage(
     extraFpSegments?: ReadonlyMap<string, string>;
     overrideTagIdents?: readonly string[];
     overridePublicProps?: Map<string, unknown>;
+    syncBaseline?: SyncBaselineV1 | null;
   } = {},
 ): SnapshotAnchoredPage {
   const docAnchor = makeAnchorKey(doc.sourceId, 'doc', doc.remoteDocId);
@@ -292,6 +317,23 @@ function makeSyncedPage(
   const fpMap = new Map<string, string>(opts.extraFpSegments);
   fpMap.set(doc.sourceId, computeDocFingerprint(doc, enabledProps));
 
+  let defaultSyncBaseline: SyncBaselineV1 | null = null;
+  if (opts.syncBaseline !== undefined) {
+    defaultSyncBaseline = opts.syncBaseline;
+  } else if (bindings.props.author.enabled && doc.authors.length > 0) {
+    const authorIds = opts.authorIds ?? [501];
+    defaultSyncBaseline = {
+      v: 1,
+      sources: {
+        [doc.sourceId]: {
+          [identOfProp(bindings.props.author)]: authorIds.map((id) =>
+            id === 501 ? 'author-501' : `eid:${id}`,
+          ),
+        },
+      },
+    };
+  }
+
   return {
     entityId: opts.entityId ?? 100,
     uuid: `page-uuid-${opts.entityId ?? 100}`,
@@ -301,6 +343,7 @@ function makeSyncedPage(
       opts.overrideTagIdents ??
       (bindings.tags.reference.enabled ? [bindings.tags.reference.ident] : []),
     syncFingerprint: formatPageFingerprints(fpMap),
+    syncBaseline: defaultSyncBaseline,
     publicProps,
   };
 }
@@ -1110,8 +1153,21 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
     const docNoteAnchor = makeAnchorKey('readwise-reader', 'doc-note', doc.remoteDocId);
     const hlAnchor = makeAnchorKey('readwise-reader', 'highlight', hl.remoteHighlightId);
 
+    const systemsTagPage: SnapshotPageCandidate = {
+      entityId: 601,
+      uuid: 'tag-601',
+      title: 'systems',
+      aliases: [],
+      tagIdents: [],
+      effectiveTagIdents: new Set(),
+    };
     const snapshot = makeEmptySnapshot({
       pagesBySourceAnchor: new Map([[page.sourceAnchors[0]!, page]]),
+      allPages: [DEFAULT_SYNCED_AUTHOR_PAGE, systemsTagPage],
+      pagesByLowerTitle: new Map([
+        ['martin kleppmann', [DEFAULT_SYNCED_AUTHOR_PAGE]],
+        ['systems', [systemsTagPage]],
+      ]),
       managedBlocksBySourceAnchor: new Map([
         [
           docNoteAnchor,
@@ -1138,6 +1194,14 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
             sourceAnchors: [hlAnchor],
             tagIdents: [identOfTag(oldBindings.tags.highlight)],
             syncFingerprint: computeHighlightFingerprint(hl, enabledProps),
+            syncBaseline: {
+              v: 1,
+              sources: {
+                'readwise-reader': {
+                  [identOfProp(oldBindings.props.readwiseTags)]: ['tag-601'],
+                },
+              },
+            },
             publicProps: new Map<string, unknown>([
               [identOfProp(oldBindings.props.readwiseTags), [{ id: 601 }]],
               [identOfProp(oldBindings.props.readerUrl), hl.sourceItemUrl],
@@ -1268,6 +1332,14 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
             sourceAnchors: [clearAnchor],
             tagIdents: [identOfTag(bindings.tags.highlight)],
             syncFingerprint: computeHighlightFingerprint(existingHlPrev, enabledProps),
+            syncBaseline: {
+              v: 1,
+              sources: {
+                'readwise-reader': {
+                  [identOfProp(bindings.props.readwiseTags)]: ['eid:701'],
+                },
+              },
+            },
             publicProps: new Map<string, unknown>([
               [identOfProp(bindings.props.readwiseTags), [701]],
               [identOfProp(bindings.props.readerUrl), existingHlPrev.sourceItemUrl],
@@ -1298,12 +1370,13 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
       target: { kind: 'existing', entityId: 310, uuid: 'hl-310' },
       propIdents: [identOfProp(bindings.props.readwiseTags)],
     });
-    expect(plan.ops[2]).toEqual({
+    expect(plan.ops[2]?.kind).toBe('commit-sync-baseline');
+    expect(plan.ops[3]).toEqual({
       kind: 'commit-fingerprint',
       target: { kind: 'existing', entityId: 310, uuid: 'hl-310' },
       fingerprint: computeHighlightFingerprint(existingHlNext, enabledProps),
     });
-    expect(plan.ops[3]?.kind).toBe('insert-block-tree');
+    expect(plan.ops[4]?.kind).toBe('insert-block-tree');
   });
 });
 
@@ -2211,6 +2284,14 @@ describe('reconcileDocument — U3 multi-slot union, default tag merge, and #Doc
       syncFingerprint: formatPageFingerprints(
         new Map([['zotero', computeDocFingerprint(docInitial, enabledProps)]]),
       ),
+      syncBaseline: {
+        v: 1,
+        sources: {
+          zotero: {
+            [sharedTagsIdent]: ['page-a', 'page-ai'],
+          },
+        },
+      },
       publicProps: new Map<string, unknown>([
         [defaultIdentOf('title'), docInitial.title],
         [defaultIdentOf('sourceUrl'), docInitial.sourceUrl],
@@ -2992,5 +3073,486 @@ describe('duplicate-conflicts helpers', () => {
     expect(redactedContainer.copies[0]?.pageTitle).not.toContain(secret);
     const redactedPage = redactDuplicateConflict(pageConflict, [secret]);
     expect(redactedPage.copies.every((c) => !c.title.includes(secret))).toBe(true);
+  });
+});
+
+describe('reconcileDocument — multi-value three-way merged incremental sync & sync-baseline', () => {
+  it('attaches syncBaseline on new page and tagged highlight create, and skips it when all multi-value remote lists are empty', async () => {
+    const bindings = makeDefaultBindings();
+    const doc = makeDocMeta({ authors: ['Alice'], tags: ['Systems'] });
+    const taggedHl = makeHighlight({ remoteHighlightId: 'hl-t', tags: ['QuoteTag'] });
+    const untaggedHl = makeHighlight({ remoteHighlightId: 'hl-u', tags: [] });
+
+    const plan = await reconcileDocument(
+      {
+        doc,
+        documentNotes: [],
+        highlights: [taggedHl, untaggedHl],
+        isCompleteChildrenSnapshot: true,
+      },
+      { snapshot: makeEmptySnapshot(), bindings },
+    );
+
+    const createRef = plan.ops.find((op) => op.kind === 'create-reference-page');
+    expect(createRef?.kind).toBe('create-reference-page');
+    if (createRef?.kind === 'create-reference-page') {
+      expect(createRef.syncBaseline).toBeDefined();
+      expect(createRef.syncBaseline?.sourceId).toBe('readwise-reader');
+      expect(createRef.syncBaseline?.entriesByPropIdent.has(defaultIdentOf('author'))).toBe(true);
+      expect(createRef.syncBaseline?.entriesByPropIdent.has(defaultIdentOf('readwiseTags'))).toBe(
+        true,
+      );
+    }
+
+    const insertOp = plan.ops.find((op) => op.kind === 'insert-block-tree');
+    expect(insertOp?.kind).toBe('insert-block-tree');
+    if (insertOp?.kind === 'insert-block-tree') {
+      const hlNodes = insertOp.nodes[0]!.children;
+      expect(hlNodes[0]?.syncBaseline).toBeDefined();
+      expect(hlNodes[1]?.syncBaseline).toBeUndefined();
+    }
+  });
+
+  it('performs cold-start merge preserving local manual additions and writing sync-baseline before commit-fingerprint', async () => {
+    const bindings = makeDefaultBindings({
+      props: { readwiseTags: ':user.property/topic' },
+    });
+    const manualPage: SnapshotPageCandidate = {
+      entityId: 901,
+      uuid: 'topic-manual',
+      title: 'ManualTopic',
+      aliases: [],
+      tagIdents: [],
+      effectiveTagIdents: new Set(),
+    };
+    const tagAPage: SnapshotPageCandidate = {
+      entityId: 902,
+      uuid: 'topic-a',
+      title: 'TagA',
+      aliases: [],
+      tagIdents: [],
+      effectiveTagIdents: new Set(),
+    };
+
+    const prevDoc = makeDocMeta({ authors: [], tags: [] });
+    const nextDoc = makeDocMeta({ authors: [], tags: ['TagA'] });
+    const page = makeSyncedPage(prevDoc, bindings, {
+      syncBaseline: null,
+      overridePublicProps: new Map<string, unknown>([
+        [defaultIdentOf('title'), prevDoc.title],
+        [defaultIdentOf('sourceUrl'), prevDoc.sourceUrl],
+        [defaultIdentOf('publication'), prevDoc.publication],
+        [defaultIdentOf('summary'), prevDoc.summary],
+        [defaultIdentOf('publishedDate'), prevDoc.publishedDate],
+        [defaultIdentOf('savedAt'), Date.parse(prevDoc.savedAt!)],
+        [defaultIdentOf('readerUrl'), prevDoc.sourceItemUrl],
+        [':user.property/topic', [{ entityId: 901, uuid: 'topic-manual' }]],
+      ]),
+    });
+
+    const plan = await reconcileDocument(
+      { doc: nextDoc, documentNotes: [], highlights: [], isCompleteChildrenSnapshot: true },
+      {
+        snapshot: makeEmptySnapshot({
+          pagesBySourceAnchor: new Map([[page.sourceAnchors[0]!, page]]),
+          allPages: [manualPage, tagAPage],
+          pagesByLowerTitle: new Map([
+            ['manualtopic', [manualPage]],
+            ['taga', [tagAPage]],
+          ]),
+        }),
+        bindings,
+      },
+    );
+
+    const upsertIdx = plan.ops.findIndex((op) => op.kind === 'upsert-properties');
+    const baselineIdx = plan.ops.findIndex((op) => op.kind === 'commit-sync-baseline');
+    const fpIdx = plan.ops.findIndex((op) => op.kind === 'commit-fingerprint');
+    expect(upsertIdx).toBeGreaterThanOrEqual(0);
+    expect(baselineIdx).toBeGreaterThan(upsertIdx);
+    expect(fpIdx).toBeGreaterThan(baselineIdx);
+
+    const upsertOp = plan.ops[upsertIdx];
+    expect(upsertOp?.kind).toBe('upsert-properties');
+    if (upsertOp?.kind === 'upsert-properties') {
+      expect(upsertOp.writes).toEqual([
+        {
+          propIdent: ':user.property/topic',
+          value: [
+            { kind: 'existing', entityId: 901, uuid: 'topic-manual' },
+            { kind: 'existing', entityId: 902, uuid: 'topic-a' },
+          ],
+          mode: 'node-entity-ids',
+          nodeRefs: [
+            { kind: 'existing', entityId: 901, uuid: 'topic-manual' },
+            { kind: 'existing', entityId: 902, uuid: 'topic-a' },
+          ],
+          reset: true,
+        },
+      ]);
+    }
+  });
+
+  it('merges on isRebindOnly when rebinding a multi-value slot to a shared property with existing manual values, pruning old baseline key', async () => {
+    const oldBindings = makeDefaultBindings();
+    const reboundBindings = makeDefaultBindings({
+      props: { readwiseTags: ':user.property/topic' },
+    });
+    const manualPage: SnapshotPageCandidate = {
+      entityId: 901,
+      uuid: 'topic-manual',
+      title: 'ManualTopic',
+      aliases: [],
+      tagIdents: [],
+      effectiveTagIdents: new Set(),
+    };
+    const tagAPage: SnapshotPageCandidate = {
+      entityId: 902,
+      uuid: 'topic-a',
+      title: 'TagA',
+      aliases: [],
+      tagIdents: [],
+      effectiveTagIdents: new Set(),
+    };
+    const doc = makeDocMeta({ authors: [], tags: ['TagA'] });
+    const page = makeSyncedPage(doc, oldBindings, {
+      syncBaseline: {
+        v: 1,
+        sources: {
+          'readwise-reader': {
+            [defaultIdentOf('readwiseTags')]: ['topic-a'],
+          },
+        },
+      },
+      overridePublicProps: new Map<string, unknown>([
+        [defaultIdentOf('title'), doc.title],
+        [defaultIdentOf('sourceUrl'), doc.sourceUrl],
+        [defaultIdentOf('publication'), doc.publication],
+        [defaultIdentOf('summary'), doc.summary],
+        [defaultIdentOf('publishedDate'), doc.publishedDate],
+        [defaultIdentOf('savedAt'), Date.parse(doc.savedAt!)],
+        [defaultIdentOf('readerUrl'), doc.sourceItemUrl],
+        [defaultIdentOf('readwiseTags'), [{ entityId: 902, uuid: 'topic-a' }]],
+        [':user.property/topic', [{ entityId: 901, uuid: 'topic-manual' }]],
+      ]),
+    });
+
+    const plan = await reconcileDocument(
+      { doc, documentNotes: [], highlights: [], isCompleteChildrenSnapshot: true },
+      {
+        snapshot: makeEmptySnapshot({
+          pagesBySourceAnchor: new Map([[page.sourceAnchors[0]!, page]]),
+          allPages: [manualPage, tagAPage],
+          pagesByLowerTitle: new Map([
+            ['manualtopic', [manualPage]],
+            ['taga', [tagAPage]],
+          ]),
+        }),
+        bindings: reboundBindings,
+      },
+    );
+
+    expect(plan.ops.some((op) => op.kind === 'commit-fingerprint')).toBe(false);
+    expect(plan.ops.some((op) => op.kind === 'remove-properties')).toBe(false);
+    const upsertOp = plan.ops.find((op) => op.kind === 'upsert-properties');
+    expect(upsertOp?.kind === 'upsert-properties' && upsertOp.writes[0]?.propIdent).toBe(
+      ':user.property/topic',
+    );
+    expect(upsertOp?.kind === 'upsert-properties' && upsertOp.writes[0]?.nodeRefs).toEqual([
+      { kind: 'existing', entityId: 901, uuid: 'topic-manual' },
+      { kind: 'existing', entityId: 902, uuid: 'topic-a' },
+    ]);
+    const baselineOp = plan.ops.find((op) => op.kind === 'commit-sync-baseline');
+    expect(baselineOp?.kind).toBe('commit-sync-baseline');
+    if (baselineOp?.kind === 'commit-sync-baseline') {
+      expect(baselineOp.update.activeMultiValuePropIdents.has(':user.property/topic')).toBe(true);
+      expect(
+        baselineOp.update.activeMultiValuePropIdents.has(defaultIdentOf('readwiseTags')),
+      ).toBe(false);
+    }
+  });
+
+  it('isolates removals across two sources sharing a multi-value property and preserves manual values when remote clears', async () => {
+    const bindings = makeDefaultBindings({
+      props: { readwiseTags: ':user.property/topic' },
+    });
+    const sharedPage: SnapshotPageCandidate = {
+      entityId: 910,
+      uuid: 'topic-shared',
+      title: 'Shared',
+      aliases: [],
+      tagIdents: [],
+      effectiveTagIdents: new Set(),
+    };
+    const rwOnlyPage: SnapshotPageCandidate = {
+      entityId: 911,
+      uuid: 'topic-rw',
+      title: 'RwOnly',
+      aliases: [],
+      tagIdents: [],
+      effectiveTagIdents: new Set(),
+    };
+    const manualPage: SnapshotPageCandidate = {
+      entityId: 912,
+      uuid: 'topic-manual',
+      title: 'Manual',
+      aliases: [],
+      tagIdents: [],
+      effectiveTagIdents: new Set(),
+    };
+
+    const prevDoc = makeDocMeta({ authors: [], tags: ['Shared', 'RwOnly'] });
+    const nextDoc = makeDocMeta({ authors: [], tags: [] });
+    const page = makeSyncedPage(prevDoc, bindings, {
+      extraSourceAnchors: ['zotero:doc:Z1' as AnchorKey],
+      syncBaseline: {
+        v: 1,
+        sources: {
+          'readwise-reader': { ':user.property/topic': ['topic-rw', 'topic-shared'] },
+          zotero: { ':user.property/topic': ['topic-shared'] },
+        },
+      },
+      overridePublicProps: new Map<string, unknown>([
+        [defaultIdentOf('title'), prevDoc.title],
+        [defaultIdentOf('sourceUrl'), prevDoc.sourceUrl],
+        [defaultIdentOf('publication'), prevDoc.publication],
+        [defaultIdentOf('summary'), prevDoc.summary],
+        [defaultIdentOf('publishedDate'), prevDoc.publishedDate],
+        [defaultIdentOf('savedAt'), Date.parse(prevDoc.savedAt!)],
+        [defaultIdentOf('readerUrl'), prevDoc.sourceItemUrl],
+        [
+          ':user.property/topic',
+          [
+            { entityId: 910, uuid: 'topic-shared' },
+            { entityId: 911, uuid: 'topic-rw' },
+            { entityId: 912, uuid: 'topic-manual' },
+          ],
+        ],
+      ]),
+    });
+
+    const plan = await reconcileDocument(
+      { doc: nextDoc, documentNotes: [], highlights: [], isCompleteChildrenSnapshot: true },
+      {
+        snapshot: makeEmptySnapshot({
+          pagesBySourceAnchor: new Map([[page.sourceAnchors[0]!, page]]),
+          allPages: [sharedPage, rwOnlyPage, manualPage],
+          pagesByLowerTitle: new Map([
+            ['shared', [sharedPage]],
+            ['rwonly', [rwOnlyPage]],
+            ['manual', [manualPage]],
+          ]),
+        }),
+        bindings,
+      },
+    );
+
+    expect(plan.ops.some((op) => op.kind === 'remove-properties')).toBe(false);
+    const upsertOp = plan.ops.find((op) => op.kind === 'upsert-properties');
+    expect(upsertOp?.kind).toBe('upsert-properties');
+    if (upsertOp?.kind === 'upsert-properties') {
+      expect(upsertOp.writes[0]?.nodeRefs).toEqual([
+        { kind: 'existing', entityId: 910, uuid: 'topic-shared' },
+        { kind: 'existing', entityId: 912, uuid: 'topic-manual' },
+      ]);
+    }
+    expect(plan.ops.some((op) => op.kind === 'commit-sync-baseline')).toBe(true);
+  });
+
+  it('recovers locally deleted remote multi-value item on fpMatches=true without rewriting fingerprint', async () => {
+    const bindings = makeDefaultBindings({
+      props: { readwiseTags: ':user.property/topic' },
+    });
+    const tagAPage: SnapshotPageCandidate = {
+      entityId: 902,
+      uuid: 'topic-a',
+      title: 'TagA',
+      aliases: [],
+      tagIdents: [],
+      effectiveTagIdents: new Set(),
+    };
+    const manualPage: SnapshotPageCandidate = {
+      entityId: 901,
+      uuid: 'topic-manual',
+      title: 'ManualTopic',
+      aliases: [],
+      tagIdents: [],
+      effectiveTagIdents: new Set(),
+    };
+    const doc = makeDocMeta({ authors: [], tags: ['TagA'] });
+    const page = makeSyncedPage(doc, bindings, {
+      syncBaseline: {
+        v: 1,
+        sources: {
+          'readwise-reader': { ':user.property/topic': ['topic-a'] },
+        },
+      },
+      overridePublicProps: new Map<string, unknown>([
+        [defaultIdentOf('title'), doc.title],
+        [defaultIdentOf('sourceUrl'), doc.sourceUrl],
+        [defaultIdentOf('publication'), doc.publication],
+        [defaultIdentOf('summary'), doc.summary],
+        [defaultIdentOf('publishedDate'), doc.publishedDate],
+        [defaultIdentOf('savedAt'), Date.parse(doc.savedAt!)],
+        [defaultIdentOf('readerUrl'), doc.sourceItemUrl],
+        [':user.property/topic', [{ entityId: 901, uuid: 'topic-manual' }]],
+      ]),
+    });
+
+    const plan = await reconcileDocument(
+      { doc, documentNotes: [], highlights: [], isCompleteChildrenSnapshot: true },
+      {
+        snapshot: makeEmptySnapshot({
+          pagesBySourceAnchor: new Map([[page.sourceAnchors[0]!, page]]),
+          allPages: [manualPage, tagAPage],
+          pagesByLowerTitle: new Map([
+            ['manualtopic', [manualPage]],
+            ['taga', [tagAPage]],
+          ]),
+        }),
+        bindings,
+      },
+    );
+
+    expect(plan.ops).toEqual([
+      {
+        kind: 'upsert-properties',
+        target: { kind: 'existing', entityId: 100, uuid: 'page-uuid-100' },
+        writes: [
+          {
+            propIdent: ':user.property/topic',
+            value: [
+              { kind: 'existing', entityId: 901, uuid: 'topic-manual' },
+              { kind: 'existing', entityId: 902, uuid: 'topic-a' },
+            ],
+            mode: 'node-entity-ids',
+            nodeRefs: [
+              { kind: 'existing', entityId: 901, uuid: 'topic-manual' },
+              { kind: 'existing', entityId: 902, uuid: 'topic-a' },
+            ],
+            reset: true,
+          },
+        ],
+      },
+    ]);
+  });
+
+  it('applies three-way merge with reset=true to non-node scalar cardinality:many properties', async () => {
+    const baseBindings = makeDefaultBindings({ enabledProps: { readwiseTags: false } });
+    const scalarManyBindings: ResolvedBindings = {
+      ...baseBindings,
+      props: {
+        ...baseBindings.props,
+        publication: {
+          slot: 'publication',
+          enabled: true,
+          ident: ':user.property/scalar-pubs',
+          mode: 'existing',
+          existsInGraph: true,
+          entityId: 2500,
+          uuid: 'prop-scalar-pubs',
+          displayName: 'Scalar Pubs',
+          type: 'default',
+          cardinality: 'many',
+        },
+      },
+    };
+
+    const prevDoc = makeDocMeta({ authors: [], publication: 'OldPub' });
+    const nextDoc = makeDocMeta({ authors: [], publication: 'NewPub' });
+    const page = makeSyncedPage(prevDoc, scalarManyBindings, {
+      syncBaseline: {
+        v: 1,
+        sources: {
+          'readwise-reader': { ':user.property/scalar-pubs': ['OldPub'] },
+        },
+      },
+      overridePublicProps: new Map<string, unknown>([
+        [defaultIdentOf('title'), prevDoc.title],
+        [defaultIdentOf('sourceUrl'), prevDoc.sourceUrl],
+        [':user.property/scalar-pubs', ['OldPub', 'ManualPub']],
+        [defaultIdentOf('summary'), prevDoc.summary],
+        [defaultIdentOf('publishedDate'), prevDoc.publishedDate],
+        [defaultIdentOf('savedAt'), Date.parse(prevDoc.savedAt!)],
+        [defaultIdentOf('readerUrl'), prevDoc.sourceItemUrl],
+      ]),
+    });
+
+    const updatePlan = await reconcileDocument(
+      { doc: nextDoc, documentNotes: [], highlights: [], isCompleteChildrenSnapshot: true },
+      {
+        snapshot: makeEmptySnapshot({
+          pagesBySourceAnchor: new Map([[page.sourceAnchors[0]!, page]]),
+        }),
+        bindings: scalarManyBindings,
+      },
+    );
+
+    expect(updatePlan.ops.find((op) => op.kind === 'upsert-properties')).toEqual({
+      kind: 'upsert-properties',
+      target: { kind: 'existing', entityId: 100, uuid: 'page-uuid-100' },
+      writes: [
+        {
+          propIdent: ':user.property/scalar-pubs',
+          value: ['ManualPub', 'NewPub'],
+          mode: 'scalar',
+          reset: true,
+        },
+      ],
+    });
+    expect(updatePlan.ops.some((op) => op.kind === 'commit-sync-baseline')).toBe(true);
+
+    const clearedDoc = makeDocMeta({ authors: [], publication: null });
+    const noManualPage = makeSyncedPage(prevDoc, scalarManyBindings, {
+      syncBaseline: {
+        v: 1,
+        sources: {
+          'readwise-reader': { ':user.property/scalar-pubs': ['OldPub'] },
+        },
+      },
+      overridePublicProps: new Map<string, unknown>([
+        [defaultIdentOf('title'), prevDoc.title],
+        [defaultIdentOf('sourceUrl'), prevDoc.sourceUrl],
+        [':user.property/scalar-pubs', ['OldPub']],
+        [defaultIdentOf('summary'), prevDoc.summary],
+        [defaultIdentOf('publishedDate'), prevDoc.publishedDate],
+        [defaultIdentOf('savedAt'), Date.parse(prevDoc.savedAt!)],
+        [defaultIdentOf('readerUrl'), prevDoc.sourceItemUrl],
+      ]),
+    });
+
+    const clearPlan = await reconcileDocument(
+      { doc: clearedDoc, documentNotes: [], highlights: [], isCompleteChildrenSnapshot: true },
+      {
+        snapshot: makeEmptySnapshot({
+          pagesBySourceAnchor: new Map([[noManualPage.sourceAnchors[0]!, noManualPage]]),
+        }),
+        bindings: scalarManyBindings,
+      },
+    );
+    expect(clearPlan.ops.find((op) => op.kind === 'remove-properties')).toEqual({
+      kind: 'remove-properties',
+      target: { kind: 'existing', entityId: 100, uuid: 'page-uuid-100' },
+      propIdents: [':user.property/scalar-pubs'],
+    });
+  });
+
+  it('backfills missing sync-baseline on upgraded page with fpMatches=true in a single commit-sync-baseline op', async () => {
+    const bindings = makeDefaultBindings({ enabledProps: { readwiseTags: false } });
+    const doc = makeDocMeta();
+    const page = makeSyncedPage(doc, bindings, { syncBaseline: null });
+
+    const plan = await reconcileDocument(
+      { doc, documentNotes: [], highlights: [], isCompleteChildrenSnapshot: true },
+      {
+        snapshot: makeEmptySnapshot({
+          pagesBySourceAnchor: new Map([[page.sourceAnchors[0]!, page]]),
+        }),
+        bindings,
+      },
+    );
+
+    expect(plan.ops).toHaveLength(1);
+    expect(plan.ops[0]?.kind).toBe('commit-sync-baseline');
   });
 });
