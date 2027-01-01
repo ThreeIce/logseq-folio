@@ -746,6 +746,28 @@ export const zhCNMessages = {
       zoteroKeyInvalid: 'Zotero API Key 无效或已过期',
       zoteroPermissionLibraryDenied:
         '该 Zotero API Key 未授予个人库读取权限（Allow library access），无法连接',
+      mainOperationBusy: (activeOpKind, sourceId) => {
+        const sourceLabel =
+          sourceId === 'zotero' ? 'Zotero' : sourceId === 'readwise-reader' ? 'Readwise' : null;
+        switch (activeOpKind) {
+          case 'sync':
+            return sourceLabel
+              ? `当前正在同步 ${sourceLabel}，请等待完成后再试`
+              : '当前正在执行同步，请等待完成后再试';
+          case 'import':
+            return sourceLabel
+              ? `当前正在从 ${sourceLabel} 导入文档，请等待完成后再试`
+              : '当前正在导入文档，请等待完成后再试';
+          case 'schema_init':
+            return '当前正在初始化 Schema，请等待完成后再试';
+          case 'schema_save':
+            return '当前正在保存 Schema 配置，请等待完成后再试';
+          case 'migration':
+            return '当前正在执行 Zotero Local 迁移，请等待完成后再试';
+          case 'legacy_schema_cleanup':
+            return '当前正在清理旧 Schema，请等待完成后再试';
+        }
+      },
     },
   },
 } satisfies I18nDictionary;

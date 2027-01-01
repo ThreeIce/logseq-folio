@@ -133,6 +133,7 @@ function createFakePickerController(options: {
       zotero: activeSourceId === 'zotero' ? activeCatalog : makeEmptyCatalog(),
     },
     uiSurface: { kind: 'import_picker', sourceId: activeSourceId, editorContext: null },
+    activeMainOp: null,
   };
 
   const emit = (patch: Partial<ControllerSnapshot>) => {

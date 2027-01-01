@@ -165,6 +165,7 @@ type PartialControllerSnapshot = {
   readonly schemaCatalog: GraphSchemaCatalog | null;
   readonly catalogs?: Partial<Record<SourceId, CatalogSnapshotView>>;
   readonly uiSurface?: ControllerSnapshot['uiSurface'];
+  readonly activeMainOp?: ControllerSnapshot['activeMainOp'];
 };
 
 function completeSnapshot(partial: PartialControllerSnapshot): ControllerSnapshot {
@@ -181,6 +182,7 @@ function completeSnapshot(partial: PartialControllerSnapshot): ControllerSnapsho
       zotero: partial.catalogs?.zotero ?? makeEmptyCatalog(),
     },
     uiSurface: partial.uiSurface ?? { kind: 'closed' },
+    activeMainOp: partial.activeMainOp ?? null,
   };
 }
 

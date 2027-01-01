@@ -29,6 +29,7 @@ import {
   type GraphLifecycleEvent,
   type SourceLifecycleEvent,
 } from './fsm';
+import type { ActiveMainOperation } from './write-lane';
 
 export type SettingsTabId = 'sync' | 'readwise' | 'zotero' | 'schema';
 
@@ -51,6 +52,7 @@ export interface ControllerSnapshot {
   readonly schemaCatalog: GraphSchemaCatalog | null;
   readonly catalogs: Readonly<Record<SourceId, CatalogSnapshotView>>;
   readonly uiSurface: UiSurfaceState;
+  readonly activeMainOp: ActiveMainOperation | null;
 }
 
 export type ControllerListener = (snapshot: ControllerSnapshot) => void;
@@ -58,7 +60,13 @@ export type ControllerListener = (snapshot: ControllerSnapshot) => void;
 export type GraphStatePatch = Partial<
   Pick<
     ControllerSnapshot,
-    'graphConfig' | 'configPageUuid' | 'localState' | 'schemaCatalog' | 'catalogs' | 'uiSurface'
+    | 'graphConfig'
+    | 'configPageUuid'
+    | 'localState'
+    | 'schemaCatalog'
+    | 'catalogs'
+    | 'uiSurface'
+    | 'activeMainOp'
   >
 >;
 
@@ -124,6 +132,7 @@ export function makeSessionStore(
       schemaCatalog: null,
       catalogs: createEmptyCatalogsMap(),
       uiSurface: { kind: 'closed' },
+      activeMainOp: null,
     };
 
     const snapshotRef = yield* SubscriptionRef.make<ControllerSnapshot>(initialSnapshot);
@@ -152,10 +161,11 @@ export function makeSessionStore(
       }
       disposed = true;
       listeners.clear();
-      if (currentSnapshot.uiSurface.kind !== 'closed') {
+      if (currentSnapshot.uiSurface.kind !== 'closed' || currentSnapshot.activeMainOp !== null) {
         const closedSnapshot: ControllerSnapshot = {
           ...currentSnapshot,
           uiSurface: { kind: 'closed' },
+          activeMainOp: null,
         };
         currentSnapshot = closedSnapshot;
         Effect.runSync(SubscriptionRef.set(snapshotRef, closedSnapshot));
@@ -246,6 +256,7 @@ export function makeSessionStore(
           schemaCatalog: null,
           catalogs,
           uiSurface: { kind: 'closed' },
+          activeMainOp: null,
         }));
       if (isGraphChanged) {
         resetWith('GRAPH_CHANGED');

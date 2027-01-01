@@ -2500,4 +2500,247 @@ describe('runtime/controller', () => {
     });
     expect(state.status).toBe('disconnected');
   });
+
+  it('enforces global main-op exclusivity across Sync, Schema save/init, and Import while keeping saveSourceSettings on configWriteLock', async () => {
+    const { fixture, config } = createProvisionedGraphFixture('graph-global-mutex');
+    const cfgUuid = fixture.configPage!.uuid;
+    const local = makeLocalGraphState({
+      readwise: { accessToken: 'rw_mutex_token', connected: true },
+    });
+    const env = createMockControllerEnv(fixture, makeSettingsV2({ [cfgUuid]: local }));
+    env.sdk.App.getUserConfigs = vi.fn(async () => ({ preferredLanguage: 'zh-CN' }) as never);
+
+    let markSyncStarted!: () => void;
+    const syncStarted = new Promise<void>((r) => {
+      markSyncStarted = r;
+    });
+    let releaseSync!: () => void;
+    const syncGate = new Promise<void>((r) => {
+      releaseSync = r;
+    });
+    let markDeferredSyncRan!: () => void;
+    const deferredSyncRan = new Promise<void>((r) => {
+      markDeferredSyncRan = r;
+    });
+    let listCallCount = 0;
+
+    const listPage = mockListPage(async () => {
+      listCallCount += 1;
+      if (listCallCount === 1) {
+        markSyncStarted();
+        await syncGate;
+      } else {
+        markDeferredSyncRan();
+      }
+      return { count: 0, nextPageCursor: null, results: [] };
+    });
+
+    const controller = createTestController({
+      sdk: env.sdk,
+      readerClient: { verifyAuth: mockVerifyAuth(async () => true), listPage },
+      settingsAdapter: env.settingsAdapter,
+    });
+
+    await controller.boot();
+    expect(controller.getSnapshot().activeMainOp).toBeNull();
+
+    const syncPromise = controller.triggerSync('readwise-reader', 'manual');
+    await syncStarted;
+
+    expect(controller.getSnapshot().activeMainOp).toMatchObject({
+      kind: 'sync',
+      sourceId: 'readwise-reader',
+      trigger: 'manual',
+    });
+
+    const schemaDuringSync = await controller.saveSchemaConfig(config);
+    expect(schemaDuringSync.ok).toBe(false);
+    if (!schemaDuringSync.ok) {
+      expect(schemaDuringSync.error.code).toBe('MAIN_OPERATION_BUSY');
+      expect(schemaDuringSync.error.descriptor).toEqual({
+        kind: 'main_operation_busy',
+        activeOpKind: 'sync',
+        sourceId: 'readwise-reader',
+      });
+      expect(formatUserError('zh-CN', schemaDuringSync.error)).toContain('Readwise');
+      expect(formatUserError('en', schemaDuringSync.error)).toContain('Readwise');
+    }
+    expect(controller.getSnapshot().graph.status).toBe('ready');
+
+    const sourceSettingsDuringSync = await controller.saveSourceSettings('readwise-reader', {
+      pollIntervalMinutes: 45,
+    });
+    expect(sourceSettingsDuringSync.ok).toBe(true);
+
+    const pickerDuringSync = await controller.openImportPicker('readwise-reader');
+    expect(pickerDuringSync).toEqual({ ok: true });
+    controller.closeUiSurface();
+
+    releaseSync();
+    await syncPromise;
+    expect(controller.getSnapshot().activeMainOp).toBeNull();
+
+    const origUpsert = env.sdk.Editor.upsertBlockProperty;
+    let markSchemaWriteStarted!: () => void;
+    const schemaWriteStarted = new Promise<void>((r) => {
+      markSchemaWriteStarted = r;
+    });
+    let releaseSchemaWrite!: () => void;
+    const schemaWriteGate = new Promise<void>((r) => {
+      releaseSchemaWrite = r;
+    });
+    let gateNextConfigWrite = true;
+    env.sdk.Editor.upsertBlockProperty = vi.fn(async (block, key, value, opts) => {
+      if (gateNextConfigWrite && key === INTERNAL_PROPS.config.ident) {
+        gateNextConfigWrite = false;
+        markSchemaWriteStarted();
+        await schemaWriteGate;
+      }
+      return origUpsert(block, key, value, opts);
+    });
+
+    const schemaSavePromise = controller.saveSchemaConfig(config);
+    await schemaWriteStarted;
+
+    expect(controller.getSnapshot().activeMainOp).toMatchObject({ kind: 'schema_save' });
+
+    const concurrentSchemaSave = await controller.saveSchemaConfig(config);
+    expect(concurrentSchemaSave.ok).toBe(false);
+    if (!concurrentSchemaSave.ok) {
+      expect(concurrentSchemaSave.error.code).toBe('MAIN_OPERATION_BUSY');
+      expect(concurrentSchemaSave.error.descriptor).toEqual({
+        kind: 'main_operation_busy',
+        activeOpKind: 'schema_save',
+      });
+    }
+    expect(controller.getSnapshot().graph.status).toBe('ready');
+
+    const pickerDuringSchema = await controller.openImportPicker('readwise-reader');
+    expect(pickerDuringSchema.ok).toBe(false);
+    if (!pickerDuringSchema.ok) {
+      expect(pickerDuringSchema.reason).toBe('busy_importing');
+      expect(pickerDuringSchema.descriptor).toEqual({
+        kind: 'main_operation_busy',
+        activeOpKind: 'schema_save',
+      });
+      expect(pickerDuringSchema.message).toContain('Schema');
+    }
+
+    const importDuringSchema = await controller.confirmImport('readwise-reader', 'doc-blocked');
+    expect(importDuringSchema.ok).toBe(false);
+    if (!importDuringSchema.ok) {
+      expect(importDuringSchema.kind).toBe('unavailable');
+      expect(importDuringSchema.descriptor).toEqual({
+        kind: 'main_operation_busy',
+        activeOpKind: 'schema_save',
+      });
+      expect(importDuringSchema.message).toContain('Schema');
+    }
+
+    const deferredSyncOutcome = await controller.triggerSync('readwise-reader', 'manual');
+    expect(deferredSyncOutcome).toBeNull();
+    expect(controller.getSnapshot().sources['readwise-reader'].status).toBe('queued');
+
+    releaseSchemaWrite();
+    const schemaSaveResult = await schemaSavePromise;
+    expect(schemaSaveResult.ok).toBe(true);
+
+    await deferredSyncRan;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(controller.getSnapshot().activeMainOp).toBeNull();
+    expect(controller.getSnapshot().sources['readwise-reader'].status).toBe('idle');
+    await controller.dispose();
+  });
+
+  it('rejects concurrent initializeSchema with MAIN_OPERATION_BUSY without breaking initializing state, and resets activeMainOp on graph switch', async () => {
+    const freshFixture = createEmptyGraphFixture('graph-fresh-mutex', true);
+    const nextGraph = createEmptyGraphFixture('graph-next-mutex', false);
+    const env = createMockControllerEnv(freshFixture, makeSettingsV2());
+
+    const origUpsert = env.sdk.Editor.upsertBlockProperty;
+    let markInitStarted!: () => void;
+    const initStarted = new Promise<void>((r) => {
+      markInitStarted = r;
+    });
+    let releaseInit!: () => void;
+    const initGate = new Promise<void>((r) => {
+      releaseInit = r;
+    });
+    let gateInit = true;
+    env.sdk.Editor.upsertBlockProperty = vi.fn(async (block, key, value, opts) => {
+      if (gateInit && key === INTERNAL_PROPS.config.ident) {
+        gateInit = false;
+        markInitStarted();
+        await initGate;
+      }
+      return origUpsert(block, key, value, opts);
+    });
+
+    const controller = createTestController({
+      sdk: env.sdk,
+      settingsAdapter: env.settingsAdapter,
+    });
+
+    await controller.boot();
+    expect(controller.getSnapshot().graph.status).toBe('uninitialized');
+
+    const draft = createDefaultGraphConfig('2026-12-07T10:00:00.000Z');
+    const firstInitPromise = controller.initializeSchema(draft);
+    await initStarted;
+
+    expect(controller.getSnapshot().graph.status).toBe('initializing');
+    expect(controller.getSnapshot().activeMainOp).toMatchObject({ kind: 'schema_init' });
+
+    const secondInit = await controller.initializeSchema(draft);
+    expect(secondInit.ok).toBe(false);
+    if (!secondInit.ok) {
+      expect(secondInit.error.code).toBe('MAIN_OPERATION_BUSY');
+      expect(secondInit.error.descriptor).toEqual({
+        kind: 'main_operation_busy',
+        activeOpKind: 'schema_init',
+      });
+    }
+    expect(controller.getSnapshot().graph.status).toBe('initializing');
+
+    releaseInit();
+    const firstInit = await firstInitPromise;
+    expect(firstInit.ok).toBe(true);
+    expect(controller.getSnapshot().graph.status).toBe('ready');
+    expect(controller.getSnapshot().activeMainOp).toBeNull();
+
+    let markSaveStarted!: () => void;
+    const saveStarted = new Promise<void>((r) => {
+      markSaveStarted = r;
+    });
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>((r) => {
+      releaseSave = r;
+    });
+    let gateSave = true;
+    env.sdk.Editor.upsertBlockProperty = vi.fn(async (block, key, value, opts) => {
+      if (gateSave && key === INTERNAL_PROPS.config.ident) {
+        gateSave = false;
+        markSaveStarted();
+        await saveGate;
+      }
+      return origUpsert(block, key, value, opts);
+    });
+
+    const savePromise = controller.saveSchemaConfig(firstInit.ok ? firstInit.config : draft);
+    await saveStarted;
+    expect(controller.getSnapshot().activeMainOp).toMatchObject({ kind: 'schema_save' });
+
+    env.switchGraph(nextGraph);
+    const afterSwitch = await controller.handleGraphChanged();
+    releaseSave();
+    const saveResult = await savePromise;
+
+    expect(saveResult.ok).toBe(false);
+    if (!saveResult.ok) {
+      expect(saveResult.error.code).toBe('GRAPH_CHANGED');
+    }
+    expect(afterSwitch.graph.status).toBe('unsupported_graph');
+    expect(afterSwitch.activeMainOp).toBeNull();
+    await controller.dispose();
+  });
 });

@@ -9,6 +9,7 @@ import type {
 import type {
   ErrorDescriptor,
   LifecycleStatusName,
+  MainOperationKind,
   ProgressDescriptor,
   ReaderListScope,
   SourceFetchScope,
@@ -617,6 +618,10 @@ export interface I18nDictionary {
       readonly sourceNotConfigured: (sourceId?: SourceId) => string;
       readonly zoteroKeyInvalid: string;
       readonly zoteroPermissionLibraryDenied: string;
+      readonly mainOperationBusy: (
+        activeOpKind: MainOperationKind,
+        sourceId?: SourceId,
+      ) => string;
     };
   };
 }
@@ -924,6 +929,8 @@ export function formatErrorDescriptor(
       return errors.zoteroKeyInvalid;
     case 'zotero_permission_library_denied':
       return errors.zoteroPermissionLibraryDenied;
+    case 'main_operation_busy':
+      return errors.mainOperationBusy(descriptor.activeOpKind, descriptor.sourceId);
     case 'raw':
       return descriptor.detail;
   }

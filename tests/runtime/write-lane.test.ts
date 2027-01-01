@@ -8,8 +8,10 @@ import * as Scope from 'effect/Scope';
 import { describe, expect, it, vi } from 'vitest';
 import type { SourceId, SyncTrigger } from '../../src/domain/types';
 import {
-  ImportAlreadyActiveError,
+  MainOperationBusyError,
   makeWriteLane,
+  type ActiveMainOperation,
+  type ExclusiveMainOpKind,
   type SyncControl,
   type SyncSettlement,
   type WriteLaneShape,
@@ -91,7 +93,17 @@ describe('runtime/write-lane', () => {
         );
         expect(Exit.isFailure(concurrentExit)).toBe(true);
         if (Exit.isFailure(concurrentExit)) {
-          expect(Cause.squash(concurrentExit.cause)).toBeInstanceOf(ImportAlreadyActiveError);
+          const err = Cause.squash(concurrentExit.cause);
+          expect(err).toBeInstanceOf(MainOperationBusyError);
+          if (err instanceof MainOperationBusyError) {
+            expect(err.code).toBe('MAIN_OPERATION_BUSY');
+            expect(err.activeOp).toEqual({
+              kind: 'import',
+              sourceId: 'readwise-reader',
+              importId: 'imp-1',
+              remoteDocId: 'doc-1',
+            });
+          }
         }
 
         yield* Deferred.succeed(importGate, 'done');
@@ -340,7 +352,17 @@ describe('runtime/write-lane', () => {
         );
         expect(Exit.isFailure(concurrentExit)).toBe(true);
         if (Exit.isFailure(concurrentExit)) {
-          expect(Cause.squash(concurrentExit.cause)).toBeInstanceOf(ImportAlreadyActiveError);
+          const err = Cause.squash(concurrentExit.cause);
+          expect(err).toBeInstanceOf(MainOperationBusyError);
+          if (err instanceof MainOperationBusyError) {
+            expect(err.code).toBe('MAIN_OPERATION_BUSY');
+            expect(err.activeOp).toEqual({
+              kind: 'import',
+              sourceId: 'readwise-reader',
+              importId: 'imp-mut',
+              remoteDocId: 'doc-mut',
+            });
+          }
         }
 
         yield* Deferred.succeed(releaseDoc1, undefined);
@@ -666,6 +688,345 @@ describe('runtime/write-lane', () => {
         yield* Deferred.await(secondDone);
 
         expect(resumed).toEqual(['readwise-reader:manual', 'zotero:poll']);
+      }),
+    );
+  });
+
+  it('enforces exclusive main operations against Sync, Import, and other exclusive ops while projecting activeMainOp', async () => {
+    await runEffectScoped(
+      Effect.gen(function* () {
+        const observedOps: Array<ActiveMainOperation | null> = [];
+        const resumed: Array<{ sourceId: SourceId; trigger: SyncTrigger }> = [];
+        const secondResumed = yield* Deferred.make<void>();
+        const laneRef: { current: WriteLaneShape | null } = { current: null };
+
+        const lane = yield* makeWriteLane({
+          onStateChange: (activeOp) => {
+            observedOps.push(activeOp);
+          },
+          onResumeSync: (sourceId, trigger) =>
+            Effect.gen(function* () {
+              resumed.push({ sourceId, trigger });
+              if (resumed.length === 1) {
+                yield* laneRef.current!.runSync(sourceId, 'resumed-1', trigger, () =>
+                  Effect.succeed('completed' as const),
+                );
+              } else {
+                yield* Deferred.succeed(secondResumed, undefined);
+              }
+            }),
+        });
+        laneRef.current = lane;
+
+        const syncGate = yield* Deferred.make<SyncSettlement>();
+        const syncFiber = yield* Effect.forkChild(
+          lane.runSync('readwise-reader', 'sync-busy', 'poll', () => Deferred.await(syncGate)),
+        );
+        yield* Effect.yieldNow;
+
+        const exclusiveKinds: readonly ExclusiveMainOpKind[] = [
+          'schema_init',
+          'schema_save',
+          'migration',
+          'legacy_schema_cleanup',
+        ];
+        for (const opKind of exclusiveKinds) {
+          const exit = yield* Effect.exit(
+            lane.runExclusive({
+              opKind,
+              opId: `${opKind}-during-sync`,
+              task: () => Effect.succeed('never'),
+            }),
+          );
+          expect(Exit.isFailure(exit)).toBe(true);
+          if (Exit.isFailure(exit)) {
+            const err = Cause.squash(exit.cause);
+            expect(err).toBeInstanceOf(MainOperationBusyError);
+            if (err instanceof MainOperationBusyError) {
+              expect(err.activeOp).toEqual({
+                kind: 'sync',
+                sourceId: 'readwise-reader',
+                runId: 'sync-busy',
+                trigger: 'poll',
+              });
+            }
+          }
+        }
+
+        yield* Deferred.succeed(syncGate, 'completed');
+        yield* Fiber.join(syncFiber);
+
+        const exclusiveGate = yield* Deferred.make<string>();
+        const exclusiveFiber = yield* Effect.forkChild(
+          lane.runExclusive({
+            opKind: 'migration',
+            opId: 'mig-1',
+            task: () => Deferred.await(exclusiveGate),
+          }),
+        );
+        yield* Effect.yieldNow;
+        expect(lane.getState()).toEqual({
+          kind: 'running_exclusive',
+          opKind: 'migration',
+          opId: 'mig-1',
+        });
+
+        const importDuringExclusive = yield* Effect.exit(
+          lane.runImport({
+            sourceId: 'zotero',
+            importId: 'imp-blocked',
+            remoteDocId: 'doc-blocked',
+            task: Effect.succeed('never'),
+          }),
+        );
+        expect(Exit.isFailure(importDuringExclusive)).toBe(true);
+        if (Exit.isFailure(importDuringExclusive)) {
+          const err = Cause.squash(importDuringExclusive.cause);
+          expect(err).toBeInstanceOf(MainOperationBusyError);
+          if (err instanceof MainOperationBusyError) {
+            expect(err.activeOp).toEqual({ kind: 'migration', opId: 'mig-1' });
+          }
+        }
+
+        const nestedExclusive = yield* Effect.exit(
+          lane.runExclusive({
+            opKind: 'schema_save',
+            opId: 'save-blocked',
+            task: () => Effect.succeed('never'),
+          }),
+        );
+        expect(Exit.isFailure(nestedExclusive)).toBe(true);
+        if (Exit.isFailure(nestedExclusive)) {
+          const err = Cause.squash(nestedExclusive.cause);
+          expect(err).toBeInstanceOf(MainOperationBusyError);
+          if (err instanceof MainOperationBusyError) {
+            expect(err.activeOp).toEqual({ kind: 'migration', opId: 'mig-1' });
+          }
+        }
+
+        expect(
+          yield* lane.runSync('readwise-reader', 's-rw-poll', 'poll', () =>
+            Effect.succeed('completed'),
+          ),
+        ).toBe('deferred');
+        expect(
+          yield* lane.runSync('zotero', 's-z-manual', 'manual', () => Effect.succeed('completed')),
+        ).toBe('deferred');
+
+        yield* Deferred.succeed(exclusiveGate, 'migrated');
+        expect(yield* Fiber.join(exclusiveFiber)).toBe('migrated');
+        yield* Deferred.await(secondResumed);
+
+        expect(resumed).toEqual([
+          { sourceId: 'zotero', trigger: 'manual' },
+          { sourceId: 'readwise-reader', trigger: 'poll' },
+        ]);
+        expect(observedOps[0]).toEqual({
+          kind: 'sync',
+          sourceId: 'readwise-reader',
+          runId: 'sync-busy',
+          trigger: 'poll',
+        });
+        expect(observedOps).toContainEqual({ kind: 'migration', opId: 'mig-1' });
+        expect(observedOps[observedOps.length - 1]).toBeNull();
+      }),
+    );
+  });
+
+  it('rejects runExclusive during running_import and preempting_sync', async () => {
+    await runEffectScoped(
+      Effect.gen(function* () {
+        const lane = yield* makeWriteLane();
+        const syncStarted = yield* Deferred.make<void>();
+        const syncRelease = yield* Deferred.make<void>();
+        const importStarted = yield* Deferred.make<void>();
+        const importRelease = yield* Deferred.make<void>();
+
+        const syncFiber = yield* Effect.forkChild(
+          lane.runSync('readwise-reader', 'sync-p', 'poll', () =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(syncStarted, undefined);
+              yield* Deferred.await(syncRelease);
+              return 'preempted' as const;
+            }),
+          ),
+        );
+        yield* Deferred.await(syncStarted);
+
+        const importFiber = yield* Effect.forkChild(
+          lane.runImport({
+            sourceId: 'zotero',
+            importId: 'imp-p',
+            remoteDocId: 'doc-p',
+            task: Effect.gen(function* () {
+              yield* Deferred.succeed(importStarted, undefined);
+              yield* Deferred.await(importRelease);
+              return 'imported';
+            }),
+          }),
+        );
+        yield* Effect.yieldNow;
+        expect(lane.getState().kind).toBe('preempting_sync');
+
+        const duringPreempt = yield* Effect.exit(
+          lane.runExclusive({
+            opKind: 'legacy_schema_cleanup',
+            opId: 'cleanup-1',
+            task: () => Effect.succeed('never'),
+          }),
+        );
+        expect(Exit.isFailure(duringPreempt)).toBe(true);
+        if (Exit.isFailure(duringPreempt)) {
+          const err = Cause.squash(duringPreempt.cause);
+          expect(err).toBeInstanceOf(MainOperationBusyError);
+          if (err instanceof MainOperationBusyError) {
+            expect(err.activeOp).toEqual({
+              kind: 'import',
+              sourceId: 'zotero',
+              importId: 'imp-p',
+              remoteDocId: 'doc-p',
+            });
+          }
+        }
+
+        yield* Deferred.succeed(syncRelease, undefined);
+        yield* Fiber.join(syncFiber);
+        yield* Deferred.await(importStarted);
+        expect(lane.getState().kind).toBe('running_import');
+
+        const duringImport = yield* Effect.exit(
+          lane.runExclusive({
+            opKind: 'schema_save',
+            opId: 'save-2',
+            task: () => Effect.succeed('never'),
+          }),
+        );
+        expect(Exit.isFailure(duringImport)).toBe(true);
+        if (Exit.isFailure(duringImport)) {
+          const err = Cause.squash(duringImport.cause);
+          expect(err).toBeInstanceOf(MainOperationBusyError);
+          if (err instanceof MainOperationBusyError) {
+            expect(err.activeOp).toEqual({
+              kind: 'import',
+              sourceId: 'zotero',
+              importId: 'imp-p',
+              remoteDocId: 'doc-p',
+            });
+          }
+        }
+
+        yield* Deferred.succeed(importRelease, undefined);
+        expect(yield* Fiber.join(importFiber)).toBe('imported');
+      }),
+    );
+  });
+
+  it('supports cooperative cancelExclusive with opKind filtering and resumes deferred syncs', async () => {
+    await runEffectScoped(
+      Effect.gen(function* () {
+        const resumed = yield* Deferred.make<{ sourceId: SourceId; trigger: SyncTrigger }>();
+        const phaseStarted = yield* Deferred.make<void>();
+        const lane = yield* makeWriteLane({
+          onResumeSync: (sourceId, trigger) =>
+            Effect.asVoid(Deferred.succeed(resumed, { sourceId, trigger })),
+        });
+
+        expect(yield* lane.cancelExclusive()).toBe(false);
+
+        const exclusiveFiber = yield* Effect.forkChild(
+          lane.runExclusive({
+            opKind: 'migration',
+            opId: 'mig-cancel',
+            task: (control) =>
+              Effect.gen(function* () {
+                const phase = yield* control.runInterruptiblePhase(
+                  Effect.gen(function* () {
+                    yield* Deferred.succeed(phaseStarted, undefined);
+                    return yield* Effect.never;
+                  }),
+                );
+                expect(Option.isNone(phase)).toBe(true);
+                expect(yield* control.shouldCancel).toBe(true);
+                expect(yield* control.getAbortReason).toBe('user');
+                return 'cancelled-at-boundary';
+              }),
+          }),
+        );
+
+        yield* Deferred.await(phaseStarted);
+        expect(
+          yield* lane.runSync('zotero', 's-after-cancel', 'manual', () =>
+            Effect.succeed('completed'),
+          ),
+        ).toBe('deferred');
+
+        expect(yield* lane.cancelExclusive('schema_save', 'user')).toBe(false);
+        expect(yield* lane.cancelExclusive('migration', 'user')).toBe(true);
+
+        expect(yield* Fiber.join(exclusiveFiber)).toBe('cancelled-at-boundary');
+        expect(yield* Deferred.await(resumed)).toEqual({
+          sourceId: 'zotero',
+          trigger: 'manual',
+        });
+        expect(lane.getState()).toEqual({ kind: 'idle' });
+      }),
+    );
+  });
+
+  it('hard-aborts active exclusive op on abortAll(graph_changed) and suppresses deferred sync resumption', async () => {
+    await runEffectScoped(
+      Effect.gen(function* () {
+        const onResumeSync = vi.fn(() => Effect.void);
+        const phaseStarted = yield* Deferred.make<void>();
+        const states: Array<ActiveMainOperation | null> = [];
+        let continuedAfterPhase = false;
+
+        const lane = yield* makeWriteLane({
+          onResumeSync,
+          onStateChange: (activeOp) => {
+            states.push(activeOp);
+          },
+        });
+
+        const exclusiveFiber = yield* Effect.forkChild(
+          lane.runExclusive({
+            opKind: 'legacy_schema_cleanup',
+            opId: 'cleanup-abort',
+            task: (control) =>
+              Effect.gen(function* () {
+                yield* control.runInterruptiblePhase(
+                  Effect.gen(function* () {
+                    yield* Deferred.succeed(phaseStarted, undefined);
+                    return yield* Effect.never;
+                  }),
+                );
+                continuedAfterPhase = true;
+                return 'should-not-finish';
+              }),
+          }),
+        );
+
+        yield* Deferred.await(phaseStarted);
+        expect(
+          yield* lane.runSync('readwise-reader', 'sync-suppressed', 'manual', () =>
+            Effect.succeed('completed'),
+          ),
+        ).toBe('deferred');
+        expect(lane.getDeferredSyncs().size).toBe(1);
+
+        yield* lane.abortAll('graph_changed');
+        const exit = yield* Fiber.await(exclusiveFiber);
+        expect(Exit.hasInterrupts(exit)).toBe(true);
+        yield* Effect.yieldNow;
+
+        expect(continuedAfterPhase).toBe(false);
+        expect(lane.getDeferredSyncs().size).toBe(0);
+        expect(onResumeSync).not.toHaveBeenCalled();
+        expect(lane.getState()).toEqual({ kind: 'idle' });
+        expect(states).toEqual([
+          { kind: 'legacy_schema_cleanup', opId: 'cleanup-abort' },
+          null,
+        ]);
       }),
     );
   });

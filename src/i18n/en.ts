@@ -779,6 +779,28 @@ export const enMessages = {
       zoteroKeyInvalid: 'Zotero API Key is invalid or expired',
       zoteroPermissionLibraryDenied:
         'This Zotero API Key does not grant library read permission ("Allow library access")',
+      mainOperationBusy: (activeOpKind, sourceId) => {
+        const sourceLabel =
+          sourceId === 'zotero' ? 'Zotero' : sourceId === 'readwise-reader' ? 'Readwise' : null;
+        switch (activeOpKind) {
+          case 'sync':
+            return sourceLabel
+              ? `${sourceLabel} sync is currently in progress; please wait until it finishes`
+              : 'A sync operation is currently in progress; please wait until it finishes';
+          case 'import':
+            return sourceLabel
+              ? `Importing a document from ${sourceLabel}; please wait until it finishes`
+              : 'Another document is currently importing; please wait until it finishes';
+          case 'schema_init':
+            return 'Schema initialization is currently in progress; please wait until it finishes';
+          case 'schema_save':
+            return 'Saving schema configuration; please wait until it finishes';
+          case 'migration':
+            return 'Zotero Local migration is currently in progress; please wait until it finishes';
+          case 'legacy_schema_cleanup':
+            return 'Legacy schema cleanup is currently in progress; please wait until it finishes';
+        }
+      },
     },
   },
 } satisfies I18nDictionary;

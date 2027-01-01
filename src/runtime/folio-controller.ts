@@ -64,12 +64,19 @@ import {
   type UiSurfaceState,
 } from './session-store';
 import type { SyncExecutionOutcome } from './sync-runner';
+import {
+  MainOperationBusyError,
+  type ActiveMainOperation,
+  type ExclusiveMainOpKind,
+} from './write-lane';
 import { buildTokenSecrets, mapSourceAuthDescriptor } from './write-session';
 
 export type {
+  ActiveMainOperation,
   ConfirmImportResult,
   ControllerListener,
   ControllerSnapshot,
+  ExclusiveMainOpKind,
   LocalSettingsAdapter,
   OpenImportPickerResult,
   SaveReadwiseSourceSettingsInput,
@@ -81,7 +88,7 @@ export type {
   SourceCredentialTestResult,
   UiSurfaceState,
 };
-export { createLogseqSettingsAdapter };
+export { createLogseqSettingsAdapter, MainOperationBusyError };
 
 export interface FolioController {
   getSnapshot(): ControllerSnapshot;

@@ -25,6 +25,14 @@ export type SourceLifecycleStatusName =
   | 'syncing'
   | 'importing';
 
+export type MainOperationKind =
+  | 'sync'
+  | 'import'
+  | 'schema_init'
+  | 'schema_save'
+  | 'migration'
+  | 'legacy_schema_cleanup';
+
 export type LifecycleStatusName =
   | GraphLifecycleStatusName
   | SourceLifecycleStatusName
@@ -262,6 +270,11 @@ export type ErrorDescriptor =
   | { readonly kind: 'zotero_permission_library_denied' }
   | { readonly kind: 'schema_not_initialized' }
   | { readonly kind: 'source_not_configured'; readonly sourceId?: SourceId }
+  | {
+      readonly kind: 'main_operation_busy';
+      readonly activeOpKind: MainOperationKind;
+      readonly sourceId?: SourceId;
+    }
   | { readonly kind: 'raw'; readonly detail: string };
 
 export interface UserErrorPayload {
@@ -473,6 +486,7 @@ function redactErrorDescriptor(
     case 'zotero_permission_library_denied':
     case 'schema_not_initialized':
     case 'source_not_configured':
+    case 'main_operation_busy':
       return descriptor;
   }
 }
