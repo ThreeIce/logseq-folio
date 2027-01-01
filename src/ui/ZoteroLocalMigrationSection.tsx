@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from 'preact/hooks';
-import type { GraphLifecycleState, UserFacingError } from '../domain/types';
+import type { GraphLifecycleState, SourceStage, UserFacingError } from '../domain/types';
 import { formatUserError, type I18nDictionary } from '../i18n/dictionary';
 import type { SupportedLocale } from '../i18n/locale';
 import type {
@@ -44,7 +44,7 @@ export interface ZoteroLocalMigrationBindings {
 export interface ZoteroLocalMigrationSectionProps {
   readonly graphKey: string | null;
   readonly graphStatus: GraphLifecycleState['status'];
-  readonly zoteroConnected: boolean;
+  readonly zoteroStage: SourceStage;
   readonly bindings: ZoteroLocalMigrationBindings;
 }
 
@@ -67,20 +67,38 @@ function toFallbackUserError(error: unknown): UserFacingError {
   };
 }
 
-function resolveActionHint(params: {
+function resolveMigrateHint(params: {
   readonly isSchemaReady: boolean;
-  readonly requiresZotero: boolean;
-  readonly zoteroConnected: boolean;
+  readonly zoteroStage: SourceStage;
   readonly isOtherMainOpBusy: boolean;
   readonly hintNeedSchema: string;
-  readonly hintNeedZotero?: string;
+  readonly hintNeedSourceSchema: string;
+  readonly hintNeedZoteroEnabled: string;
   readonly hintBusy: string;
 }): string | null {
   if (!params.isSchemaReady) {
     return params.hintNeedSchema;
   }
-  if (params.requiresZotero && !params.zoteroConnected) {
-    return params.hintNeedZotero ?? null;
+  if (params.zoteroStage === 'uninitialized') {
+    return params.hintNeedSourceSchema;
+  }
+  if (params.zoteroStage === 'disabled') {
+    return params.hintNeedZoteroEnabled;
+  }
+  if (params.isOtherMainOpBusy) {
+    return params.hintBusy;
+  }
+  return null;
+}
+
+function resolveCleanupHint(params: {
+  readonly isSchemaReady: boolean;
+  readonly isOtherMainOpBusy: boolean;
+  readonly hintNeedSchema: string;
+  readonly hintBusy: string;
+}): string | null {
+  if (!params.isSchemaReady) {
+    return params.hintNeedSchema;
   }
   if (params.isOtherMainOpBusy) {
     return params.hintBusy;
@@ -204,7 +222,7 @@ function buildCleanupReportView(
 }
 
 export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionProps) {
-  const { graphKey, graphStatus, zoteroConnected, bindings } = props;
+  const { graphKey, graphStatus, zoteroStage, bindings } = props;
   const {
     activeMainOp,
     zoteroMigration,
@@ -258,23 +276,21 @@ export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionPr
     legacySchemaCleanup.status === 'running' || legacySchemaCleanup.status === 'auditing';
   const isAnyBusy = isMainOpBusy || isMigrating || isCleaning || isPrescanning || isAuditing;
 
-  const migrateDisabled = !isSchemaReady || !zoteroConnected || isAnyBusy;
+  const migrateDisabled = !isSchemaReady || zoteroStage !== 'active' || isAnyBusy;
   const cleanupDisabled = !isSchemaReady || isAnyBusy;
 
-  const migrateHint = resolveActionHint({
+  const migrateHint = resolveMigrateHint({
     isSchemaReady,
-    requiresZotero: true,
-    zoteroConnected,
+    zoteroStage,
     isOtherMainOpBusy: isMainOpBusy && !isMigrating,
     hintNeedSchema: copy.migrateRow.hintNeedSchema,
-    hintNeedZotero: copy.migrateRow.hintNeedZotero,
+    hintNeedSourceSchema: copy.migrateRow.hintNeedSourceSchema,
+    hintNeedZoteroEnabled: copy.migrateRow.hintNeedZoteroEnabled,
     hintBusy: copy.migrateRow.hintBusy,
   });
 
-  const cleanupHint = resolveActionHint({
+  const cleanupHint = resolveCleanupHint({
     isSchemaReady,
-    requiresZotero: false,
-    zoteroConnected,
     isOtherMainOpBusy: isMainOpBusy && !isCleaning,
     hintNeedSchema: copy.cleanupRow.hintNeedSchema,
     hintBusy: copy.cleanupRow.hintBusy,

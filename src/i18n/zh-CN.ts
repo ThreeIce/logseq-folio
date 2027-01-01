@@ -139,16 +139,24 @@ export const zhCNMessages = {
       initSchema: '初始化 Schema',
       saveSchema: '保存 Schema',
       saveSourceSettings: '保存设置',
+      enableSource: '启用',
+      disableSource: '禁用',
+      enabling: '启用中...',
+      disabling: '禁用中...',
       saving: '保存中...',
     },
     settingsSaved: '设置已保存。',
+    sourceSchemaInitialized: '来源 Schema 已初始化',
+    sourceEnabled: '来源已启用',
+    sourceDisabled: '来源已禁用',
+    sourceSavedAndDisabledEmptyCredentials: '设置已保存；凭据为空，来源已禁用',
+    sourceSavedAndDisabledInvalidCredentials: (detail) =>
+      detail.trim().length > 0
+        ? `设置已保存；凭据无效，来源已禁用：${detail}`
+        : '设置已保存；凭据无效，来源已禁用',
     pendingDefaultTags: (count) => `${count} 项待选新建节点默认 Tag`,
-    unsavedChanges: '有未保存更改',
-    footerMetaSeparator: ' · ',
     dialogAriaLabel: 'Logseq Folio 设置与同步',
     navAriaLabel: 'Logseq Folio 导航',
-    refreshingSchema: '刷新中...',
-    refreshSchema: '刷新 Schema',
     closePanel: '关闭面板',
     unsupportedGraphTitle: '仅支持 Logseq DB 图谱',
     validationFailedTitle: '配置校验未通过',
@@ -375,7 +383,6 @@ export const zhCNMessages = {
       connectedAs: (username, userId) =>
         username ? `已连接：${username} (userID: ${userId})` : `已连接（userID: ${userId}）`,
       notesPermissionWarning: '未授予笔记读取权限，HTML 子笔记将无法同步',
-      saveAndConnect: '验证并连接',
       saveSettings: '保存设置',
       notConnected: '未连接',
     },
@@ -427,7 +434,8 @@ export const zhCNMessages = {
       progressCurrent: (title) => `正在处理：${title}`,
       cancelButton: '取消迁移',
       hintNeedSchema: '请先在 Schema 页签初始化图谱。',
-      hintNeedZotero: '请先连接并验证 Zotero API Key。',
+      hintNeedSourceSchema: '请先初始化 Zotero Schema。',
+      hintNeedZoteroEnabled: '请先启用 Zotero。',
       hintBusy: '当前有其他主操作正在运行，请等待完成后再试。',
     },
     cleanupRow: {
@@ -576,6 +584,7 @@ export const zhCNMessages = {
       'readwise-reader': 'Readwise',
       zotero: 'Zotero',
     },
+    sourceSectionTitle: 'Schema',
     props: {
       title: 'Title',
       author: 'Author',
@@ -864,6 +873,16 @@ export const zhCNMessages = {
         `无法导入：图谱中存在 ${count} 个重复页面，请保留 1 份并删除多余副本后重试`,
       tokenRequiredBeforeInit: '请先填写 Readwise Access Token 后再执行初始化。',
       schemaNotInitialized: '图谱 Schema 尚未初始化，请先在 Schema 页签完成初始化。',
+      sourceSchemaInvalid: (sourceId, formattedIssues) => {
+        const sourceLabel = sourceId === 'zotero' ? 'Zotero' : 'Readwise';
+        return formattedIssues.length > 0
+          ? `${sourceLabel} Schema 校验未通过：${formattedIssues}`
+          : `${sourceLabel} Schema 无效`;
+      },
+      sourceSchemaNotInitialized: (sourceId) =>
+        sourceId === 'zotero'
+          ? 'Zotero Schema 尚未初始化，请先在 Zotero 页签初始化。'
+          : 'Readwise Schema 尚未初始化，请先在 Readwise 页签初始化。',
       sourceNotConfigured: (sourceId) => {
         if (sourceId === 'zotero') {
           return '尚未配置 Zotero API Key，请前往 Zotero 页签完成连接配置。';

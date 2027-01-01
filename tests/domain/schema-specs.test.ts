@@ -11,12 +11,18 @@ import {
   PUBLIC_PROP_SLOTS,
   PUBLIC_TAG_SLOTS,
   SCHEMA_SPECS,
+  SHARED_NODE_PROP_SLOTS,
+  SHARED_PROP_SLOTS,
+  SOURCE_NODE_PROP_SLOTS,
+  SOURCE_PROP_SLOTS,
   TAG_SPECS,
   TAXONOMY_PROP_SLOTS,
   createAllEnabledPropsMap,
   createAllEnabledTagsMap,
   getApplicablePropSpecs,
   getMountedPropSlotsForTag,
+  getSourceNodePropSlots,
+  getSourcePropSlots,
   getUniqueDefaultPropTargets,
   splitTagIntoTaxonomyTerm,
 } from '../../src/domain/schema-specs';
@@ -320,5 +326,52 @@ describe('SCHEMA_SPECS registry', () => {
     expect(PROP_SPECS.zoteroUrl.extractFromHighlight?.(highlight, defaultOpts)).toBe(
       'zotero://open-pdf/library/items/ATT1?page=2&annotation=HL1',
     );
+  });
+
+  it('partitions shared and per-source prop and node prop slots from ownerSource', () => {
+    expect(SHARED_PROP_SLOTS).toEqual([
+      'title',
+      'author',
+      'sourceUrl',
+      'publication',
+      'summary',
+      'publishedDate',
+      'savedAt',
+      'doi',
+      'isbn',
+      'citationKey',
+    ]);
+    expect(SHARED_NODE_PROP_SLOTS).toEqual(['author']);
+    expect(SOURCE_PROP_SLOTS['readwise-reader']).toEqual(['readwiseTags', 'readerUrl']);
+    expect(SOURCE_PROP_SLOTS.zotero).toEqual([
+      'zoteroTags',
+      'zoteroCollections',
+      'zoteroUrl',
+    ]);
+    expect(SOURCE_NODE_PROP_SLOTS['readwise-reader']).toEqual(['readwiseTags']);
+    expect(SOURCE_NODE_PROP_SLOTS.zotero).toEqual(['zoteroTags', 'zoteroCollections']);
+
+    expect(getSourcePropSlots('readwise-reader')).toBe(SOURCE_PROP_SLOTS['readwise-reader']);
+    expect(getSourcePropSlots('zotero')).toBe(SOURCE_PROP_SLOTS.zotero);
+    expect(getSourceNodePropSlots('readwise-reader')).toBe(
+      SOURCE_NODE_PROP_SLOTS['readwise-reader'],
+    );
+    expect(getSourceNodePropSlots('zotero')).toBe(SOURCE_NODE_PROP_SLOTS.zotero);
+
+    const partitionedProps = [
+      ...SHARED_PROP_SLOTS,
+      ...SOURCE_PROP_SLOTS['readwise-reader'],
+      ...SOURCE_PROP_SLOTS.zotero,
+    ];
+    expect(partitionedProps).toEqual(PUBLIC_PROP_SLOTS);
+    expect(new Set(partitionedProps).size).toBe(PUBLIC_PROP_SLOTS.length);
+
+    const partitionedNodeProps = [
+      ...SHARED_NODE_PROP_SLOTS,
+      ...SOURCE_NODE_PROP_SLOTS['readwise-reader'],
+      ...SOURCE_NODE_PROP_SLOTS.zotero,
+    ];
+    expect(partitionedNodeProps).toEqual(NODE_PROP_SLOTS);
+    expect(new Set(partitionedNodeProps).size).toBe(NODE_PROP_SLOTS.length);
   });
 });

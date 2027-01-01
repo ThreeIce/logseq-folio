@@ -35,18 +35,17 @@ export type ActiveMainOperation =
       readonly remoteDocId: string;
     }
   | {
-      readonly kind: ExclusiveMainOpKind;
+      readonly kind: 'schema_init' | 'schema_save';
+      readonly opId: string;
+      readonly sourceId?: SourceId;
+    }
+  | {
+      readonly kind: 'migration' | 'legacy_schema_cleanup';
       readonly opId: string;
     };
 
 const SourceIdSchema = Schema.Literals(SOURCE_IDS);
 const SyncTriggerSchema = Schema.Literals(['manual', 'poll', 'startup_delay']);
-const ExclusiveMainOpKindSchema = Schema.Literals([
-  'schema_init',
-  'schema_save',
-  'migration',
-  'legacy_schema_cleanup',
-]);
 
 const ActiveMainOperationSchema = Schema.Union([
   Schema.Struct({
@@ -62,7 +61,12 @@ const ActiveMainOperationSchema = Schema.Union([
     remoteDocId: Schema.String,
   }),
   Schema.Struct({
-    kind: ExclusiveMainOpKindSchema,
+    kind: Schema.Literals(['schema_init', 'schema_save']),
+    opId: Schema.String,
+    sourceId: Schema.optional(SourceIdSchema),
+  }),
+  Schema.Struct({
+    kind: Schema.Literals(['migration', 'legacy_schema_cleanup']),
     opId: Schema.String,
   }),
 ]);
@@ -118,6 +122,7 @@ export type WriteLaneState =
       readonly kind: 'running_exclusive';
       readonly opKind: ExclusiveMainOpKind;
       readonly opId: string;
+      readonly sourceId?: SourceId;
     };
 
 export interface MakeWriteLaneOptions {
@@ -140,6 +145,7 @@ export interface RunImportParams<A, E = never, R = never> {
 export interface RunExclusiveParams<A, E = never, R = never> {
   readonly opKind: ExclusiveMainOpKind;
   readonly opId: string;
+  readonly sourceId?: SourceId;
   readonly task: (control: ExclusiveOpControl) => Effect.Effect<A, E, R>;
 }
 
@@ -198,6 +204,7 @@ interface ActiveImportSlot {
 interface ActiveExclusiveSlot {
   readonly opKind: ExclusiveMainOpKind;
   readonly opId: string;
+  readonly sourceId?: SourceId;
   readonly opScope: Scope.Closeable;
   readonly networkHandle: FiberHandle.FiberHandle<unknown, unknown>;
   abortReason: ExclusiveAbortReason | null;
@@ -234,9 +241,13 @@ function describeBusyActiveOp(activeOp: ActiveMainOperation): string {
     case 'import':
       return `Cannot start operation while import (${activeOp.sourceId}) is active`;
     case 'schema_init':
-      return 'Cannot start operation while schema initialization is active';
+      return activeOp.sourceId !== undefined
+        ? `Cannot start operation while schema initialization (${activeOp.sourceId}) is active`
+        : 'Cannot start operation while schema initialization is active';
     case 'schema_save':
-      return 'Cannot start operation while schema save is active';
+      return activeOp.sourceId !== undefined
+        ? `Cannot start operation while schema save (${activeOp.sourceId}) is active`
+        : 'Cannot start operation while schema save is active';
     case 'migration':
       return 'Cannot start operation while Logseq Zotero Local migration is active';
     case 'legacy_schema_cleanup':
@@ -336,6 +347,13 @@ export function makeWriteLane(
             remoteDocId: laneState.remoteDocId,
           };
         case 'running_exclusive':
+          if (laneState.opKind === 'schema_init' || laneState.opKind === 'schema_save') {
+            return {
+              kind: laneState.opKind,
+              opId: laneState.opId,
+              ...(laneState.sourceId !== undefined ? { sourceId: laneState.sourceId } : {}),
+            };
+          }
           return {
             kind: laneState.opKind,
             opId: laneState.opId,
@@ -794,6 +812,7 @@ export function makeWriteLane(
           const slot: ActiveExclusiveSlot = {
             opKind: params.opKind,
             opId: params.opId,
+            ...(params.sourceId !== undefined ? { sourceId: params.sourceId } : {}),
             opScope,
             networkHandle,
             abortReason: null,
@@ -811,6 +830,7 @@ export function makeWriteLane(
             kind: 'running_exclusive',
             opKind: params.opKind,
             opId: params.opId,
+            ...(params.sourceId !== undefined ? { sourceId: params.sourceId } : {}),
           });
 
           const exclusiveFiber = yield* FiberHandle.run(

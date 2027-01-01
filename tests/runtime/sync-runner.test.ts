@@ -72,7 +72,10 @@ import {
   type SyncExecutionOutcome,
 } from '../../src/runtime/sync-runner';
 import { makeWriteLane, type SyncControl } from '../../src/runtime/write-lane';
-import { extractLocalSyncEvidence } from '../../src/runtime/write-session';
+import {
+  collectActiveBoundPropIdents,
+  extractLocalSyncEvidence,
+} from '../../src/runtime/write-session';
 
 function makeClockFromNow(nowFn: () => number): Clock.Clock {
   const live = Effect.runSync(Clock.clockWith(Effect.succeed));
@@ -125,6 +128,7 @@ interface MockGraphState {
   pageTagPairs: Array<[number, string]>;
   failOnPageTitle?: string;
   failOnInsertBatchBlock?: boolean;
+  omitProps?: readonly string[];
 }
 
 function buildDefaultProvisionedConfig(): GraphSharedConfigV3 {
@@ -153,7 +157,10 @@ function buildDefaultProvisionedConfig(): GraphSharedConfigV3 {
 
 function createMockRuntimeSdk(state: MockGraphState) {
   let nextEntityId = 1000;
-  const uniqueProps = Object.values(DEFAULT_PROP_TARGETS);
+  const omitted = new Set(state.omitProps ?? []);
+  const uniqueProps = Object.values(DEFAULT_PROP_TARGETS).filter(
+    (spec) => !omitted.has(spec.ident),
+  );
 
   const propEntities: PageEntity[] = uniqueProps.map((spec, idx) => ({
     id: 100 + idx,
@@ -380,7 +387,7 @@ function makeLocalState(overrides: Partial<ReadwiseLocalState> = {}): PerGraphLo
       'readwise-reader': {
         ...base.sources['readwise-reader'],
         accessToken: 'rw_secret_abc123456789',
-        connected: true,
+        enabled: true,
         ...overrides,
       },
     },
@@ -1782,5 +1789,66 @@ describe('runtime/sync-runner', () => {
         (c) => c.method === 'insertBlock' && c.args[1] === 'New Highlight Blocked By Dup Container',
       ),
     ).toBe(false);
+  });
+
+  it('scopes collectActiveBoundPropIdents and prepareGraphWriteSession validation to shared + active source', async () => {
+    const config = buildDefaultProvisionedConfig();
+    const rwBoundIdents = collectActiveBoundPropIdents(config, 'readwise-reader');
+    expect(rwBoundIdents).toContain(DEFAULT_PROP_TARGETS.title.ident);
+    expect(rwBoundIdents).toContain(DEFAULT_PROP_TARGETS['reader-url'].ident);
+    expect(rwBoundIdents).toContain(DEFAULT_PROP_TARGETS.tags.ident);
+    expect(rwBoundIdents).not.toContain(DEFAULT_PROP_TARGETS.collections.ident);
+    expect(rwBoundIdents).not.toContain(DEFAULT_PROP_TARGETS['zotero-url'].ident);
+
+    const { sdk: zoteroMissingSdk } = createMockRuntimeSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: 'cfg-page-uuid',
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [],
+      allPages: [],
+      pageTagPairs: [],
+      omitProps: [DEFAULT_PROP_TARGETS.collections.ident, DEFAULT_PROP_TARGETS['zotero-url'].ident],
+    });
+    const okOutcome = await executeSyncRun({
+      sdk: zoteroMissingSdk,
+      readerClient: {
+        listPage: mockListPage(async () => ({ count: 0, nextPageCursor: null, results: [] })),
+      },
+      localState: makeLocalState(),
+      trigger: 'manual',
+    });
+    expect(okOutcome.kind).toBe('completed');
+
+    const { sdk: rwMissingSdk } = createMockRuntimeSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: 'cfg-page-uuid',
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [],
+      allPages: [],
+      pageTagPairs: [],
+      omitProps: [DEFAULT_PROP_TARGETS['reader-url'].ident],
+    });
+    const rwMissingListPage = vi.fn();
+    const invalidSourceOutcome = await executeSyncRun({
+      sdk: rwMissingSdk,
+      readerClient: { listPage: rwMissingListPage },
+      localState: makeLocalState(),
+      trigger: 'manual',
+    });
+    expect(invalidSourceOutcome.kind).toBe('source_schema_invalid');
+    if (invalidSourceOutcome.kind === 'source_schema_invalid') {
+      expect(invalidSourceOutcome.sourceId).toBe('readwise-reader');
+      expect(invalidSourceOutcome.error.code).toBe(SOURCE_ERROR_CODES.sourceSchemaInvalid);
+      expect(invalidSourceOutcome.error.descriptor.kind).toBe('source_schema_invalid');
+    }
+    expect(rwMissingListPage).not.toHaveBeenCalled();
   });
 });

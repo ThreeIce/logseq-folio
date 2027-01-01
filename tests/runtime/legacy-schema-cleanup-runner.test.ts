@@ -676,12 +676,12 @@ function createControllerForDb(
         sources: {
           'readwise-reader': {
             ...local.sources['readwise-reader'],
-            connected: true,
+            enabled: true,
             accessToken: 'rw_test_token',
           },
           zotero: {
             ...local.sources.zotero,
-            connected: zoteroConnected,
+            enabled: zoteroConnected,
             apiKey: zoteroConnected ? 'zt_test_key' : '',
           },
         },
@@ -1081,7 +1081,7 @@ describe('legacy-schema-cleanup-runner', () => {
 
     const invalidController = createControllerForDb(invalidDb);
     await invalidController.boot();
-    expect(invalidController.getSnapshot().graph.status).toBe('ready');
+    expect(invalidController.getSnapshot().graph.status).toBe('invalid_config');
 
     const invalidAudit = await invalidController.auditLegacyZoteroSchema();
     expect(invalidAudit.ok).toBe(false);
@@ -1137,5 +1137,52 @@ describe('legacy-schema-cleanup-runner', () => {
       expect(audit.error.code).toBe(SOURCE_ERROR_CODES.schemaNotInitialized);
     }
     await controller.dispose();
+  });
+
+  it('validates shared scope only during audit/cleanup and reconciles live schema catalog after cleanup', async () => {
+    const db = new InMemoryLegacySchemaDb();
+    const deleteProp = (ident: string) => {
+      const prop = db.propsByIdent.get(ident);
+      if (prop) {
+        db.propsByIdent.delete(prop.ident);
+        db.propsById.delete(prop.id);
+      }
+    };
+    deleteProp(DEFAULT_PROP_TARGETS['reader-url'].ident);
+    db.addConfigPage(createDefaultGraphConfig());
+    db.addProp({
+      ident: `${LEGACY_ZOTERO_PROP_PREFIX}unused-temp`,
+      title: 'Unused Legacy Temp',
+    });
+
+    const controller = createControllerForDb(db, { localStateConnected: true });
+    try {
+      await controller.boot();
+      expect(controller.getSnapshot().graph.status).toBe('ready');
+      expect(controller.getSnapshot().sourceSchemaReadiness['readwise-reader'].status).toBe('unready');
+      expect(controller.getSnapshot().sourceSchemaReadiness.zotero.status).toBe('ready');
+      expect(controller.getSnapshot().sources.zotero.status).toBe('idle');
+
+      const auditRes = await controller.auditLegacyZoteroSchema();
+      expect(auditRes.ok).toBe(true);
+      if (auditRes.ok) {
+        expect(auditRes.result.safeToDelete.map((item) => item.shortSuffix)).toContain(
+          '/unused-temp',
+        );
+      }
+
+      deleteProp(DEFAULT_PROP_TARGETS['zotero-url'].ident);
+      const cleanupRes = await controller.runLegacyZoteroSchemaCleanup('unused_only');
+      expect(cleanupRes.ok).toBe(true);
+      expect(controller.getSnapshot().graph.status).toBe('ready');
+      expect(controller.getSnapshot().sourceSchemaReadiness.zotero.status).toBe('unready');
+      expect(controller.getSnapshot().sources.zotero).toMatchObject({
+        status: 'disconnected',
+        reason: 'schema_uninitialized',
+      });
+      expect(controller.getSnapshot().localState?.sources.zotero.enabled).toBe(false);
+    } finally {
+      await controller.dispose();
+    }
   });
 });

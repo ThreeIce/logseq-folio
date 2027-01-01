@@ -1572,6 +1572,11 @@ describe('Zotero integration matrix', () => {
       const configPage = harness.db.entitiesByUuid.get(initResult.configPageUuid);
       expect(configPage).toBeDefined();
       expect(configPage?.props.has(INTERNAL_PROPS.config.ident)).toBe(true);
+      expect(harness.db.propsByIdent.has(DEFAULT_PROP_TARGETS.tags.ident)).toBe(false);
+      expect(harness.db.propsByIdent.has(DEFAULT_PROP_TARGETS['zotero-url'].ident)).toBe(false);
+
+      const zoteroInitRes = await harness.controller.initializeSourceSchema('zotero');
+      expect(zoteroInitRes.ok).toBe(true);
 
       const refTag = harness.db.tagsByIdent.get(TAG_SPECS.reference.defaultIdent);
       const noteTag = harness.db.tagsByIdent.get(TAG_SPECS.documentNote.defaultIdent);
@@ -1770,8 +1775,10 @@ describe('Zotero integration matrix', () => {
       await harness.controller.boot();
       const initRes = await harness.controller.initializeSchema(makeDefaultDraft());
       expect(initRes.ok).toBe(true);
+      const zInitRes = await harness.controller.initializeSourceSchema('zotero');
+      expect(zInitRes.ok).toBe(true);
 
-      const saveRes = await harness.controller.saveSourceSettings('zotero', { token: apiKey });
+      const saveRes = await harness.controller.enableSource('zotero', { token: apiKey });
       expect(saveRes.ok).toBe(true);
       if (!saveRes.ok) {
         return;
@@ -1785,7 +1792,7 @@ describe('Zotero integration matrix', () => {
       });
       expect(harness.controller.getSnapshot().sources['readwise-reader']).toEqual({
         status: 'disconnected',
-        reason: 'not_configured',
+        reason: 'schema_uninitialized',
         lastError: null,
       });
 
@@ -1896,6 +1903,14 @@ describe('Zotero integration matrix', () => {
       };
       const saveCfgRes = await harness.controller.saveSchemaConfig(updatedConfig);
       expect(saveCfgRes.ok).toBe(true);
+      const saveZoteroOptRes = await harness.controller.saveSourceSettings('zotero', {
+        schema: {
+          propOptions: {
+            zoteroTags: { excludeAutoTags: false },
+          },
+        },
+      });
+      expect(saveZoteroOptRes.ok).toBe(true);
 
       const prevRaw = harness.zotero.getAccount(apiKey).items.get('DOC_MAIN')!.raw.data as Record<
         string,
@@ -1950,7 +1965,8 @@ describe('Zotero integration matrix', () => {
     try {
       await harness.controller.boot();
       await harness.controller.initializeSchema(makeDefaultDraft());
-      await harness.controller.saveSourceSettings('zotero', { token: apiKey });
+      await harness.controller.initializeSourceSchema('zotero');
+      await harness.controller.enableSource('zotero', { token: apiKey });
       const first = await harness.controller.triggerSync('zotero', 'manual');
       expect(first?.kind).toBe('completed');
 
@@ -2030,7 +2046,10 @@ describe('Zotero integration matrix', () => {
       };
       const initRes = await harness.controller.initializeSchema(draft);
       expect(initRes.ok).toBe(true);
-      await harness.controller.saveSourceSettings('zotero', { token: apiKey });
+      const zInitRes = await harness.controller.initializeSourceSchema('zotero');
+      expect(zInitRes.ok).toBe(true);
+      const enableRes = await harness.controller.enableSource('zotero', { token: apiKey });
+      expect(enableRes.ok).toBe(true);
 
       const first = await harness.controller.triggerSync('zotero', 'manual');
       expect(first?.kind).toBe('completed');
@@ -2132,7 +2151,8 @@ describe('Zotero integration matrix', () => {
     try {
       await harness.controller.boot();
       await harness.controller.initializeSchema(makeDefaultDraft());
-      await harness.controller.saveSourceSettings('zotero', { token: apiKey });
+      await harness.controller.initializeSourceSchema('zotero');
+      await harness.controller.enableSource('zotero', { token: apiKey });
 
       await harness.controller.triggerSync('zotero', 'manual');
       expect(harness.db.findByAnchor(makeAnchorKey('zotero', 'doc', 'DOC_BARE'))).toHaveLength(0);
@@ -2214,7 +2234,8 @@ describe('Zotero integration matrix', () => {
       if (!initRes.ok) {
         return;
       }
-      await harness.controller.saveSourceSettings('zotero', { token: apiKey });
+      await harness.controller.initializeSourceSchema('zotero');
+      await harness.controller.enableSource('zotero', { token: apiKey });
       await harness.controller.triggerSync('zotero', 'manual');
 
       const trashPage = harness.db.findByAnchor(makeAnchorKey('zotero', 'doc', 'DOC_TRASH'))[0]!;
@@ -2308,11 +2329,13 @@ describe('Zotero integration matrix', () => {
     try {
       await harness.controller.boot();
       await harness.controller.initializeSchema(makeDefaultDraft());
+      expect((await harness.controller.initializeSourceSchema('readwise-reader')).ok).toBe(true);
       expect(
-        (await harness.controller.saveSourceSettings('readwise-reader', { token: readwiseKey })).ok,
+        (await harness.controller.enableSource('readwise-reader', { token: readwiseKey })).ok,
       ).toBe(true);
+      expect((await harness.controller.initializeSourceSchema('zotero')).ok).toBe(true);
       expect(
-        (await harness.controller.saveSourceSettings('zotero', { token: zoteroKey })).ok,
+        (await harness.controller.enableSource('zotero', { token: zoteroKey })).ok,
       ).toBe(true);
 
       await harness.controller.triggerSync('readwise-reader', 'manual');
@@ -2386,7 +2409,8 @@ describe('Zotero integration matrix', () => {
     try {
       await harness.controller.boot();
       await harness.controller.initializeSchema(makeDefaultDraft());
-      await harness.controller.saveSourceSettings('zotero', { token: apiKey });
+      await harness.controller.initializeSourceSchema('zotero');
+      await harness.controller.enableSource('zotero', { token: apiKey });
       await harness.controller.triggerSync('zotero', 'manual');
 
       expect(harness.db.findByAnchor(makeAnchorKey('zotero', 'doc', 'DOC_EXCLUDED'))).toHaveLength(
@@ -2434,22 +2458,20 @@ describe('Zotero integration matrix', () => {
     const slashDb = new InMemoryLogseqDb('graph-zotero-8-slash');
     const init = await initializePlugin(slashDb.createSdk());
     try {
-      const zoteroSlash = slashDb.slashCommands.get('import from zotero');
-      expect(zoteroSlash).toBeTypeOf('function');
-      await zoteroSlash?.({ uuid: 'blk-1' });
-      expect(slashDb.uiMessages).toHaveLength(1);
-      expect(init.controller.getSnapshot().uiSurface).toEqual({
-        kind: 'panel',
-        initialTab: 'schema',
-      });
+      expect(slashDb.slashCommands.get('import from zotero')).toBeUndefined();
+      const uninitResult = await init.controller.openImportPicker('zotero', 'blk-1');
+      expect(uninitResult.ok).toBe(false);
+      if (!uninitResult.ok) {
+        expect(uninitResult.reason).toBe('not_initialized');
+      }
 
       await init.controller.initializeSchema(makeDefaultDraft());
-      await zoteroSlash?.({ uuid: 'blk-2' });
-      expect(slashDb.uiMessages).toHaveLength(2);
-      expect(init.controller.getSnapshot().uiSurface).toEqual({
-        kind: 'panel',
-        initialTab: 'zotero',
-      });
+      expect(slashDb.slashCommands.get('import from zotero')).toBeUndefined();
+      const unconfiguredResult = await init.controller.openImportPicker('zotero', 'blk-2');
+      expect(unconfiguredResult.ok).toBe(false);
+      if (!unconfiguredResult.ok) {
+        expect(unconfiguredResult.reason).toBe('source_schema_invalid');
+      }
     } finally {
       await init.controller.dispose();
     }
@@ -2496,7 +2518,8 @@ describe('Zotero integration matrix', () => {
     try {
       await harness.controller.boot();
       await harness.controller.initializeSchema(makeDefaultDraft());
-      await harness.controller.saveSourceSettings('zotero', { token: apiKey });
+      await harness.controller.initializeSourceSchema('zotero');
+      await harness.controller.enableSource('zotero', { token: apiKey });
 
       harness.zotero.clearRequests();
       const outcome = await harness.controller.triggerSync('zotero', 'manual');
@@ -2550,7 +2573,8 @@ describe('Zotero integration matrix', () => {
     try {
       await harness.controller.boot();
       await harness.controller.initializeSchema(makeDefaultDraft());
-      await harness.controller.saveSourceSettings('zotero', { token: keyA });
+      await harness.controller.initializeSourceSchema('zotero');
+      await harness.controller.enableSource('zotero', { token: keyA });
       await harness.controller.triggerSync('zotero', 'manual');
 
       const cursorBefore = harness.controller.getSnapshot().localState?.sources.zotero.cursor;

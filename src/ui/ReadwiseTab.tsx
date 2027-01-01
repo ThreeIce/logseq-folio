@@ -1,12 +1,24 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { CatalogSnapshotView } from '../catalog/types';
-import type { ReadwiseSourceConfig } from '../config/graph-config';
+import type {
+  GraphSharedConfigV3,
+  PropBindingTarget,
+  ReadwiseSourceConfig,
+} from '../config/graph-config';
 import { MIN_POLL_INTERVAL_MINUTES } from '../config/local-config';
-import type { GraphLifecycleState, SourceLifecycleState } from '../domain/types';
+import { SOURCE_PROP_SLOTS } from '../domain/schema-specs';
+import type {
+  GraphLifecycleState,
+  GraphSchemaCatalog,
+  NodePropSlot,
+  PublicPropSlot,
+  SourceLifecycleState,
+} from '../domain/types';
 import { formatUserError } from '../i18n/dictionary';
 import type { SourceCredentialTestResult } from '../runtime/folio-controller';
 import { AlertNotice } from './AlertNotice';
 import { useI18n } from './i18n';
+import { SchemaPropMappingList } from './SchemaFieldList';
 import { FlatSwitch, formatCacheTime, summarizeCatalogFreshness } from './source-controls';
 import { getProgressResumeAtMs, useCountdownNow } from './useCountdownNow';
 
@@ -19,6 +31,9 @@ export interface ReadwiseTabProps {
   readonly pollIntervalMinutes: number;
   readonly admission: ReadwiseSourceConfig['admission'];
   readonly importRules: ReadwiseSourceConfig['importRules'];
+  readonly schemaDraftConfig: GraphSharedConfigV3;
+  readonly persistedConfig: GraphSharedConfigV3 | null;
+  readonly schemaCatalog: GraphSchemaCatalog | null;
   readonly sourceState: SourceLifecycleState;
   readonly catalog: CatalogSnapshotView;
   readonly disabled?: boolean;
@@ -28,6 +43,9 @@ export interface ReadwiseTabProps {
   readonly onTestToken: (token: string) => Promise<SourceCredentialTestResult>;
   readonly onAdmissionChange: (next: ReadwiseSourceConfig['admission']) => void;
   readonly onImportRulesChange: (next: ReadwiseSourceConfig['importRules']) => void;
+  readonly onPropEnabledChange: (slot: PublicPropSlot, enabled: boolean) => void;
+  readonly onPropBindingChange: (slot: PublicPropSlot, target: PropBindingTarget) => void;
+  readonly onMultiClassDefaultChange: (slot: NodePropSlot, tagIdent: string | null) => void;
   readonly onRebuildCatalogCache: () => Promise<void>;
   readonly onGoToSchema: () => void;
   readonly onOpenExternalLink?: (url: string) => void;
@@ -41,6 +59,9 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
     pollIntervalMinutes,
     admission,
     importRules,
+    schemaDraftConfig,
+    persistedConfig,
+    schemaCatalog,
     sourceState,
     catalog,
     disabled = false,
@@ -50,6 +71,9 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
     onTestToken,
     onAdmissionChange,
     onImportRulesChange,
+    onPropEnabledChange,
+    onPropBindingChange,
+    onMultiClassDefaultChange,
     onRebuildCatalogCache,
     onGoToSchema,
     onOpenExternalLink,
@@ -272,6 +296,23 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
               />
             )}
         </div>
+      </section>
+
+      <section class="folio-group" aria-label={t.schema.sourceSectionTitle}>
+        <div class="folio-group-head">
+          <span class="folio-group-title">{t.schema.sourceSectionTitle}</span>
+        </div>
+        <SchemaPropMappingList
+          slots={SOURCE_PROP_SLOTS['readwise-reader']}
+          draftConfig={schemaDraftConfig}
+          persistedConfig={persistedConfig}
+          schemaCatalog={schemaCatalog}
+          graphUninitialized={graphStatus === 'uninitialized'}
+          disabled={disabled}
+          onPropEnabledChange={onPropEnabledChange}
+          onPropBindingChange={onPropBindingChange}
+          onMultiClassDefaultChange={onMultiClassDefaultChange}
+        />
       </section>
 
       <section class="folio-group" aria-label={t.readwise.syncSettings.sectionTitle}>

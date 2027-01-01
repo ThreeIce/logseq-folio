@@ -304,6 +304,11 @@ describe('i18n dictionaries and formatters', () => {
     },
     { kind: 'token_required_before_init' },
     { kind: 'schema_not_initialized' },
+    { kind: 'source_schema_invalid', sourceId: 'readwise-reader', issues: validationIssues },
+    { kind: 'source_schema_invalid', sourceId: 'zotero', issues: validationIssues },
+    { kind: 'source_schema_invalid', sourceId: 'zotero', issues: [] },
+    { kind: 'source_schema_not_initialized', sourceId: 'readwise-reader' },
+    { kind: 'source_schema_not_initialized', sourceId: 'zotero' },
     { kind: 'source_not_configured' },
     { kind: 'source_not_configured', sourceId: 'readwise-reader' },
     { kind: 'source_not_configured', sourceId: 'zotero' },
@@ -374,6 +379,18 @@ describe('i18n dictionaries and formatters', () => {
       { kind: 'main_operation_busy', activeOpKind: 'legacy_schema_cleanup' },
       { kind: 'rate_limited' },
       { kind: 'picker_not_initialized' },
+      {
+        kind: 'source_schema_invalid',
+        sourceId: 'zotero',
+        issues: [
+          {
+            code: 'MISSING_PROPERTY',
+            slot: 'zoteroUrl',
+            ident: ':plugin.property.logseq-folio/zotero-url',
+          },
+        ],
+      },
+      { kind: 'source_schema_not_initialized', sourceId: 'zotero' },
       { kind: 'catalog_refresh_failed' },
       { kind: 'catalog_error' },
     ];
@@ -640,6 +657,85 @@ describe('i18n dictionaries and formatters', () => {
     expect(zh.zoteroMigration.cleanupModal.confirmCleanup(19)).toBe('确认清理 (19)');
     expect(en.zoteroMigration.cleanupModal.confirmCleanup(19)).toBe('Confirm cleanup (19)');
 
+    expect(SOURCE_ERROR_CODES.sourceSchemaInvalid).toBe('SOURCE_SCHEMA_INVALID');
+    expect(SOURCE_ERROR_CODES.sourceSchemaNotInitialized).toBe('SOURCE_SCHEMA_NOT_INITIALIZED');
+
+    expect(zh.app.actions.enableSource).toBe('启用');
+    expect(zh.app.actions.disableSource).toBe('禁用');
+    expect(zh.app.actions.enabling).toBe('启用中...');
+    expect(zh.app.actions.disabling).toBe('禁用中...');
+    expect(en.app.actions.enableSource).toBe('Enable');
+    expect(en.app.actions.disableSource).toBe('Disable');
+    expect(en.app.actions.enabling).toBe('Enabling...');
+    expect(en.app.actions.disabling).toBe('Disabling...');
+
+    expect(zh.app.sourceSchemaInitialized).toBe('来源 Schema 已初始化');
+    expect(en.app.sourceSchemaInitialized).toBe('Source schema initialized');
+    expect(zh.app.sourceEnabled).toBe('来源已启用');
+    expect(en.app.sourceEnabled).toBe('Source enabled');
+    expect(zh.app.sourceDisabled).toBe('来源已禁用');
+    expect(en.app.sourceDisabled).toBe('Source disabled');
+    expect(zh.app.sourceSavedAndDisabledEmptyCredentials).toBe('设置已保存；凭据为空，来源已禁用');
+    expect(en.app.sourceSavedAndDisabledEmptyCredentials).toBe(
+      'Settings saved; credentials are empty, source disabled',
+    );
+    expect(zh.app.sourceSavedAndDisabledInvalidCredentials('HTTP 401')).toBe(
+      '设置已保存；凭据无效，来源已禁用：HTTP 401',
+    );
+    expect(zh.app.sourceSavedAndDisabledInvalidCredentials('   ')).toBe(
+      '设置已保存；凭据无效，来源已禁用',
+    );
+    expect(en.app.sourceSavedAndDisabledInvalidCredentials('HTTP 401')).toBe(
+      'Settings saved; credentials are invalid, source disabled: HTTP 401',
+    );
+    expect(en.app.sourceSavedAndDisabledInvalidCredentials('   ')).toBe(
+      'Settings saved; credentials are invalid, source disabled',
+    );
+
+    expect(zh.schema.sourceSectionTitle).toBe('Schema');
+    expect(en.schema.sourceSectionTitle).toBe('Schema');
+    expect(zh.zoteroMigration.migrateRow.hintNeedSourceSchema).toBe('请先初始化 Zotero Schema。');
+    expect(en.zoteroMigration.migrateRow.hintNeedSourceSchema).toBe(
+      'Initialize Zotero schema first.',
+    );
+    expect(zh.zoteroMigration.migrateRow.hintNeedZoteroEnabled).toBe('请先启用 Zotero。');
+    expect(en.zoteroMigration.migrateRow.hintNeedZoteroEnabled).toBe('Enable Zotero first.');
+
+    const sampleIssue: ValidationIssue = {
+      code: 'MISSING_PROPERTY',
+      slot: 'zoteroUrl',
+      ident: ':plugin.property.logseq-folio/zotero-url',
+    };
+    const zhInvalid = formatErrorDescriptor('zh-CN', {
+      kind: 'source_schema_invalid',
+      sourceId: 'zotero',
+      issues: [sampleIssue],
+    });
+    const enInvalid = formatErrorDescriptor('en', {
+      kind: 'source_schema_invalid',
+      sourceId: 'zotero',
+      issues: [sampleIssue],
+    });
+    expect(zhInvalid).toContain('Zotero');
+    expect(zhInvalid).toContain(formatValidationIssue('zh-CN', sampleIssue));
+    expect(zhInvalid).not.toContain('已自动禁用');
+    expect(enInvalid).toContain('Zotero');
+    expect(enInvalid).toContain(formatValidationIssue('en', sampleIssue));
+    expect(enInvalid).not.toMatch(/automatically disabled/i);
+
+    const zhNotInit = formatErrorDescriptor('zh-CN', {
+      kind: 'source_schema_not_initialized',
+      sourceId: 'readwise-reader',
+    });
+    const enNotInit = formatErrorDescriptor('en', {
+      kind: 'source_schema_not_initialized',
+      sourceId: 'readwise-reader',
+    });
+    expect(zhNotInit).toContain('Readwise');
+    expect(zhNotInit).not.toContain('已自动禁用');
+    expect(enNotInit).toContain('Readwise');
+    expect(enNotInit).not.toMatch(/automatically disabled/i);
+
     const reasons = [
       'duplicate_folio_page',
       'duplicate_legacy_pages',
@@ -880,5 +976,54 @@ describe('redactDescriptor and redactWarning', () => {
       expect(redactedDupPage.conflict.copies[0]?.title).not.toContain(secretToken);
       expect(redactedDupPage.conflict.copies[0]?.pageTitle).not.toContain(secretToken);
     }
+
+    const sourceSchemaInvalid: ErrorDescriptor = {
+      kind: 'source_schema_invalid',
+      sourceId: 'zotero',
+      issues: [
+        {
+          code: 'MISSING_PROPERTY',
+          slot: 'zoteroUrl',
+          ident: `prop-${secretToken}`,
+        },
+        {
+          code: 'DEFAULT_PROPERTY_NAME_CONFLICT',
+          slot: 'zoteroTags',
+          ident: `prop-${secretToken}`,
+          displayName: `Tags-${secretToken}`,
+          conflictingIdent: `conflict-${secretToken}`,
+          conflictingTitle: `Conflict-${secretToken}`,
+          compatible: true,
+          actualType: 'node',
+          actualCardinality: 'many',
+          expectedType: 'node',
+          expectedCardinality: 'many',
+        },
+      ],
+    };
+    const redactedSourceSchemaInvalid = redactDescriptor(sourceSchemaInvalid, secrets);
+    expect(redactedSourceSchemaInvalid.kind).toBe('source_schema_invalid');
+    if (redactedSourceSchemaInvalid.kind === 'source_schema_invalid') {
+      const missingIssue = redactedSourceSchemaInvalid.issues[0];
+      expect(missingIssue?.code).toBe('MISSING_PROPERTY');
+      if (missingIssue?.code === 'MISSING_PROPERTY') {
+        expect(missingIssue.ident).not.toContain(secretToken);
+        expect(missingIssue.ident).toContain('[REDACTED]');
+      }
+      const conflictIssue = redactedSourceSchemaInvalid.issues[1];
+      expect(conflictIssue?.code).toBe('DEFAULT_PROPERTY_NAME_CONFLICT');
+      if (conflictIssue?.code === 'DEFAULT_PROPERTY_NAME_CONFLICT') {
+        expect(conflictIssue.ident).not.toContain(secretToken);
+        expect(conflictIssue.displayName).not.toContain(secretToken);
+        expect(conflictIssue.conflictingIdent).not.toContain(secretToken);
+        expect(conflictIssue.conflictingTitle).not.toContain(secretToken);
+      }
+    }
+
+    const sourceSchemaNotInit: ErrorDescriptor = {
+      kind: 'source_schema_not_initialized',
+      sourceId: 'readwise-reader',
+    };
+    expect(redactDescriptor(sourceSchemaNotInit, secrets)).toEqual(sourceSchemaNotInit);
   });
 });

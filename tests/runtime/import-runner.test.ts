@@ -163,6 +163,7 @@ interface MockImportGraphState {
   anchoredEntities: Array<Record<string, unknown>>;
   allPages: Array<Record<string, unknown>>;
   pageTagPairs: Array<[number, string]>;
+  omitProps?: readonly string[];
 }
 
 function buildProvisionedConfig(): GraphSharedConfigV3 {
@@ -206,7 +207,10 @@ function createMemoryStoragePort(): {
 
 function createMockSdk(state: MockImportGraphState) {
   let nextEntityId = 2000;
-  const uniqueProps = Object.values(DEFAULT_PROP_TARGETS);
+  const omitted = new Set(state.omitProps ?? []);
+  const uniqueProps = Object.values(DEFAULT_PROP_TARGETS).filter(
+    (spec) => !omitted.has(spec.ident),
+  );
 
   const propEntities: PageEntity[] = uniqueProps.map((spec, idx) => ({
     id: 100 + idx,
@@ -1699,5 +1703,84 @@ describe('runtime/import-runner', () => {
     expect(
       writeCalls.some((c) => c.method === 'insertBlock' && c.args[1] === 'Blocked New HL'),
     ).toBe(false);
+  });
+
+  it('isolates source schema failures during import: ignores other source missing props, returns source_schema_invalid for own missing prop', async () => {
+    const config = buildProvisionedConfig();
+    const docId = 'doc-source-iso';
+    const { port } = createMemoryStoragePort();
+
+    const { sdk: zoteroMissingSdk } = createMockSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: CONFIG_PAGE_UUID,
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [],
+      allPages: [],
+      pageTagPairs: [],
+      omitProps: [DEFAULT_PROP_TARGETS.collections.ident, DEFAULT_PROP_TARGETS['zotero-url'].ident],
+    });
+    const listPage = mockListPage(async () => ({
+      count: 1,
+      nextPageCursor: null,
+      results: [
+        {
+          id: docId,
+          parent_id: null,
+          category: 'article',
+          location: 'later',
+          title: 'Source Isolated Import',
+          author: 'Ada',
+          source_url: 'https://example.com/iso',
+          site_name: 'Example',
+          summary: '',
+          published_date: null,
+          saved_at: '2026-12-07T09:00:00.000Z',
+          created_at: '2026-12-07T09:00:00.000Z',
+          updated_at: '2026-12-07T09:00:00.000Z',
+          url: `https://read.readwise.io/read/${docId}`,
+          notes: '',
+          tags: {},
+        },
+      ],
+    }));
+
+    const okStack = createTestImportStack({ listPage }, port);
+    const okOutcome = await executeImportRun({
+      sdk: zoteroMissingSdk,
+      sourceAdapter: okStack.sourceAdapter,
+      token: TEST_TOKEN,
+      remoteDocId: docId,
+    });
+    expect(okOutcome.kind).toBe('imported');
+
+    const { sdk: rwMissingSdk } = createMockSdk({
+      isDbGraph: true,
+      configPage: {
+        id: 10,
+        uuid: CONFIG_PAGE_UUID,
+        title: 'Logseq Folio Config',
+        rawConfig: serializeGraphSharedConfig(config),
+      },
+      anchoredEntities: [],
+      allPages: [],
+      pageTagPairs: [],
+      omitProps: [DEFAULT_PROP_TARGETS['reader-url'].ident],
+    });
+    const failStack = createTestImportStack({ listPage }, port);
+    const failOutcome = await executeImportRun({
+      sdk: rwMissingSdk,
+      sourceAdapter: failStack.sourceAdapter,
+      token: TEST_TOKEN,
+      remoteDocId: docId,
+    });
+    expect(failOutcome.kind).toBe('source_schema_invalid');
+    if (failOutcome.kind === 'source_schema_invalid') {
+      expect(failOutcome.sourceId).toBe('readwise-reader');
+      expect(failOutcome.error.descriptor.kind).toBe('source_schema_invalid');
+    }
   });
 });

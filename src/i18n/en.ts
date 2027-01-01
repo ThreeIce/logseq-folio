@@ -139,17 +139,25 @@ export const enMessages = {
       initSchema: 'Initialize Schema',
       saveSchema: 'Save Schema',
       saveSourceSettings: 'Save Settings',
+      enableSource: 'Enable',
+      disableSource: 'Disable',
+      enabling: 'Enabling...',
+      disabling: 'Disabling...',
       saving: 'Saving...',
     },
     settingsSaved: 'Settings saved.',
+    sourceSchemaInitialized: 'Source schema initialized',
+    sourceEnabled: 'Source enabled',
+    sourceDisabled: 'Source disabled',
+    sourceSavedAndDisabledEmptyCredentials: 'Settings saved; credentials are empty, source disabled',
+    sourceSavedAndDisabledInvalidCredentials: (detail) =>
+      detail.trim().length > 0
+        ? `Settings saved; credentials are invalid, source disabled: ${detail}`
+        : 'Settings saved; credentials are invalid, source disabled',
     pendingDefaultTags: (count) =>
       `${count} default new-node tag${count === 1 ? '' : 's'} pending`,
-    unsavedChanges: 'Unsaved changes',
-    footerMetaSeparator: ' · ',
     dialogAriaLabel: 'Logseq Folio Settings and Sync',
     navAriaLabel: 'Logseq Folio Navigation',
-    refreshingSchema: 'Refreshing...',
-    refreshSchema: 'Refresh Schema',
     closePanel: 'Close panel',
     unsupportedGraphTitle: 'Only Logseq DB graphs are supported',
     validationFailedTitle: 'Configuration validation failed',
@@ -389,7 +397,6 @@ export const enMessages = {
       connectedAs: (username, userId) =>
         username ? `Connected as ${username} (userID: ${userId})` : `Connected (userID: ${userId})`,
       notesPermissionWarning: 'Notes read permission is not granted; HTML child notes will not be synced',
-      saveAndConnect: 'Verify & connect',
       saveSettings: 'Save settings',
       notConnected: 'Not connected',
     },
@@ -444,7 +451,8 @@ export const enMessages = {
       progressCurrent: (title) => `Processing: ${title}`,
       cancelButton: 'Cancel migration',
       hintNeedSchema: 'Initialize the graph schema in the Schema tab first.',
-      hintNeedZotero: 'Connect and verify your Zotero API Key first.',
+      hintNeedSourceSchema: 'Initialize Zotero schema first.',
+      hintNeedZoteroEnabled: 'Enable Zotero first.',
       hintBusy: 'Another main operation is currently running; please wait until it finishes.',
     },
     cleanupRow: {
@@ -599,6 +607,7 @@ export const enMessages = {
       'readwise-reader': 'Readwise',
       zotero: 'Zotero',
     },
+    sourceSectionTitle: 'Schema',
     props: {
       title: 'Title',
       author: 'Author',
@@ -903,6 +912,16 @@ export const enMessages = {
       tokenRequiredBeforeInit: 'Enter your Readwise Access Token before initializing.',
       schemaNotInitialized:
         'Graph schema is not initialized yet; initialize it in the Schema tab first.',
+      sourceSchemaInvalid: (sourceId, formattedIssues) => {
+        const sourceLabel = sourceId === 'zotero' ? 'Zotero' : 'Readwise';
+        return formattedIssues.length > 0
+          ? `${sourceLabel} schema invalid: ${formattedIssues}`
+          : `${sourceLabel} schema is invalid`;
+      },
+      sourceSchemaNotInitialized: (sourceId) =>
+        sourceId === 'zotero'
+          ? 'Zotero schema is not initialized yet; initialize it in the Zotero tab first.'
+          : 'Readwise schema is not initialized yet; initialize it in the Readwise tab first.',
       sourceNotConfigured: (sourceId) => {
         if (sourceId === 'zotero') {
           return 'Zotero API Key is not configured; configure it in the Zotero tab first.';

@@ -20,8 +20,10 @@ import {
 } from '../../src/config/local-config';
 import {
   BUILTIN_CLASS_IDENTS,
-  PUBLIC_PROP_SLOTS,
+  DEFAULT_PROP_TARGETS,
   PUBLIC_TAG_SLOTS,
+  SHARED_PROP_SLOTS,
+  TAG_SPECS,
 } from '../../src/domain/schema-specs';
 import type {
   DuplicateAnchorConflict,
@@ -106,12 +108,12 @@ function makeDefaultSources(
   return {
     'readwise-reader': overrides?.['readwise-reader'] ?? {
       status: 'disconnected',
-      reason: 'not_configured',
+      reason: 'disabled',
       lastError: null,
     },
     zotero: overrides?.zotero ?? {
       status: 'disconnected',
-      reason: 'not_configured',
+      reason: 'disabled',
       lastError: null,
     },
   };
@@ -134,13 +136,13 @@ function makeReadyLocalState(options?: {
       'readwise-reader': {
         ...base.sources['readwise-reader'],
         accessToken: options?.readwiseToken ?? 'rw_tok',
-        connected: options?.readwiseConnected ?? true,
+        enabled: options?.readwiseConnected ?? true,
         autoSyncEnabled: options?.readwiseAutoSync ?? false,
       },
       zotero: {
         ...base.sources.zotero,
         apiKey: options?.zoteroKey ?? '',
-        connected: options?.zoteroConnected ?? false,
+        enabled: options?.zoteroConnected ?? false,
         autoSyncEnabled: options?.zoteroAutoSync ?? false,
         keyInfo: options?.zoteroUserId
           ? {
@@ -163,6 +165,7 @@ type PartialControllerSnapshot = {
   readonly configPageUuid: string | null;
   readonly localState: PerGraphLocalState | null;
   readonly schemaCatalog: GraphSchemaCatalog | null;
+  readonly sourceSchemaReadiness?: ControllerSnapshot['sourceSchemaReadiness'];
   readonly catalogs?: Partial<Record<SourceId, CatalogSnapshotView>>;
   readonly uiSurface?: ControllerSnapshot['uiSurface'];
   readonly activeMainOp?: ControllerSnapshot['activeMainOp'];
@@ -179,6 +182,10 @@ function completeSnapshot(partial: PartialControllerSnapshot): ControllerSnapsho
     configPageUuid: partial.configPageUuid,
     localState: partial.localState,
     schemaCatalog: partial.schemaCatalog,
+    sourceSchemaReadiness: partial.sourceSchemaReadiness ?? {
+      'readwise-reader': { status: 'ready', warnings: [] },
+      zotero: { status: 'ready', warnings: [] },
+    },
     catalogs: {
       'readwise-reader': partial.catalogs?.['readwise-reader'] ?? makeEmptyCatalog(),
       zotero: partial.catalogs?.zotero ?? makeEmptyCatalog(),
@@ -239,6 +246,47 @@ function createFakeController(
       config: nextConfig,
       configPageUuid: 'cfg-page-uuid',
     })),
+    initializeSourceSchema: vi.fn<FolioController['initializeSourceSchema']>(
+      async (sourceId, input = {}) => {
+        const prevConfig = snapshot.graphConfig ?? createDefaultGraphConfig();
+        const prevLocal = snapshot.localState ?? createDefaultGraphLocalState();
+        const nextConfig: GraphSharedConfigV3 = {
+          ...prevConfig,
+          bindings: {
+            ...prevConfig.bindings,
+            props: {
+              ...prevConfig.bindings.props,
+              ...(input.schema?.props ?? {}),
+            },
+          },
+        };
+        return {
+          ok: true as const,
+          sourceId,
+          config: nextConfig,
+          localState: prevLocal,
+        };
+      },
+    ),
+    enableSource: vi.fn<FolioController['enableSource']>(async (sourceId) => {
+      const prevConfig = snapshot.graphConfig ?? createDefaultGraphConfig();
+      const prevLocal = snapshot.localState ?? createDefaultGraphLocalState();
+      return {
+        ok: true as const,
+        sourceId,
+        config: prevConfig,
+        localState: prevLocal,
+        verified: { ok: true as const },
+      };
+    }),
+    disableSource: vi.fn<FolioController['disableSource']>(async (sourceId) => {
+      const prevLocal = snapshot.localState ?? createDefaultGraphLocalState();
+      return {
+        ok: true as const,
+        sourceId,
+        localState: prevLocal,
+      };
+    }),
     saveSourceSettings: vi.fn<FolioController['saveSourceSettings']>(async (sourceId, input) => {
       const prevConfig = snapshot.graphConfig ?? createDefaultGraphConfig();
       const prevLocal = snapshot.localState ?? createDefaultGraphLocalState();
@@ -269,7 +317,7 @@ function createFakeController(
               accessToken: rw.token ?? prevLocal.sources['readwise-reader'].accessToken,
               pollIntervalMinutes:
                 rw.pollIntervalMinutes ?? prevLocal.sources['readwise-reader'].pollIntervalMinutes,
-              connected: true,
+              enabled: true,
             },
           },
         };
@@ -296,7 +344,7 @@ function createFakeController(
               apiKey: z.token ?? prevLocal.sources.zotero.apiKey,
               pollIntervalMinutes:
                 z.pollIntervalMinutes ?? prevLocal.sources.zotero.pollIntervalMinutes,
-              connected: true,
+              enabled: true,
             },
           },
         };
@@ -431,7 +479,7 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     vi.restoreAllMocks();
   });
 
-  it('renders 4 sidebar tabs and navigates across 同步状态, Readwise, Zotero, and 5-section Schema', async () => {
+  it('renders 4 sidebar tabs and navigates across 同步状态, Readwise, Zotero, and 3-section shared Schema with no Refresh Schema button or header badges', async () => {
     const container = createContainer();
     const savedConfig = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
     const { controller } = createFakeController({
@@ -464,7 +512,14 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
       Array.from(container.querySelectorAll('.folio-group-title')).map((el) =>
         el.textContent?.trim(),
       ),
-    ).toEqual(['连接', '同步设置', '导入设置']);
+    ).toEqual(['连接', 'Schema', '同步设置', '导入设置']);
+    expect(
+      Array.from(container.querySelectorAll('[data-slot-kind="prop"]')).map((el) =>
+        el.getAttribute('data-slot'),
+      ),
+    ).toEqual(['readwiseTags', 'readerUrl']);
+    expect(container.querySelectorAll('.folio-pane-header button')).toHaveLength(1);
+    expect(container.querySelector('.folio-pane-header .folio-badge')).toBeNull();
 
     clickElement(navButtons[2]!);
     await flushUi();
@@ -473,7 +528,12 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
       Array.from(container.querySelectorAll('.folio-group-title')).map((el) =>
         el.textContent?.trim(),
       ),
-    ).toEqual(['连接', '同步设置', '导入设置', '从 Logseq Zotero Local 迁移']);
+    ).toEqual(['连接', 'Schema', '同步设置', '导入设置', '从 Logseq Zotero Local 迁移']);
+    expect(
+      Array.from(container.querySelectorAll('[data-slot-kind="prop"]')).map((el) =>
+        el.getAttribute('data-slot'),
+      ),
+    ).toEqual(['zoteroTags', 'zoteroCollections', 'zoteroUrl']);
 
     clickElement(navButtons[3]!);
     await flushUi();
@@ -482,9 +542,17 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
       Array.from(container.querySelectorAll('.folio-group-title')).map((el) =>
         el.textContent?.trim(),
       ),
-    ).toEqual(['标题字符转义', '公开 Tag', '通用属性', 'Readwise', 'Zotero']);
+    ).toEqual(['标题字符转义', '公开 Tag', '通用属性']);
     expect(container.querySelectorAll('[data-slot-kind="tag"]').length).toBe(3);
-    expect(container.querySelectorAll('[data-slot-kind="prop"]').length).toBe(15);
+    expect(container.querySelectorAll('[data-slot-kind="prop"]').length).toBe(10);
+    expect(container.querySelector('[data-slot="readwiseTags"]')).toBeNull();
+    expect(container.querySelector('[data-slot="readerUrl"]')).toBeNull();
+    expect(container.querySelector('[data-slot="zoteroTags"]')).toBeNull();
+    expect(container.querySelector('[data-slot="zoteroCollections"]')).toBeNull();
+    expect(container.querySelector('[data-slot="zoteroUrl"]')).toBeNull();
+    expect(container.querySelectorAll('.folio-pane-header button')).toHaveLength(1);
+    expect(container.querySelector('.folio-pane-header')?.textContent).not.toContain('刷新 Schema');
+    expect(container.querySelector('.folio-pane-header .folio-badge')).toBeNull();
   });
 
   it('defaults to schema tab when graph is uninitialized and initialTab is omitted, and syncs on initialTab prop change', async () => {
@@ -503,7 +571,7 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     expect(container.querySelector('.folio-footer .folio-btn--primary')?.textContent).toBe(
       '初始化 Schema',
     );
-    expect(container.querySelectorAll('[data-slot-kind="prop"]').length).toBe(15);
+    expect(container.querySelectorAll('[data-slot-kind="prop"]').length).toBe(10);
 
     render(h(App, { controller, initialTab: 'readwise' }), container);
     await flushUi();
@@ -511,7 +579,7 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     expect(container.textContent).toContain('请先在 Schema 页签初始化图谱');
   });
 
-  it('collapses Author and Zotero Tags sub-rows when unchecked, and supports pre-init Zotero Collections -> 默认 Tags', async () => {
+  it('collapses Author sub-row in Schema tab and Zotero Tags sub-row + Zotero Collections -> 默认 Tags in Zotero tab', async () => {
     const container = createContainer();
     const { controller, spies } = createFakeController({
       graph: { status: 'uninitialized', graphKey: 'test-db', lastError: null },
@@ -519,6 +587,10 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
       configPageUuid: null,
       localState: null,
       schemaCatalog: makeCatalog(),
+      sourceSchemaReadiness: {
+        'readwise-reader': { status: 'unknown' },
+        zotero: { status: 'unknown' },
+      },
     });
 
     render(h(App, { controller, initialTab: 'schema' }), container);
@@ -537,29 +609,6 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     expect(authorRow.textContent).not.toContain('包含所有创作者角色');
     expect(authorRow.querySelector('.folio-sub-row')).toBeNull();
 
-    const zoteroTagsRow = container.querySelector('[data-slot="zoteroTags"]') as HTMLElement;
-    expect(zoteroTagsRow.textContent).toContain('排除自动标签');
-    const zoteroTagsCb = zoteroTagsRow.querySelector('.folio-cb') as HTMLButtonElement;
-    clickElement(zoteroTagsCb);
-    await flushUi();
-    expect(zoteroTagsRow.textContent).not.toContain('排除自动标签');
-    expect(zoteroTagsRow.querySelector('.folio-sub-row')).toBeNull();
-
-    const collectionsTrigger = container.querySelector(
-      '#folio-prop-select-zoteroCollections',
-    ) as HTMLButtonElement;
-    expect(collectionsTrigger.textContent).toContain('默认 Collections');
-    clickElement(collectionsTrigger);
-    await flushUi();
-
-    const defaultTagsOpt = Array.from(container.querySelectorAll('[role="option"]')).find((el) =>
-      el.textContent?.includes('默认 Tags'),
-    ) as HTMLButtonElement;
-    expect(defaultTagsOpt).toBeDefined();
-    clickElement(defaultTagsOpt);
-    await flushUi();
-    expect(collectionsTrigger.textContent).toContain('默认 Tags');
-
     const initBtn = container.querySelector('.folio-footer .folio-btn--primary') as HTMLButtonElement;
     expect(initBtn.disabled).toBe(false);
     clickElement(initBtn);
@@ -567,12 +616,77 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
 
     expect(spies.initializeSchema).toHaveBeenCalledTimes(1);
     const initialized = spies.initializeSchema.mock.calls[0]?.[0] as GraphSharedConfigV3;
-    expect(initialized.bindings.props.zoteroCollections.target).toEqual({
-      mode: 'default',
-      defaultKey: 'tags',
-    });
     expect(initialized.bindings.props.author.enabled).toBe(false);
-    expect(initialized.bindings.props.zoteroTags.enabled).toBe(false);
+
+    const zoteroContainer = createContainer();
+    const zoteroFake = createFakeController({
+      graph: { status: 'ready', graphKey: 'test-db', configPageUuid: 'cfg-1' },
+      graphConfig: createDefaultGraphConfig('2026-12-06T00:00:00.000Z'),
+      configPageUuid: 'cfg-1',
+      localState: makeReadyLocalState(),
+      schemaCatalog: makeCatalog(),
+      sourceSchemaReadiness: {
+        'readwise-reader': { status: 'ready', warnings: [] },
+        zotero: {
+          status: 'unready',
+          issues: [
+            {
+              code: 'MISSING_PROPERTY',
+              slot: 'zoteroUrl',
+              ident: DEFAULT_PROP_TARGETS['zotero-url'].ident,
+            },
+          ],
+        },
+      },
+    });
+    render(h(App, { controller: zoteroFake.controller, initialTab: 'zotero' }), zoteroContainer);
+    await flushUi();
+
+    const zoteroTagsRow = zoteroContainer.querySelector('[data-slot="zoteroTags"]') as HTMLElement;
+    expect(zoteroTagsRow.textContent).toContain('排除自动标签');
+    const zoteroTagsCb = zoteroTagsRow.querySelector('.folio-cb') as HTMLButtonElement;
+    clickElement(zoteroTagsCb);
+    await flushUi();
+    expect(zoteroTagsRow.textContent).not.toContain('排除自动标签');
+    expect(zoteroTagsRow.querySelector('.folio-sub-row')).toBeNull();
+
+    const collectionsTrigger = zoteroContainer.querySelector(
+      '#folio-prop-select-zoteroCollections',
+    ) as HTMLButtonElement;
+    expect(collectionsTrigger.textContent).toContain('默认 Collections');
+    clickElement(collectionsTrigger);
+    await flushUi();
+
+    const defaultTagsOpt = Array.from(zoteroContainer.querySelectorAll('[role="option"]')).find(
+      (el) => el.textContent?.includes('默认 Tags'),
+    ) as HTMLButtonElement;
+    expect(defaultTagsOpt).toBeDefined();
+    clickElement(defaultTagsOpt);
+    await flushUi();
+    expect(collectionsTrigger.textContent).toContain('默认 Tags');
+
+    const zoteroInitBtn = zoteroContainer.querySelector(
+      '.folio-footer .folio-btn--primary',
+    ) as HTMLButtonElement;
+    expect(zoteroInitBtn.textContent).toBe('初始化 Schema');
+    expect(zoteroInitBtn.disabled).toBe(false);
+    clickElement(zoteroInitBtn);
+    await flushUi();
+
+    expect(zoteroContainer.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(zoteroFake.spies.initializeSourceSchema).toHaveBeenCalledWith(
+      'zotero',
+      expect.objectContaining({
+        schema: expect.objectContaining({
+          props: expect.objectContaining({
+            zoteroTags: expect.objectContaining({ enabled: false }),
+            zoteroCollections: expect.objectContaining({
+              target: { mode: 'default', defaultKey: 'tags' },
+            }),
+          }),
+        }),
+      }),
+    );
   });
 
   it('shows save-time confirmation modal on Schema binding change, while Readwise/Zotero saves never trigger it', async () => {
@@ -661,7 +775,7 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     );
   });
 
-  it('keeps Test Connection functional and disables Save on Zotero/Readwise when graph is uninitialized', async () => {
+  it('keeps Test Connection functional and disables all footer actions on Zotero/Readwise when graph is uninitialized', async () => {
     const container = createContainer();
     const { controller, spies } = createFakeController({
       graph: { status: 'uninitialized', graphKey: 'test-db', lastError: null },
@@ -669,6 +783,10 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
       configPageUuid: null,
       localState: null,
       schemaCatalog: makeCatalog(),
+      sourceSchemaReadiness: {
+        'readwise-reader': { status: 'unknown' },
+        zotero: { status: 'unknown' },
+      },
     });
 
     spies.testSourceCredentials.mockResolvedValue({
@@ -684,7 +802,7 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     expect(container.textContent).toContain('请先在 Schema 页签初始化图谱');
     const saveBtn = container.querySelector('.folio-footer .folio-btn--primary') as HTMLButtonElement;
     expect(saveBtn.disabled).toBe(true);
-    expect(saveBtn.textContent).toBe('验证并连接');
+    expect(saveBtn.textContent).toBe('初始化 Schema');
 
     const keyInput = container.querySelector('#folio-zotero-api-key') as HTMLInputElement;
     expect(keyInput.disabled).toBe(false);
@@ -975,7 +1093,7 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     expect(container.querySelector('.folio-footer-meta')?.textContent).toBe('');
   });
 
-  it('allows saving when all 3 Tags and all 15 Properties are disabled', async () => {
+  it('allows saving when all 3 Tags and all 10 shared Properties are disabled', async () => {
     const container = createContainer();
     const savedConfig = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
     const { controller, spies } = createFakeController({
@@ -993,7 +1111,7 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     const checkboxes = Array.from(
       container.querySelectorAll('.folio-cb[role="checkbox"]'),
     ) as HTMLButtonElement[];
-    expect(checkboxes.length).toBe(18);
+    expect(checkboxes.length).toBe(13);
     for (const cb of checkboxes) {
       clickElement(cb);
     }
@@ -1015,7 +1133,7 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     for (const slot of PUBLIC_TAG_SLOTS) {
       expect(savedNext.bindings.tags[slot].enabled).toBe(false);
     }
-    for (const slot of PUBLIC_PROP_SLOTS) {
+    for (const slot of SHARED_PROP_SLOTS) {
       expect(savedNext.bindings.props[slot].enabled).toBe(false);
     }
   });
@@ -1452,10 +1570,9 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     await flushUi();
 
     const submitBtn = () => container.querySelector('.folio-btn--primary') as HTMLButtonElement;
-    const readwiseTagsRow = container.querySelector('[data-slot-kind="prop"][data-slot="readwiseTags"]')!;
     const authorRow = container.querySelector('[data-slot-kind="prop"][data-slot="author"]')!;
 
-    expect(readwiseTagsRow.querySelector('.folio-sub-row--warn')).toBeNull();
+    expect(container.querySelector('[data-slot-kind="prop"][data-slot="readwiseTags"]')).toBeNull();
     expect(submitBtn().disabled).toBe(true);
 
     const bindAuthorBtn = authorRow.querySelector('.folio-conflict-bind-btn') as HTMLButtonElement;
@@ -1902,5 +2019,620 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
         'zh-CN',
       ).status,
     ).toBe('warning');
+  });
+
+  it('renders plain monochrome * markers without unsavedChanges footer text or yellow/row tint styling', async () => {
+    const cssPath = resolve(dirname(fileURLToPath(import.meta.url)), '../../src/ui/styles.css');
+    const cssText = readFileSync(cssPath, 'utf8');
+    const markRule = cssText.match(/\.folio-schema-mark\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(markRule).toContain('var(--folio-fg-muted)');
+    expect(markRule).not.toMatch(/warn|yellow|amber|background|border-left/i);
+    expect(cssText).toContain('.folio-footer-actions');
+
+    const readyCatalog = makeCatalog({
+      tags: Object.values(TAG_SPECS).map((spec, idx) => ({
+        entityId: 10 + idx,
+        uuid: `t-${spec.slot}`,
+        ident: spec.defaultIdent,
+        title: spec.defaultName,
+        extendsIdents: [],
+        propertyIdents: [],
+      })),
+      props: Object.values(DEFAULT_PROP_TARGETS).map((target, idx) => ({
+        entityId: 100 + idx,
+        uuid: `p-${target.key}`,
+        ident: target.ident,
+        title: target.displayName,
+        type: target.type,
+        cardinality: target.cardinality,
+        classes: [],
+      })),
+    });
+
+    const container = createContainer();
+    const { controller } = createFakeController({
+      graph: { status: 'ready', graphKey: 'mark-db', configPageUuid: 'cfg-1' },
+      graphConfig: createDefaultGraphConfig('2026-12-07T00:00:00.000Z'),
+      configPageUuid: 'cfg-1',
+      localState: makeReadyLocalState(),
+      schemaCatalog: readyCatalog,
+    });
+
+    render(h(App, { controller, initialTab: 'schema' }), container);
+    await flushUi();
+
+    expect(container.querySelectorAll('.folio-schema-mark')).toHaveLength(0);
+    expect(container.querySelector('[data-slot="title"]')?.getAttribute('data-marked')).toBe(
+      'false',
+    );
+    expect(container.querySelector('.folio-footer-meta')?.textContent).toBe('');
+
+    const titleCb = container.querySelector('[data-slot="title"] .folio-cb') as HTMLButtonElement;
+    clickElement(titleCb);
+    await flushUi();
+
+    const titleRow = container.querySelector('[data-slot="title"]')!;
+    expect(titleRow.getAttribute('data-marked')).toBe('true');
+    expect(titleRow.querySelector('.folio-flat-name .folio-schema-mark')?.textContent).toBe('*');
+    expect(container.querySelector('.folio-footer-meta')?.textContent).toBe('');
+    expect(container.querySelector('.folio-footer')?.textContent).not.toContain('有未保存更改');
+
+    const slashInput = container.querySelector('#folio-slash-replacement') as HTMLInputElement;
+    inputText(slashInput, '-');
+    await flushUi();
+    expect(
+      slashInput.closest('.folio-inline-field')?.getAttribute('data-marked'),
+    ).toBe('true');
+    expect(
+      slashInput.closest('.folio-inline-field')?.querySelector('.folio-schema-mark')?.textContent,
+    ).toBe('*');
+  });
+
+  it('renders 3-state source footer buttons and feedback across uninitialized, disabled, and active stages', async () => {
+    const container = createContainer();
+    const savedConfig = createDefaultGraphConfig('2026-12-07T00:00:00.000Z');
+    const readyCatalog = makeCatalog({
+      tags: Object.values(TAG_SPECS).map((spec, idx) => ({
+        entityId: 10 + idx,
+        uuid: `t-${spec.slot}`,
+        ident: spec.defaultIdent,
+        title: spec.defaultName,
+        extendsIdents: [],
+        propertyIdents: [],
+      })),
+      props: Object.values(DEFAULT_PROP_TARGETS).map((target, idx) => ({
+        entityId: 100 + idx,
+        uuid: `p-${target.key}`,
+        ident: target.ident,
+        title: target.displayName,
+        type: target.type,
+        cardinality: target.cardinality,
+        classes: [],
+      })),
+    });
+
+    const baseSnapshot: PartialControllerSnapshot = {
+      graph: { status: 'ready', graphKey: 'stage-db', configPageUuid: 'cfg-1' },
+      sources: makeDefaultSources({
+        'readwise-reader': { status: 'disconnected', reason: 'schema_uninitialized', lastError: null },
+      }),
+      graphConfig: savedConfig,
+      configPageUuid: 'cfg-1',
+      localState: makeReadyLocalState({ readwiseConnected: false }),
+      schemaCatalog: readyCatalog,
+      sourceSchemaReadiness: {
+        'readwise-reader': {
+          status: 'unready',
+          issues: [
+            {
+              code: 'MISSING_PROPERTY',
+              slot: 'readerUrl',
+              ident: DEFAULT_PROP_TARGETS['reader-url'].ident,
+            },
+          ],
+        },
+        zotero: { status: 'ready', warnings: [] },
+      },
+    };
+
+    const { controller, spies, emit } = createFakeController(baseSnapshot);
+    render(h(App, { controller, initialTab: 'readwise' }), container);
+    await flushUi();
+
+    const footerButtons = () =>
+      Array.from(
+        container.querySelectorAll<HTMLButtonElement>('.folio-footer .folio-footer-actions button'),
+      );
+
+    expect(footerButtons().map((b) => b.textContent?.trim())).toEqual(['初始化 Schema']);
+    expect(footerButtons()[0]?.classList.contains('folio-btn--primary')).toBe(true);
+    clickElement(footerButtons()[0]!);
+    await flushUi();
+    expect(spies.initializeSourceSchema).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('.folio-alerts')?.textContent).toContain('来源 Schema 已初始化');
+
+    emit({
+      ...baseSnapshot,
+      sources: makeDefaultSources({
+        'readwise-reader': { status: 'disconnected', reason: 'disabled', lastError: null },
+      }),
+      sourceSchemaReadiness: {
+        'readwise-reader': { status: 'ready', warnings: [] },
+        zotero: { status: 'ready', warnings: [] },
+      },
+    });
+    await flushUi();
+
+    expect(footerButtons().map((b) => b.textContent?.trim())).toEqual(['保存设置', '启用']);
+    expect(footerButtons()[0]?.classList.contains('folio-btn--primary')).toBe(false);
+    expect(footerButtons()[1]?.classList.contains('folio-btn--primary')).toBe(true);
+    clickElement(footerButtons()[1]!);
+    await flushUi();
+    expect(spies.enableSource).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('.folio-alerts')?.textContent).toContain('来源已启用');
+
+    emit({
+      ...baseSnapshot,
+      sources: makeDefaultSources({
+        'readwise-reader': { status: 'idle', nextPollAt: null, lastReport: null },
+      }),
+      sourceSchemaReadiness: {
+        'readwise-reader': { status: 'ready', warnings: [] },
+        zotero: { status: 'ready', warnings: [] },
+      },
+    });
+    await flushUi();
+
+    expect(footerButtons().map((b) => b.textContent?.trim())).toEqual(['禁用', '保存设置']);
+    expect(footerButtons()[0]?.classList.contains('folio-btn--danger')).toBe(true);
+    expect(footerButtons()[1]?.classList.contains('folio-btn--primary')).toBe(true);
+
+    clickElement(footerButtons()[0]!);
+    await flushUi();
+    expect(spies.disableSource).toHaveBeenCalledWith('readwise-reader');
+    expect(container.querySelector('.folio-alerts')?.textContent).toContain('来源已禁用');
+
+    spies.saveSourceSettings.mockResolvedValueOnce({
+      ok: true,
+      sourceId: 'readwise-reader',
+      config: savedConfig,
+      localState: makeReadyLocalState({ readwiseToken: '', readwiseConnected: false }),
+      verified: null,
+      downgradedToDisabled: 'empty_credentials',
+    });
+    clickElement(footerButtons()[1]!);
+    await flushUi();
+    expect(container.querySelector('.folio-alerts')?.textContent).toContain(
+      '设置已保存；凭据为空，来源已禁用',
+    );
+
+    spies.saveSourceSettings.mockResolvedValueOnce({
+      ok: true,
+      sourceId: 'readwise-reader',
+      config: savedConfig,
+      localState: makeReadyLocalState({ readwiseToken: 'bad', readwiseConnected: false }),
+      verified: null,
+      downgradedToDisabled: 'invalid_credentials',
+      credentialError: {
+        code: 'READER_AUTH_INVALID',
+        descriptor: { kind: 'token_invalid', sourceId: 'readwise-reader' },
+        recoverable: true,
+        occurredAt: '2026-12-07T00:00:00.000Z',
+      },
+    });
+    clickElement(footerButtons()[1]!);
+    await flushUi();
+    expect(container.querySelector('.folio-alerts')?.textContent).toContain(
+      '设置已保存；凭据无效，来源已禁用',
+    );
+  });
+
+  it('enforces the binding-change confirmation dialog matrix across Disabled/Active save, enable, and disable', async () => {
+    const container = createContainer();
+    const savedConfig = createDefaultGraphConfig('2026-12-07T00:00:00.000Z');
+    const readyCatalog = makeCatalog({
+      tags: Object.values(TAG_SPECS).map((spec, idx) => ({
+        entityId: 10 + idx,
+        uuid: `t-${spec.slot}`,
+        ident: spec.defaultIdent,
+        title: spec.defaultName,
+        extendsIdents: [],
+        propertyIdents: [],
+      })),
+      props: Object.values(DEFAULT_PROP_TARGETS).map((target, idx) => ({
+        entityId: 100 + idx,
+        uuid: `p-${target.key}`,
+        ident: target.ident,
+        title: target.displayName,
+        type: target.type,
+        cardinality: target.cardinality,
+        classes: [],
+      })),
+    });
+
+    const baseSnapshot: PartialControllerSnapshot = {
+      graph: { status: 'ready', graphKey: 'confirm-db', configPageUuid: 'cfg-1' },
+      sources: makeDefaultSources({
+        'readwise-reader': { status: 'disconnected', reason: 'disabled', lastError: null },
+      }),
+      graphConfig: savedConfig,
+      configPageUuid: 'cfg-1',
+      localState: makeReadyLocalState({ readwiseConnected: false }),
+      schemaCatalog: readyCatalog,
+      sourceSchemaReadiness: {
+        'readwise-reader': { status: 'ready', warnings: [] },
+        zotero: { status: 'ready', warnings: [] },
+      },
+    };
+
+    const { controller, spies, emit } = createFakeController(baseSnapshot);
+    render(h(App, { controller, initialTab: 'readwise' }), container);
+    await flushUi();
+
+    const getBtn = (label: string) =>
+      Array.from(container.querySelectorAll<HTMLButtonElement>('.folio-footer button')).find(
+        (b) => b.textContent?.trim() === label,
+      )!;
+
+    const readerUrlCb = container.querySelector(
+      '[data-slot="readerUrl"] .folio-cb',
+    ) as HTMLButtonElement;
+    clickElement(readerUrlCb);
+    await flushUi();
+
+    clickElement(getBtn('保存设置'));
+    await flushUi();
+    expect(container.querySelector('[role="alertdialog"]')).not.toBeNull();
+    expect(spies.saveSourceSettings).not.toHaveBeenCalled();
+
+    const cancelBtn = Array.from(container.querySelectorAll('[role="alertdialog"] button')).find(
+      (b) => b.textContent === '取消',
+    ) as HTMLButtonElement;
+    clickElement(cancelBtn);
+    await flushUi();
+    expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+
+    clickElement(getBtn('启用'));
+    await flushUi();
+    expect(container.querySelector('[role="alertdialog"]')).not.toBeNull();
+    expect(spies.enableSource).not.toHaveBeenCalled();
+
+    const confirmEnableBtn = Array.from(
+      container.querySelectorAll('[role="alertdialog"] button'),
+    ).find((b) => b.textContent === '确认保存') as HTMLButtonElement;
+    clickElement(confirmEnableBtn);
+    await flushUi();
+    expect(spies.enableSource).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+
+    emit({
+      ...baseSnapshot,
+      sources: makeDefaultSources({
+        'readwise-reader': { status: 'idle', nextPollAt: null, lastReport: null },
+      }),
+    });
+    await flushUi();
+
+    clickElement(readerUrlCb);
+    await flushUi();
+
+    clickElement(getBtn('禁用'));
+    await flushUi();
+    expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(spies.disableSource).toHaveBeenCalledTimes(1);
+
+    clickElement(getBtn('保存设置'));
+    await flushUi();
+    expect(container.querySelector('[role="alertdialog"]')).not.toBeNull();
+    const confirmSaveBtn = Array.from(
+      container.querySelectorAll('[role="alertdialog"] button'),
+    ).find((b) => b.textContent === '确认保存') as HTMLButtonElement;
+    clickElement(confirmSaveBtn);
+    await flushUi();
+    expect(spies.saveSourceSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it('isolates scoped collapsible AlertNotice errors per tab, stays silent when lastError is null, and aligns sidebar error dot', async () => {
+    const container = createContainer();
+    const savedConfig = createDefaultGraphConfig('2026-12-07T00:00:00.000Z');
+    const readyCatalog = makeCatalog({
+      tags: Object.values(TAG_SPECS).map((spec, idx) => ({
+        entityId: 10 + idx,
+        uuid: `t-${spec.slot}`,
+        ident: spec.defaultIdent,
+        title: spec.defaultName,
+        extendsIdents: [],
+        propertyIdents: [],
+      })),
+      props: Object.values(DEFAULT_PROP_TARGETS).map((target, idx) => ({
+        entityId: 100 + idx,
+        uuid: `p-${target.key}`,
+        ident: target.ident,
+        title: target.displayName,
+        type: target.type,
+        cardinality: target.cardinality,
+        classes: [],
+      })),
+    });
+
+    const rwRuntimeIssues = [
+      {
+        code: 'MISSING_PROPERTY' as const,
+        slot: 'readerUrl' as const,
+        ident: DEFAULT_PROP_TARGETS['reader-url'].ident,
+      },
+    ];
+
+    const { controller, emit } = createFakeController({
+      graph: { status: 'ready', graphKey: 'iso-db', configPageUuid: 'cfg-1' },
+      sources: makeDefaultSources({
+        'readwise-reader': {
+          status: 'disconnected',
+          reason: 'schema_uninitialized',
+          lastError: {
+            code: SOURCE_ERROR_CODES.sourceSchemaInvalid,
+            descriptor: {
+              kind: 'source_schema_invalid',
+              sourceId: 'readwise-reader',
+              issues: rwRuntimeIssues,
+            },
+            recoverable: true,
+            occurredAt: '2026-12-07T00:00:00.000Z',
+          },
+        },
+        zotero: {
+          status: 'disconnected',
+          reason: 'schema_uninitialized',
+          lastError: null,
+        },
+      }),
+      graphConfig: savedConfig,
+      configPageUuid: 'cfg-1',
+      localState: makeReadyLocalState({ readwiseConnected: false, zoteroConnected: false }),
+      schemaCatalog: readyCatalog,
+      sourceSchemaReadiness: {
+        'readwise-reader': { status: 'unready', issues: rwRuntimeIssues },
+        zotero: {
+          status: 'unready',
+          issues: [
+            {
+              code: 'MISSING_PROPERTY',
+              slot: 'zoteroUrl',
+              ident: DEFAULT_PROP_TARGETS['zotero-url'].ident,
+            },
+          ],
+        },
+      },
+    });
+
+    render(h(App, { controller, initialTab: 'schema' }), container);
+    await flushUi();
+
+    expect(container.querySelector('.folio-sidebar .folio-dot--err')).not.toBeNull();
+    expect(container.querySelector('.folio-alerts')).toBeNull();
+
+    const navButtons = Array.from(container.querySelectorAll('.folio-nav-item'));
+    clickElement(navButtons[1]!);
+    await flushUi();
+    const rwAlert = container.querySelector('.folio-alerts .folio-alert')!;
+    expect(rwAlert).not.toBeNull();
+    expect(rwAlert.querySelector('.folio-alert-toggle')?.getAttribute('aria-expanded')).toBe(
+      'true',
+    );
+    expect(rwAlert.textContent).toContain('readerUrl');
+    expect(rwAlert.textContent).not.toContain('zoteroUrl');
+
+    clickElement(navButtons[2]!);
+    await flushUi();
+    expect(container.querySelector('.folio-alerts')).toBeNull();
+
+    emit({
+      graph: {
+        status: 'invalid_config',
+        graphKey: 'iso-db',
+        configPageUuid: 'cfg-1',
+        error: {
+          code: 'CONFIG_BINDINGS_INVALID',
+          descriptor: {
+            kind: 'config_bindings_invalid',
+            issues: [
+              { code: 'MISSING_TAG', slot: 'reference', ident: TAG_SPECS.reference.defaultIdent },
+              {
+                code: 'MISSING_TAG',
+                slot: 'documentNote',
+                ident: TAG_SPECS.documentNote.defaultIdent,
+              },
+              { code: 'MISSING_TAG', slot: 'highlight', ident: TAG_SPECS.highlight.defaultIdent },
+              {
+                code: 'MISSING_PROPERTY',
+                slot: 'title',
+                ident: DEFAULT_PROP_TARGETS.title.ident,
+              },
+            ],
+          },
+          recoverable: true,
+          occurredAt: '2026-12-07T00:00:00.000Z',
+        },
+      },
+      sources: makeDefaultSources({
+        'readwise-reader': {
+          status: 'disconnected',
+          reason: 'schema_uninitialized',
+          lastError: null,
+        },
+        zotero: {
+          status: 'disconnected',
+          reason: 'schema_uninitialized',
+          lastError: null,
+        },
+      }),
+      graphConfig: savedConfig,
+      configPageUuid: 'cfg-1',
+      localState: makeReadyLocalState({ readwiseConnected: false, zoteroConnected: false }),
+      schemaCatalog: readyCatalog,
+    });
+    await flushUi();
+
+    expect(container.querySelector('.folio-alerts')).toBeNull();
+
+    clickElement(navButtons[3]!);
+    await flushUi();
+    const schemaAlert = container.querySelector('.folio-alerts .folio-alert')!;
+    expect(schemaAlert).not.toBeNull();
+    expect(schemaAlert.querySelector('.folio-alert-toggle')?.getAttribute('aria-expanded')).toBe(
+      'false',
+    );
+    expect(schemaAlert.querySelector('.folio-alert-body')).toBeNull();
+    clickElement(schemaAlert.querySelector('.folio-alert-toggle')!);
+    await flushUi();
+    expect(schemaAlert.querySelectorAll('.folio-err-list li')).toHaveLength(4);
+
+    emit({
+      graph: { status: 'ready', graphKey: 'iso-db', configPageUuid: 'cfg-1' },
+      sources: makeDefaultSources({
+        'readwise-reader': {
+          status: 'disconnected',
+          reason: 'schema_uninitialized',
+          lastError: null,
+        },
+        zotero: {
+          status: 'disconnected',
+          reason: 'schema_uninitialized',
+          lastError: null,
+        },
+      }),
+      graphConfig: savedConfig,
+      configPageUuid: 'cfg-1',
+      localState: makeReadyLocalState({ readwiseConnected: false, zoteroConnected: false }),
+      schemaCatalog: readyCatalog,
+    });
+    await flushUi();
+    expect(container.querySelector('.folio-sidebar .folio-dot--err')).toBeNull();
+    expect(container.querySelector('.folio-sidebar .folio-dot--idle')).not.toBeNull();
+  });
+
+  it('keeps cross-tab drafts independent and scopes pendingMultiClassCount strictly to the active tab', async () => {
+    const container = createContainer();
+    const savedConfig = createDefaultGraphConfig('2026-12-07T00:00:00.000Z');
+    const catalog = makeCatalog({
+      tags: [
+        ...Object.values(TAG_SPECS).map((spec, idx) => ({
+          entityId: 10 + idx,
+          uuid: `t-${spec.slot}`,
+          ident: spec.defaultIdent,
+          title: spec.defaultName,
+          extendsIdents: [],
+          propertyIdents: [],
+        })),
+        {
+          entityId: 50,
+          uuid: 't-topic',
+          ident: ':user.class/Topic',
+          title: 'Topic',
+          extendsIdents: [],
+          propertyIdents: [],
+        },
+        {
+          entityId: 51,
+          uuid: 't-area',
+          ident: ':user.class/Area',
+          title: 'Area',
+          extendsIdents: [],
+          propertyIdents: [],
+        },
+      ],
+      props: Object.values(DEFAULT_PROP_TARGETS).map((target, idx) => ({
+        entityId: 100 + idx,
+        uuid: `p-${target.key}`,
+        ident: target.ident,
+        title: target.displayName,
+        type: target.type,
+        cardinality: target.cardinality,
+        classes: target.key === 'collections' ? [':user.class/Topic', ':user.class/Area'] : [],
+      })),
+    });
+
+    const { controller, spies, emit } = createFakeController({
+      graph: { status: 'ready', graphKey: 'draft-db', configPageUuid: 'cfg-1' },
+      sources: makeDefaultSources({
+        'readwise-reader': { status: 'idle', nextPollAt: null, lastReport: null },
+        zotero: { status: 'idle', nextPollAt: null, lastReport: null },
+      }),
+      graphConfig: savedConfig,
+      configPageUuid: 'cfg-1',
+      localState: makeReadyLocalState({ zoteroKey: 'zt_old', zoteroConnected: true }),
+      schemaCatalog: catalog,
+    });
+
+    render(h(App, { controller, initialTab: 'schema' }), container);
+    await flushUi();
+
+    expect(container.querySelector('.folio-footer-meta')?.textContent).toBe('');
+
+    const slashInput = container.querySelector('#folio-slash-replacement') as HTMLInputElement;
+    inputText(slashInput, '_');
+    await flushUi();
+
+    const navButtons = Array.from(container.querySelectorAll('.folio-nav-item'));
+    clickElement(navButtons[2]!);
+    await flushUi();
+    expect(container.querySelector('.folio-footer-meta')?.textContent).toContain(
+      '1 项待选新建节点默认 Tag',
+    );
+    const zKeyInput = container.querySelector('#folio-zotero-api-key') as HTMLInputElement;
+    inputText(zKeyInput, 'zt_unsaved_edit');
+    await flushUi();
+
+    clickElement(navButtons[1]!);
+    await flushUi();
+    expect(container.querySelector('.folio-footer-meta')?.textContent).toBe('');
+    const rwTokenInput = container.querySelector('#folio-readwise-token') as HTMLInputElement;
+    inputText(rwTokenInput, 'rw_new_tok');
+    await flushUi();
+
+    const rwSaveBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('.folio-footer button')).find(
+      (b) => b.textContent?.trim() === '保存设置',
+    )!;
+    spies.saveSourceSettings.mockImplementationOnce(async (sourceId, input) => {
+      const nextLocal = makeReadyLocalState({
+        readwiseToken: input.token ?? 'rw_new_tok',
+        zoteroKey: 'zt_old',
+        zoteroConnected: true,
+      });
+      const nextConfig: GraphSharedConfigV3 = {
+        ...savedConfig,
+        updatedAt: '2026-12-07T01:00:00.000Z',
+      };
+      emit({
+        ...controller.getSnapshot(),
+        graphConfig: nextConfig,
+        localState: nextLocal,
+      });
+      return {
+        ok: true,
+        sourceId,
+        config: nextConfig,
+        localState: nextLocal,
+        verified: null,
+      };
+    });
+    clickElement(rwSaveBtn);
+    await flushUi();
+
+    expect(spies.saveSourceSettings).toHaveBeenCalledTimes(1);
+    const sentSchema = spies.saveSourceSettings.mock.calls[0]?.[1]?.schema;
+    expect(Object.keys(sentSchema?.props ?? {}).sort()).toEqual(['readerUrl', 'readwiseTags']);
+
+    clickElement(navButtons[3]!);
+    await flushUi();
+    expect((container.querySelector('#folio-slash-replacement') as HTMLInputElement).value).toBe(
+      '_',
+    );
+
+    clickElement(navButtons[2]!);
+    await flushUi();
+    expect((container.querySelector('#folio-zotero-api-key') as HTMLInputElement).value).toBe(
+      'zt_unsaved_edit',
+    );
   });
 });

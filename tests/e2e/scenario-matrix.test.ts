@@ -1172,11 +1172,13 @@ async function bootAndInitDefault(
   const config = configOverride ? configOverride(base) : base;
   const initRes = await harness.controller.initializeSchema(config);
   expect(initRes.ok).toBe(true);
-  const saveRes = await harness.controller.saveSourceSettings('readwise-reader', {
+  const srcInitRes = await harness.controller.initializeSourceSchema('readwise-reader');
+  expect(srcInitRes.ok).toBe(true);
+  const enableRes = await harness.controller.enableSource('readwise-reader', {
     token: 'rw_valid_token',
     pollIntervalMinutes: 30,
   });
-  expect(saveRes.ok).toBe(true);
+  expect(enableRes.ok).toBe(true);
 }
 
 describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle/isolation)', () => {
@@ -1870,20 +1872,12 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     expect(db.findByAnchor(makeAnchorKey('readwise-reader', 'doc', 'feed_tagged'))).toHaveLength(0);
 
     const cfg = harness.controller.getSnapshot().graphConfig!;
-    const allowFeedConfig: GraphSharedConfigV3 = {
-      ...cfg,
-      sources: {
-        ...cfg.sources,
-        'readwise-reader': {
-          ...cfg.sources['readwise-reader'],
-          admission: {
-            ...cfg.sources['readwise-reader'].admission,
-            excludePureFeed: false,
-          },
-        },
+    const saveRes = await harness.controller.saveSourceSettings('readwise-reader', {
+      admission: {
+        ...cfg.sources['readwise-reader'].admission,
+        excludePureFeed: false,
       },
-    };
-    const saveRes = await harness.controller.saveSchemaConfig(allowFeedConfig);
+    });
     expect(saveRes.ok).toBe(true);
 
     const second = await harness.controller.triggerSync('readwise-reader', 'manual');
@@ -1917,7 +1911,9 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     await harness.controller.boot();
     const initA = await harness.controller.initializeSchema(createDefaultGraphConfig());
     expect(initA.ok).toBe(true);
-    const saveA = await harness.controller.saveSourceSettings('readwise-reader', {
+    const srcInitA = await harness.controller.initializeSourceSchema('readwise-reader');
+    expect(srcInitA.ok).toBe(true);
+    const saveA = await harness.controller.enableSource('readwise-reader', {
       token: 'rw_token_A',
       pollIntervalMinutes: 30,
     });
@@ -1972,7 +1968,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     });
     expect(snapB.sources['readwise-reader']).toEqual({
       status: 'disconnected',
-      reason: 'not_configured',
+      reason: 'schema_uninitialized',
       lastError: null,
     });
     expect(dbB.counters.total).toBe(0);
@@ -2004,7 +2000,7 @@ describe('e2e scenario matrix (INTENT.md 9 rows + rebind + pure-feed + lifecycle
     });
     expect(deviceTwoSnap.sources['readwise-reader']).toEqual({
       status: 'disconnected',
-      reason: 'not_configured',
+      reason: 'disabled',
       lastError: null,
     });
     expect(deviceTwoSnap.graphConfig).not.toBeNull();
@@ -2354,7 +2350,7 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
       });
       expect(initEn.snapshot.sources['readwise-reader']).toEqual({
         status: 'disconnected',
-        reason: 'not_configured',
+        reason: 'schema_uninitialized',
         lastError: null,
       });
       expect(dbEn.commandPaletteCalls.map((c) => `${c.key}=${c.label}`)).toEqual([
@@ -2365,23 +2361,30 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
         'logseq-folio-dev-v4-namespace-probe=Logseq Folio [Dev]: Run v4 Namespace Probe',
       ]);
 
-      const handler = dbEn.slashCommands.get('import from readwise');
-      expect(handler).toBeTypeOf('function');
+      expect(dbEn.slashCommands.get('import from readwise')).toBeUndefined();
+      expect(dbEn.slashCommands.get('import from zotero')).toBeUndefined();
 
-      await handler?.({ uuid: 'some-block-uuid' });
-
-      expect(dbEn.uiMessages.length).toBe(1);
-      expect(dbEn.uiMessages[0]?.status).toBe('warning');
-      expect(dbEn.uiMessages[0]?.content).toContain('initialize');
-      expect(initEn.controller.getSnapshot().uiSurface).toEqual({
-        kind: 'panel',
-        initialTab: 'schema',
-      });
+      const resultEn = await initEn.controller.openImportPicker(
+        'readwise-reader',
+        'some-block-uuid',
+      );
+      expect(resultEn.ok).toBe(false);
+      if (!resultEn.ok) {
+        expect(resultEn.reason).toBe('not_initialized');
+        expect(resultEn.message).toContain('initialize');
+      }
 
       sdkEn.App.getUserConfigs = async () => ({ preferredLanguage: 'zh-CN' }) as never;
-      await handler?.({ uuid: 'some-block-uuid' });
-      expect(dbEn.uiMessages.length).toBe(2);
-      expect(dbEn.uiMessages[1]?.content).toContain('初始化');
+      await initEn.controller.refreshLocale();
+      const resultZhAfterSwitch = await initEn.controller.openImportPicker(
+        'readwise-reader',
+        'some-block-uuid',
+      );
+      expect(resultZhAfterSwitch.ok).toBe(false);
+      if (!resultZhAfterSwitch.ok) {
+        expect(resultZhAfterSwitch.reason).toBe('not_initialized');
+        expect(resultZhAfterSwitch.message).toContain('初始化');
+      }
       expect(dbEn.commandPaletteCalls[0]?.unregisterSpy).toHaveBeenCalledTimes(1);
       expect(dbEn.commandPaletteCalls[1]?.unregisterSpy).toHaveBeenCalledTimes(1);
       expect(dbEn.commandPaletteCalls.slice(5).map((c) => `${c.key}=${c.label}`)).toEqual([
@@ -2410,16 +2413,17 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
       ]);
       expect(dbZh.commandPaletteCalls[0]?.unregisterSpy).toHaveBeenCalledTimes(1);
       expect(dbZh.commandPaletteCalls[1]?.unregisterSpy).toHaveBeenCalledTimes(1);
-      const handler = dbZh.slashCommands.get('import from readwise');
-      await handler?.({ uuid: 'some-block-uuid' });
-
-      expect(dbZh.uiMessages.length).toBe(1);
-      expect(dbZh.uiMessages[0]?.status).toBe('warning');
-      expect(dbZh.uiMessages[0]?.content).toContain('初始化');
-      expect(initZh.controller.getSnapshot().uiSurface).toEqual({
-        kind: 'panel',
-        initialTab: 'schema',
-      });
+      expect(dbZh.slashCommands.get('import from readwise')).toBeUndefined();
+      expect(dbZh.slashCommands.get('import from zotero')).toBeUndefined();
+      const resultZh = await initZh.controller.openImportPicker(
+        'readwise-reader',
+        'some-block-uuid',
+      );
+      expect(resultZh.ok).toBe(false);
+      if (!resultZh.ok) {
+        expect(resultZh.reason).toBe('not_initialized');
+        expect(resultZh.message).toContain('初始化');
+      }
     } finally {
       await initZh.controller.dispose();
     }
@@ -2530,11 +2534,18 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
         props: {
           ...currentCfg.bindings.props,
           summary: { enabled: true, target: { mode: 'default', defaultKey: 'summary' } },
-          readerUrl: { enabled: true, target: { mode: 'default', defaultKey: 'reader-url' } },
         },
       },
     });
     expect(reenabledRes.ok).toBe(true);
+    const reenabledSourceRes = await harness.controller.saveSourceSettings('readwise-reader', {
+      schema: {
+        props: {
+          readerUrl: { enabled: true, target: { mode: 'default', defaultKey: 'reader-url' } },
+        },
+      },
+    });
+    expect(reenabledSourceRes.ok).toBe(true);
     expect(db.tagsByIdent.has(TAG_SPECS.reference.defaultIdent)).toBe(true);
     expect(db.tagsByIdent.has(TAG_SPECS.highlight.defaultIdent)).toBe(true);
     expect(db.propsByIdent.has(DEFAULT_PROP_TARGETS.summary.ident)).toBe(true);

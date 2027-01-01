@@ -14,11 +14,20 @@ import {
   type CatalogHighlightsCacheV1,
 } from '../../src/sources/readwise/catalog-driver';
 import {
+  DEFAULT_READWISE_ADMISSION_RULES,
+  DEFAULT_READWISE_IMPORT_RULES,
+  DEFAULT_ZOTERO_ADMISSION_RULES,
   createDefaultGraphConfig,
   parseGraphSharedConfig,
   serializeGraphSharedConfig,
   type GraphSharedConfigV3,
 } from '../../src/config/graph-config';
+import {
+  DEFAULT_PROP_SLOT_OPTIONS,
+  PROP_SPECS,
+  PUBLIC_PROP_SLOTS,
+  PUBLIC_TAG_SLOTS,
+} from '../../src/domain/schema-specs';
 import {
   DEFAULT_POLL_INTERVAL_MINUTES,
   DEFAULT_STARTUP_DELAY_SECONDS,
@@ -231,6 +240,95 @@ describe('GraphSharedConfigV3 Schema codec', () => {
       );
     }
   });
+
+  it('decodes old v3 payloads missing tag slots, prop slots, source entries, or inner propOptions keys with defaults', () => {
+    const partialPayload = {
+      schemaVersion: 3,
+      updatedAt: '2026-12-16T08:00:00.000Z',
+      titleSanitization: {
+        slashReplacement: '／',
+        hashReplacement: '＃',
+      },
+      sources: {},
+      bindings: {
+        tags: {
+          reference: { enabled: false, target: { mode: 'existing', ident: ':user.class/Ref' } },
+        },
+        props: {
+          title: { enabled: false, target: { mode: 'existing', ident: ':user.property/title' } },
+        },
+        propOptions: {
+          author: { includeAllCreatorRoles: true },
+        },
+      },
+    };
+
+    const parsed = parseGraphSharedConfig(partialPayload);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.value.sources['readwise-reader']).toEqual({
+        admission: DEFAULT_READWISE_ADMISSION_RULES,
+        importRules: DEFAULT_READWISE_IMPORT_RULES,
+      });
+      expect(parsed.value.sources.zotero).toEqual({
+        admission: DEFAULT_ZOTERO_ADMISSION_RULES,
+      });
+      expect(parsed.value.bindings.tags.reference).toEqual({
+        enabled: false,
+        target: { mode: 'existing', ident: ':user.class/Ref' },
+      });
+      for (const slot of PUBLIC_TAG_SLOTS) {
+        if (slot !== 'reference') {
+          expect(parsed.value.bindings.tags[slot]).toEqual({
+            enabled: true,
+            target: { mode: 'default' },
+          });
+        }
+      }
+      expect(parsed.value.bindings.props.title).toEqual({
+        enabled: false,
+        target: { mode: 'existing', ident: ':user.property/title' },
+      });
+      for (const slot of PUBLIC_PROP_SLOTS) {
+        if (slot !== 'title') {
+          expect(parsed.value.bindings.props[slot]).toEqual({
+            enabled: true,
+            target: { mode: 'default', defaultKey: PROP_SPECS[slot].defaultKey },
+          });
+        }
+      }
+      expect(parsed.value.bindings.propOptions).toEqual({
+        author: { includeAllCreatorRoles: true },
+        zoteroTags: { excludeAutoTags: DEFAULT_PROP_SLOT_OPTIONS.zoteroTags.excludeAutoTags },
+      });
+    }
+
+    const partialInnerOpts = parseGraphSharedConfig({
+      ...partialPayload,
+      bindings: {
+        ...partialPayload.bindings,
+        propOptions: {
+          author: {},
+          zoteroTags: {},
+        },
+      },
+    });
+    expect(partialInnerOpts.ok).toBe(true);
+    if (partialInnerOpts.ok) {
+      expect(partialInnerOpts.value.bindings.propOptions).toEqual(DEFAULT_PROP_SLOT_OPTIONS);
+    }
+
+    const invalidInnerOpts = parseGraphSharedConfig({
+      ...partialPayload,
+      bindings: {
+        ...partialPayload.bindings,
+        propOptions: {
+          author: { includeAllCreatorRoles: 'yes' },
+        },
+      },
+    });
+    expect(invalidInnerOpts.ok).toBe(false);
+  });
 });
 
 describe('LocalPluginSettingsV2 Schema codec', () => {
@@ -319,7 +417,7 @@ describe('LocalPluginSettingsV2 Schema codec', () => {
       sources: {
         'readwise-reader': {
           accessToken: '',
-          connected: false,
+          enabled: false,
           autoSyncEnabled: true,
           pollIntervalMinutes: MIN_POLL_INTERVAL_MINUTES,
           startupDelaySeconds: 0,
@@ -339,7 +437,7 @@ describe('LocalPluginSettingsV2 Schema codec', () => {
             libraryRead: true,
             notesRead: false,
           },
-          connected: true,
+          enabled: true,
           autoSyncEnabled: false,
           pollIntervalMinutes: 15,
           startupDelaySeconds: 10,
@@ -365,6 +463,47 @@ describe('LocalPluginSettingsV2 Schema codec', () => {
         zotero: createDefaultZoteroLocalState(),
       },
     });
+  });
+
+  it('supports forward-compatible enabled field with fallback to legacy connected field', () => {
+    const parsed = parseLocalPluginSettings({
+      version: 2,
+      byConfigPageUuid: {
+        'cfg-enabled-only': {
+          sources: {
+            'readwise-reader': { enabled: true },
+            zotero: { enabled: true },
+          },
+        },
+        'cfg-enabled-precedence': {
+          sources: {
+            'readwise-reader': { enabled: false, connected: true },
+            zotero: { enabled: true, connected: false },
+          },
+        },
+        'cfg-legacy-fallback': {
+          sources: {
+            'readwise-reader': { enabled: 'not-a-bool', connected: true },
+            zotero: { connected: true },
+          },
+        },
+      },
+    });
+
+    expect(parsed.byConfigPageUuid['cfg-enabled-only']?.sources['readwise-reader'].enabled).toBe(
+      true,
+    );
+    expect(parsed.byConfigPageUuid['cfg-enabled-only']?.sources.zotero.enabled).toBe(true);
+
+    expect(
+      parsed.byConfigPageUuid['cfg-enabled-precedence']?.sources['readwise-reader'].enabled,
+    ).toBe(false);
+    expect(parsed.byConfigPageUuid['cfg-enabled-precedence']?.sources.zotero.enabled).toBe(true);
+
+    expect(
+      parsed.byConfigPageUuid['cfg-legacy-fallback']?.sources['readwise-reader'].enabled,
+    ).toBe(true);
+    expect(parsed.byConfigPageUuid['cfg-legacy-fallback']?.sources.zotero.enabled).toBe(true);
   });
 });
 

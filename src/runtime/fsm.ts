@@ -72,6 +72,13 @@ export type SourceLifecycleEvent =
       readonly type: 'SOURCE_TOKEN_INVALIDATED';
       readonly error: UserFacingError;
     }
+  | {
+      readonly type: 'SOURCE_SCHEMA_INVALIDATED';
+      readonly error: UserFacingError | null;
+    }
+  | {
+      readonly type: 'SOURCE_SHARED_PAUSED';
+    }
   | { readonly type: 'SOURCE_QUEUED'; readonly trigger: SyncTrigger }
   | { readonly type: 'SOURCE_DEQUEUED'; readonly nextPollAt: string | null }
   | { readonly type: 'SOURCE_SYNC_STARTED'; readonly run: ActiveSyncRunState }
@@ -155,7 +162,7 @@ export function createInitialGraphLifecycleState(): GraphLifecycleState {
 }
 
 export function createInitialSourceLifecycleState(): SourceLifecycleState {
-  return { status: 'disconnected', reason: 'not_configured', lastError: null };
+  return { status: 'disconnected', reason: 'schema_uninitialized', lastError: null };
 }
 
 export function reduceGraphLifecycle(
@@ -293,7 +300,7 @@ export function reduceSourceLifecycle(
     case 'SOURCE_DISCONNECTED':
       return {
         status: 'disconnected',
-        reason: event.reason ?? 'not_configured',
+        reason: event.reason ?? 'disabled',
         lastError: event.error ?? null,
       };
 
@@ -302,6 +309,20 @@ export function reduceSourceLifecycle(
         status: 'disconnected',
         reason: 'token_invalidated',
         lastError: event.error,
+      };
+
+    case 'SOURCE_SCHEMA_INVALIDATED':
+      return {
+        status: 'disconnected',
+        reason: 'schema_uninitialized',
+        lastError: event.error,
+      };
+
+    case 'SOURCE_SHARED_PAUSED':
+      return {
+        status: 'disconnected',
+        reason: 'shared_schema_paused',
+        lastError: null,
       };
 
     case 'SOURCE_QUEUED':

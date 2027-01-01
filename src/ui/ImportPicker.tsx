@@ -758,7 +758,8 @@ function ImportPickerContent(props: {
                 title={t.importPicker.importErrorPrefix(session.title)}
                 subtitle={importErrorMessage}
                 action={
-                  session.kindCode === 'token_invalidated' ? (
+                  session.kindCode === 'token_invalidated' ||
+                  session.kindCode === 'source_schema_invalid' ? (
                     <button
                       type="button"
                       class="folio-btn folio-btn--sm"

@@ -1775,14 +1775,18 @@ async function createMatrixHarness(options?: {
   expect(initRes.ok).toBe(true);
 
   if (options?.connectReadwise ?? true) {
-    const rwRes = await controller.saveSourceSettings('readwise-reader', {
+    const rwInitRes = await controller.initializeSourceSchema('readwise-reader');
+    expect(rwInitRes.ok).toBe(true);
+    const rwRes = await controller.enableSource('readwise-reader', {
       token: readwise.validToken,
       pollIntervalMinutes: 30,
     });
     expect(rwRes.ok).toBe(true);
   }
   if (options?.connectZotero ?? true) {
-    const zRes = await controller.saveSourceSettings('zotero', {
+    const zInitRes = await controller.initializeSourceSchema('zotero');
+    expect(zInitRes.ok).toBe(true);
+    const zRes = await controller.enableSource('zotero', {
       token: zotero.apiKey,
       pollIntervalMinutes: 30,
     });
@@ -3155,7 +3159,7 @@ describe('Zotero Local migration, multi-value merge, Recycle Bin, WriteLane & le
       expect(controller.getSnapshot().sources.zotero.status).toBe('disconnected');
 
       zotero.revokedStatus = null;
-      const reconnectRes = await controller.saveSourceSettings('zotero', {
+      const reconnectRes = await controller.enableSource('zotero', {
         token: zotero.apiKey,
       });
       expect(reconnectRes.ok).toBe(true);
@@ -3169,7 +3173,7 @@ describe('Zotero Local migration, multi-value merge, Recycle Bin, WriteLane & le
       expect(controller.getSnapshot().sources.zotero.status).toBe('disconnected');
 
       zotero.revokedStatus = null;
-      expect((await controller.saveSourceSettings('zotero', { token: zotero.apiKey })).ok).toBe(
+      expect((await controller.enableSource('zotero', { token: zotero.apiKey })).ok).toBe(
         true,
       );
 

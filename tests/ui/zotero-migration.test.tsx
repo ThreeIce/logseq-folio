@@ -54,7 +54,7 @@ function makeSources(
   return {
     'readwise-reader': overrides?.['readwise-reader'] ?? {
       status: 'disconnected',
-      reason: 'not_configured',
+      reason: 'disabled',
       lastError: null,
     },
     zotero: overrides?.zotero ?? {
@@ -83,11 +83,15 @@ function makeSnapshot(overrides?: Partial<ControllerSnapshot>): ControllerSnapsh
         zotero: {
           ...local.sources.zotero,
           apiKey: 'zt_test',
-          connected: true,
+          enabled: true,
         },
       },
     },
     schemaCatalog: overrides?.schemaCatalog ?? makeEmptySchema(),
+    sourceSchemaReadiness: overrides?.sourceSchemaReadiness ?? {
+      'readwise-reader': { status: 'ready', warnings: [] },
+      zotero: { status: 'ready', warnings: [] },
+    },
     catalogs: overrides?.catalogs ?? {
       'readwise-reader': makeEmptyCatalog(),
       zotero: makeEmptyCatalog(),
@@ -250,14 +254,18 @@ describe('ZoteroLocalMigrationSection & modals', () => {
     vi.restoreAllMocks();
   });
 
-  it('enforces button preconditions across uninitialized, disconnected, busy, and ready states', async () => {
+  it('enforces button preconditions and distinct hints across graph uninitialized, zoteroStage uninitialized/disabled/active, and busy states', async () => {
     const container = createContainer();
     const { controller, emit } = createFakeController(
       makeSnapshot({
         graph: { status: 'uninitialized', graphKey: 'db-1', lastError: null },
         sources: makeSources({
-          zotero: { status: 'disconnected', reason: 'not_configured', lastError: null },
+          zotero: { status: 'disconnected', reason: 'schema_uninitialized', lastError: null },
         }),
+        sourceSchemaReadiness: {
+          'readwise-reader': { status: 'unknown' },
+          zotero: { status: 'unknown' },
+        },
       }),
     );
 
@@ -268,20 +276,79 @@ describe('ZoteroLocalMigrationSection & modals', () => {
       Array.from(container.querySelectorAll('button')).find(
         (b) => b.textContent?.trim() === label,
       ) as HTMLButtonElement;
+    const getMigrateHint = () =>
+      container
+        .querySelector('[data-migration-group="migrate"] .folio-migration-hint')
+        ?.textContent?.trim() ?? null;
+    const getCleanupHint = () =>
+      container
+        .querySelector('[data-migration-group="cleanup"] .folio-migration-hint')
+        ?.textContent?.trim() ?? null;
 
     expect(getBtn('迁移旧 Zotero 页面').disabled).toBe(true);
     expect(getBtn('清理旧 Schema').disabled).toBe(true);
+    expect(getMigrateHint()).toBe('请先在 Schema 页签初始化图谱。');
+    expect(getCleanupHint()).toBe('请先在 Schema 页签初始化图谱。');
 
     emit(
       makeSnapshot({
         graph: { status: 'ready', graphKey: 'db-1', configPageUuid: 'cfg-1' },
         sources: makeSources({
-          zotero: { status: 'disconnected', reason: 'not_configured', lastError: null },
+          zotero: { status: 'disconnected', reason: 'schema_uninitialized', lastError: null },
         }),
+        sourceSchemaReadiness: {
+          'readwise-reader': { status: 'ready', warnings: [] },
+          zotero: {
+            status: 'unready',
+            issues: [
+              {
+                code: 'MISSING_PROPERTY',
+                slot: 'zoteroUrl',
+                ident: ':plugin.property.logseq-folio/zotero-url',
+              },
+            ],
+          },
+        },
       }),
     );
     await flushUi();
     expect(getBtn('迁移旧 Zotero 页面').disabled).toBe(true);
+    expect(getMigrateHint()).toBe('请先初始化 Zotero Schema。');
+    expect(getBtn('清理旧 Schema').disabled).toBe(false);
+    expect(getCleanupHint()).toBeNull();
+
+    emit(
+      makeSnapshot({
+        graph: { status: 'ready', graphKey: 'db-1', configPageUuid: 'cfg-1' },
+        sources: makeSources({
+          zotero: { status: 'disconnected', reason: 'disabled', lastError: null },
+        }),
+        sourceSchemaReadiness: {
+          'readwise-reader': { status: 'ready', warnings: [] },
+          zotero: { status: 'ready', warnings: [] },
+        },
+      }),
+    );
+    await flushUi();
+    expect(getBtn('迁移旧 Zotero 页面').disabled).toBe(true);
+    expect(getMigrateHint()).toBe('请先启用 Zotero。');
+    expect(getBtn('清理旧 Schema').disabled).toBe(false);
+
+    emit(
+      makeSnapshot({
+        graph: { status: 'ready', graphKey: 'db-1', configPageUuid: 'cfg-1' },
+        sources: makeSources({
+          zotero: { status: 'idle', nextPollAt: null, lastReport: null },
+        }),
+        sourceSchemaReadiness: {
+          'readwise-reader': { status: 'ready', warnings: [] },
+          zotero: { status: 'ready', warnings: [] },
+        },
+      }),
+    );
+    await flushUi();
+    expect(getBtn('迁移旧 Zotero 页面').disabled).toBe(false);
+    expect(getMigrateHint()).toBeNull();
     expect(getBtn('清理旧 Schema').disabled).toBe(false);
 
     emit(

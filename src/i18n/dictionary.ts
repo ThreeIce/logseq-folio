@@ -145,16 +145,21 @@ export interface I18nDictionary {
       readonly initSchema: string;
       readonly saveSchema: string;
       readonly saveSourceSettings: string;
+      readonly enableSource: string;
+      readonly disableSource: string;
+      readonly enabling: string;
+      readonly disabling: string;
       readonly saving: string;
     };
     readonly settingsSaved: string;
+    readonly sourceSchemaInitialized: string;
+    readonly sourceEnabled: string;
+    readonly sourceDisabled: string;
+    readonly sourceSavedAndDisabledEmptyCredentials: string;
+    readonly sourceSavedAndDisabledInvalidCredentials: (detail: string) => string;
     readonly pendingDefaultTags: (count: number) => string;
-    readonly unsavedChanges: string;
-    readonly footerMetaSeparator: string;
     readonly dialogAriaLabel: string;
     readonly navAriaLabel: string;
-    readonly refreshingSchema: string;
-    readonly refreshSchema: string;
     readonly closePanel: string;
     readonly unsupportedGraphTitle: string;
     readonly validationFailedTitle: string;
@@ -315,7 +320,6 @@ export interface I18nDictionary {
       readonly testError: (message: string) => string;
       readonly connectedAs: (username: string | null, userId: string) => string;
       readonly notesPermissionWarning: string;
-      readonly saveAndConnect: string;
       readonly saveSettings: string;
       readonly notConnected: string;
     };
@@ -366,7 +370,8 @@ export interface I18nDictionary {
       readonly progressCurrent: (title: string) => string;
       readonly cancelButton: string;
       readonly hintNeedSchema: string;
-      readonly hintNeedZotero: string;
+      readonly hintNeedSourceSchema: string;
+      readonly hintNeedZoteroEnabled: string;
       readonly hintBusy: string;
     };
     readonly cleanupRow: {
@@ -474,6 +479,7 @@ export interface I18nDictionary {
       readonly 'readwise-reader': string;
       readonly zotero: string;
     };
+    readonly sourceSectionTitle: string;
     readonly props: Readonly<Record<PublicPropSlot, string>>;
     readonly authorIncludeAllRoles: string;
     readonly zoteroTagsExcludeAuto: string;
@@ -716,6 +722,8 @@ export interface I18nDictionary {
       readonly importDuplicatePage: (count: number) => string;
       readonly tokenRequiredBeforeInit: string;
       readonly schemaNotInitialized: string;
+      readonly sourceSchemaInvalid: (sourceId: SourceId, formattedIssues: string) => string;
+      readonly sourceSchemaNotInitialized: (sourceId: SourceId) => string;
       readonly sourceNotConfigured: (sourceId?: SourceId) => string;
       readonly zoteroKeyInvalid: string;
       readonly zoteroPermissionLibraryDenied: string;
@@ -1024,6 +1032,13 @@ export function formatErrorDescriptor(
       return errors.tokenRequiredBeforeInit;
     case 'schema_not_initialized':
       return errors.schemaNotInitialized;
+    case 'source_schema_invalid':
+      return errors.sourceSchemaInvalid(
+        descriptor.sourceId,
+        descriptor.issues.map((issue) => formatValidationIssue(locale, issue)).join(issueSeparator),
+      );
+    case 'source_schema_not_initialized':
+      return errors.sourceSchemaNotInitialized(descriptor.sourceId);
     case 'source_not_configured':
       return errors.sourceNotConfigured(descriptor.sourceId);
     case 'zotero_key_invalid':

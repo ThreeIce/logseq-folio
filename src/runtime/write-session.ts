@@ -4,10 +4,18 @@ import type { GraphSharedConfigV3 } from '../config/graph-config';
 import { validateAndResolveConfig } from '../config/validator';
 import { redactText } from '../dev/redact';
 import { parseAnchorKey } from '../domain/anchors';
-import { DEFAULT_PROP_TARGETS, INTERNAL_PROPS, PUBLIC_PROP_SLOTS } from '../domain/schema-specs';
+import {
+  DEFAULT_PROP_TARGETS,
+  INTERNAL_PROPS,
+  PUBLIC_PROP_SLOTS,
+  SHARED_PROP_SLOTS,
+  getSourcePropSlots,
+} from '../domain/schema-specs';
 import type {
+  GraphSchemaCatalog,
   GraphSnapshot,
   PropValueType,
+  PublicPropSlot,
   ResolvedBindings,
   SourceId,
   UserFacingError,
@@ -42,6 +50,14 @@ export type GraphJobTerminalFailure =
       readonly kind: 'invalid_config';
       readonly configPageUuid: string;
       readonly error: UserFacingError;
+      readonly schemaCatalog?: GraphSchemaCatalog;
+    }
+  | {
+      readonly kind: 'source_schema_invalid';
+      readonly sourceId: SourceId;
+      readonly configPageUuid: string;
+      readonly error: UserFacingError;
+      readonly schemaCatalog?: GraphSchemaCatalog;
     }
   | {
       readonly kind: 'unsupported_graph';
@@ -115,22 +131,45 @@ export function createRedactedUserError(
   };
 }
 
-export function collectActiveBoundPropIdents(config: GraphSharedConfigV3): readonly string[] {
+export function collectActiveBoundPropIdents(
+  config: GraphSharedConfigV3,
+  sourceId?: SourceId,
+): readonly string[] {
+  const slots: readonly PublicPropSlot[] =
+    sourceId !== undefined
+      ? [...SHARED_PROP_SLOTS, ...getSourcePropSlots(sourceId)]
+      : PUBLIC_PROP_SLOTS;
   const idents: string[] = [];
   const seen = new Set<string>();
-  for (const slot of PUBLIC_PROP_SLOTS) {
+  const pushIdent = (ident: string | undefined): void => {
+    if (ident !== undefined && ident.length > 0 && !seen.has(ident)) {
+      seen.add(ident);
+      idents.push(ident);
+    }
+  };
+  for (const slot of slots) {
     const slotCfg = config.bindings.props[slot];
     if (!slotCfg.enabled) {
       continue;
     }
     const target = slotCfg.target;
-    const ident =
-      target.mode === 'existing'
-        ? target.ident
-        : (target.resolvedIdent ?? DEFAULT_PROP_TARGETS[target.defaultKey].ident);
-    if (ident.length > 0 && !seen.has(ident)) {
-      seen.add(ident);
-      idents.push(ident);
+    if (target.mode === 'existing') {
+      pushIdent(target.ident);
+    } else {
+      pushIdent(target.resolvedIdent);
+      for (const siblingSlot of PUBLIC_PROP_SLOTS) {
+        if (siblingSlot === slot) {
+          continue;
+        }
+        const siblingCfg = config.bindings.props[siblingSlot];
+        if (
+          siblingCfg.target.mode === 'default' &&
+          siblingCfg.target.defaultKey === target.defaultKey
+        ) {
+          pushIdent(siblingCfg.target.resolvedIdent);
+        }
+      }
+      pushIdent(DEFAULT_PROP_TARGETS[target.defaultKey].ident);
     }
   }
   return idents;
@@ -285,10 +324,35 @@ export function prepareGraphWriteSession(
     const sharedConfig = loadedConfig.config;
     params.onConfigLoaded?.(sharedConfig);
 
-    const activeBoundPropIdents = collectActiveBoundPropIdents(sharedConfig);
+    const activeBoundPropIdents = collectActiveBoundPropIdents(sharedConfig, params.sourceId);
     const snapshot = yield* loadGraphSnapshot(activeBoundPropIdents);
 
+    const sharedValidation = validateAndResolveConfig(sharedConfig, snapshot.schema, {
+      scope: { kind: 'shared' },
+      allowPendingDefaults: false,
+      allowMultiClassFallback: true,
+    });
+    if (!sharedValidation.ok) {
+      const nowMs = yield* Clock.currentTimeMillis;
+      return {
+        ok: false as const,
+        failure: {
+          kind: 'invalid_config' as const,
+          configPageUuid: loadedConfig.pageUuid,
+          schemaCatalog: snapshot.schema,
+          error: createRedactedUserError(
+            'INVALID_CONFIG_BINDINGS',
+            { kind: 'config_bindings_invalid', issues: sharedValidation.issues },
+            true,
+            nowMs,
+            secrets,
+          ),
+        },
+      };
+    }
+
     const validation = validateAndResolveConfig(sharedConfig, snapshot.schema, {
+      scope: { kind: 'source_effective', sourceId: params.sourceId },
       allowPendingDefaults: false,
       allowMultiClassFallback: true,
     });
@@ -297,11 +361,17 @@ export function prepareGraphWriteSession(
       return {
         ok: false as const,
         failure: {
-          kind: 'invalid_config' as const,
+          kind: 'source_schema_invalid' as const,
+          sourceId: params.sourceId,
           configPageUuid: loadedConfig.pageUuid,
+          schemaCatalog: snapshot.schema,
           error: createRedactedUserError(
-            'INVALID_CONFIG_BINDINGS',
-            { kind: 'config_bindings_invalid', issues: validation.issues },
+            SOURCE_ERROR_CODES.sourceSchemaInvalid,
+            {
+              kind: 'source_schema_invalid',
+              sourceId: params.sourceId,
+              issues: validation.issues,
+            },
             true,
             nowMs,
             secrets,

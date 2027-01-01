@@ -141,6 +141,13 @@ export interface ReadwiseImportRules {
   readonly includePureFeed: boolean;
 }
 
+export const DEFAULT_READWISE_ADMISSION_RULES: ReadwiseAdmissionRules = {
+  excludePureFeed: true,
+  includeWithHighlights: true,
+  includeWithDocumentNote: true,
+  syncTags: [],
+};
+
 export const DEFAULT_READWISE_IMPORT_RULES: ReadwiseImportRules = {
   includePureFeed: false,
 };
@@ -220,30 +227,72 @@ export const TitleSanitizationConfigSchema = Schema.Struct({
 
 export const PropSlotOptionsSchema = Schema.Struct({
   author: Schema.Struct({
-    includeAllCreatorRoles: Schema.Boolean,
-  }),
+    includeAllCreatorRoles: Schema.Boolean.pipe(
+      Schema.withDecodingDefault(
+        Effect.succeed(DEFAULT_PROP_SLOT_OPTIONS.author.includeAllCreatorRoles),
+      ),
+    ),
+  }).pipe(
+    Schema.withDecodingDefault(Effect.sync(() => ({ ...DEFAULT_PROP_SLOT_OPTIONS.author }))),
+  ),
   zoteroTags: Schema.Struct({
-    excludeAutoTags: Schema.Boolean,
-  }),
+    excludeAutoTags: Schema.Boolean.pipe(
+      Schema.withDecodingDefault(
+        Effect.succeed(DEFAULT_PROP_SLOT_OPTIONS.zoteroTags.excludeAutoTags),
+      ),
+    ),
+  }).pipe(
+    Schema.withDecodingDefault(Effect.sync(() => ({ ...DEFAULT_PROP_SLOT_OPTIONS.zoteroTags }))),
+  ),
 });
 
-function buildSlotBindingsFields<const Slots extends readonly string[], S>(
-  slots: Slots,
-  schema: S,
-): Record<Slots[number], S> {
-  const fields = {} as Record<Slots[number], S>;
-  for (const slot of slots) {
-    fields[slot as Slots[number]] = schema;
+function withDefaultTagSlotBinding() {
+  return TagSlotBindingConfigSchema.pipe(
+    Schema.withDecodingDefault(
+      Effect.sync(() => ({
+        enabled: true,
+        target: { mode: 'default' as const },
+      })),
+    ),
+  );
+}
+
+function withDefaultPropSlotBinding(slot: PublicPropSlot) {
+  const defaultKey = PROP_SPECS[slot].defaultKey;
+  return PropSlotBindingConfigSchema.pipe(
+    Schema.withDecodingDefault(
+      Effect.sync(() => ({
+        enabled: true,
+        target: { mode: 'default' as const, defaultKey },
+      })),
+    ),
+  );
+}
+
+function buildTagBindingsFields(): Record<
+  PublicTagSlot,
+  ReturnType<typeof withDefaultTagSlotBinding>
+> {
+  const fields = {} as Record<PublicTagSlot, ReturnType<typeof withDefaultTagSlotBinding>>;
+  for (const slot of PUBLIC_TAG_SLOTS) {
+    fields[slot] = withDefaultTagSlotBinding();
   }
   return fields;
 }
 
-const TagBindingsSchema = Schema.Struct(
-  buildSlotBindingsFields(PUBLIC_TAG_SLOTS, TagSlotBindingConfigSchema),
-);
-const PropBindingsSchema = Schema.Struct(
-  buildSlotBindingsFields(PUBLIC_PROP_SLOTS, PropSlotBindingConfigSchema),
-);
+function buildPropBindingsFields(): Record<
+  PublicPropSlot,
+  ReturnType<typeof withDefaultPropSlotBinding>
+> {
+  const fields = {} as Record<PublicPropSlot, ReturnType<typeof withDefaultPropSlotBinding>>;
+  for (const slot of PUBLIC_PROP_SLOTS) {
+    fields[slot] = withDefaultPropSlotBinding(slot);
+  }
+  return fields;
+}
+
+const TagBindingsSchema = Schema.Struct(buildTagBindingsFields());
+const PropBindingsSchema = Schema.Struct(buildPropBindingsFields());
 
 const multiClassFields = {} as Record<
   NodePropSlot,
@@ -274,8 +323,28 @@ export const GraphSharedConfigV3Schema = Schema.Struct({
   updatedAt: NonEmptyTrimmedString,
   titleSanitization: TitleSanitizationConfigSchema,
   sources: Schema.Struct({
-    'readwise-reader': ReadwiseSourceConfigSchema,
-    zotero: ZoteroSourceConfigSchema,
+    'readwise-reader': ReadwiseSourceConfigSchema.pipe(
+      Schema.withDecodingDefault(
+        Effect.sync(() => ({
+          admission: {
+            ...DEFAULT_READWISE_ADMISSION_RULES,
+            syncTags: [],
+          },
+          importRules: { ...DEFAULT_READWISE_IMPORT_RULES },
+        })),
+      ),
+    ),
+    zotero: ZoteroSourceConfigSchema.pipe(
+      Schema.withDecodingDefault(
+        Effect.sync(() => ({
+          admission: {
+            ...DEFAULT_ZOTERO_ADMISSION_RULES,
+            syncTags: [],
+            syncCollectionKeys: [],
+          },
+        })),
+      ),
+    ),
   }),
   bindings: Schema.Struct({
     tags: TagBindingsSchema,
@@ -361,9 +430,7 @@ export function createDefaultGraphConfig(
     sources: {
       'readwise-reader': {
         admission: {
-          excludePureFeed: true,
-          includeWithHighlights: true,
-          includeWithDocumentNote: true,
+          ...DEFAULT_READWISE_ADMISSION_RULES,
           syncTags: [],
         },
         importRules: { ...DEFAULT_READWISE_IMPORT_RULES },

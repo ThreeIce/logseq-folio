@@ -43,6 +43,7 @@ import {
 import {
   createLogseqSettingsAdapter,
   createPluginController,
+  isSourceImportAvailable,
   type FolioController,
   type LocalSettingsAdapter,
   type PluginControllerOptions,
@@ -738,12 +739,12 @@ describe('runtime/controller', () => {
     expect(snap.configPageUuid).toBeNull();
     expect(snap.sources['readwise-reader']).toEqual({
       status: 'disconnected',
-      reason: 'not_configured',
+      reason: 'schema_uninitialized',
       lastError: null,
     });
     expect(snap.sources.zotero).toEqual({
       status: 'disconnected',
-      reason: 'not_configured',
+      reason: 'schema_uninitialized',
       lastError: null,
     });
     expect(env.graphWriteCalls).toHaveLength(0);
@@ -790,7 +791,7 @@ describe('runtime/controller', () => {
     await controller.dispose();
   });
 
-  it('new device join boots into ready with both sources disconnected(not_configured) and 0 writes', async () => {
+  it('new device join boots into ready with both sources disconnected(disabled) and 0 writes', async () => {
     const { fixture, config } = createProvisionedGraphFixture('graph-shared');
     const env = createMockControllerEnv(fixture, makeSettingsV2());
     const controller = createTestController({
@@ -807,12 +808,12 @@ describe('runtime/controller', () => {
     expect(snap.graphConfig).toEqual(config);
     expect(snap.sources['readwise-reader']).toEqual({
       status: 'disconnected',
-      reason: 'not_configured',
+      reason: 'disabled',
       lastError: null,
     });
     expect(snap.sources.zotero).toEqual({
       status: 'disconnected',
-      reason: 'not_configured',
+      reason: 'disabled',
       lastError: null,
     });
     expect(snap.localState?.sources['readwise-reader'].autoSyncEnabled).toBe(false);
@@ -822,7 +823,7 @@ describe('runtime/controller', () => {
     await controller.dispose();
   });
 
-  it('saveSourceSettings rejects bad token with 0 graph/settings writes and redacted error, then saves valid token without re-provisioning schema', async () => {
+  it('enableSource rejects bad token with 0 graph/settings writes and redacted error, then enables valid token without re-provisioning schema', async () => {
     const { fixture } = createProvisionedGraphFixture('graph-src-save');
     const env = createMockControllerEnv(fixture);
     const badToken = 'rw_invalid_secret_999999';
@@ -849,7 +850,7 @@ describe('runtime/controller', () => {
     });
 
     await controller.boot();
-    const badRes = await controller.saveSourceSettings('readwise-reader', {
+    const badRes = await controller.enableSource('readwise-reader', {
       token: badToken,
       autoSyncEnabled: true,
       pollIntervalMinutes: 30,
@@ -863,7 +864,7 @@ describe('runtime/controller', () => {
     expect(env.graphWriteCalls).toHaveLength(0);
     expect(env.settingsWriteCalls).toHaveLength(0);
 
-    const okRes = await controller.saveSourceSettings('readwise-reader', {
+    const okRes = await controller.enableSource('readwise-reader', {
       token: 'rw_valid_token_12345',
       pollIntervalMinutes: 30,
     });
@@ -902,7 +903,7 @@ describe('runtime/controller', () => {
     });
 
     await controller.boot();
-    await controller.saveSourceSettings('readwise-reader', {
+    await controller.enableSource('readwise-reader', {
       token: 'rw_valid_token_12345',
       pollIntervalMinutes: 30,
     });
@@ -940,7 +941,7 @@ describe('runtime/controller', () => {
     const local = makeLocalGraphState({
       readwise: {
         accessToken: 'rw_rename_token',
-        connected: true,
+        enabled: true,
         autoSyncEnabled: true,
         pollIntervalMinutes: 15,
         cursor: {
@@ -992,7 +993,7 @@ describe('runtime/controller', () => {
     const local = makeLocalGraphState({
       zotero: {
         apiKey: oldToken,
-        connected: true,
+        enabled: true,
         keyInfo: { userId: '111', username: 'alice', libraryRead: true, notesRead: true },
         cursor: {
           ...createDefaultZoteroCursor(),
@@ -1075,7 +1076,7 @@ describe('runtime/controller', () => {
     const local = makeLocalGraphState({
       readwise: {
         accessToken: 'rw_token_live',
-        connected: true,
+        enabled: true,
         autoSyncEnabled: true,
         cursor: {
           kind: 'readwise-reader',
@@ -1087,7 +1088,7 @@ describe('runtime/controller', () => {
       },
       zotero: {
         apiKey: 'z_token_live',
-        connected: true,
+        enabled: true,
         autoSyncEnabled: true,
         keyInfo: { userId: '1001', username: 'alice', libraryRead: true, notesRead: true },
         cursor: {
@@ -1198,21 +1199,32 @@ describe('runtime/controller', () => {
       reason: 'token_invalidated',
     });
     expect(
-      env.getStoredSettings().byConfigPageUuid[cfgUuid]?.sources.zotero.connected,
+      env.getStoredSettings().byConfigPageUuid[cfgUuid]?.sources.zotero.enabled,
     ).toBe(false);
     expect(
-      env.getStoredSettings().byConfigPageUuid[cfgUuid]?.sources['readwise-reader'].connected,
+      env.getStoredSettings().byConfigPageUuid[cfgUuid]?.sources['readwise-reader'].enabled,
     ).toBe(true);
     await controller.dispose();
   });
 
-  it('saveSchemaConfig provisions newly enabled defaults without disconnecting sources', async () => {
+  it('saveSchemaConfig provisions newly enabled shared defaults without disconnecting sources', async () => {
     const { fixture, config } = createProvisionedGraphFixture('graph-save-schema');
-    fixture.props.delete(DEFAULT_PROP_TARGETS.tags.ident);
+    fixture.props.delete(DEFAULT_PROP_TARGETS.doi.ident);
+    const configWithDoiDisabled: GraphSharedConfigV3 = {
+      ...config,
+      bindings: {
+        ...config.bindings,
+        props: {
+          ...config.bindings.props,
+          doi: { enabled: false, target: { mode: 'default', defaultKey: 'doi' } },
+        },
+      },
+    };
+    fixture.configPage!.rawConfig = serializeGraphSharedConfig(configWithDoiDisabled);
 
     const cfgUuid = fixture.configPage!.uuid;
     const local = makeLocalGraphState({
-      readwise: { accessToken: 'rw_token_save', connected: true },
+      readwise: { accessToken: 'rw_token_save', enabled: true },
     });
     const env = createMockControllerEnv(fixture, makeSettingsV2({ [cfgUuid]: local }));
     const controller = createTestController({
@@ -1222,17 +1234,17 @@ describe('runtime/controller', () => {
 
     await controller.boot();
     const res = await controller.saveSchemaConfig({
-      ...config,
+      ...configWithDoiDisabled,
       bindings: {
-        ...config.bindings,
+        ...configWithDoiDisabled.bindings,
         props: {
-          ...config.bindings.props,
-          readwiseTags: { enabled: true, target: { mode: 'default', defaultKey: 'tags' } },
+          ...configWithDoiDisabled.bindings.props,
+          doi: { enabled: true, target: { mode: 'default', defaultKey: 'doi' } },
         },
       },
     });
     expect(res.ok).toBe(true);
-    expect(fixture.props.has(DEFAULT_PROP_TARGETS.tags.ident)).toBe(true);
+    expect(fixture.props.has(DEFAULT_PROP_TARGETS.doi.ident)).toBe(true);
     expect(controller.getSnapshot().sources['readwise-reader'].status).toBe('idle');
     await controller.dispose();
   });
@@ -1241,7 +1253,7 @@ describe('runtime/controller', () => {
     const { fixture } = createProvisionedGraphFixture('graph-mid-delete');
     const oldUuid = fixture.configPage!.uuid;
     const local = makeLocalGraphState({
-      readwise: { accessToken: 'rw_token_mid', connected: true, autoSyncEnabled: true },
+      readwise: { accessToken: 'rw_token_mid', enabled: true, autoSyncEnabled: true },
     });
     const env = createMockControllerEnv(fixture, makeSettingsV2({ [oldUuid]: local }));
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
@@ -1299,7 +1311,7 @@ describe('runtime/controller', () => {
     const { fixture } = createProvisionedGraphFixture('graph-persist-fail');
     const cfgUuid = fixture.configPage!.uuid;
     const local = makeLocalGraphState({
-      readwise: { accessToken: 'rw_token_persist_12345', connected: true },
+      readwise: { accessToken: 'rw_token_persist_12345', enabled: true },
     });
     const env = createMockControllerEnv(fixture, makeSettingsV2({ [cfgUuid]: local }));
     const failingAdapter: LocalSettingsAdapter = {
@@ -1364,7 +1376,7 @@ describe('runtime/controller', () => {
     const local = makeLocalGraphState({
       readwise: {
         accessToken: token,
-        connected: true,
+        enabled: true,
         cursor: {
           kind: 'readwise-reader',
           lastUpdatedAfter: '2026-12-07T09:00:00.000Z',
@@ -1432,7 +1444,7 @@ describe('runtime/controller', () => {
 
     expect(await controller.openImportPicker('zotero')).toMatchObject({
       ok: false,
-      reason: 'not_configured',
+      reason: 'disabled',
     });
 
     const openResult = await controller.openImportPicker('readwise-reader', 'slash-block-uuid');
@@ -1460,7 +1472,7 @@ describe('runtime/controller', () => {
     const local = makeLocalGraphState({
       readwise: {
         accessToken: token,
-        connected: true,
+        enabled: true,
         cursor: {
           kind: 'readwise-reader',
           lastUpdatedAfter: '2026-12-07T09:00:00.000Z',
@@ -1648,7 +1660,7 @@ describe('runtime/controller', () => {
     fixture.configPage!.rawConfig = serializeGraphSharedConfig(configWithFeed);
 
     const local = makeLocalGraphState({
-      readwise: { accessToken: token, connected: true },
+      readwise: { accessToken: token, enabled: true },
     });
     const env = createMockControllerEnv(fixture, makeSettingsV2({ [cfgUuid]: local }));
     const catalogStorage = createMemoryCatalogStorage();
@@ -1773,7 +1785,7 @@ describe('runtime/controller', () => {
     const { fixture } = createProvisionedGraphFixture('graph-locale');
     const cfgUuid = fixture.configPage!.uuid;
     const local = makeLocalGraphState({
-      readwise: { accessToken: 'rw_locale_token', connected: true },
+      readwise: { accessToken: 'rw_locale_token', enabled: true },
     });
     const env = createMockControllerEnv(fixture, makeSettingsV2({ [cfgUuid]: local }));
     let preferredLanguage: string | undefined = 'zh-CN';
@@ -1822,7 +1834,7 @@ describe('runtime/controller', () => {
     const graphB = createEmptyGraphFixture('graph-b', false);
     const cfgUuidA = graphA.configPage!.uuid;
     const localA = makeLocalGraphState({
-      readwise: { accessToken: 'rw_token_a', connected: true, autoSyncEnabled: true },
+      readwise: { accessToken: 'rw_token_a', enabled: true, autoSyncEnabled: true },
     });
     const env = createMockControllerEnv(graphA, makeSettingsV2({ [cfgUuidA]: localA }));
     const clock = new DeterministicClock('2026-12-05T10:00:00.000Z');
@@ -1906,7 +1918,7 @@ describe('runtime/controller', () => {
     ];
 
     const local = makeLocalGraphState({
-      readwise: { accessToken: 'rw_notify_token', connected: true },
+      readwise: { accessToken: 'rw_notify_token', enabled: true },
     });
     const env = createMockControllerEnv(fixture, makeSettingsV2({ [cfgUuid]: local }));
     env.sdk.App.getUserConfigs = vi.fn(async () => ({ preferredLanguage: 'zh-CN' }) as never);
@@ -2095,7 +2107,7 @@ describe('runtime/controller', () => {
     ];
 
     const local = makeLocalGraphState({
-      readwise: { accessToken: 'rw_import_dups_token', connected: true },
+      readwise: { accessToken: 'rw_import_dups_token', enabled: true },
     });
     const env = createMockControllerEnv(fixture, makeSettingsV2({ [cfgUuid]: local }));
     env.sdk.App.getUserConfigs = vi.fn(async () => ({ preferredLanguage: 'zh-CN' }) as never);
@@ -2505,7 +2517,7 @@ describe('runtime/controller', () => {
     const { fixture, config } = createProvisionedGraphFixture('graph-global-mutex');
     const cfgUuid = fixture.configPage!.uuid;
     const local = makeLocalGraphState({
-      readwise: { accessToken: 'rw_mutex_token', connected: true },
+      readwise: { accessToken: 'rw_mutex_token', enabled: true },
     });
     const env = createMockControllerEnv(fixture, makeSettingsV2({ [cfgUuid]: local }));
     env.sdk.App.getUserConfigs = vi.fn(async () => ({ preferredLanguage: 'zh-CN' }) as never);
@@ -2742,5 +2754,683 @@ describe('runtime/controller', () => {
     expect(afterSwitch.graph.status).toBe('unsupported_graph');
     expect(afterSwitch.activeMainOp).toBeNull();
     await controller.dispose();
+  });
+
+  describe('per-source 3-state lifecycle, fault isolation, anti-silent-recreation, and shared recovery', () => {
+    it('evaluates isSourceImportAvailable across all source and graph states including busy sync/import', async () => {
+      const { fixture } = createProvisionedGraphFixture('graph-import-avail');
+      const cfgUuid = fixture.configPage!.uuid;
+      const local = makeLocalGraphState({
+        readwise: { accessToken: 'rw_avail_tok', enabled: true },
+        zotero: { apiKey: 'zt_avail_key', enabled: false },
+      });
+      const env = createMockControllerEnv(fixture, makeSettingsV2({ [cfgUuid]: local }));
+      const controller = createTestController({
+        sdk: env.sdk,
+        settingsAdapter: env.settingsAdapter,
+      });
+
+      const snap = await controller.boot();
+      expect(isSourceImportAvailable(snap, 'readwise-reader', true)).toBe(true);
+      expect(isSourceImportAvailable(snap, 'readwise-reader', false)).toBe(false);
+      expect(isSourceImportAvailable(snap, 'zotero', true)).toBe(false);
+
+      expect(
+        isSourceImportAvailable(
+          {
+            ...snap,
+            sources: {
+              ...snap.sources,
+              'readwise-reader': { status: 'queued', trigger: 'poll', lastReport: null },
+            },
+          },
+          'readwise-reader',
+        ),
+      ).toBe(true);
+      expect(
+        isSourceImportAvailable(
+          {
+            ...snap,
+            sources: {
+              ...snap.sources,
+              'readwise-reader': {
+                status: 'syncing',
+                run: {
+                  runId: 'r1',
+                  trigger: 'poll',
+                  phase: 'fetching_remote',
+                  startedAt: '2026-12-05T10:00:00.000Z',
+                  processedDocs: 0,
+                  totalDocs: 1,
+                  cancellable: true,
+                },
+                lastReport: null,
+              },
+            },
+          },
+          'readwise-reader',
+        ),
+      ).toBe(true);
+      expect(
+        isSourceImportAvailable(
+          {
+            ...snap,
+            sources: {
+              ...snap.sources,
+              'readwise-reader': {
+                status: 'importing',
+                activeImport: {
+                  importId: 'i1',
+                  remoteDocId: 'd1',
+                  title: 'Doc',
+                  phase: 'fetching_doc',
+                  startedAt: '2026-12-05T10:00:00.000Z',
+                },
+                lastReport: null,
+              },
+            },
+          },
+          'readwise-reader',
+        ),
+      ).toBe(true);
+
+      const readinessBeforePanel = snap.sourceSchemaReadiness;
+      controller.openSettingsPanel('sync');
+      expect(controller.getSnapshot().sourceSchemaReadiness).toBe(readinessBeforePanel);
+      await controller.dispose();
+    });
+
+    it('isolates boot failures: shared invalid preserves local.enabled and auto-restores after saveSchemaConfig; single-source failure auto-disables enabled source while keeping unenabled silent', async () => {
+      const { fixture, config } = createProvisionedGraphFixture('graph-boot-shared-recovery');
+      fixture.props.delete(DEFAULT_PROP_TARGETS.title.ident);
+      const cfgUuid = fixture.configPage!.uuid;
+      const local = makeLocalGraphState({
+        readwise: { accessToken: 'rw_recover_tok', enabled: true },
+        zotero: { apiKey: 'zt_recover_key', enabled: false },
+      });
+      const env = createMockControllerEnv(fixture, makeSettingsV2({ [cfgUuid]: local }));
+      const showMsg = vi.fn(async () => undefined);
+      env.sdk.UI = { showMsg } as never;
+
+      const controller = createTestController({
+        sdk: env.sdk,
+        settingsAdapter: env.settingsAdapter,
+      });
+
+      const bootSnap = await controller.boot();
+      expect(bootSnap.graph.status).toBe('invalid_config');
+      expect(bootSnap.sources['readwise-reader']).toEqual({
+        status: 'disconnected',
+        reason: 'shared_schema_paused',
+        lastError: null,
+      });
+      expect(bootSnap.sources.zotero).toEqual({
+        status: 'disconnected',
+        reason: 'disabled',
+        lastError: null,
+      });
+      expect(bootSnap.localState?.sources['readwise-reader'].enabled).toBe(true);
+      expect(showMsg).toHaveBeenCalledTimes(1);
+
+      const refreshedBeforeFix = await controller.refreshSchemaCatalog();
+      expect(refreshedBeforeFix.propertiesByIdent.has(DEFAULT_PROP_TARGETS.title.ident)).toBe(false);
+      expect(controller.getSnapshot().graph.status).toBe('invalid_config');
+
+      const saveRes = await controller.saveSchemaConfig(config);
+      expect(saveRes.ok).toBe(true);
+      const recoveredSnap = controller.getSnapshot();
+      expect(recoveredSnap.graph.status).toBe('ready');
+      expect(recoveredSnap.sources['readwise-reader'].status).toBe('idle');
+      expect(recoveredSnap.sources.zotero).toEqual({
+        status: 'disconnected',
+        reason: 'disabled',
+        lastError: null,
+      });
+      await controller.dispose();
+
+      const { fixture: singleFix } = createProvisionedGraphFixture('graph-boot-single-iso');
+      singleFix.props.delete(DEFAULT_PROP_TARGETS['reader-url'].ident);
+      singleFix.props.delete(DEFAULT_PROP_TARGETS['zotero-url'].ident);
+      const singleCfgUuid = singleFix.configPage!.uuid;
+      const singleLocal = makeLocalGraphState({
+        readwise: { accessToken: 'rw_iso_tok', enabled: true },
+        zotero: { apiKey: '', enabled: false },
+      });
+      const singleEnv = createMockControllerEnv(
+        singleFix,
+        makeSettingsV2({ [singleCfgUuid]: singleLocal }),
+      );
+      const singleShowMsg = vi.fn(async () => undefined);
+      singleEnv.sdk.UI = { showMsg: singleShowMsg } as never;
+
+      const singleCtrl = createTestController({
+        sdk: singleEnv.sdk,
+        settingsAdapter: singleEnv.settingsAdapter,
+      });
+      const singleSnap = await singleCtrl.boot();
+      expect(singleSnap.graph.status).toBe('ready');
+      expect(singleSnap.sources['readwise-reader']).toMatchObject({
+        status: 'disconnected',
+        reason: 'schema_uninitialized',
+      });
+      expect(
+        singleSnap.sources['readwise-reader'].status === 'disconnected' &&
+          singleSnap.sources['readwise-reader'].lastError?.code,
+      ).toBe(SOURCE_ERROR_CODES.sourceSchemaInvalid);
+      expect(
+        singleEnv.getStoredSettings().byConfigPageUuid[singleCfgUuid]?.sources['readwise-reader']
+          .enabled,
+      ).toBe(false);
+      expect(singleSnap.sources.zotero).toEqual({
+        status: 'disconnected',
+        reason: 'schema_uninitialized',
+        lastError: null,
+      });
+      expect(singleShowMsg).toHaveBeenCalledTimes(1);
+
+      const pickerFail = await singleCtrl.openImportPicker('readwise-reader');
+      expect(pickerFail).toMatchObject({
+        ok: false,
+        reason: 'source_schema_invalid',
+      });
+      await singleCtrl.dispose();
+    });
+
+    it('saveSchemaConfig merges only shared bindings and preserves persisted source bindings and rules', async () => {
+      const { fixture, config } = createProvisionedGraphFixture('graph-shared-merge');
+      const customZoteroConfig: GraphSharedConfigV3 = {
+        ...config,
+        sources: {
+          ...config.sources,
+          zotero: {
+            admission: {
+              ...config.sources.zotero.admission,
+              syncTags: ['KeepMe'],
+            },
+          },
+        },
+        bindings: {
+          ...config.bindings,
+          props: {
+            ...config.bindings.props,
+            zoteroUrl: { enabled: false, target: { mode: 'default', defaultKey: 'zotero-url' } },
+          },
+          propOptions: {
+            author: { includeAllCreatorRoles: false },
+            zoteroTags: { excludeAutoTags: false },
+          },
+        },
+      };
+      fixture.configPage!.rawConfig = serializeGraphSharedConfig(customZoteroConfig);
+      const env = createMockControllerEnv(fixture);
+      const controller = createTestController({
+        sdk: env.sdk,
+        settingsAdapter: env.settingsAdapter,
+      });
+      await controller.boot();
+
+      const staleSharedDraft: GraphSharedConfigV3 = {
+        ...config,
+        titleSanitization: {
+          ...config.titleSanitization,
+          slashReplacement: '_',
+        },
+        bindings: {
+          ...config.bindings,
+          props: {
+            ...config.bindings.props,
+            zoteroUrl: { enabled: true, target: { mode: 'default', defaultKey: 'zotero-url' } },
+          },
+          propOptions: {
+            author: { includeAllCreatorRoles: true },
+            zoteroTags: { excludeAutoTags: true },
+          },
+        },
+      };
+
+      const res = await controller.saveSchemaConfig(staleSharedDraft);
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.config.titleSanitization.slashReplacement).toBe('_');
+        expect(res.config.bindings.propOptions.author.includeAllCreatorRoles).toBe(true);
+        expect(res.config.bindings.propOptions.zoteroTags.excludeAutoTags).toBe(false);
+        expect(res.config.bindings.props.zoteroUrl.enabled).toBe(false);
+        expect(res.config.sources.zotero.admission.syncTags).toEqual(['KeepMe']);
+      }
+      await controller.dispose();
+    });
+
+    it('initializeSourceSchema is pure local (0 network calls), clears stale Zotero keyInfo on key change, cleans cache/cursor on empty key, and moves to Disabled', async () => {
+      const { fixture } = createProvisionedGraphFixture('graph-src-init-local');
+      fixture.props.delete(DEFAULT_PROP_TARGETS['zotero-url'].ident);
+      const cfgUuid = fixture.configPage!.uuid;
+      const local = makeLocalGraphState({
+        zotero: {
+          apiKey: 'old_key',
+          enabled: false,
+          keyInfo: { userId: '999', username: 'stale', libraryRead: true, notesRead: true },
+          cursor: {
+            ...createDefaultZoteroCursor(),
+            userId: '999',
+            lastLibraryVersion: 12,
+          },
+        },
+      });
+      const env = createMockControllerEnv(fixture, makeSettingsV2({ [cfgUuid]: local }));
+      const verifyCredentials = vi.fn(() => Effect.fail(new Error('must not call network')));
+      const onCacheReset = vi.fn(() => Effect.void);
+      const memPort = createMemoryCatalogStorage();
+      const catalogStorage = makeCatalogStorageFromPort(memPort);
+      await memPort.writeText(catalogDocsFileKey(cfgUuid, 'zotero'), JSON.stringify({ version: 2, entries: [] }));
+
+      const zoteroAdapter = {
+        sourceId: 'zotero' as const,
+        verifyCredentials,
+        fetchSyncBatch: vi.fn(),
+        fetchSingleDoc: vi.fn(),
+        advanceCursor: ({ prev }: { prev: ZoteroLocalState['cursor'] }) => prev,
+        catalog: {
+          sourceId: 'zotero' as const,
+          onCacheReset,
+          loadCached: () => Effect.succeed({ entries: [], includesPureFeed: false, lastSyncedAt: null }),
+          refreshForPicker: () => Effect.succeed({ entries: [], includesPureFeed: false, lastSyncedAt: null }),
+          rebuildFull: () => Effect.succeed({ entries: [], includesPureFeed: false, lastSyncedAt: null }),
+          ingestFromSync: () => Effect.succeed({ entries: [], includesPureFeed: false, lastSyncedAt: null }),
+          evictDocs: () => Effect.succeed({ entries: [], includesPureFeed: false, lastSyncedAt: null }),
+        },
+      };
+
+      const controller = createPluginController({
+        sdk: env.sdk,
+        sourceRegistry: createSourceRegistry([zoteroAdapter as never]),
+        settingsAdapter: env.settingsAdapter,
+        catalogStorageShape: catalogStorage,
+      });
+
+      await controller.boot();
+      expect(controller.getSnapshot().sourceSchemaReadiness.zotero.status).toBe('unready');
+
+      const initRes = await controller.initializeSourceSchema('zotero', { token: 'unverified_new_key' });
+      expect(initRes.ok).toBe(true);
+      expect(verifyCredentials).not.toHaveBeenCalled();
+      expect(fixture.props.has(DEFAULT_PROP_TARGETS['zotero-url'].ident)).toBe(true);
+      if (initRes.ok) {
+        expect(initRes.localState.sources.zotero.enabled).toBe(false);
+        expect(initRes.localState.sources.zotero.apiKey).toBe('unverified_new_key');
+        expect(initRes.localState.sources.zotero.keyInfo).toBeNull();
+      }
+      expect(controller.getSnapshot().sources.zotero).toEqual({
+        status: 'disconnected',
+        reason: 'disabled',
+        lastError: null,
+      });
+
+      const clearRes = await controller.saveSourceSettings('zotero', { token: '' });
+      expect(clearRes.ok).toBe(true);
+      expect(verifyCredentials).not.toHaveBeenCalled();
+      expect(onCacheReset).toHaveBeenCalled();
+      expect(await memPort.readText(catalogDocsFileKey(cfgUuid, 'zotero'))).toBeNull();
+      if (clearRes.ok) {
+        expect(clearRes.localState.sources.zotero.cursor.lastLibraryVersion).toBeNull();
+        expect(clearRes.localState.sources.zotero.cursor.userId).toBeNull();
+      }
+      await controller.dispose();
+    });
+
+    it('enforces anti-silent-recreation guard on untouched deleted source prop while allowing explicitly newly enabled default prop', async () => {
+      const { fixture } = createProvisionedGraphFixture('graph-anti-recreate');
+      const cfgUuid = fixture.configPage!.uuid;
+      const local = makeLocalGraphState({
+        readwise: { accessToken: 'rw_guard_tok', enabled: true },
+      });
+      const env = createMockControllerEnv(fixture, makeSettingsV2({ [cfgUuid]: local }));
+      const controller = createTestController({
+        sdk: env.sdk,
+        settingsAdapter: env.settingsAdapter,
+      });
+
+      await controller.boot();
+      expect(controller.getSnapshot().sources['readwise-reader'].status).toBe('idle');
+
+      fixture.props.delete(DEFAULT_PROP_TARGETS['reader-url'].ident);
+      const blockedSave = await controller.saveSourceSettings('readwise-reader', {
+        pollIntervalMinutes: 20,
+      });
+      expect(blockedSave.ok).toBe(false);
+      expect(fixture.props.has(DEFAULT_PROP_TARGETS['reader-url'].ident)).toBe(false);
+      expect(controller.getSnapshot().sourceSchemaReadiness['readwise-reader'].status).toBe(
+        'unready',
+      );
+      expect(controller.getSnapshot().sources['readwise-reader']).toMatchObject({
+        status: 'disconnected',
+        reason: 'schema_uninitialized',
+      });
+      expect(
+        env.getStoredSettings().byConfigPageUuid[cfgUuid]?.sources['readwise-reader'].enabled,
+      ).toBe(false);
+
+      const initRes = await controller.initializeSourceSchema('readwise-reader', {
+        schema: {
+          props: {
+            readerUrl: { enabled: false, target: { mode: 'default', defaultKey: 'reader-url' } },
+          },
+        },
+      });
+      expect(initRes.ok).toBe(true);
+      expect(fixture.props.has(DEFAULT_PROP_TARGETS['reader-url'].ident)).toBe(false);
+
+      const reenablePropSave = await controller.saveSourceSettings('readwise-reader', {
+        schema: {
+          props: {
+            readerUrl: { enabled: true, target: { mode: 'default', defaultKey: 'reader-url' } },
+          },
+        },
+      });
+      expect(reenablePropSave.ok).toBe(true);
+      expect(fixture.props.has(DEFAULT_PROP_TARGETS['reader-url'].ident)).toBe(true);
+      await controller.dispose();
+    });
+
+    it('enforces atomic order on Active + Schema change + empty/invalid credentials and downgrades cleanly', async () => {
+      const { fixture, config } = createProvisionedGraphFixture('graph-active-downgrade');
+      fixture.props.delete(DEFAULT_PROP_TARGETS['reader-url'].ident);
+      const disabledReaderUrlCfg: GraphSharedConfigV3 = {
+        ...config,
+        bindings: {
+          ...config.bindings,
+          props: {
+            ...config.bindings.props,
+            readerUrl: { enabled: false, target: { mode: 'default', defaultKey: 'reader-url' } },
+          },
+        },
+      };
+      fixture.configPage!.rawConfig = serializeGraphSharedConfig(disabledReaderUrlCfg);
+
+      const cfgUuid = fixture.configPage!.uuid;
+      const local = makeLocalGraphState({
+        readwise: {
+          accessToken: 'rw_active_tok',
+          enabled: true,
+          cursor: {
+            kind: 'readwise-reader',
+            lastUpdatedAfter: '2026-12-01T00:00:00.000Z',
+            lastAdmissionRuleHash: 'v1:keep',
+            pendingRetryDocIds: [],
+            lastSuccessAt: '2026-12-01T00:00:00.000Z',
+          },
+        },
+      });
+      const env = createMockControllerEnv(fixture, makeSettingsV2({ [cfgUuid]: local }));
+      const memPort = createMemoryCatalogStorage();
+      await memPort.writeText(
+        catalogDocsFileKey(cfgUuid, 'readwise-reader'),
+        JSON.stringify({ version: 2, entries: [] }),
+      );
+
+      const controller = createTestController({
+        sdk: env.sdk,
+        readerClient: {
+          verifyAuth: mockVerifyAuth(async (t) => {
+            if (t === 'rw_bad_new') {
+              throw makeReadwiseAuthError('Invalid new key');
+            }
+            return true;
+          }),
+          listPage: vi.fn(),
+        },
+        settingsAdapter: env.settingsAdapter,
+        catalogStorage: memPort,
+      });
+
+      await controller.boot();
+      expect(controller.getSnapshot().sources['readwise-reader'].status).toBe('idle');
+
+      const badSchemaWithEmptyKey = await controller.saveSourceSettings('readwise-reader', {
+        token: '',
+        schema: {
+          props: {
+            readerUrl: { enabled: true, target: { mode: 'existing', ident: ':missing/prop' } },
+          },
+        },
+      });
+      expect(badSchemaWithEmptyKey.ok).toBe(false);
+      expect(controller.getSnapshot().sources['readwise-reader'].status).toBe('idle');
+      expect(
+        env.getStoredSettings().byConfigPageUuid[cfgUuid]?.sources['readwise-reader'].enabled,
+      ).toBe(true);
+      expect(
+        env.getStoredSettings().byConfigPageUuid[cfgUuid]?.sources['readwise-reader'].accessToken,
+      ).toBe('rw_active_tok');
+
+      const invalidKeyWithSchema = await controller.saveSourceSettings('readwise-reader', {
+        token: 'rw_bad_new',
+        schema: {
+          props: {
+            readerUrl: { enabled: true, target: { mode: 'default', defaultKey: 'reader-url' } },
+          },
+        },
+      });
+      expect(invalidKeyWithSchema.ok).toBe(true);
+      if (invalidKeyWithSchema.ok) {
+        expect(invalidKeyWithSchema.downgradedToDisabled).toBe('invalid_credentials');
+        expect(invalidKeyWithSchema.credentialError?.descriptor.kind).toBe('token_invalid');
+        expect(invalidKeyWithSchema.localState.sources['readwise-reader'].enabled).toBe(false);
+        expect(invalidKeyWithSchema.localState.sources['readwise-reader'].accessToken).toBe(
+          'rw_bad_new',
+        );
+        expect(
+          invalidKeyWithSchema.localState.sources['readwise-reader'].cursor.lastUpdatedAfter,
+        ).toBe('2026-12-01T00:00:00.000Z');
+      }
+      expect(fixture.props.has(DEFAULT_PROP_TARGETS['reader-url'].ident)).toBe(true);
+      expect(controller.getSnapshot().sources['readwise-reader']).toEqual({
+        status: 'disconnected',
+        reason: 'disabled',
+        lastError: null,
+      });
+      expect(await memPort.readText(catalogDocsFileKey(cfgUuid, 'readwise-reader'))).not.toBeNull();
+
+      const reenableRes = await controller.enableSource('readwise-reader', {
+        token: 'rw_active_tok',
+      });
+      expect(reenableRes.ok).toBe(true);
+      const emptyKeyDowngrade = await controller.saveSourceSettings('readwise-reader', {
+        token: '',
+      });
+      expect(emptyKeyDowngrade.ok).toBe(true);
+      if (emptyKeyDowngrade.ok) {
+        expect(emptyKeyDowngrade.downgradedToDisabled).toBe('empty_credentials');
+        expect(emptyKeyDowngrade.localState.sources['readwise-reader'].enabled).toBe(false);
+        expect(
+          emptyKeyDowngrade.localState.sources['readwise-reader'].cursor.lastUpdatedAfter,
+        ).toBeNull();
+      }
+      expect(await memPort.readText(catalogDocsFileKey(cfgUuid, 'readwise-reader'))).toBeNull();
+      await controller.dispose();
+    });
+
+    it('enableSource runs Zotero account-switch cursor reset and 3-step cache cleanup; disableSource rejects importing and preserves all local data', async () => {
+      const { fixture } = createProvisionedGraphFixture('graph-enable-disable');
+      const cfgUuid = fixture.configPage!.uuid;
+      const local = makeLocalGraphState({
+        zotero: {
+          apiKey: 'zt_old_key',
+          enabled: false,
+          autoSyncEnabled: true,
+          pollIntervalMinutes: 25,
+          keyInfo: { userId: '100', username: 'alice', libraryRead: true, notesRead: true },
+          cursor: {
+            kind: 'zotero',
+            userId: '100',
+            lastLibraryVersion: 88,
+            lastAdmissionRuleHash: 'v1:old',
+            pendingRetryDocIds: ['ITEM1'],
+            lastSuccessAt: '2026-12-01T00:00:00.000Z',
+          },
+        },
+      });
+      const env = createMockControllerEnv(fixture, makeSettingsV2({ [cfgUuid]: local }));
+      const memPort = createMemoryCatalogStorage();
+      const catalogStorage = makeCatalogStorageFromPort(memPort);
+      await memPort.writeText(
+        catalogDocsFileKey(cfgUuid, 'zotero'),
+        JSON.stringify({ version: 2, entries: [] }),
+      );
+      const onCacheReset = vi.fn(() => Effect.void);
+      let markImportStarted!: () => void;
+      const importStarted = new Promise<void>((r) => {
+        markImportStarted = r;
+      });
+      let releaseImport!: () => void;
+      const importGate = new Promise<void>((r) => {
+        releaseImport = r;
+      });
+
+      const zoteroAdapter = {
+        sourceId: 'zotero' as const,
+        verifyCredentials: vi.fn(() =>
+          Effect.succeed({
+            ok: true as const,
+            userId: '200',
+            username: 'bob',
+            permissions: { library: true, notes: true },
+          }),
+        ),
+        fetchSyncBatch: vi.fn(),
+        fetchSingleDoc: vi.fn(() =>
+          Effect.promise(async () => {
+            markImportStarted();
+            await importGate;
+            throw new Error('abort');
+          }),
+        ),
+        advanceCursor: ({ prev }: { prev: ZoteroLocalState['cursor'] }) => prev,
+        catalog: {
+          sourceId: 'zotero' as const,
+          onCacheReset,
+          loadCached: () => Effect.succeed({ entries: [], includesPureFeed: false, lastSyncedAt: null }),
+          refreshForPicker: () => Effect.succeed({ entries: [], includesPureFeed: false, lastSyncedAt: null }),
+          rebuildFull: () => Effect.succeed({ entries: [], includesPureFeed: false, lastSyncedAt: null }),
+          ingestFromSync: () => Effect.succeed({ entries: [], includesPureFeed: false, lastSyncedAt: null }),
+          evictDocs: () => Effect.succeed({ entries: [], includesPureFeed: false, lastSyncedAt: null }),
+        },
+      };
+
+      const controller = createPluginController({
+        sdk: env.sdk,
+        sourceRegistry: createSourceRegistry([zoteroAdapter as never]),
+        settingsAdapter: env.settingsAdapter,
+        catalogStorageShape: catalogStorage,
+      });
+
+      await controller.boot();
+      const enableRes = await controller.enableSource('zotero', { token: 'zt_bob_key' });
+      expect(enableRes.ok).toBe(true);
+      expect(onCacheReset).toHaveBeenCalled();
+      expect(await memPort.readText(catalogDocsFileKey(cfgUuid, 'zotero'))).toBeNull();
+      if (enableRes.ok) {
+        expect(enableRes.localState.sources.zotero.enabled).toBe(true);
+        expect(enableRes.localState.sources.zotero.keyInfo?.userId).toBe('200');
+        expect(enableRes.localState.sources.zotero.cursor.userId).toBe('200');
+        expect(enableRes.localState.sources.zotero.cursor.lastLibraryVersion).toBeNull();
+      }
+
+      const importPromise = controller.confirmImport('zotero', 'ITEM_IMPORT', 'Importing Paper');
+      await importStarted;
+      const busyDisable = await controller.disableSource('zotero');
+      expect(busyDisable.ok).toBe(false);
+      if (!busyDisable.ok) {
+        expect(busyDisable.error.code).toBe('MAIN_OPERATION_BUSY');
+      }
+      releaseImport();
+      await importPromise;
+
+      const graphWritesBeforeDisable = env.graphWriteCalls.length;
+      const disableRes = await controller.disableSource('zotero');
+      expect(disableRes.ok).toBe(true);
+      expect(env.graphWriteCalls.length).toBe(graphWritesBeforeDisable);
+      if (disableRes.ok) {
+        expect(disableRes.localState.sources.zotero.enabled).toBe(false);
+        expect(disableRes.localState.sources.zotero.apiKey).toBe('zt_bob_key');
+        expect(disableRes.localState.sources.zotero.keyInfo?.userId).toBe('200');
+        expect(disableRes.localState.sources.zotero.autoSyncEnabled).toBe(true);
+        expect(disableRes.localState.sources.zotero.pollIntervalMinutes).toBe(25);
+        expect(disableRes.localState.sources.zotero.cursor.userId).toBe('200');
+      }
+      expect(controller.getSnapshot().sources.zotero).toEqual({
+        status: 'disconnected',
+        reason: 'disabled',
+        lastError: null,
+      });
+      await controller.dispose();
+    });
+
+    it('refreshSchemaCatalog reconciles live drift only when WriteLane is idle and never self-heals invalid_config', async () => {
+      const { fixture } = createProvisionedGraphFixture('graph-refresh-reconcile');
+      const cfgUuid = fixture.configPage!.uuid;
+      const local = makeLocalGraphState({
+        readwise: { accessToken: 'rw_refresh_tok', enabled: true },
+        zotero: { apiKey: 'zt_refresh_key', enabled: true },
+      });
+      const env = createMockControllerEnv(fixture, makeSettingsV2({ [cfgUuid]: local }));
+      let markSyncStarted!: () => void;
+      const syncStarted = new Promise<void>((r) => {
+        markSyncStarted = r;
+      });
+      let releaseSync!: () => void;
+      const syncGate = new Promise<void>((r) => {
+        releaseSync = r;
+      });
+      const controller = createTestController({
+        sdk: env.sdk,
+        readerClient: {
+          verifyAuth: mockVerifyAuth(async () => true),
+          listPage: mockListPage(async () => {
+            markSyncStarted();
+            await syncGate;
+            return { count: 0, nextPageCursor: null, results: [] };
+          }),
+        },
+        settingsAdapter: env.settingsAdapter,
+      });
+
+      await controller.boot();
+      expect(controller.getSnapshot().sources['readwise-reader'].status).toBe('idle');
+      expect(controller.getSnapshot().sources.zotero.status).toBe('idle');
+
+      const syncPromise = controller.triggerSync('readwise-reader', 'manual');
+      await syncStarted;
+
+      fixture.props.delete(DEFAULT_PROP_TARGETS['zotero-url'].ident);
+      await controller.refreshSchemaCatalog();
+      expect(controller.getSnapshot().sources.zotero.status).toBe('idle');
+
+      releaseSync();
+      await syncPromise;
+
+      await controller.refreshSchemaCatalog();
+      expect(controller.getSnapshot().graph.status).toBe('ready');
+      expect(controller.getSnapshot().sources['readwise-reader'].status).toBe('idle');
+      expect(controller.getSnapshot().sources.zotero).toMatchObject({
+        status: 'disconnected',
+        reason: 'schema_uninitialized',
+      });
+      expect(controller.getSnapshot().localState?.sources.zotero.enabled).toBe(false);
+
+      const savedTitleProp = fixture.props.get(DEFAULT_PROP_TARGETS.title.ident)!;
+      fixture.props.delete(DEFAULT_PROP_TARGETS.title.ident);
+      await controller.refreshSchemaCatalog();
+      expect(controller.getSnapshot().graph.status).toBe('invalid_config');
+      expect(controller.getSnapshot().sources['readwise-reader']).toEqual({
+        status: 'disconnected',
+        reason: 'shared_schema_paused',
+        lastError: null,
+      });
+
+      fixture.props.set(DEFAULT_PROP_TARGETS.title.ident, savedTitleProp);
+      await controller.refreshSchemaCatalog();
+      expect(controller.getSnapshot().graph.status).toBe('invalid_config');
+      await controller.dispose();
+    });
   });
 });
