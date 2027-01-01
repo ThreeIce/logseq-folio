@@ -362,4 +362,42 @@ describe('legacy-schema-audit', () => {
     expect(result.inUse).toEqual([]);
     expect(result.safeToDelete.map((item) => item.entityId)).toEqual([201, 101]);
   });
+
+  it('ignores Logseq DB internal created-from-property edges on property-value entities', () => {
+    const migratedProp = makeProp(101, 'zotero-code', 'zotero-code');
+    const stillUsedProp = makeProp(102, 'key', 'key');
+    const schema = makeSchema([migratedProp, stillUsedProp], []);
+    const config = createDefaultGraphConfig();
+
+    const rawEdges: LegacyRawReferenceEdge[] = [
+      makeEdge(101, 810, ':logseq.property/created-from-property', {
+        sourceTitle: 'MIGDOC01',
+        sourcePageTitle: 'Legacy Happy Paper',
+      }),
+      makeEdge(102, 820, stillUsedProp.ident, {
+        originKind: 'prop_usage',
+        sourceTitle: 'Unmigrated Paper',
+      }),
+      makeEdge(102, 820, ':block/refs', {
+        originKind: 'ref_attr',
+        sourceTitle: 'Unmigrated Paper',
+      }),
+      makeEdge(102, 821, ':logseq.property/created-from-property', {
+        sourceTitle: 'MIGDOC02',
+        sourcePageTitle: 'Unmigrated Paper',
+      }),
+    ];
+
+    const result = auditLegacySchemaReferences({
+      schema,
+      config,
+      rawEdges,
+      scannedAt: '2027-01-01T00:00:00.000Z',
+    });
+
+    expect(result.safeToDelete.map((item) => item.entityId)).toEqual([101]);
+    expect(result.inUse.map((item) => ({ id: item.entityId, refCount: item.refCount }))).toEqual([
+      { id: 102, refCount: 1 },
+    ]);
+  });
 });

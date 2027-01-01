@@ -80,7 +80,10 @@ export interface AuditLegacySchemaReferencesParams {
   readonly scannedAt: string;
 }
 
-const SYSTEM_VIEW_FOR_ATTR = ':logseq.property/view-for';
+const SYSTEM_IGNORED_REF_ATTRS = new Set<string>([
+  ':logseq.property/view-for',
+  ':logseq.property/created-from-property',
+]);
 
 export function createInitialLegacySchemaCleanupSessionState(): LegacySchemaCleanupSessionState {
   return {
@@ -173,7 +176,7 @@ export function isIgnoredLegacyReferenceEdge(edge: LegacyRawReferenceEdge): bool
   ) {
     return true;
   }
-  return normalizeLegacySchemaIdent(edge.attrIdent) === SYSTEM_VIEW_FOR_ATTR;
+  return SYSTEM_IGNORED_REF_ATTRS.has(normalizeLegacySchemaIdent(edge.attrIdent));
 }
 
 interface NormalizedEdge {
