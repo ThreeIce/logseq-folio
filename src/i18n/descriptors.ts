@@ -43,6 +43,8 @@ export const SOURCE_ERROR_CODES = {
   zoteroKeyInvalid: 'ZOTERO_KEY_INVALID',
   zoteroPermissionLibraryDenied: 'ZOTERO_PERMISSION_LIBRARY_DENIED',
   schemaNotInitialized: 'SCHEMA_NOT_INITIALIZED',
+  sourceSchemaInvalid: 'SOURCE_SCHEMA_INVALID',
+  sourceSchemaNotInitialized: 'SOURCE_SCHEMA_NOT_INITIALIZED',
   sourceNotConfigured: 'SOURCE_NOT_CONFIGURED',
   duplicateSourceAnchor: 'DUPLICATE_SOURCE_ANCHOR',
   migrationFailed: 'MIGRATION_FAILED',
@@ -273,6 +275,12 @@ export type ErrorDescriptor =
   | { readonly kind: 'zotero_key_invalid' }
   | { readonly kind: 'zotero_permission_library_denied' }
   | { readonly kind: 'schema_not_initialized' }
+  | {
+      readonly kind: 'source_schema_invalid';
+      readonly sourceId: SourceId;
+      readonly issues: readonly ValidationIssue[];
+    }
+  | { readonly kind: 'source_schema_not_initialized'; readonly sourceId: SourceId }
   | { readonly kind: 'source_not_configured'; readonly sourceId?: SourceId }
   | {
       readonly kind: 'main_operation_busy';
@@ -441,6 +449,7 @@ function redactErrorDescriptor(
           : {}),
       };
     case 'config_bindings_invalid':
+    case 'source_schema_invalid':
       return {
         ...descriptor,
         issues: descriptor.issues.map((issue) => redactValidationIssue(issue, secrets)),
@@ -489,6 +498,7 @@ function redactErrorDescriptor(
     case 'zotero_key_invalid':
     case 'zotero_permission_library_denied':
     case 'schema_not_initialized':
+    case 'source_schema_not_initialized':
     case 'source_not_configured':
     case 'main_operation_busy':
       return descriptor;
