@@ -60,6 +60,7 @@ function formatShortTime(iso: string | null | undefined): string {
 function formatReportSummary(
   report: SyncReport,
   summary: I18nDictionary['syncStatus']['reportSummary'],
+  counts: { readonly nonDupErrorCount: number; readonly duplicateCount: number },
 ): string {
   const parts: string[] = [];
   if (report.createdPages > 0) {
@@ -68,10 +69,16 @@ function formatReportSummary(
   if (report.updatedPages > 0) {
     parts.push(summary.updated(report.updatedPages));
   }
-  if (report.docErrors.length > 0) {
-    parts.push(summary.failed(report.docErrors.length));
+  if (counts.nonDupErrorCount > 0) {
+    parts.push(summary.failed(counts.nonDupErrorCount));
+  }
+  if (counts.duplicateCount > 0) {
+    parts.push(summary.skippedDuplicate(counts.duplicateCount));
   }
   if (parts.length === 0) {
+    if (report.fatalError !== null) {
+      return '';
+    }
     return report.status === 'cancelled' ? summary.cancelledEmpty : summary.empty;
   }
   return parts.join(summary.separator);
@@ -300,6 +307,30 @@ function SourceStatusSection(props: {
     );
   };
 
+  const lastSyncDesc = (() => {
+    if (!lastReport) {
+      return lastSuccessAt
+        ? t.syncStatus.lastSyncCompletedAt(formatShortTime(lastSuccessAt))
+        : t.syncStatus.neverSynced;
+    }
+    const time = formatShortTime(lastReport.finishedAt);
+    const statusText =
+      hasReportError
+        ? t.syncStatus.reportStatuses[lastReport.status]
+        : lastReport.status === 'cancelled'
+          ? t.syncStatus.reportStatuses.cancelled
+          : hasAnyDuplicate
+            ? t.syncStatus.reportStatusPartiallySkipped
+            : t.syncStatus.reportStatuses[lastReport.status];
+    const summaryText = formatReportSummary(lastReport, t.syncStatus.reportSummary, {
+      nonDupErrorCount: nonDupDocErrors.length,
+      duplicateCount: mergedDuplicates.length,
+    });
+    return summaryText
+      ? t.syncStatus.lastSyncSummaryLine(time, statusText, summaryText)
+      : t.syncStatus.lastSyncStatusOnly(time, statusText);
+  })();
+
   return (
     <section class="folio-group" data-source-id={sourceId} aria-label={sourceLabel}>
       <div class="folio-group-head folio-source-head">
@@ -309,90 +340,81 @@ function SourceStatusSection(props: {
 
       {renderPrimaryRow()}
 
-      {!hasReportError && (
-        <div class="folio-row">
-          <div class="folio-row-text">
-            <div class="folio-row-title">{t.syncStatus.lastSyncTitle}</div>
-            <div class="folio-row-desc">
-              {lastReport
-                ? t.syncStatus.lastSyncSummaryLine(
-                    formatShortTime(lastReport.finishedAt),
-                    t.syncStatus.reportStatuses[lastReport.status],
-                    formatReportSummary(lastReport, t.syncStatus.reportSummary),
-                  )
-                : lastSuccessAt
-                  ? t.syncStatus.lastSyncCompletedAt(formatShortTime(lastSuccessAt))
-                  : t.syncStatus.neverSynced}
-            </div>
-          </div>
+      <div class="folio-row folio-row--stack">
+        <div class="folio-row-text">
+          <div class="folio-row-title">{t.syncStatus.lastSyncTitle}</div>
+          <div class="folio-row-desc">{lastSyncDesc}</div>
         </div>
-      )}
 
-      {(hasReportError || hasAnyDuplicate || hasWarnings) && (
-        <div class="folio-source-alerts">
-          {lastReport && hasReportError && (
-            <AlertNotice
-              tone="error"
-              role="alert"
-              title={`${t.syncStatus.lastSyncErrorPrefix(formatShortTime(lastReport.finishedAt))}${formatReportSummary(
-                dupPageRemoteIds.size > 0 ? { ...lastReport, docErrors: nonDupDocErrors } : lastReport,
-                t.syncStatus.reportSummary,
-              )}`}
-              subtitle={
-                lastReport.fatalError
-                  ? `${lastReport.fatalError.code}${t.syncStatus.codeMessageSeparator}${formatUserError(locale, lastReport.fatalError)}`
-                  : undefined
-              }
-              collapsible={nonDupDocErrors.length > 0}
-              defaultOpen
-            >
-              {nonDupDocErrors.length > 0 && (
+        {(hasReportError || hasAnyDuplicate || hasWarnings) && (
+          <div class="folio-source-alerts">
+            {lastReport && hasReportError && (
+              <AlertNotice
+                tone="error"
+                role="alert"
+                title={
+                  lastReport.fatalError
+                    ? nonDupDocErrors.length > 0
+                      ? t.syncStatus.syncFatalWithErrorsTitle(nonDupDocErrors.length)
+                      : t.syncStatus.syncFatalTitle
+                    : t.syncStatus.syncErrorsTitle(nonDupDocErrors.length)
+                }
+                subtitle={
+                  lastReport.fatalError
+                    ? `${lastReport.fatalError.code}${t.syncStatus.codeMessageSeparator}${formatUserError(locale, lastReport.fatalError)}`
+                    : t.syncStatus.syncErrorsSubtitle
+                }
+                collapsible={nonDupDocErrors.length > 0}
+                defaultOpen
+              >
+                {nonDupDocErrors.length > 0 && (
+                  <ul class="folio-err-list">
+                    {nonDupDocErrors.map((err) => (
+                      <li key={err.remoteDocId}>
+                        <strong>{err.title ?? err.remoteDocId}</strong>
+                        {t.syncStatus.codeMessageSeparator}
+                        {err.rawMessage}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </AlertNotice>
+            )}
+
+            {hasAnyDuplicate && (
+              <AlertNotice
+                tone={hasPageDuplicate ? 'error' : 'warn'}
+                role="alert"
+                title={t.duplicateConflicts.headerTitle(dupCounts)}
+                subtitle={t.duplicateConflicts.headerSubtitle}
+                collapsible
+                defaultOpen
+              >
+                <DuplicateConflictList
+                  conflicts={mergedDuplicates}
+                  onOpenNodeRef={onOpenNodeRef}
+                />
+              </AlertNotice>
+            )}
+
+            {lastReport && hasWarnings && (
+              <AlertNotice
+                tone="warn"
+                role="status"
+                title={t.syncStatus.warningsTitle(lastReport.warnings.length)}
+                collapsible
+                defaultOpen={lastReport.warnings.length <= 3}
+              >
                 <ul class="folio-err-list">
-                  {nonDupDocErrors.map((err) => (
-                    <li key={err.remoteDocId}>
-                      <strong>{err.title ?? err.remoteDocId}</strong>
-                      {t.syncStatus.codeMessageSeparator}
-                      {err.rawMessage}
-                    </li>
+                  {lastReport.warnings.map((warning, idx) => (
+                    <li key={idx}>{formatSyncWarning(locale, warning)}</li>
                   ))}
                 </ul>
-              )}
-            </AlertNotice>
-          )}
-
-          {hasAnyDuplicate && (
-            <AlertNotice
-              tone={hasPageDuplicate ? 'error' : 'warn'}
-              role="alert"
-              title={t.duplicateConflicts.headerTitle(dupCounts)}
-              subtitle={t.duplicateConflicts.headerSubtitle}
-              collapsible
-              defaultOpen
-            >
-              <DuplicateConflictList
-                conflicts={mergedDuplicates}
-                onOpenNodeRef={onOpenNodeRef}
-              />
-            </AlertNotice>
-          )}
-
-          {lastReport && hasWarnings && (
-            <AlertNotice
-              tone="warn"
-              role="status"
-              title={t.syncStatus.warningsTitle(lastReport.warnings.length)}
-              collapsible
-              defaultOpen={lastReport.warnings.length <= 3}
-            >
-              <ul class="folio-err-list">
-                {lastReport.warnings.map((warning, idx) => (
-                  <li key={idx}>{formatSyncWarning(locale, warning)}</li>
-                ))}
-              </ul>
-            </AlertNotice>
-          )}
-        </div>
-      )}
+              </AlertNotice>
+            )}
+          </div>
+        )}
+      </div>
     </section>
   );
 }

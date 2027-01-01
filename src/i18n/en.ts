@@ -206,11 +206,16 @@ export const enMessages = {
     autoSyncPausedDesc: (minutes) =>
       `Enabling auto-sync triggers a sync immediately and polls incrementally every ${minutes} min.`,
     enableAutoSync: 'Enable Auto-Sync',
-    lastSyncErrorPrefix: (time) => `Last sync (${time}): `,
     lastSyncTitle: 'Last sync',
     lastSyncSummaryLine: (time, statusLabel, summary) => `${time} ${statusLabel} · ${summary}`,
+    lastSyncStatusOnly: (time, statusLabel) => `${time} ${statusLabel}`,
     lastSyncCompletedAt: (time) => `Completed at ${time}`,
     neverSynced: 'Not synced yet',
+    syncErrorsTitle: (count) => `${count} ${count === 1 ? 'item' : 'items'} failed to sync`,
+    syncErrorsSubtitle: 'Kept in the retry queue and will be retried on the next sync',
+    syncFatalTitle: 'Sync interrupted',
+    syncFatalWithErrorsTitle: (count) =>
+      `Sync interrupted (${count} ${count === 1 ? 'item' : 'items'} also failed)`,
     warningsTitle: (count) => `Warnings (${count})`,
     codeMessageSeparator: ': ',
     disabledReasons: {
@@ -285,10 +290,12 @@ export const enMessages = {
       failed: 'Failed',
       cancelled: 'Cancelled',
     },
+    reportStatusPartiallySkipped: 'Partially skipped',
     reportSummary: {
       created: (count) => `${count} created`,
       updated: (count) => `${count} updated`,
       failed: (count) => `${count} failed`,
+      skippedDuplicate: (count) => `${count} ${count === 1 ? 'duplicate' : 'duplicates'} skipped`,
       separator: ', ',
       cancelledEmpty: 'No changes written',
       empty: 'No new or updated documents',

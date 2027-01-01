@@ -1689,12 +1689,73 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     await flushUi();
 
     const rwSection = container.querySelector('[data-source-id="readwise-reader"]')!;
-    const alerts = rwSection.querySelectorAll('.folio-alert');
+    const lastSyncRow = rwSection.querySelector('.folio-row--stack')!;
+    expect(lastSyncRow).not.toBeNull();
+    expect(lastSyncRow.querySelector('.folio-row-title')?.textContent).toBe('上次同步');
+    expect(lastSyncRow.querySelector('.folio-row-desc')?.textContent).toContain(
+      '部分失败 · 更新 1 篇，1 篇失败，跳过 2 处重复',
+    );
+    const alerts = lastSyncRow.querySelectorAll('.folio-alert');
     expect(alerts).toHaveLength(2);
+    expect(alerts[0]?.querySelector('.folio-alert-title')?.textContent).toBe('1 篇同步失败');
     expect(alerts[0]?.textContent).toContain('Other Broken Doc');
     expect(alerts[0]?.textContent).not.toContain('Dup Page Title');
     expect(alerts[1]?.getAttribute('data-tone')).toBe('error');
     expect(rwSection.querySelectorAll('.folio-dup-item')).toHaveLength(2);
+
+    const dupOnlyContainer = createContainer();
+    const { controller: dupOnlyController } = createFakeController({
+      graph: { status: 'ready', graphKey: 'dup-db', configPageUuid: 'cfg-dup' },
+      graphConfig: createDefaultGraphConfig('2026-12-07T00:00:00.000Z'),
+      configPageUuid: 'cfg-dup',
+      localState: makeReadyLocalState(),
+      schemaCatalog: makeCatalog(),
+      sources: makeDefaultSources({
+        'readwise-reader': {
+          status: 'idle',
+          nextPollAt: null,
+          lastReport: {
+            ...reportWithPageDup,
+            status: 'failed',
+            updatedPages: 0,
+            docErrors: [reportWithPageDup.docErrors[0]!],
+            duplicateConflicts: [pageConflict, blockConflict],
+          },
+        },
+        zotero: {
+          status: 'idle',
+          nextPollAt: null,
+          lastReport: {
+            ...reportWithPageDup,
+            status: 'failed',
+            updatedPages: 0,
+            docErrors: [],
+            duplicateConflicts: [],
+            fatalError: {
+              code: 'NETWORK_ERROR',
+              descriptor: { kind: 'zotero_key_invalid' },
+              recoverable: true,
+              occurredAt: '2026-12-07T10:00:00.000Z',
+            },
+          },
+        },
+      }),
+    });
+
+    render(h(App, { controller: dupOnlyController, initialTab: 'sync', onOpenNodeRef }), dupOnlyContainer);
+    await flushUi();
+
+    const dupOnlyRw = dupOnlyContainer.querySelector('[data-source-id="readwise-reader"]')!;
+    expect(dupOnlyRw.querySelector('.folio-row--stack .folio-row-desc')?.textContent).toContain(
+      '部分跳过 · 跳过 2 处重复',
+    );
+    expect(dupOnlyRw.querySelectorAll('.folio-row--stack .folio-alert')).toHaveLength(1);
+
+    const fatalZt = dupOnlyContainer.querySelector('[data-source-id="zotero"]')!;
+    const fatalDesc = fatalZt.querySelector('.folio-row--stack .folio-row-desc')?.textContent ?? '';
+    expect(fatalDesc).toContain('失败');
+    expect(fatalDesc).not.toContain('无新增或变更');
+    expect(fatalZt.querySelector('.folio-alert-title')?.textContent).toBe('同步中断');
 
     const graphReady: GraphLifecycleState = {
       status: 'ready',

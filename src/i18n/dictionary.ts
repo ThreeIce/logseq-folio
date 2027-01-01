@@ -195,11 +195,15 @@ export interface I18nDictionary {
     readonly autoSyncPausedTitle: string;
     readonly autoSyncPausedDesc: (minutes: number) => string;
     readonly enableAutoSync: string;
-    readonly lastSyncErrorPrefix: (time: string) => string;
     readonly lastSyncTitle: string;
     readonly lastSyncSummaryLine: (time: string, statusLabel: string, summary: string) => string;
+    readonly lastSyncStatusOnly: (time: string, statusLabel: string) => string;
     readonly lastSyncCompletedAt: (time: string) => string;
     readonly neverSynced: string;
+    readonly syncErrorsTitle: (count: number) => string;
+    readonly syncErrorsSubtitle: string;
+    readonly syncFatalTitle: string;
+    readonly syncFatalWithErrorsTitle: (count: number) => string;
     readonly warningsTitle: (count: number) => string;
     readonly codeMessageSeparator: string;
     readonly disabledReasons: Readonly<
@@ -209,10 +213,12 @@ export interface I18nDictionary {
     readonly syncPhasesBySource: Readonly<Record<SourceId, Readonly<Record<SyncRunPhase, string>>>>;
     readonly importPhases: Readonly<Record<ImportRunPhase, string>>;
     readonly reportStatuses: Readonly<Record<SyncReportStatus, string>>;
+    readonly reportStatusPartiallySkipped: string;
     readonly reportSummary: {
       readonly created: (count: number) => string;
       readonly updated: (count: number) => string;
       readonly failed: (count: number) => string;
+      readonly skippedDuplicate: (count: number) => string;
       readonly separator: string;
       readonly cancelledEmpty: string;
       readonly empty: string;
