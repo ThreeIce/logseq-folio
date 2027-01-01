@@ -209,7 +209,11 @@ export function getToolbarBadgeState(
 
   for (const sourceId of SOURCE_IDS) {
     const source = sources[sourceId];
-    if (source.status === 'disconnected' && source.reason === 'token_invalidated') {
+    if (
+      source.status === 'disconnected' &&
+      (source.reason === 'token_invalidated' ||
+        (source.reason === 'schema_uninitialized' && source.lastError !== null))
+    ) {
       return {
         status: 'error',
         tooltip: toolbar.disabledError,

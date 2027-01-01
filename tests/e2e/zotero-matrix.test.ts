@@ -2458,22 +2458,20 @@ describe('Zotero integration matrix', () => {
     const slashDb = new InMemoryLogseqDb('graph-zotero-8-slash');
     const init = await initializePlugin(slashDb.createSdk());
     try {
-      const zoteroSlash = slashDb.slashCommands.get('import from zotero');
-      expect(zoteroSlash).toBeTypeOf('function');
-      await zoteroSlash?.({ uuid: 'blk-1' });
-      expect(slashDb.uiMessages).toHaveLength(1);
-      expect(init.controller.getSnapshot().uiSurface).toEqual({
-        kind: 'panel',
-        initialTab: 'schema',
-      });
+      expect(slashDb.slashCommands.get('import from zotero')).toBeUndefined();
+      const uninitResult = await init.controller.openImportPicker('zotero', 'blk-1');
+      expect(uninitResult.ok).toBe(false);
+      if (!uninitResult.ok) {
+        expect(uninitResult.reason).toBe('not_initialized');
+      }
 
       await init.controller.initializeSchema(makeDefaultDraft());
-      await zoteroSlash?.({ uuid: 'blk-2' });
-      expect(slashDb.uiMessages).toHaveLength(2);
-      expect(init.controller.getSnapshot().uiSurface).toEqual({
-        kind: 'panel',
-        initialTab: 'zotero',
-      });
+      expect(slashDb.slashCommands.get('import from zotero')).toBeUndefined();
+      const unconfiguredResult = await init.controller.openImportPicker('zotero', 'blk-2');
+      expect(unconfiguredResult.ok).toBe(false);
+      if (!unconfiguredResult.ok) {
+        expect(unconfiguredResult.reason).toBe('source_schema_invalid');
+      }
     } finally {
       await init.controller.dispose();
     }

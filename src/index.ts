@@ -17,6 +17,7 @@ import { createZoteroSourceAdapter } from './sources/zotero/adapter';
 import { createZoteroCatalogDriver } from './sources/zotero/catalog-driver';
 import { ZoteroHttpClient } from './sources/zotero/http-client';
 import { mountPluginUI, registerLocalizedCommandPalette } from './ui/bridge';
+import { mountDynamicImportSlashCommands } from './ui/slash-commands';
 
 export interface PluginInitResult {
   readonly isDbGraph: boolean;
@@ -87,42 +88,17 @@ export async function initializePlugin(sdk: ILSPluginUser = logseq): Promise<Plu
       }
     },
   );
+  const disposeImportSlashCommands = mountDynamicImportSlashCommands({
+    sdk,
+    controller,
+    hasSourceAdapter: (sourceId) => sourceRegistry.get(sourceId) !== undefined,
+  });
   const disposeAllUi = () => {
+    disposeImportSlashCommands();
     disposeSyncCommand();
     disposeUi();
   };
   activeUiDispose = disposeAllUi;
-
-  if (typeof sdk.Editor?.registerSlashCommand === 'function') {
-    const registerImportSlashCommand = (
-      command: string,
-      sourceId: 'readwise-reader' | 'zotero',
-      settingsTab: 'readwise' | 'zotero',
-    ) => {
-      sdk.Editor.registerSlashCommand(command, async (event) => {
-        const result = await controller.openImportPicker(
-          sourceId,
-          typeof event?.uuid === 'string' ? event.uuid : undefined,
-        );
-        if (!result.ok) {
-          if (typeof sdk.UI?.showMsg === 'function') {
-            await Promise.resolve(sdk.UI.showMsg(result.message, 'warning')).catch(() => undefined);
-          }
-          if (result.reason === 'not_initialized' || result.reason === 'invalid_config') {
-            controller.openSettingsPanel('schema');
-          } else if (
-            result.reason === 'token_invalidated' ||
-            result.reason === 'disabled' ||
-            result.reason === 'source_schema_invalid'
-          ) {
-            controller.openSettingsPanel(settingsTab);
-          }
-        }
-      });
-    };
-    registerImportSlashCommand('import from readwise', 'readwise-reader', 'readwise');
-    registerImportSlashCommand('import from zotero', 'zotero', 'zotero');
-  }
 
   let devProbeRegistered = false;
   if (import.meta.env.DEV || import.meta.env.VITE_FOLIO_DEV_PROBE === 'true') {

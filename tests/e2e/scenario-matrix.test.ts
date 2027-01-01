@@ -2361,23 +2361,30 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
         'logseq-folio-dev-v4-namespace-probe=Logseq Folio [Dev]: Run v4 Namespace Probe',
       ]);
 
-      const handler = dbEn.slashCommands.get('import from readwise');
-      expect(handler).toBeTypeOf('function');
+      expect(dbEn.slashCommands.get('import from readwise')).toBeUndefined();
+      expect(dbEn.slashCommands.get('import from zotero')).toBeUndefined();
 
-      await handler?.({ uuid: 'some-block-uuid' });
-
-      expect(dbEn.uiMessages.length).toBe(1);
-      expect(dbEn.uiMessages[0]?.status).toBe('warning');
-      expect(dbEn.uiMessages[0]?.content).toContain('initialize');
-      expect(initEn.controller.getSnapshot().uiSurface).toEqual({
-        kind: 'panel',
-        initialTab: 'schema',
-      });
+      const resultEn = await initEn.controller.openImportPicker(
+        'readwise-reader',
+        'some-block-uuid',
+      );
+      expect(resultEn.ok).toBe(false);
+      if (!resultEn.ok) {
+        expect(resultEn.reason).toBe('not_initialized');
+        expect(resultEn.message).toContain('initialize');
+      }
 
       sdkEn.App.getUserConfigs = async () => ({ preferredLanguage: 'zh-CN' }) as never;
-      await handler?.({ uuid: 'some-block-uuid' });
-      expect(dbEn.uiMessages.length).toBe(2);
-      expect(dbEn.uiMessages[1]?.content).toContain('初始化');
+      await initEn.controller.refreshLocale();
+      const resultZhAfterSwitch = await initEn.controller.openImportPicker(
+        'readwise-reader',
+        'some-block-uuid',
+      );
+      expect(resultZhAfterSwitch.ok).toBe(false);
+      if (!resultZhAfterSwitch.ok) {
+        expect(resultZhAfterSwitch.reason).toBe('not_initialized');
+        expect(resultZhAfterSwitch.message).toContain('初始化');
+      }
       expect(dbEn.commandPaletteCalls[0]?.unregisterSpy).toHaveBeenCalledTimes(1);
       expect(dbEn.commandPaletteCalls[1]?.unregisterSpy).toHaveBeenCalledTimes(1);
       expect(dbEn.commandPaletteCalls.slice(5).map((c) => `${c.key}=${c.label}`)).toEqual([
@@ -2406,16 +2413,17 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
       ]);
       expect(dbZh.commandPaletteCalls[0]?.unregisterSpy).toHaveBeenCalledTimes(1);
       expect(dbZh.commandPaletteCalls[1]?.unregisterSpy).toHaveBeenCalledTimes(1);
-      const handler = dbZh.slashCommands.get('import from readwise');
-      await handler?.({ uuid: 'some-block-uuid' });
-
-      expect(dbZh.uiMessages.length).toBe(1);
-      expect(dbZh.uiMessages[0]?.status).toBe('warning');
-      expect(dbZh.uiMessages[0]?.content).toContain('初始化');
-      expect(initZh.controller.getSnapshot().uiSurface).toEqual({
-        kind: 'panel',
-        initialTab: 'schema',
-      });
+      expect(dbZh.slashCommands.get('import from readwise')).toBeUndefined();
+      expect(dbZh.slashCommands.get('import from zotero')).toBeUndefined();
+      const resultZh = await initZh.controller.openImportPicker(
+        'readwise-reader',
+        'some-block-uuid',
+      );
+      expect(resultZh.ok).toBe(false);
+      if (!resultZh.ok) {
+        expect(resultZh.reason).toBe('not_initialized');
+        expect(resultZh.message).toContain('初始化');
+      }
     } finally {
       await initZh.controller.dispose();
     }
