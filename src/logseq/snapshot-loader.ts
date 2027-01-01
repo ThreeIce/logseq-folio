@@ -5,13 +5,18 @@ import type {
   ReferencePageIdentity,
   SourceId,
 } from '../domain/types';
-import { LogseqSdk, type LogseqSdkError, trySdkPromise } from './logseq-sdk';
 import {
-  ANCHORED_REFERENCE_INDEX_QUERY,
-  Q1_SCHEMA_QUERY,
-  Q3_ALL_PAGES_QUERY,
-  Q4_PAGE_TAGS_QUERY,
-  buildManagedEntitiesQuery,
+  getActiveAllProperties,
+  getActiveAllTags,
+  runActiveDatascriptQuery,
+} from './active-graph';
+import type { LogseqSdk, LogseqSdkError } from './logseq-sdk';
+import {
+  ANCHORED_REFERENCE_INDEX_ACTIVE_QUERY,
+  Q1_SCHEMA_ACTIVE_QUERY,
+  Q3_ALL_PAGES_ACTIVE_QUERY,
+  Q4_PAGE_TAGS_ACTIVE_QUERY,
+  buildManagedEntitiesActiveQuery,
   parseAnchoredReferenceIndex,
   parseGraphSnapshot,
   parseSchemaCatalog,
@@ -19,14 +24,11 @@ import {
 
 export function loadSchemaCatalog(): Effect.Effect<GraphSchemaCatalog, LogseqSdkError, LogseqSdk> {
   return Effect.gen(function* () {
-    const sdk = yield* LogseqSdk;
     const [rawAllProps, rawAllTags, rawQ1] = yield* Effect.all(
       [
-        trySdkPromise('Editor.getAllProperties', () => sdk.Editor.getAllProperties()),
-        trySdkPromise('Editor.getAllTags', () => sdk.Editor.getAllTags()),
-        trySdkPromise('DB.datascriptQuery(Q1)', () =>
-          sdk.DB.datascriptQuery<unknown>(Q1_SCHEMA_QUERY),
-        ),
+        getActiveAllProperties(),
+        getActiveAllTags(),
+        runActiveDatascriptQuery<unknown>('DB.datascriptQuery(Q1)', Q1_SCHEMA_ACTIVE_QUERY),
       ],
       { concurrency: 'unbounded' },
     );
@@ -39,19 +41,14 @@ export function loadGraphSnapshot(
   activePropIdents: readonly string[],
 ): Effect.Effect<GraphSnapshot, LogseqSdkError, LogseqSdk> {
   return Effect.gen(function* () {
-    const sdk = yield* LogseqSdk;
     const schema = yield* loadSchemaCatalog();
 
-    const q2Query = buildManagedEntitiesQuery(activePropIdents, schema);
+    const q2Query = buildManagedEntitiesActiveQuery(activePropIdents, schema);
     const [rawQ2, rawQ3, rawQ4] = yield* Effect.all(
       [
-        trySdkPromise('DB.datascriptQuery(Q2)', () => sdk.DB.datascriptQuery<unknown>(q2Query)),
-        trySdkPromise('DB.datascriptQuery(Q3)', () =>
-          sdk.DB.datascriptQuery<unknown>(Q3_ALL_PAGES_QUERY),
-        ),
-        trySdkPromise('DB.datascriptQuery(Q4)', () =>
-          sdk.DB.datascriptQuery<unknown>(Q4_PAGE_TAGS_QUERY),
-        ),
+        runActiveDatascriptQuery<unknown>('DB.datascriptQuery(Q2)', q2Query),
+        runActiveDatascriptQuery<unknown>('DB.datascriptQuery(Q3)', Q3_ALL_PAGES_ACTIVE_QUERY),
+        runActiveDatascriptQuery<unknown>('DB.datascriptQuery(Q4)', Q4_PAGE_TAGS_ACTIVE_QUERY),
       ],
       { concurrency: 'unbounded' },
     );
@@ -64,9 +61,9 @@ export function loadAnchoredReferenceIndex(
   sourceId: SourceId = 'readwise-reader',
 ): Effect.Effect<ReadonlyMap<string, ReferencePageIdentity>, LogseqSdkError, LogseqSdk> {
   return Effect.gen(function* () {
-    const sdk = yield* LogseqSdk;
-    const rawRows = yield* trySdkPromise('DB.datascriptQuery(anchoredReferenceIndex)', () =>
-      sdk.DB.datascriptQuery<unknown>(ANCHORED_REFERENCE_INDEX_QUERY),
+    const rawRows = yield* runActiveDatascriptQuery<unknown>(
+      'DB.datascriptQuery(anchoredReferenceIndex)',
+      ANCHORED_REFERENCE_INDEX_ACTIVE_QUERY,
     );
     return parseAnchoredReferenceIndex(rawRows, sourceId);
   });

@@ -643,6 +643,9 @@ describe('snapshot-loader', () => {
           }
           if (query.includes(INTERNAL_PROPS.sourceAnchors.ident)) {
             expect(query).toContain('(not [?e :logseq.property/deleted-at _])');
+            expect(query).toContain(
+              '(not-join [?e] [?e :block/page ?recycledParentPage] [?recycledParentPage :logseq.property/deleted-at _])',
+            );
             expect(query).toContain('{:block/page [:db/id :logseq.property/deleted-at]}');
             return [
               [
@@ -703,5 +706,97 @@ describe('snapshot-loader', () => {
     expect(snapshot.duplicatePagesByAnchor?.size).toBe(0);
     expect(snapshot.managedBlocksBySourceAnchor.get('zotero:highlight:H1')?.entityId).toBe(20);
     expect(snapshot.duplicateBlocksByAnchor?.size).toBe(0);
+  });
+
+  it('excludes recycled properties and tags from schema catalog and adds recycle-bin guards to Q1, Q4, and anchored index', async () => {
+    const queries: string[] = [];
+    const sdk = {
+      Editor: {
+        getAllProperties: vi.fn(async () => [
+          {
+            id: 1,
+            uuid: 'p-live',
+            ident: ':user.property/live',
+            title: 'Live Prop',
+          },
+          {
+            id: 2,
+            uuid: 'p-recycled-in-q1',
+            ident: ':user.property/recycled-q1',
+            title: 'Recycled In Q1',
+          },
+          {
+            id: 3,
+            uuid: 'p-recycled-sdk',
+            ident: ':user.property/recycled-sdk',
+            title: 'Recycled SDK',
+            ':logseq.property/deleted-at': 1798784992558,
+          },
+        ]),
+        getAllTags: vi.fn(async () => [
+          {
+            id: 10,
+            uuid: 't-live',
+            ident: ':user.class/Live',
+            title: 'Live Tag',
+          },
+          {
+            id: 11,
+            uuid: 't-recycled-in-q1',
+            ident: ':user.class/RecycledQ1',
+            title: 'Recycled Q1 Tag',
+          },
+        ]),
+      },
+      DB: {
+        datascriptQuery: vi.fn(async (query: string) => {
+          queries.push(query);
+          if (query.includes(BUILTIN_CLASS_IDENTS.property)) {
+            expect(query).toContain(':logseq.property/deleted-at');
+            return [
+              [
+                {
+                  ':db/id': 2,
+                  ':db/ident': ':user.property/recycled-q1',
+                  ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.property }],
+                  ':logseq.property/deleted-at': 1798784992558,
+                },
+              ],
+              [
+                {
+                  ':db/id': 11,
+                  ':db/ident': ':user.class/RecycledQ1',
+                  ':block/tags': [{ ':db/ident': BUILTIN_CLASS_IDENTS.tag }],
+                  ':logseq.property/deleted-at': 1798784992558,
+                },
+              ],
+            ];
+          }
+          if (query.includes('?tagIdent')) {
+            expect(query).toContain('(not [?p :logseq.property/deleted-at _])');
+          }
+          return [];
+        }),
+      },
+    } as unknown as ILSPluginUser;
+
+    const snapshot = await runEffect(loadGraphSnapshot([]), LogseqSdk.layer(sdk));
+    expect(snapshot.schema.propertiesByIdent.has(':user.property/live')).toBe(true);
+    expect(snapshot.schema.propertiesByIdent.has(':user.property/recycled-q1')).toBe(false);
+    expect(snapshot.schema.propertiesByIdent.has(':user.property/recycled-sdk')).toBe(false);
+    expect(snapshot.schema.tagsByIdent.has(':user.class/Live')).toBe(true);
+    expect(snapshot.schema.tagsByIdent.has(':user.class/RecycledQ1')).toBe(false);
+
+    const indexQueries: string[] = [];
+    const indexSdk = {
+      DB: {
+        datascriptQuery: vi.fn(async (query: string) => {
+          indexQueries.push(query);
+          return [];
+        }),
+      },
+    } as unknown as ILSPluginUser;
+    await runEffect(loadAnchoredReferenceIndex(), LogseqSdk.layer(indexSdk));
+    expect(indexQueries[0]).toContain('(not [?p :logseq.property/deleted-at _])');
   });
 });

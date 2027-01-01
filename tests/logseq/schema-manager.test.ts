@@ -649,4 +649,69 @@ describe('schema-manager', () => {
       target: { mode: 'default', defaultKey: 'tags', resolvedIdent: DEFAULT_PROP_TARGETS.tags.ident },
     });
   });
+
+  it('ignores recycled properties and tags when checking existing schema via SDK', async () => {
+    const upsertProperty = vi.fn(async (key: string) => ({
+      id: 901,
+      ident: `:plugin.property.logseq-folio/${key}`,
+      uuid: `fresh-prop-${key}`,
+    }));
+    const createTag = vi.fn(async (name: string) => ({
+      id: 902,
+      uuid: `fresh-tag-${name}`,
+      ident: `:plugin.class.logseq-folio/${name}`,
+      title: name,
+    }));
+    const sdk = {
+      Editor: {
+        getProperty: vi.fn(async (key: string) =>
+          key === 'title'
+            ? {
+                id: 10,
+                uuid: 'recycled-title-prop',
+                ident: DEFAULT_PROP_TARGETS.title.ident,
+                title: 'Title',
+                ':logseq.property/deleted-at': 1798784992558,
+              }
+            : null,
+        ),
+        upsertProperty,
+        updateBlock: vi.fn(async () => undefined),
+        upsertBlockProperty: vi.fn(async () => undefined),
+        getTag: vi.fn(async (ident: string) =>
+          ident === TAG_SPECS.reference.defaultIdent
+            ? {
+                id: 20,
+                uuid: 'recycled-ref-tag',
+                ident: TAG_SPECS.reference.defaultIdent,
+                title: 'Reference',
+                properties: { ':logseq.property/deleted-at': 1798784992558 },
+              }
+            : null,
+        ),
+        createTag,
+      },
+    } as unknown as ILSPluginUser;
+
+    const base = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
+    const tags = { ...base.bindings.tags };
+    for (const slot of PUBLIC_TAG_SLOTS) {
+      tags[slot] = { enabled: slot === 'reference', target: { mode: 'default' } };
+    }
+    const props = { ...base.bindings.props };
+    for (const slot of PUBLIC_PROP_SLOTS) {
+      props[slot] = {
+        enabled: slot === 'title',
+        target: { mode: 'default', defaultKey: PROP_SPECS[slot].defaultKey },
+      };
+    }
+
+    const result = await runEffect(
+      provisionSchemaAndMounts({ ...base, bindings: { ...base.bindings, tags, props } }, emptyCatalog()),
+      LogseqSdk.layer(sdk),
+    );
+    expect(upsertProperty.mock.calls.map((c) => c[0])).toContain('title');
+    expect(createTag).toHaveBeenCalledWith('Reference');
+    expect(result.createdCount).toBe(4 + 1 + 1);
+  });
 });

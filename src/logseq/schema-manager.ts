@@ -22,6 +22,7 @@ import type {
   PublicTagSlot,
   SnapshotPropertySchema,
 } from '../domain/types';
+import { getActiveProperty, getActiveTag } from './active-graph';
 import { LogseqSdk, type LogseqSdkError, trySdkPromise } from './logseq-sdk';
 
 export class SchemaManagerError extends Schema.TaggedError<SchemaManagerError>()(
@@ -94,9 +95,7 @@ export function ensureInternalProperty(
     }
 
     const sdk = yield* LogseqSdk;
-    const existing = yield* trySdkPromise('Editor.getProperty', () =>
-      sdk.Editor.getProperty(spec.key),
-    );
+    const existing = yield* getActiveProperty(spec.key);
     if (existing) {
       return {
         created: false,
@@ -116,9 +115,7 @@ export function ensureInternalProperty(
 
     let ident = readIdentFromEntity(created);
     if (ident === null) {
-      const refetched = yield* trySdkPromise('Editor.getProperty', () =>
-        sdk.Editor.getProperty(spec.key),
-      );
+      const refetched = yield* getActiveProperty(spec.key);
       ident = readIdentFromEntity(refetched);
     }
 
@@ -245,9 +242,7 @@ export function provisionSchemaAndMounts(
         continue;
       }
 
-      const fromSdk = yield* trySdkPromise('Editor.getProperty', () =>
-        sdk.Editor.getProperty(targetSpec.key),
-      );
+      const fromSdk = yield* getActiveProperty(targetSpec.key);
       if (fromSdk) {
         const resolvedIdent = readIdentFromEntity(fromSdk) ?? targetSpec.ident;
         const entry: SnapshotPropertySchema = {
@@ -284,9 +279,7 @@ export function provisionSchemaAndMounts(
       let actualIdent = readIdentFromEntity(created);
       let actualUuid = readUuidFromEntity(created);
       if (actualIdent === null || actualUuid.length === 0) {
-        const fetched = yield* trySdkPromise('Editor.getProperty', () =>
-          sdk.Editor.getProperty(targetSpec.key),
-        );
+        const fetched = yield* getActiveProperty(targetSpec.key);
         if (fetched) {
           actualIdent = actualIdent ?? readIdentFromEntity(fetched);
           actualUuid = actualUuid || fetched.uuid;
@@ -347,9 +340,7 @@ export function provisionSchemaAndMounts(
         continue;
       }
 
-      const fetchedTag = yield* trySdkPromise('Editor.getTag', () =>
-        sdk.Editor.getTag(candidateIdent),
-      );
+      const fetchedTag = yield* getActiveTag(candidateIdent);
       if (fetchedTag) {
         const resolvedIdent = readIdentFromEntity(fetchedTag) ?? candidateIdent;
         tagsByIdent.set(resolvedIdent, {

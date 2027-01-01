@@ -22,6 +22,14 @@ import type {
   SourceId,
 } from '../domain/types';
 import {
+  type ActiveDatalogQuery,
+  buildActiveEntityQuery,
+  buildActivePageQuery,
+  isActivePulledEntity,
+  isRecycledRecord,
+  markSchemaCatalogQuery,
+} from './active-graph';
+import {
   decodeDateTimeValue,
   decodeJsonPropertyValue,
   extractEntityIds,
@@ -32,7 +40,7 @@ import {
 
 type RawRecord = Record<string, unknown>;
 
-export const Q1_SCHEMA_QUERY = `[:find (pull ?e [
+export const Q1_SCHEMA_ACTIVE_QUERY: ActiveDatalogQuery = markSchemaCatalogQuery(`[:find (pull ?e [
   :db/id
   :db/ident
   :block/uuid
@@ -44,6 +52,7 @@ export const Q1_SCHEMA_QUERY = `[:find (pull ?e [
   :logseq.property/built-in?
   :logseq.property/hide?
   :logseq.property/hide-empty-value
+  :logseq.property/deleted-at
   {:logseq.property/classes [:db/id :db/ident]}
   {:logseq.property.class/extends [:db/id :db/ident]}
   {:logseq.property.class/properties [:db/id :db/ident]}
@@ -52,22 +61,29 @@ export const Q1_SCHEMA_QUERY = `[:find (pull ?e [
 (or
   [?t :db/ident ${BUILTIN_CLASS_IDENTS.property}]
   [?t :db/ident ${BUILTIN_CLASS_IDENTS.tag}])
-[?e :block/tags ?t]]`;
+[?e :block/tags ?t]]`);
 
-export const Q3_ALL_PAGES_QUERY = `[:find (pull ?p [:db/id :block/uuid :block/title :block/journal-day :logseq.property/alias :block/parent :logseq.property/built-in? :logseq.property/deleted-at])
-:where
-[?t :db/ident ${BUILTIN_CLASS_IDENTS.page}]
-[?p :block/tags ?t]
-(not [?p :logseq.property/deleted-at _])]`;
+export const Q1_SCHEMA_QUERY = Q1_SCHEMA_ACTIVE_QUERY.query;
 
-export const Q4_PAGE_TAGS_QUERY = `[:find ?p ?tagIdent
-:where
-[?t :db/ident ${BUILTIN_CLASS_IDENTS.page}]
-[?p :block/tags ?t]
-[?p :block/tags ?tag]
-[?tag :db/ident ?tagIdent]]`;
+export const Q3_ALL_PAGES_ACTIVE_QUERY: ActiveDatalogQuery = buildActivePageQuery({
+  findClause:
+    '(pull ?p [:db/id :block/uuid :block/title :block/journal-day :logseq.property/alias :block/parent :logseq.property/built-in? :logseq.property/deleted-at])',
+  pageVar: '?p',
+  whereBody: `[?t :db/ident ${BUILTIN_CLASS_IDENTS.page}]\n[?p :block/tags ?t]`,
+});
 
-export const ANCHORED_REFERENCE_INDEX_QUERY = `[:find (pull ?p [
+export const Q3_ALL_PAGES_QUERY = Q3_ALL_PAGES_ACTIVE_QUERY.query;
+
+export const Q4_PAGE_TAGS_ACTIVE_QUERY: ActiveDatalogQuery = buildActivePageQuery({
+  findClause: '?p ?tagIdent',
+  pageVar: '?p',
+  whereBody: `[?t :db/ident ${BUILTIN_CLASS_IDENTS.page}]\n[?p :block/tags ?t]\n[?p :block/tags ?tag]\n[?tag :db/ident ?tagIdent]`,
+});
+
+export const Q4_PAGE_TAGS_QUERY = Q4_PAGE_TAGS_ACTIVE_QUERY.query;
+
+export const ANCHORED_REFERENCE_INDEX_ACTIVE_QUERY: ActiveDatalogQuery = buildActivePageQuery({
+  findClause: `(pull ?p [
   :db/id
   :block/uuid
   :block/title
@@ -75,22 +91,17 @@ export const ANCHORED_REFERENCE_INDEX_QUERY = `[:find (pull ?p [
   :logseq.property/created-at
   :logseq.property/deleted-at
   {${INTERNAL_PROPS.sourceAnchors.ident} [:db/id :block/title :block/content]}
-])
-:where
-[?t :db/ident ${BUILTIN_CLASS_IDENTS.page}]
-[?p :block/tags ?t]
-[?p ${INTERNAL_PROPS.sourceAnchors.ident} _]
-(not [?p :logseq.property/deleted-at _])]`;
+])`,
+  pageVar: '?p',
+  whereBody: `[?t :db/ident ${BUILTIN_CLASS_IDENTS.page}]\n[?p :block/tags ?t]\n[?p ${INTERNAL_PROPS.sourceAnchors.ident} _]`,
+});
+
+export const ANCHORED_REFERENCE_INDEX_QUERY = ANCHORED_REFERENCE_INDEX_ACTIVE_QUERY.query;
 
 const SAFE_DATALOG_ATTR_PATTERN = /^:[A-Za-z0-9._/+*-]+$/;
 
 function isPlainRecord(value: unknown): value is RawRecord {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function isRecycledRecord(record: RawRecord | undefined): boolean {
-  const deletedAt = readAttr(record, ':logseq.property/deleted-at', 'deleted-at', 'deletedAt');
-  return deletedAt !== undefined && deletedAt !== null;
 }
 
 function stripLeadingColon(key: string): string {
@@ -324,10 +335,10 @@ function formatPullAttr(ident: string, schema: GraphSchemaCatalog): string {
   return ident;
 }
 
-export function buildManagedEntitiesQuery(
+export function buildManagedEntitiesActiveQuery(
   activePropIdents: readonly string[],
   schema: GraphSchemaCatalog,
-): string {
+): ActiveDatalogQuery {
   const baseAttrs: string[] = [
     ':db/id',
     ':block/uuid',
@@ -363,13 +374,21 @@ export function buildManagedEntitiesQuery(
     ...propIdents.map((ident) => formatPullAttr(ident, schema)),
   ];
 
-  return `[:find (pull ?e [${pullSpec.join(' ')}])
-:where
-(or
+  return buildActiveEntityQuery({
+    findClause: `(pull ?e [${pullSpec.join(' ')}])`,
+    entityVar: '?e',
+    whereBody: `(or
   [?e ${INTERNAL_PROPS.config.ident} _]
   [?e ${INTERNAL_PROPS.sourceAnchors.ident} _]
-  [?e ${INTERNAL_PROPS.containerRole.ident} _])
-(not [?e :logseq.property/deleted-at _])]`;
+  [?e ${INTERNAL_PROPS.containerRole.ident} _])`,
+  });
+}
+
+export function buildManagedEntitiesQuery(
+  activePropIdents: readonly string[],
+  schema: GraphSchemaCatalog,
+): string {
+  return buildManagedEntitiesActiveQuery(activePropIdents, schema).query;
 }
 
 function expandAncestorTags(
@@ -555,6 +574,8 @@ export function parseSchemaCatalog(
   const identByEntityId = new Map<number, string>();
   const pulledByEntityId = new Map<number, RawRecord>();
   const pulledByIdent = new Map<string, RawRecord>();
+  const recycledEntityIds = new Set<number>();
+  const recycledIdents = new Set<string>();
 
   collectEntityIdentHints(allProps, identByEntityId);
   collectEntityIdentHints(allTags, identByEntityId);
@@ -562,6 +583,15 @@ export function parseSchemaCatalog(
   for (const row of pulledRows) {
     const id = readEntityId(row);
     const ident = normalizeKeywordIdent(readAttr(row, ':db/ident', ':block/ident', 'ident'));
+    if (isRecycledRecord(row)) {
+      if (id !== null) {
+        recycledEntityIds.add(id);
+      }
+      if (ident !== null) {
+        recycledIdents.add(ident);
+      }
+      continue;
+    }
     if (id !== null) {
       pulledByEntityId.set(id, row);
       if (ident !== null) {
@@ -659,6 +689,13 @@ export function parseSchemaCatalog(
 
   for (const prop of allProps) {
     const ident = normalizeKeywordIdent(prop.ident);
+    if (
+      isRecycledRecord(prop) ||
+      recycledEntityIds.has(prop.id) ||
+      (ident !== null && recycledIdents.has(ident))
+    ) {
+      continue;
+    }
     const pulled =
       pulledByEntityId.get(prop.id) ?? (ident !== null ? pulledByIdent.get(ident) : undefined);
     registerProperty(prop, pulled);
@@ -711,12 +748,22 @@ export function parseSchemaCatalog(
 
   for (const tag of allTags) {
     const ident = normalizeKeywordIdent(tag.ident);
+    if (
+      isRecycledRecord(tag) ||
+      recycledEntityIds.has(tag.id) ||
+      (ident !== null && recycledIdents.has(ident))
+    ) {
+      continue;
+    }
     const pulled =
       pulledByEntityId.get(tag.id) ?? (ident !== null ? pulledByIdent.get(ident) : undefined);
     registerTag(tag, pulled);
   }
 
   for (const row of pulledRows) {
+    if (isRecycledRecord(row)) {
+      continue;
+    }
     const id = readEntityId(row);
     const ident = normalizeKeywordIdent(readAttr(row, ':db/ident', ':block/ident', 'ident'));
     if (ident === null) {
@@ -919,13 +966,10 @@ export function parseGraphSnapshot(
   const containerCandidates: SnapshotContainerBlock[] = [];
 
   for (const row of managedRows) {
-    if (isRecycledRecord(row)) {
+    if (!isActivePulledEntity(row)) {
       continue;
     }
     const rawBlockPage = readAttr(row, ':block/page', 'page');
-    if (isPlainRecord(rawBlockPage) && isRecycledRecord(rawBlockPage)) {
-      continue;
-    }
     const entityId = readEntityId(row);
     if (entityId === null) {
       continue;

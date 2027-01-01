@@ -53,6 +53,53 @@ export default tseslint.config(
     },
   },
   {
+    files: ['src/**/*.{ts,tsx}'],
+    ignores: ['src/logseq/active-graph.ts', 'src/dev/**'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: "CallExpression[callee.property.name='datascriptQuery']",
+          message:
+            'Use runActiveDatascriptQuery from src/logseq/active-graph.ts instead of calling datascriptQuery directly.',
+        },
+        {
+          selector: "CallExpression[callee.property.name='customQuery']",
+          message: 'Use src/logseq/active-graph.ts instead of calling customQuery directly.',
+        },
+        {
+          selector: "MemberExpression[object.property.name='DB'][property.name='q']",
+          message: 'Use src/logseq/active-graph.ts instead of accessing DB.q directly.',
+        },
+        {
+          selector: "CallExpression[callee.property.name='getPage']",
+          message:
+            'Use getActivePage (or hasAnyPageTitleIncludingRecycled) from src/logseq/active-graph.ts instead of calling getPage directly.',
+        },
+        {
+          selector: "CallExpression[callee.property.name='getProperty']",
+          message:
+            'Use getActiveProperty from src/logseq/active-graph.ts instead of calling getProperty directly.',
+        },
+        {
+          selector: "CallExpression[callee.property.name='getTag']",
+          message:
+            'Use getActiveTag from src/logseq/active-graph.ts instead of calling getTag directly.',
+        },
+        {
+          selector: "CallExpression[callee.property.name='getAllProperties']",
+          message:
+            'Use getActiveAllProperties from src/logseq/active-graph.ts instead of calling getAllProperties directly.',
+        },
+        {
+          selector: "CallExpression[callee.property.name='getAllTags']",
+          message:
+            'Use getActiveAllTags from src/logseq/active-graph.ts instead of calling getAllTags directly.',
+        },
+      ],
+    },
+  },
+  {
     files: [
       'src/runtime/**/*.ts',
       'src/catalog/**/*.ts',

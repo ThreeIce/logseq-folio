@@ -11,6 +11,7 @@ import type {
   PropValueType,
   SourceId,
 } from '../domain/types';
+import { findExistingUuids } from './active-graph';
 import {
   encodeDateTimeValue,
   extractEntityIds,
@@ -428,6 +429,37 @@ function applyBlockContentMetadata(
   });
 }
 
+function collectPlannedCustomUuids(plan: DocumentMutationPlan): readonly string[] {
+  const uuids: string[] = [];
+  const seen = new Set<string>();
+  const record = (raw: string | undefined): void => {
+    if (!raw) {
+      return;
+    }
+    const key = raw.trim().toLowerCase();
+    if (key.length > 0 && !seen.has(key)) {
+      seen.add(key);
+      uuids.push(raw);
+    }
+  };
+  const visitNodes = (nodes: readonly PlannedBlockNode[]): void => {
+    for (const node of nodes) {
+      record(node.customUuid);
+      if (node.children.length > 0) {
+        visitNodes(node.children);
+      }
+    }
+  };
+  for (const op of plan.ops) {
+    if (op.kind === 'create-reference-page') {
+      record(op.customUuid);
+    } else if (op.kind === 'insert-block-tree') {
+      visitNodes(op.nodes);
+    }
+  }
+  return uuids;
+}
+
 function insertBlockNodes(
   parentUuid: string,
   position: 'first' | 'last',
@@ -436,6 +468,7 @@ function insertBlockNodes(
   tempRefs: Map<string, ResolvedTempRef>,
   counters: MutableExecutionCounters,
   batchThreshold: number,
+  collidingUuids: ReadonlySet<string>,
 ): Effect.Effect<void, MutationStepError, LogseqSdk> {
   return Effect.gen(function* () {
     if (nodes.length === 0) {
@@ -505,11 +538,15 @@ function insertBlockNodes(
           titlePreview: truncatePreview(node.title),
         }),
         async () => {
-          const entity = await sdk.Editor.insertBlock(parentUuid, node.title, {
-            customUUID: node.customUuid,
-            sibling: false,
-            before: position === 'first',
-          });
+          const omitCustomUuid =
+            node.customUuid.length === 0 || collidingUuids.has(node.customUuid.toLowerCase());
+          const entity = await sdk.Editor.insertBlock(
+            parentUuid,
+            node.title,
+            omitCustomUuid
+              ? { sibling: false, before: position === 'first' }
+              : { customUUID: node.customUuid, sibling: false, before: position === 'first' },
+          );
           if (!entity) {
             throw new Error(`insertBlock returned null for tempId "${node.tempId}"`);
           }
@@ -532,6 +569,7 @@ function insertBlockNodes(
           tempRefs,
           counters,
           batchThreshold,
+          collidingUuids,
         );
       }
     }
@@ -596,6 +634,19 @@ export function executeDocumentMutationPlan(
 
     const sdk = yield* LogseqSdk;
     const batchThreshold = ctx.batchThreshold ?? DEFAULT_BATCH_THRESHOLD;
+    const plannedUuids = collectPlannedCustomUuids(plan);
+    const collidingUuids =
+      plannedUuids.length > 0
+        ? yield* findExistingUuids(plannedUuids).pipe(
+            Effect.mapError((err) =>
+              makeMutationStepError(
+                'check-existing-uuids',
+                { count: plannedUuids.length },
+                err.cause,
+              ),
+            ),
+          )
+        : new Set<string>();
     const counters: MutableExecutionCounters = {
       writeCalls: 0,
       createdPages: 0,
@@ -655,10 +706,15 @@ export function executeDocumentMutationPlan(
               titlePreview: truncatePreview(op.title),
             }),
             async () => {
-              const created = await sdk.Editor.createPage(op.title, undefined, {
-                customUUID: op.customUuid,
-                redirect: false,
-              });
+              const omitCustomUuid =
+                op.customUuid.length === 0 || collidingUuids.has(op.customUuid.toLowerCase());
+              const created = await sdk.Editor.createPage(
+                op.title,
+                undefined,
+                omitCustomUuid
+                  ? { redirect: false }
+                  : { customUUID: op.customUuid, redirect: false },
+              );
               if (!created) {
                 throw new Error(`createPage returned null for reference page "${op.title}"`);
               }
@@ -735,6 +791,7 @@ export function executeDocumentMutationPlan(
             tempRefs,
             counters,
             batchThreshold,
+            collidingUuids,
           );
           break;
         }

@@ -163,4 +163,63 @@ describe('config-page-repo', () => {
       serializeGraphSharedConfig(config),
     );
   });
+
+  it('ignores soft-deleted config pages when finding and saving, while avoiding titles held in recycle bin', async () => {
+    const config = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
+    const serialized = serializeGraphSharedConfig(config);
+    const queries: string[] = [];
+
+    const createPage = vi.fn(async (title: string) => ({
+      id: 70,
+      uuid: 'new-active-cfg-uuid',
+      title,
+    }) as unknown as PageEntity);
+    const sdk = {
+      DB: {
+        datascriptQuery: vi.fn(async (query: string) => {
+          queries.push(query);
+          return [
+            [
+              {
+                ':db/id': 15,
+                ':block/uuid': 'cfg-recycled',
+                ':block/title': DEFAULT_CONFIG_PAGE_TITLE,
+                ':logseq.property/deleted-at': 1798784992558,
+                [INTERNAL_PROPS.config.ident]: serialized,
+              },
+            ],
+          ];
+        }),
+      },
+      Editor: {
+        getProperty: vi.fn(async () => ({ id: 50, ident: INTERNAL_PROPS.config.ident })),
+        getPage: vi.fn(async (nameOrUuid: string) => {
+          if (nameOrUuid === 'cfg-recycled' || nameOrUuid === DEFAULT_CONFIG_PAGE_TITLE) {
+            return {
+              id: 15,
+              uuid: 'cfg-recycled',
+              title: DEFAULT_CONFIG_PAGE_TITLE,
+              properties: { ':logseq.property/deleted-at': 1798784992558 },
+            } as unknown as PageEntity;
+          }
+          return null;
+        }),
+        createPage,
+        insertBlock: vi.fn(async () => ({ id: 71, uuid: 'notice-uuid' })),
+        upsertBlockProperty: vi.fn(async () => undefined),
+      },
+    } as unknown as ILSPluginUser;
+
+    const found = await runEffect(findConfigPage(), LogseqSdk.layer(sdk));
+    expect(found).toBeNull();
+    expect(queries[0]).toContain('(not [?p :logseq.property/deleted-at _])');
+
+    const saved = await runEffect(saveSharedConfig(config, 'cfg-recycled'), LogseqSdk.layer(sdk));
+    expect(saved.created).toBe(true);
+    expect(saved.pageUuid).toBe('new-active-cfg-uuid');
+    expect(saved.title).toBe(`${DEFAULT_CONFIG_PAGE_TITLE} (1)`);
+    expect(createPage).toHaveBeenCalledWith(`${DEFAULT_CONFIG_PAGE_TITLE} (1)`, undefined, {
+      redirect: false,
+    });
+  });
 });

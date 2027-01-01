@@ -8,15 +8,24 @@ import {
 import { INTERNAL_PROPS } from '../domain/schema-specs';
 import { getMessages } from '../i18n/dictionary';
 import { DEFAULT_LOCALE, type SupportedLocale } from '../i18n/locale';
+import {
+  buildActivePageQuery,
+  getActivePage,
+  hasAnyPageTitleIncludingRecycled,
+  isRecycledRecord,
+  runActiveDatascriptQuery,
+} from './active-graph';
 import { decodeJsonPropertyValue } from './codecs';
 import { LogseqSdk, type LogseqSdkError, trySdkPromise } from './logseq-sdk';
 import { ensureInternalProperty } from './schema-manager';
 
 export const DEFAULT_CONFIG_PAGE_TITLE = 'Logseq Folio Config';
 
-const FIND_CONFIG_PAGE_QUERY = `[:find (pull ?p [:db/id :block/uuid :block/title :block/created-at :logseq.property/created-at ${INTERNAL_PROPS.config.ident}])
-:where
-[?p ${INTERNAL_PROPS.config.ident} _]]`;
+const FIND_CONFIG_PAGE_ACTIVE_QUERY = buildActivePageQuery({
+  findClause: `(pull ?p [:db/id :block/uuid :block/title :block/created-at :logseq.property/created-at :logseq.property/deleted-at ${INTERNAL_PROPS.config.ident}])`,
+  pageVar: '?p',
+  whereBody: `[?p ${INTERNAL_PROPS.config.ident} _]`,
+});
 
 export class ConfigPageRepoError extends Schema.TaggedError<ConfigPageRepoError>()(
   'ConfigPageRepoError',
@@ -101,9 +110,9 @@ function readUuid(record: RawRecord): string {
 
 export function findConfigPage(): Effect.Effect<ConfigPageRecord | null, LogseqSdkError, LogseqSdk> {
   return Effect.gen(function* () {
-    const sdk = yield* LogseqSdk;
-    const rows = yield* trySdkPromise('DB.datascriptQuery(findConfigPage)', () =>
-      sdk.DB.datascriptQuery<unknown>(FIND_CONFIG_PAGE_QUERY),
+    const rows = yield* runActiveDatascriptQuery<unknown>(
+      'DB.datascriptQuery(findConfigPage)',
+      FIND_CONFIG_PAGE_ACTIVE_QUERY,
     );
     if (!Array.isArray(rows) || rows.length === 0) {
       return null;
@@ -120,7 +129,7 @@ export function findConfigPage(): Effect.Effect<ConfigPageRecord | null, LogseqS
     const candidates: Candidate[] = [];
     for (const row of rows) {
       const record = Array.isArray(row) ? row[0] : row;
-      if (!isPlainRecord(record)) {
+      if (!isPlainRecord(record) || isRecycledRecord(record)) {
         continue;
       }
       const rawId = readAttr(record, ':db/id', 'id');
@@ -225,17 +234,14 @@ export function loadSharedConfig(): Effect.Effect<
 
 function resolveAvailableConfigPageTitle(): Effect.Effect<string, LogseqSdkError, LogseqSdk> {
   return Effect.gen(function* () {
-    const sdk = yield* LogseqSdk;
-    const basePage = yield* trySdkPromise('Editor.getPage', () =>
-      sdk.Editor.getPage(DEFAULT_CONFIG_PAGE_TITLE),
-    );
-    if (!basePage) {
+    const baseExists = yield* hasAnyPageTitleIncludingRecycled(DEFAULT_CONFIG_PAGE_TITLE);
+    if (!baseExists) {
       return DEFAULT_CONFIG_PAGE_TITLE;
     }
     for (let i = 1; i <= 50; i += 1) {
       const candidate = `${DEFAULT_CONFIG_PAGE_TITLE} (${i})`;
-      const existing = yield* trySdkPromise('Editor.getPage', () => sdk.Editor.getPage(candidate));
-      if (!existing) {
+      const exists = yield* hasAnyPageTitleIncludingRecycled(candidate);
+      if (!exists) {
         return candidate;
       }
     }
@@ -261,9 +267,7 @@ export function saveSharedConfig(
     let created = false;
 
     if (existingPageUuid) {
-      const existingPage = yield* trySdkPromise('Editor.getPage', () =>
-        sdk.Editor.getPage(existingPageUuid),
-      );
+      const existingPage = yield* getActivePage(existingPageUuid);
       if (existingPage) {
         targetPageUuid = existingPage.uuid;
         targetPageEntityId = existingPage.id;
