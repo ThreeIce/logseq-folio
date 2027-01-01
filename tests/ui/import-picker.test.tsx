@@ -135,6 +135,7 @@ function createFakePickerController(options: {
     uiSurface: { kind: 'import_picker', sourceId: activeSourceId, editorContext: null },
     activeMainOp: null,
     zoteroMigration: { status: 'idle', progress: null, lastReport: null },
+    legacySchemaCleanup: { status: 'idle', lastReport: null },
   };
 
   const emit = (patch: Partial<ControllerSnapshot>) => {

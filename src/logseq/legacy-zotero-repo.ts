@@ -1,7 +1,15 @@
 import * as Effect from 'effect/Effect';
+import { redactError } from '../dev/redact';
 import { parseAnchorKey } from '../domain/anchors';
 import { BUILTIN_CLASS_IDENTS, INTERNAL_PROPS } from '../domain/schema-specs';
 import type { AnchorKey, GraphSchemaCatalog } from '../domain/types';
+import type {
+  LegacyRawReferenceEdge,
+  LegacySchemaAuditResult,
+  LegacySchemaCleanupFailure,
+  LegacySchemaCleanupMode,
+  LegacySchemaEntityInfo,
+} from '../migration/legacy-schema-audit';
 import type {
   LegacyChildBlockResidue,
   LegacyLocatorRawValues,
@@ -23,6 +31,7 @@ import {
   buildActiveEntityQuery,
   buildActivePageQuery,
   isActivePulledEntity,
+  markSchemaCatalogQuery,
   runActiveDatascriptQuery,
 } from './active-graph';
 import { extractEntityIds, extractStringArray, extractStringValue } from './codecs';
@@ -563,6 +572,653 @@ export function cleanupMigratedLegacyPage(
       removedChildPropCount,
       removedPageTagCount,
       removedPagePropCount,
+    };
+  });
+}
+
+const LEGACY_AUDIT_CHUNK_SIZE = 40;
+
+const CLASS_PROPERTIES_ATTR = ':logseq.property.class/properties';
+const CLASS_EXTENDS_ATTR = ':logseq.property.class/extends';
+const PROPERTY_CLASSES_ATTR = ':logseq.property/classes';
+
+const BARE_BLOCK_ATTR_TO_IDENT: Readonly<Record<string, string>> = {
+  page: ':block/page',
+  parent: ':block/parent',
+  refs: ':block/refs',
+  tags: ':block/tags',
+  left: ':block/left',
+  title: ':block/title',
+  uuid: ':block/uuid',
+  content: ':block/content',
+  'created-at': ':block/created-at',
+  'updated-at': ':block/updated-at',
+  'journal-day': ':block/journal-day',
+};
+
+const KNOWN_BUILTIN_REF_ATTR_IDENTS: readonly string[] = [
+  ':block/page',
+  ':block/parent',
+  ':block/refs',
+  ':block/tags',
+  ':block/left',
+  CLASS_PROPERTIES_ATTR,
+  CLASS_EXTENDS_ATTR,
+  PROPERTY_CLASSES_ATTR,
+  ':logseq.property/view-for',
+  ':logseq.property/created-from-property',
+];
+
+const REF_ATTRS_ACTIVE_QUERY = markSchemaCatalogQuery(
+  '[:find ?ident :where [?a :db/valueType :db.type/ref] [?a :db/ident ?ident]]',
+);
+
+function canonicalizeDatascriptAttrIdent(raw: unknown): string | null {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  const mapped = BARE_BLOCK_ATTR_TO_IDENT[trimmed];
+  if (mapped !== undefined) {
+    return mapped;
+  }
+  return normalizeLegacySchemaIdent(trimmed);
+}
+
+function chunkArray<T>(items: readonly T[], size: number): readonly (readonly T[])[] {
+  if (items.length <= size) {
+    return items.length === 0 ? [] : [items];
+  }
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+function readPageTitleFromPulled(record: RawRecord): string | null {
+  const blockPage = readAttr(record, ':block/page', 'page');
+  if (!isPlainRecord(blockPage)) {
+    return null;
+  }
+  return readString(blockPage, ':block/title', 'title');
+}
+
+export interface LegacyActivePropUsage {
+  readonly entityId: number;
+  readonly uuid: string;
+  readonly presentLegacyPropIdents: readonly string[];
+}
+
+export interface LegacyActiveTagUsage {
+  readonly entityId: number;
+  readonly uuid: string;
+  readonly tagEntityIds: readonly number[];
+}
+
+export interface SurvivingSchemaMountRawIds {
+  readonly entityId: number;
+  readonly uuid: string;
+  readonly ident: string | null;
+  readonly propertyEntityIds?: readonly number[];
+  readonly extendsEntityIds?: readonly number[];
+  readonly classEntityIds?: readonly number[];
+}
+
+export interface LegacySchemaReferenceData {
+  readonly rawEdges: readonly LegacyRawReferenceEdge[];
+  readonly propUsages: readonly LegacyActivePropUsage[];
+  readonly tagUsages: readonly LegacyActiveTagUsage[];
+  readonly schemaMountsByEntityId: ReadonlyMap<number, SurvivingSchemaMountRawIds>;
+}
+
+interface MutableSchemaMount {
+  readonly entityId: number;
+  readonly uuid: string;
+  readonly ident: string | null;
+  propertyEntityIds?: readonly number[];
+  extendsEntityIds?: readonly number[];
+  classEntityIds?: readonly number[];
+}
+
+export function loadLegacySchemaReferenceData(
+  schema: GraphSchemaCatalog,
+  candidateItems: readonly LegacySchemaEntityInfo[],
+): Effect.Effect<LegacySchemaReferenceData, LogseqSdkError, LogseqSdk> {
+  return Effect.gen(function* () {
+    if (candidateItems.length === 0) {
+      return {
+        rawEdges: [],
+        propUsages: [],
+        tagUsages: [],
+        schemaMountsByEntityId: new Map<number, SurvivingSchemaMountRawIds>(),
+      };
+    }
+
+    const candidateById = new Map<number, LegacySchemaEntityInfo>();
+    const candidateTagIds = new Set<number>();
+    const candidateProps: LegacySchemaEntityInfo[] = [];
+
+    for (const item of candidateItems) {
+      if (!Number.isInteger(item.entityId) || item.entityId <= 0) {
+        continue;
+      }
+      candidateById.set(item.entityId, item);
+      if (item.kind === 'tag') {
+        candidateTagIds.add(item.entityId);
+      } else if (SAFE_DATALOG_ATTR_PATTERN.test(item.ident)) {
+        candidateProps.push(item);
+      }
+    }
+
+    if (candidateById.size === 0) {
+      return {
+        rawEdges: [],
+        propUsages: [],
+        tagUsages: [],
+        schemaMountsByEntityId: new Map<number, SurvivingSchemaMountRawIds>(),
+      };
+    }
+
+    const incomingChunks = chunkArray(Array.from(candidateById.values()), LEGACY_AUDIT_CHUNK_SIZE);
+    const propUsageChunks = chunkArray(candidateProps, LEGACY_AUDIT_CHUNK_SIZE);
+
+    const refAttrsEffect = runActiveDatascriptQuery<unknown>(
+      'DB.datascriptQuery(legacySchemaRefAttrs)',
+      REF_ATTRS_ACTIVE_QUERY,
+    );
+
+    const incomingEffects = incomingChunks.map((chunk, chunkIndex) => {
+      const targetClauses = chunk.map(
+        (item) => `(and [?e ?a ${item.entityId}] [(ground ${item.entityId}) ?target])`,
+      );
+      const whereBody =
+        chunk.length === 1
+          ? `[?e ?a ${chunk[0]!.entityId}]\n[(ground ${chunk[0]!.entityId}) ?target]`
+          : `(or\n  ${targetClauses.join('\n  ')})`;
+      const query = buildActiveEntityQuery({
+        findClause: `?target ?a (pull ?e [:db/id :db/ident :block/uuid :block/title :logseq.property/deleted-at {:block/page [:db/id :block/title :logseq.property/deleted-at]} {${CLASS_PROPERTIES_ATTR} [:db/id]} {${CLASS_EXTENDS_ATTR} [:db/id]} {${PROPERTY_CLASSES_ATTR} [:db/id]}])`,
+        entityVar: '?e',
+        whereBody,
+      });
+      return runActiveDatascriptQuery<unknown>(
+        `DB.datascriptQuery(legacySchemaIncomingRefs:${chunkIndex})`,
+        query,
+      );
+    });
+
+    const propUsageEffects = propUsageChunks.map((chunk, chunkIndex) => {
+      const propClauses = chunk.map((prop) => `[?e ${prop.ident} _]`);
+      const pullSpec = [
+        ':db/id',
+        ':block/uuid',
+        ':block/title',
+        ':logseq.property/deleted-at',
+        '{:block/page [:db/id :block/title :logseq.property/deleted-at]}',
+        ...chunk.map((prop) => prop.ident),
+      ];
+      const query = buildActiveEntityQuery({
+        findClause: `(pull ?e [${pullSpec.join(' ')}])`,
+        entityVar: '?e',
+        whereBody: formatOrClauses(propClauses),
+      });
+      return runActiveDatascriptQuery<unknown>(
+        `DB.datascriptQuery(legacySchemaPropUsage:${chunkIndex})`,
+        query,
+      );
+    });
+
+    const [rawRefAttrRows, rawIncomingChunkResults, rawPropUsageChunkResults] = yield* Effect.all(
+      [
+        refAttrsEffect,
+        Effect.all(incomingEffects, { concurrency: 'unbounded' }),
+        Effect.all(propUsageEffects, { concurrency: 'unbounded' }),
+      ],
+      { concurrency: 'unbounded' },
+    );
+
+    const refAttrIdentSet = new Set<string>(KNOWN_BUILTIN_REF_ATTR_IDENTS);
+    for (const prop of schema.propertiesByIdent.values()) {
+      if (prop.valueType === ':db.type/ref' || prop.type === 'node' || prop.type === 'date') {
+        const canonical = canonicalizeDatascriptAttrIdent(prop.ident);
+        if (canonical !== null) {
+          refAttrIdentSet.add(canonical);
+        }
+      }
+    }
+    if (Array.isArray(rawRefAttrRows)) {
+      for (const row of rawRefAttrRows) {
+        const rawIdent = Array.isArray(row) ? row[0] : row;
+        const canonical = canonicalizeDatascriptAttrIdent(rawIdent);
+        if (canonical !== null) {
+          refAttrIdentSet.add(canonical);
+        }
+      }
+    }
+
+    const rawEdges: LegacyRawReferenceEdge[] = [];
+    const tagUsageMap = new Map<
+      number,
+      { readonly entityId: number; readonly uuid: string; readonly tagEntityIds: Set<number> }
+    >();
+    const schemaMountMap = new Map<number, MutableSchemaMount>();
+
+    const upsertSchemaMount = (sourceId: number, record: RawRecord): MutableSchemaMount => {
+      const existing = schemaMountMap.get(sourceId);
+      if (existing) {
+        return existing;
+      }
+      const rawIdent = readAttr(record, ':db/ident', 'ident');
+      const created: MutableSchemaMount = {
+        entityId: sourceId,
+        uuid: readUuid(record),
+        ident: typeof rawIdent === 'string' ? normalizeLegacySchemaIdent(rawIdent) : null,
+      };
+      schemaMountMap.set(sourceId, created);
+      return created;
+    };
+
+    for (const rawRows of rawIncomingChunkResults) {
+      if (!Array.isArray(rawRows)) {
+        continue;
+      }
+      for (const row of rawRows) {
+        if (!Array.isArray(row) || row.length < 3) {
+          continue;
+        }
+        const targetEntityId = row[0];
+        const attrIdent = canonicalizeDatascriptAttrIdent(row[1]);
+        const pulled = row[2];
+        if (
+          typeof targetEntityId !== 'number' ||
+          !Number.isInteger(targetEntityId) ||
+          !candidateById.has(targetEntityId) ||
+          attrIdent === null ||
+          !refAttrIdentSet.has(attrIdent) ||
+          !isPlainRecord(pulled) ||
+          !isActivePulledEntity(pulled)
+        ) {
+          continue;
+        }
+        const sourceEntityId = readEntityId(pulled);
+        if (sourceEntityId === null) {
+          continue;
+        }
+        const sourceUuid = readUuid(pulled);
+        const sourceTitle = readString(pulled, ':block/title', 'title') ?? '';
+        const sourcePageTitle = readPageTitleFromPulled(pulled);
+
+        rawEdges.push({
+          targetEntityId,
+          sourceEntityId,
+          sourceUuid,
+          sourceTitle,
+          sourcePageTitle,
+          attrIdent,
+          originKind: 'ref_attr',
+        });
+
+        if (attrIdent === ':block/tags' && candidateTagIds.has(targetEntityId)) {
+          const existingUsage = tagUsageMap.get(sourceEntityId);
+          if (existingUsage) {
+            existingUsage.tagEntityIds.add(targetEntityId);
+          } else {
+            tagUsageMap.set(sourceEntityId, {
+              entityId: sourceEntityId,
+              uuid: sourceUuid,
+              tagEntityIds: new Set<number>([targetEntityId]),
+            });
+          }
+        }
+
+        const rawClassProps = readAttr(pulled, CLASS_PROPERTIES_ATTR);
+        const rawClassExtends = readAttr(pulled, CLASS_EXTENDS_ATTR);
+        const rawPropClasses = readAttr(pulled, PROPERTY_CLASSES_ATTR);
+        if (
+          attrIdent === CLASS_PROPERTIES_ATTR ||
+          attrIdent === CLASS_EXTENDS_ATTR ||
+          attrIdent === PROPERTY_CLASSES_ATTR ||
+          rawClassProps !== undefined ||
+          rawClassExtends !== undefined ||
+          rawPropClasses !== undefined
+        ) {
+          const mount = upsertSchemaMount(sourceEntityId, pulled);
+          if (rawClassProps !== undefined) {
+            mount.propertyEntityIds = extractEntityIds(rawClassProps);
+          }
+          if (rawClassExtends !== undefined) {
+            mount.extendsEntityIds = extractEntityIds(rawClassExtends);
+          }
+          if (rawPropClasses !== undefined) {
+            mount.classEntityIds = extractEntityIds(rawPropClasses);
+          }
+        }
+      }
+    }
+
+    const propUsageMap = new Map<
+      number,
+      {
+        readonly entityId: number;
+        readonly uuid: string;
+        readonly presentLegacyPropIdents: Set<string>;
+      }
+    >();
+
+    for (let chunkIndex = 0; chunkIndex < rawPropUsageChunkResults.length; chunkIndex += 1) {
+      const chunkProps = propUsageChunks[chunkIndex]!;
+      const rows = extractPulledRows(rawPropUsageChunkResults[chunkIndex]);
+      for (const row of rows) {
+        if (!isActivePulledEntity(row)) {
+          continue;
+        }
+        const sourceEntityId = readEntityId(row);
+        if (sourceEntityId === null) {
+          continue;
+        }
+        const sourceUuid = readUuid(row);
+        const sourceTitle = readString(row, ':block/title', 'title') ?? '';
+        const sourcePageTitle = readPageTitleFromPulled(row);
+
+        for (const prop of chunkProps) {
+          if (!hasAttrValue(row, prop.ident)) {
+            continue;
+          }
+          rawEdges.push({
+            targetEntityId: prop.entityId,
+            sourceEntityId,
+            sourceUuid,
+            sourceTitle,
+            sourcePageTitle,
+            attrIdent: prop.ident,
+            originKind: 'prop_usage',
+          });
+          const existingUsage = propUsageMap.get(sourceEntityId);
+          if (existingUsage) {
+            existingUsage.presentLegacyPropIdents.add(prop.ident);
+          } else {
+            propUsageMap.set(sourceEntityId, {
+              entityId: sourceEntityId,
+              uuid: sourceUuid,
+              presentLegacyPropIdents: new Set<string>([prop.ident]),
+            });
+          }
+        }
+      }
+    }
+
+    const propUsages: LegacyActivePropUsage[] = Array.from(propUsageMap.values()).map((entry) => ({
+      entityId: entry.entityId,
+      uuid: entry.uuid,
+      presentLegacyPropIdents: Array.from(entry.presentLegacyPropIdents),
+    }));
+
+    const tagUsages: LegacyActiveTagUsage[] = Array.from(tagUsageMap.values()).map((entry) => ({
+      entityId: entry.entityId,
+      uuid: entry.uuid,
+      tagEntityIds: Array.from(entry.tagEntityIds),
+    }));
+
+    return {
+      rawEdges,
+      propUsages,
+      tagUsages,
+      schemaMountsByEntityId: schemaMountMap,
+    };
+  });
+}
+
+export interface ExecuteLegacySchemaCleanupMutationsParams {
+  readonly mode: LegacySchemaCleanupMode;
+  readonly auditResult: LegacySchemaAuditResult;
+  readonly referenceData: LegacySchemaReferenceData;
+  readonly secrets?: readonly string[];
+}
+
+export interface ExecuteLegacySchemaCleanupMutationsResult {
+  readonly deletedCount: number;
+  readonly skippedInUseCount: number;
+  readonly preservedProtectedCount: number;
+  readonly failures: readonly LegacySchemaCleanupFailure[];
+}
+
+export function executeLegacySchemaCleanupMutations(
+  params: ExecuteLegacySchemaCleanupMutationsParams,
+): Effect.Effect<ExecuteLegacySchemaCleanupMutationsResult, never, LogseqSdk> {
+  return Effect.gen(function* () {
+    const sdk = yield* LogseqSdk;
+    const secrets = params.secrets ?? [];
+    const protectedEntityIds = new Set<number>(
+      params.auditResult.protectedItems.map((item) => item.entityId),
+    );
+    const preservedProtectedCount = params.auditResult.protectedItems.length;
+    const skippedInUseCount =
+      params.mode === 'unused_only' ? params.auditResult.inUse.length : 0;
+
+    const rawTargets: readonly LegacySchemaEntityInfo[] =
+      params.mode === 'force_all_unprotected'
+        ? [...params.auditResult.safeToDelete, ...params.auditResult.inUse]
+        : [...params.auditResult.safeToDelete];
+
+    const targetItems = rawTargets.filter((item) => !protectedEntityIds.has(item.entityId));
+    if (targetItems.length === 0) {
+      return {
+        deletedCount: 0,
+        skippedInUseCount,
+        preservedProtectedCount,
+        failures: [],
+      };
+    }
+
+    const targetEntityIdSet = new Set<number>(targetItems.map((item) => item.entityId));
+    const targetPropByIdent = new Map<string, LegacySchemaEntityInfo>();
+    const targetPropEntityIdSet = new Set<number>();
+    const targetTagByEntityId = new Map<number, LegacySchemaEntityInfo>();
+
+    for (const item of targetItems) {
+      if (item.kind === 'property') {
+        targetPropByIdent.set(item.ident, item);
+        targetPropEntityIdSet.add(item.entityId);
+      } else {
+        targetTagByEntityId.set(item.entityId, item);
+      }
+    }
+
+    const preCleanupErrorByTargetId = new Map<number, string>();
+    const recordPreCleanupError = (targetId: number, error: unknown): void => {
+      if (!preCleanupErrorByTargetId.has(targetId)) {
+        preCleanupErrorByTargetId.set(targetId, redactError(error, secrets));
+      }
+    };
+
+    if (params.mode === 'force_all_unprotected') {
+      for (const usage of params.referenceData.propUsages) {
+        if (targetEntityIdSet.has(usage.entityId) || usage.uuid.length === 0) {
+          continue;
+        }
+        for (const propIdent of usage.presentLegacyPropIdents) {
+          const targetProp = targetPropByIdent.get(propIdent);
+          if (!targetProp) {
+            continue;
+          }
+          const stripResult = yield* Effect.result(
+            trySdkPromise(`Editor.removeBlockProperty(cleanup:${propIdent})`, () =>
+              sdk.Editor.removeBlockProperty(usage.uuid, propIdent),
+            ),
+          );
+          if (stripResult._tag === 'Failure') {
+            recordPreCleanupError(targetProp.entityId, stripResult.failure);
+          }
+        }
+      }
+
+      for (const usage of params.referenceData.tagUsages) {
+        if (targetEntityIdSet.has(usage.entityId) || usage.uuid.length === 0) {
+          continue;
+        }
+        for (const tagEntityId of usage.tagEntityIds) {
+          const targetTag = targetTagByEntityId.get(tagEntityId);
+          if (!targetTag) {
+            continue;
+          }
+          const tagRef = targetTag.uuid.length > 0 ? targetTag.uuid : targetTag.ident;
+          const stripResult = yield* Effect.result(
+            trySdkPromise(`Editor.removeBlockTag(cleanup:${targetTag.ident})`, () =>
+              sdk.Editor.removeBlockTag(usage.uuid, tagRef),
+            ),
+          );
+          if (stripResult._tag === 'Failure') {
+            recordPreCleanupError(targetTag.entityId, stripResult.failure);
+          }
+        }
+      }
+
+      for (const mount of params.referenceData.schemaMountsByEntityId.values()) {
+        if (targetEntityIdSet.has(mount.entityId)) {
+          continue;
+        }
+        if (mount.extendsEntityIds && mount.extendsEntityIds.length > 0) {
+          const removedTagIds = mount.extendsEntityIds.filter((id) =>
+            targetTagByEntityId.has(id),
+          );
+          if (removedTagIds.length > 0) {
+            const remainingIds = mount.extendsEntityIds.filter(
+              (id) => !targetTagByEntityId.has(id),
+            );
+            const unmountResult = yield* Effect.result(
+              trySdkPromise(`Editor.upsertBlockProperty(${CLASS_EXTENDS_ATTR})`, () =>
+                sdk.Editor.upsertBlockProperty(
+                  mount.entityId,
+                  CLASS_EXTENDS_ATTR,
+                  remainingIds,
+                  { entityId: true, reset: true },
+                ),
+              ),
+            );
+            if (unmountResult._tag === 'Failure') {
+              for (const id of removedTagIds) {
+                recordPreCleanupError(id, unmountResult.failure);
+              }
+            }
+          }
+        }
+
+        if (mount.classEntityIds && mount.classEntityIds.length > 0) {
+          const removedTagIds = mount.classEntityIds.filter((id) => targetTagByEntityId.has(id));
+          if (removedTagIds.length > 0) {
+            const remainingIds = mount.classEntityIds.filter(
+              (id) => !targetTagByEntityId.has(id),
+            );
+            const unmountResult = yield* Effect.result(
+              trySdkPromise(`Editor.upsertBlockProperty(${PROPERTY_CLASSES_ATTR})`, () =>
+                sdk.Editor.upsertBlockProperty(
+                  mount.entityId,
+                  PROPERTY_CLASSES_ATTR,
+                  remainingIds,
+                  { entityId: true, reset: true },
+                ),
+              ),
+            );
+            if (unmountResult._tag === 'Failure') {
+              for (const id of removedTagIds) {
+                recordPreCleanupError(id, unmountResult.failure);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    for (const mount of params.referenceData.schemaMountsByEntityId.values()) {
+      if (targetEntityIdSet.has(mount.entityId)) {
+        continue;
+      }
+      if (!mount.propertyEntityIds || mount.propertyEntityIds.length === 0) {
+        continue;
+      }
+      const removedPropIds = mount.propertyEntityIds.filter((id) =>
+        targetPropEntityIdSet.has(id),
+      );
+      if (removedPropIds.length === 0) {
+        continue;
+      }
+      const remainingIds = mount.propertyEntityIds.filter((id) => !targetPropEntityIdSet.has(id));
+      const unmountResult = yield* Effect.result(
+        trySdkPromise(`Editor.upsertBlockProperty(${CLASS_PROPERTIES_ATTR})`, () =>
+          sdk.Editor.upsertBlockProperty(
+            mount.entityId,
+            CLASS_PROPERTIES_ATTR,
+            remainingIds,
+            { entityId: true, reset: true },
+          ),
+        ),
+      );
+      if (unmountResult._tag === 'Failure') {
+        for (const id of removedPropIds) {
+          recordPreCleanupError(id, unmountResult.failure);
+        }
+      }
+    }
+
+    const orderedDeleteTargets: LegacySchemaEntityInfo[] = [
+      ...targetItems.filter((item) => item.kind === 'property'),
+      ...targetItems.filter((item) => item.kind === 'tag'),
+    ];
+
+    let deletedCount = 0;
+    const failures: LegacySchemaCleanupFailure[] = [];
+
+    for (const item of orderedDeleteTargets) {
+      const preError = preCleanupErrorByTargetId.get(item.entityId);
+      if (preError !== undefined) {
+        failures.push({
+          entityId: item.entityId,
+          ident: item.ident,
+          shortSuffix: item.shortSuffix,
+          title: item.title,
+          kind: item.kind,
+          reason: preError,
+        });
+        continue;
+      }
+
+      if (item.uuid.length === 0) {
+        failures.push({
+          entityId: item.entityId,
+          ident: item.ident,
+          shortSuffix: item.shortSuffix,
+          title: item.title,
+          kind: item.kind,
+          reason: 'Missing entity UUID for deletePage',
+        });
+        continue;
+      }
+
+      const deleteResult = yield* Effect.result(
+        trySdkPromise(`Editor.deletePage(${item.ident})`, () => sdk.Editor.deletePage(item.uuid)),
+      );
+      if (deleteResult._tag === 'Failure') {
+        failures.push({
+          entityId: item.entityId,
+          ident: item.ident,
+          shortSuffix: item.shortSuffix,
+          title: item.title,
+          kind: item.kind,
+          reason: redactError(deleteResult.failure, secrets),
+        });
+      } else {
+        deletedCount += 1;
+      }
+    }
+
+    return {
+      deletedCount,
+      skippedInUseCount,
+      preservedProtectedCount,
+      failures,
     };
   });
 }

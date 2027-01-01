@@ -47,6 +47,8 @@ export const SOURCE_ERROR_CODES = {
   duplicateSourceAnchor: 'DUPLICATE_SOURCE_ANCHOR',
   migrationFailed: 'MIGRATION_FAILED',
   migrationRateLimited: 'MIGRATION_RATE_LIMITED',
+  legacySchemaAuditFailed: 'LEGACY_SCHEMA_AUDIT_FAILED',
+  legacySchemaCleanupFailed: 'LEGACY_SCHEMA_CLEANUP_FAILED',
 } as const;
 
 export type UnsupportedGraphReason = 'not_db_graph' | 'no_active_graph';

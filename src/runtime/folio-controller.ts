@@ -27,6 +27,17 @@ import type { SupportedLocale } from '../i18n/locale';
 import { LogseqSdk } from '../logseq/logseq-sdk';
 import { loadAnchoredReferenceIndex, loadSchemaCatalog } from '../logseq/snapshot-loader';
 import type {
+  LegacySchemaAuditResult,
+  LegacySchemaCleanupFailure,
+  LegacySchemaCleanupMode,
+  LegacySchemaCleanupReport,
+  LegacySchemaCleanupSessionState,
+  LegacySchemaEntityInfo,
+  LegacySchemaInUseItem,
+  LegacySchemaItemKind,
+  LegacySchemaProtectedItem,
+} from '../migration/legacy-schema-audit';
+import type {
   MigrationPageFailure,
   MigrationPrescanResult,
   MigrationProgress,
@@ -56,11 +67,13 @@ import {
   makeConfirmImportError,
   makeGraphSession,
   makePickerError,
+  type AuditLegacyZoteroSchemaResult,
   type ConfirmImportResult,
   type GraphSessionShape,
   type LocalSettingsAdapter,
   type OpenImportPickerResult,
   type PrescanZoteroLocalMigrationResult,
+  type RunLegacyZoteroSchemaCleanupResult,
   type StartZoteroLocalMigrationResult,
 } from './graph-session';
 import {
@@ -82,10 +95,20 @@ import { buildTokenSecrets, mapSourceAuthDescriptor } from './write-session';
 
 export type {
   ActiveMainOperation,
+  AuditLegacyZoteroSchemaResult,
   ConfirmImportResult,
   ControllerListener,
   ControllerSnapshot,
   ExclusiveMainOpKind,
+  LegacySchemaAuditResult,
+  LegacySchemaCleanupFailure,
+  LegacySchemaCleanupMode,
+  LegacySchemaCleanupReport,
+  LegacySchemaCleanupSessionState,
+  LegacySchemaEntityInfo,
+  LegacySchemaInUseItem,
+  LegacySchemaItemKind,
+  LegacySchemaProtectedItem,
   LocalSettingsAdapter,
   MigrationPageFailure,
   MigrationPrescanResult,
@@ -93,6 +116,7 @@ export type {
   MigrationReport,
   OpenImportPickerResult,
   PrescanZoteroLocalMigrationResult,
+  RunLegacyZoteroSchemaCleanupResult,
   SaveReadwiseSourceSettingsInput,
   SaveSchemaResult,
   SaveSourceSettingsInput,
@@ -140,6 +164,10 @@ export interface FolioController {
   prescanZoteroLocalMigration(): Promise<PrescanZoteroLocalMigrationResult>;
   startZoteroLocalMigration(): Promise<StartZoteroLocalMigrationResult>;
   cancelZoteroLocalMigration(): boolean;
+  auditLegacyZoteroSchema(): Promise<AuditLegacyZoteroSchemaResult>;
+  runLegacyZoteroSchemaCleanup(
+    mode: LegacySchemaCleanupMode,
+  ): Promise<RunLegacyZoteroSchemaCleanupResult>;
   dispose(): Promise<void>;
 }
 
@@ -787,6 +815,112 @@ export function createPluginController(options: PluginControllerOptions): FolioC
     cancelZoteroLocalMigration: () => {
       const session = disposed ? null : app.getSession();
       return session ? session.cancelZoteroLocalMigration() : false;
+    },
+
+    async auditLegacyZoteroSchema() {
+      if (disposed) {
+        return {
+          ok: false as const,
+          error: app.store.makeError(
+            SOURCE_ERROR_CODES.legacySchemaAuditFailed,
+            { kind: 'raw', detail: 'Controller disposed' },
+            true,
+            nowMs(),
+          ),
+        };
+      }
+      const session = app.getSession();
+      if (!session) {
+        return {
+          ok: false as const,
+          error: app.store.makeError(
+            SOURCE_ERROR_CODES.schemaNotInitialized,
+            { kind: 'schema_not_initialized' },
+            true,
+            nowMs(),
+          ),
+        };
+      }
+      const exit = await runExit(session.auditLegacyZoteroSchema());
+      if (Exit.isSuccess(exit)) {
+        return exit.value;
+      }
+      if (Exit.hasInterrupts(exit)) {
+        return {
+          ok: false as const,
+          error: app.store.makeError(
+            SOURCE_ERROR_CODES.legacySchemaAuditFailed,
+            { kind: 'raw', detail: 'Legacy schema audit interrupted' },
+            true,
+            nowMs(),
+          ),
+        };
+      }
+      const detail = redactError(Cause.squash(exit.cause));
+      return {
+        ok: false as const,
+        error: app.store.makeError(
+          SOURCE_ERROR_CODES.legacySchemaAuditFailed,
+          { kind: 'raw', detail },
+          true,
+          nowMs(),
+          [],
+          detail,
+        ),
+      };
+    },
+
+    async runLegacyZoteroSchemaCleanup(mode) {
+      if (disposed) {
+        return {
+          ok: false as const,
+          error: app.store.makeError(
+            SOURCE_ERROR_CODES.legacySchemaCleanupFailed,
+            { kind: 'raw', detail: 'Controller disposed' },
+            true,
+            nowMs(),
+          ),
+        };
+      }
+      const session = app.getSession();
+      if (!session) {
+        return {
+          ok: false as const,
+          error: app.store.makeError(
+            SOURCE_ERROR_CODES.schemaNotInitialized,
+            { kind: 'schema_not_initialized' },
+            true,
+            nowMs(),
+          ),
+        };
+      }
+      const exit = await runExit(session.runLegacyZoteroSchemaCleanup(mode));
+      if (Exit.isSuccess(exit)) {
+        return exit.value;
+      }
+      if (Exit.hasInterrupts(exit)) {
+        return {
+          ok: false as const,
+          error: app.store.makeError(
+            SOURCE_ERROR_CODES.legacySchemaCleanupFailed,
+            { kind: 'raw', detail: 'Legacy schema cleanup interrupted' },
+            true,
+            nowMs(),
+          ),
+        };
+      }
+      const detail = redactError(Cause.squash(exit.cause));
+      return {
+        ok: false as const,
+        error: app.store.makeError(
+          SOURCE_ERROR_CODES.legacySchemaCleanupFailed,
+          { kind: 'raw', detail },
+          true,
+          nowMs(),
+          [],
+          detail,
+        ),
+      };
     },
 
     dispose() {

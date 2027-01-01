@@ -59,6 +59,11 @@ import {
 } from '../logseq/reference-inserter';
 import { loadAnchoredReferenceIndex, loadSchemaCatalog } from '../logseq/snapshot-loader';
 import type {
+  LegacySchemaAuditResult,
+  LegacySchemaCleanupMode,
+  LegacySchemaCleanupReport,
+} from '../migration/legacy-schema-audit';
+import type {
   MigrationPrescanResult,
   MigrationReport,
 } from '../migration/legacy-zotero-domain';
@@ -80,6 +85,10 @@ import {
   type SaveZoteroSourceSettingsInput,
 } from './config-actions';
 import { executeImportRun } from './import-runner';
+import {
+  auditLegacyZoteroSchema as runLegacySchemaAudit,
+  executeLegacyZoteroSchemaCleanup,
+} from './legacy-schema-cleanup-runner';
 import {
   executeZoteroLocalMigration,
   prescanZoteroLocalMigration as runZoteroLocalMigrationPrescan,
@@ -165,6 +174,27 @@ export type StartZoteroLocalMigrationResult =
       readonly ok: false;
       readonly error: UserFacingError;
       readonly report?: MigrationReport;
+    };
+
+export type AuditLegacyZoteroSchemaResult =
+  | {
+      readonly ok: true;
+      readonly result: LegacySchemaAuditResult;
+    }
+  | {
+      readonly ok: false;
+      readonly error: UserFacingError;
+    };
+
+export type RunLegacyZoteroSchemaCleanupResult =
+  | {
+      readonly ok: true;
+      readonly report: LegacySchemaCleanupReport;
+    }
+  | {
+      readonly ok: false;
+      readonly error: UserFacingError;
+      readonly report?: LegacySchemaCleanupReport;
     };
 
 export interface LocalSettingsAdapter {
@@ -431,6 +461,10 @@ export interface GraphSessionShape {
   readonly prescanZoteroLocalMigration: () => Effect.Effect<PrescanZoteroLocalMigrationResult>;
   readonly startZoteroLocalMigration: () => Effect.Effect<StartZoteroLocalMigrationResult>;
   readonly cancelZoteroLocalMigration: () => boolean;
+  readonly auditLegacyZoteroSchema: () => Effect.Effect<AuditLegacyZoteroSchemaResult>;
+  readonly runLegacyZoteroSchemaCleanup: (
+    mode: LegacySchemaCleanupMode,
+  ) => Effect.Effect<RunLegacyZoteroSchemaCleanupResult>;
 }
 
 export function makeGraphSession(
@@ -2958,6 +2992,273 @@ export function makeGraphSession(
       return true;
     };
 
+    const auditLegacyZoteroSchema = (): Effect.Effect<AuditLegacyZoteroSchemaResult> =>
+      runInSession(
+        Effect.gen(function* () {
+          const snap = store.getSnapshot();
+          const nowMs = yield* Clock.currentTimeMillis;
+
+          if (snap.graph.status === 'invalid_config') {
+            return {
+              ok: false as const,
+              error: snap.graph.error,
+            };
+          }
+
+          if (
+            snap.graph.status !== 'ready' ||
+            snap.configPageUuid === null ||
+            snap.graphConfig === null
+          ) {
+            return {
+              ok: false as const,
+              error: store.makeError(
+                SOURCE_ERROR_CODES.schemaNotInitialized,
+                { kind: 'schema_not_initialized' },
+                true,
+                nowMs,
+              ),
+            };
+          }
+
+          const secrets = collectAllTokenSecrets(snap.localState);
+          const didSetAuditing = snap.legacySchemaCleanup.status === 'idle';
+          if (didSetAuditing) {
+            store.patch({
+              legacySchemaCleanup: {
+                status: 'auditing',
+                lastReport: snap.legacySchemaCleanup.lastReport,
+              },
+            });
+          }
+
+          const outcome = yield* provideSdk(runLegacySchemaAudit({ secrets })).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                if (!active || !didSetAuditing) {
+                  return;
+                }
+                const current = store.getSnapshot().legacySchemaCleanup;
+                if (current.status === 'auditing') {
+                  store.patch({
+                    legacySchemaCleanup: {
+                      status: 'idle',
+                      lastReport: current.lastReport,
+                    },
+                  });
+                }
+              }),
+            ),
+          );
+
+          if (outcome.ok) {
+            return {
+              ok: true as const,
+              result: outcome.result,
+            };
+          }
+          if ('failure' in outcome) {
+            if (outcome.failure.kind === 'unsupported_graph') {
+              return {
+                ok: false as const,
+                error: store.makeError(
+                  'UNSUPPORTED_GRAPH',
+                  { kind: 'picker_unsupported_graph' },
+                  true,
+                  yield* Clock.currentTimeMillis,
+                ),
+              };
+            }
+            return {
+              ok: false as const,
+              error: outcome.failure.error,
+            };
+          }
+          return {
+            ok: false as const,
+            error: outcome.error,
+          };
+        }),
+      );
+
+    const runLegacyZoteroSchemaCleanup = (
+      mode: LegacySchemaCleanupMode,
+    ): Effect.Effect<RunLegacyZoteroSchemaCleanupResult> =>
+      runInSession(
+        Effect.gen(function* () {
+          const initialSnap = store.getSnapshot();
+
+          if (writeLane.getState().kind === 'idle') {
+            const nowMs = yield* Clock.currentTimeMillis;
+            if (initialSnap.graph.status === 'invalid_config') {
+              return {
+                ok: false as const,
+                error: initialSnap.graph.error,
+              };
+            }
+            if (
+              initialSnap.graph.status !== 'ready' ||
+              initialSnap.configPageUuid === null ||
+              initialSnap.graphConfig === null
+            ) {
+              return {
+                ok: false as const,
+                error: store.makeError(
+                  SOURCE_ERROR_CODES.schemaNotInitialized,
+                  { kind: 'schema_not_initialized' },
+                  true,
+                  nowMs,
+                ),
+              };
+            }
+          }
+
+          runSequence += 1;
+          const opNowMs = yield* Clock.currentTimeMillis;
+          const opId = `legacy-cleanup-${opNowMs.toString(36)}-${runSequence.toString(36)}`;
+
+          const exclusiveExit = yield* Effect.exit(
+            writeLane.runExclusive<RunLegacyZoteroSchemaCleanupResult>({
+              opKind: 'legacy_schema_cleanup',
+              opId,
+              task: (control) =>
+                Effect.gen(function* () {
+                  const snap = store.getSnapshot();
+                  const nowMs = yield* Clock.currentTimeMillis;
+                  if (snap.graph.status === 'invalid_config') {
+                    return {
+                      ok: false as const,
+                      error: snap.graph.error,
+                    };
+                  }
+                  if (
+                    snap.graph.status !== 'ready' ||
+                    snap.configPageUuid === null ||
+                    snap.graphConfig === null
+                  ) {
+                    return {
+                      ok: false as const,
+                      error: store.makeError(
+                        SOURCE_ERROR_CODES.schemaNotInitialized,
+                        { kind: 'schema_not_initialized' },
+                        true,
+                        nowMs,
+                      ),
+                    };
+                  }
+
+                  const configPageUuid = snap.configPageUuid;
+                  const localStateAtStart = snap.localState;
+                  const secrets = collectAllTokenSecrets(localStateAtStart);
+
+                  store.patch({
+                    legacySchemaCleanup: {
+                      status: 'running',
+                      lastReport: snap.legacySchemaCleanup.lastReport,
+                    },
+                  });
+
+                  const outcome = yield* provideSdk(
+                    executeLegacyZoteroSchemaCleanup({
+                      mode,
+                      runId: opId,
+                      control,
+                      secrets,
+                    }),
+                  ).pipe(
+                    Effect.onInterrupt(() =>
+                      Effect.sync(() => {
+                        if (!active) {
+                          return;
+                        }
+                        const current = store.getSnapshot().legacySchemaCleanup;
+                        if (current.status === 'running') {
+                          store.patch({
+                            legacySchemaCleanup: {
+                              status: 'idle',
+                              lastReport: current.lastReport,
+                            },
+                          });
+                        }
+                      }),
+                    ),
+                  );
+
+                  if (!active) {
+                    return yield* Effect.interrupt;
+                  }
+
+                  switch (outcome.kind) {
+                    case 'completed': {
+                      store.patch({
+                        ...(outcome.refreshedSchema !== null
+                          ? { schemaCatalog: outcome.refreshedSchema }
+                          : {}),
+                        legacySchemaCleanup: {
+                          status: 'idle',
+                          lastReport: outcome.report,
+                        },
+                      });
+                      return {
+                        ok: true as const,
+                        report: outcome.report,
+                      };
+                    }
+
+                    case 'config_missing':
+                    case 'invalid_config':
+                    case 'unsupported_graph': {
+                      store.patch({
+                        legacySchemaCleanup: {
+                          status: 'idle',
+                          lastReport: store.getSnapshot().legacySchemaCleanup.lastReport,
+                        },
+                      });
+                      yield* applyJobTerminalFailure(outcome, configPageUuid, localStateAtStart);
+                      if (outcome.kind === 'unsupported_graph') {
+                        return {
+                          ok: false as const,
+                          error: store.makeError(
+                            'UNSUPPORTED_GRAPH',
+                            { kind: 'picker_unsupported_graph' },
+                            true,
+                            yield* Clock.currentTimeMillis,
+                          ),
+                        };
+                      }
+                      return {
+                        ok: false as const,
+                        error: outcome.error,
+                      };
+                    }
+                  }
+                }),
+            }),
+          );
+
+          if (Exit.isSuccess(exclusiveExit)) {
+            return exclusiveExit.value;
+          }
+          if (Exit.hasInterrupts(exclusiveExit)) {
+            return yield* Effect.interrupt;
+          }
+          const error = Cause.squash(exclusiveExit.cause);
+          if (error instanceof MainOperationBusyError) {
+            const nowMs = yield* Clock.currentTimeMillis;
+            return {
+              ok: false as const,
+              error: store.makeError(
+                error.code,
+                makeMainOpBusyDescriptor(error.activeOp),
+                true,
+                nowMs,
+              ),
+            };
+          }
+          return yield* Effect.die(error);
+        }),
+      );
+
     const close = (reason: 'graph_changed' | 'dispose'): Effect.Effect<void> =>
       Effect.uninterruptible(
         Effect.gen(function* () {
@@ -2996,6 +3297,8 @@ export function makeGraphSession(
       prescanZoteroLocalMigration,
       startZoteroLocalMigration,
       cancelZoteroLocalMigration,
+      auditLegacyZoteroSchema,
+      runLegacyZoteroSchemaCleanup,
     };
   });
 }

@@ -22,6 +22,10 @@ import { redactDescriptor, type ErrorDescriptor } from '../i18n/descriptors';
 import { DEFAULT_LOCALE, resolveLocale, type SupportedLocale } from '../i18n/locale';
 import type { CapturedEditorContext } from '../logseq/reference-inserter';
 import {
+  createInitialLegacySchemaCleanupSessionState,
+  type LegacySchemaCleanupSessionState,
+} from '../migration/legacy-schema-audit';
+import {
   createInitialZoteroMigrationSessionState,
   type ZoteroMigrationSessionState,
 } from '../migration/legacy-zotero-domain';
@@ -58,6 +62,7 @@ export interface ControllerSnapshot {
   readonly uiSurface: UiSurfaceState;
   readonly activeMainOp: ActiveMainOperation | null;
   readonly zoteroMigration: ZoteroMigrationSessionState;
+  readonly legacySchemaCleanup: LegacySchemaCleanupSessionState;
 }
 
 export type ControllerListener = (snapshot: ControllerSnapshot) => void;
@@ -73,6 +78,7 @@ export type GraphStatePatch = Partial<
     | 'uiSurface'
     | 'activeMainOp'
     | 'zoteroMigration'
+    | 'legacySchemaCleanup'
   >
 >;
 
@@ -140,6 +146,7 @@ export function makeSessionStore(
       uiSurface: { kind: 'closed' },
       activeMainOp: null,
       zoteroMigration: createInitialZoteroMigrationSessionState(),
+      legacySchemaCleanup: createInitialLegacySchemaCleanupSessionState(),
     };
 
     const snapshotRef = yield* SubscriptionRef.make<ControllerSnapshot>(initialSnapshot);
@@ -171,7 +178,8 @@ export function makeSessionStore(
       if (
         currentSnapshot.uiSurface.kind !== 'closed' ||
         currentSnapshot.activeMainOp !== null ||
-        currentSnapshot.zoteroMigration.status === 'running'
+        currentSnapshot.zoteroMigration.status === 'running' ||
+        currentSnapshot.legacySchemaCleanup.status !== 'idle'
       ) {
         const closedSnapshot: ControllerSnapshot = {
           ...currentSnapshot,
@@ -185,6 +193,13 @@ export function makeSessionStore(
                   progress: null,
                 }
               : currentSnapshot.zoteroMigration,
+          legacySchemaCleanup:
+            currentSnapshot.legacySchemaCleanup.status !== 'idle'
+              ? {
+                  ...currentSnapshot.legacySchemaCleanup,
+                  status: 'idle',
+                }
+              : currentSnapshot.legacySchemaCleanup,
         };
         currentSnapshot = closedSnapshot;
         Effect.runSync(SubscriptionRef.set(snapshotRef, closedSnapshot));
@@ -277,6 +292,7 @@ export function makeSessionStore(
           uiSurface: { kind: 'closed' },
           activeMainOp: null,
           zoteroMigration: createInitialZoteroMigrationSessionState(),
+          legacySchemaCleanup: createInitialLegacySchemaCleanupSessionState(),
         }));
       if (isGraphChanged) {
         resetWith('GRAPH_CHANGED');

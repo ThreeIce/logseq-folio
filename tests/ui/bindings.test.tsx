@@ -167,6 +167,7 @@ type PartialControllerSnapshot = {
   readonly uiSurface?: ControllerSnapshot['uiSurface'];
   readonly activeMainOp?: ControllerSnapshot['activeMainOp'];
   readonly zoteroMigration?: ControllerSnapshot['zoteroMigration'];
+  readonly legacySchemaCleanup?: ControllerSnapshot['legacySchemaCleanup'];
 };
 
 function completeSnapshot(partial: PartialControllerSnapshot): ControllerSnapshot {
@@ -187,6 +188,10 @@ function completeSnapshot(partial: PartialControllerSnapshot): ControllerSnapsho
     zoteroMigration: partial.zoteroMigration ?? {
       status: 'idle',
       progress: null,
+      lastReport: null,
+    },
+    legacySchemaCleanup: partial.legacySchemaCleanup ?? {
+      status: 'idle',
       lastReport: null,
     },
   };
