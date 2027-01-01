@@ -12,12 +12,15 @@ import { getMessages } from '../i18n/dictionary';
 import { DEFAULT_LOCALE, type SupportedLocale } from '../i18n/locale';
 import type { FolioController, UiSurfaceState } from '../runtime/folio-controller';
 import { App } from './App';
+import { mergeDuplicateConflicts } from './DuplicateConflictList';
 import { ImportPicker } from './ImportPicker';
+import { openLogseqNodeRef, type OpenNodeRefHandler } from './node-navigation';
 
 export type ToolbarBadgeStatus =
   | 'disabled'
   | 'enabled'
   | 'syncing'
+  | 'warning'
   | 'error'
   | 'unsupported_graph';
 
@@ -111,6 +114,9 @@ const HOST_TOOLBAR_STYLE = `
   background: #52525b;
   animation: logseq-folio-pulse 1s ease-in-out infinite;
 }
+.logseq-folio-dot--warning {
+  background: #d97706;
+}
 .logseq-folio-dot--error {
   background: #dc2626;
 }
@@ -191,6 +197,43 @@ export function getToolbarBadgeState(
       return {
         status: 'error',
         tooltip: toolbar.lastSyncFailed,
+      };
+    }
+  }
+
+  for (const sourceId of SOURCE_IDS) {
+    const source = sources[sourceId];
+    if (source.status === 'disconnected') {
+      continue;
+    }
+    const mergedDuplicates = mergeDuplicateConflicts(
+      source.lastReport?.duplicateConflicts,
+      source.importDuplicateConflicts,
+    );
+    if (
+      source.lastReport?.status === 'partial_failure' ||
+      mergedDuplicates.some((conflict) => conflict.kind === 'page')
+    ) {
+      return {
+        status: 'error',
+        tooltip: toolbar.partialFailure,
+      };
+    }
+  }
+
+  for (const sourceId of SOURCE_IDS) {
+    const source = sources[sourceId];
+    if (source.status === 'disconnected') {
+      continue;
+    }
+    const mergedDuplicates = mergeDuplicateConflicts(
+      source.lastReport?.duplicateConflicts,
+      source.importDuplicateConflicts,
+    );
+    if (mergedDuplicates.length > 0 || (source.lastReport?.warnings.length ?? 0) > 0) {
+      return {
+        status: 'warning',
+        tooltip: toolbar.warning,
       };
     }
   }
@@ -303,8 +346,9 @@ function RootSurface(props: {
   readonly controller: FolioController;
   readonly focusToken: number;
   readonly onOpenExternalLink?: (url: string) => void;
+  readonly onOpenNodeRef?: OpenNodeRefHandler;
 }) {
-  const { controller, focusToken, onOpenExternalLink } = props;
+  const { controller, focusToken, onOpenExternalLink, onOpenNodeRef } = props;
   const [surface, setSurface] = useState<UiSurfaceState>(() => controller.getSnapshot().uiSurface);
 
   useEffect(() => {
@@ -323,6 +367,7 @@ function RootSurface(props: {
       initialTab: surface.initialTab,
       onClose: () => controller.closeUiSurface(),
       onOpenExternalLink,
+      onOpenNodeRef,
     });
   }
   return h(ImportPicker, {
@@ -331,6 +376,7 @@ function RootSurface(props: {
     sourceId: surface.sourceId,
     focusToken,
     onOpenSettings: (tab) => controller.openSettingsPanel(tab),
+    onOpenNodeRef,
   });
 }
 
@@ -491,10 +537,22 @@ export function mountPluginUI(sdk: ILSPluginUser, controller: FolioController): 
         }
       : undefined;
 
+  const onOpenNodeRef: OpenNodeRefHandler = (target, options) => {
+    void openLogseqNodeRef(sdk, target, {
+      shiftKey: options.shiftKey,
+      onCloseUi: () => controller.closeUiSurface(),
+    });
+  };
+
   const renderRoot = () => {
     if (mountedRoot) {
       render(
-        h(RootSurface, { controller, focusToken: pickerFocusToken, onOpenExternalLink }),
+        h(RootSurface, {
+          controller,
+          focusToken: pickerFocusToken,
+          onOpenExternalLink,
+          onOpenNodeRef,
+        }),
         mountedRoot,
       );
     }

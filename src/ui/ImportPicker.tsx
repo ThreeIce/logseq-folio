@@ -27,7 +27,10 @@ import type {
   FolioController,
   SettingsTabId,
 } from '../runtime/folio-controller';
+import { AlertNotice } from './AlertNotice';
+import { DuplicateConflictList } from './DuplicateConflictList';
 import { I18nProvider, useI18n } from './i18n';
+import type { OpenNodeRefHandler } from './node-navigation';
 import { getProgressResumeAtMs, useCountdownNow } from './useCountdownNow';
 import './styles.css';
 
@@ -52,6 +55,7 @@ export interface ImportPickerProps {
   readonly controller: FolioController;
   readonly sourceId: SourceId;
   readonly onOpenSettings: (tab: SettingsTabId) => void;
+  readonly onOpenNodeRef?: OpenNodeRefHandler;
   readonly focusToken?: number;
   readonly now?: () => number;
 }
@@ -327,7 +331,14 @@ function getEmptyMessage(
 }
 
 export function ImportPicker(props: ImportPickerProps) {
-  const { controller, sourceId, onOpenSettings, focusToken = 0, now = () => Date.now() } = props;
+  const {
+    controller,
+    sourceId,
+    onOpenSettings,
+    onOpenNodeRef,
+    focusToken = 0,
+    now = () => Date.now(),
+  } = props;
   const [snapshot, setSnapshot] = useState<ControllerSnapshot>(() => controller.getSnapshot());
 
   useEffect(() => {
@@ -342,6 +353,7 @@ export function ImportPicker(props: ImportPickerProps) {
         sourceId={sourceId}
         snapshot={snapshot}
         onOpenSettings={onOpenSettings}
+        onOpenNodeRef={onOpenNodeRef}
         focusToken={focusToken}
         now={now}
       />
@@ -354,10 +366,11 @@ function ImportPickerContent(props: {
   readonly sourceId: SourceId;
   readonly snapshot: ControllerSnapshot;
   readonly onOpenSettings: (tab: SettingsTabId) => void;
+  readonly onOpenNodeRef?: OpenNodeRefHandler;
   readonly focusToken: number;
   readonly now: () => number;
 }) {
-  const { controller, sourceId, snapshot, onOpenSettings, focusToken, now } = props;
+  const { controller, sourceId, snapshot, onOpenSettings, onOpenNodeRef, focusToken, now } = props;
   const { locale, t } = useI18n();
   const sourceCopy = t.importPicker.bySource[sourceId];
   const catalog = snapshot.catalogs[sourceId];
@@ -529,6 +542,12 @@ function ImportPickerContent(props: {
     }
 
     if (event.key === 'Enter' && !event.isComposing && activeItem !== null) {
+      if (
+        event.target instanceof HTMLElement &&
+        event.target.closest('.folio-picker-alert-slot') !== null
+      ) {
+        return;
+      }
       event.preventDefault();
       void handleConfirm(activeItem);
     }
@@ -564,7 +583,7 @@ function ImportPickerContent(props: {
       const activeEl = document.activeElement;
       if (
         activeEl instanceof HTMLButtonElement &&
-        activeEl.closest('.folio-picker-error') !== null
+        activeEl.closest('.folio-picker-alert-slot') !== null
       ) {
         return;
       }
@@ -707,30 +726,61 @@ function ImportPickerContent(props: {
         )}
 
         {session.kind === 'import_error' && (
-          <div class="folio-picker-error" role="alert">
-            <div class="folio-picker-error-text">
-              <strong>{t.importPicker.importErrorPrefix(session.title)}</strong>
-              <span>{importErrorMessage}</span>
-            </div>
-            {session.kindCode === 'token_invalidated' && (
-              <button
-                type="button"
-                class="folio-btn"
-                onClick={() => onOpenSettings(sourceId === 'zotero' ? 'zotero' : 'readwise')}
+          <div class="folio-picker-alert-slot">
+            {session.descriptor.kind === 'import_duplicate_page' ? (
+              <AlertNotice
+                tone="error"
+                role="alert"
+                title={t.duplicateConflicts.importPageTitle(
+                  session.descriptor.conflict.copies.length,
+                )}
+                subtitle={t.duplicateConflicts.importPageSubtitle}
+                action={
+                  <button
+                    type="button"
+                    class="folio-btn folio-btn--sm"
+                    onClick={() => setSession({ kind: 'browsing' })}
+                  >
+                    {t.alerts.dismiss}
+                  </button>
+                }
               >
-                {sourceCopy.openSourceSettings}
-              </button>
-            )}
-            {(session.kindCode === 'not_initialized' ||
-              session.kindCode === 'config_missing' ||
-              session.kindCode === 'invalid_config') && (
-              <button
-                type="button"
-                class="folio-btn"
-                onClick={() => onOpenSettings('schema')}
-              >
-                {t.schema.goToSchema}
-              </button>
+                <DuplicateConflictList
+                  conflicts={[session.descriptor.conflict]}
+                  onOpenNodeRef={onOpenNodeRef}
+                />
+              </AlertNotice>
+            ) : (
+              <AlertNotice
+                tone="error"
+                role="alert"
+                compact
+                title={t.importPicker.importErrorPrefix(session.title)}
+                subtitle={importErrorMessage}
+                action={
+                  session.kindCode === 'token_invalidated' ? (
+                    <button
+                      type="button"
+                      class="folio-btn folio-btn--sm"
+                      onClick={() =>
+                        onOpenSettings(sourceId === 'zotero' ? 'zotero' : 'readwise')
+                      }
+                    >
+                      {sourceCopy.openSourceSettings}
+                    </button>
+                  ) : session.kindCode === 'not_initialized' ||
+                    session.kindCode === 'config_missing' ||
+                    session.kindCode === 'invalid_config' ? (
+                    <button
+                      type="button"
+                      class="folio-btn folio-btn--sm"
+                      onClick={() => onOpenSettings('schema')}
+                    >
+                      {t.schema.goToSchema}
+                    </button>
+                  ) : undefined
+                }
+              />
             )}
           </div>
         )}

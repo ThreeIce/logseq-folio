@@ -9,6 +9,7 @@ import type {
 import { createDefaultGraphConfig } from '../../src/config/graph-config';
 import { createDefaultGraphLocalState } from '../../src/config/local-config';
 import type {
+  DuplicateAnchorConflict,
   GraphLifecycleState,
   ReferencePageIdentity,
   SourceId,
@@ -682,7 +683,7 @@ describe('ImportPicker (Variant A compact command palette)', () => {
       'Attention Is All You Need',
     );
     const zoteroSettingsBtn = Array.from(
-      container.querySelectorAll('.folio-picker-error button'),
+      container.querySelectorAll('.folio-picker-alert-slot .folio-alert button'),
     ).find((b) => b.textContent?.includes('前往 Zotero 设置'));
     expect(zoteroSettingsBtn).toBeDefined();
     zoteroSettingsBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -693,9 +694,9 @@ describe('ImportPicker (Variant A compact command palette)', () => {
     await flushUi();
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     await flushUi();
-    const schemaBtn = Array.from(container.querySelectorAll('.folio-picker-error button')).find(
-      (b) => b.textContent?.includes('前往 Schema'),
-    );
+    const schemaBtn = Array.from(
+      container.querySelectorAll('.folio-picker-alert-slot .folio-alert button'),
+    ).find((b) => b.textContent?.includes('前往 Schema'));
     expect(schemaBtn).toBeDefined();
     schemaBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     expect(onOpenSettings).toHaveBeenCalledWith('schema');
@@ -745,7 +746,8 @@ describe('ImportPicker (Variant A compact command palette)', () => {
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     await flushUi();
 
-    const notFoundBanner = container.querySelector('.folio-picker-error');
+    const notFoundBanner = container.querySelector('.folio-picker-alert-slot .folio-alert');
+    expect(notFoundBanner?.getAttribute('data-tone')).toBe('error');
     expect(notFoundBanner?.textContent).toContain('Deleted Article');
     expect(notFoundBanner?.textContent).toContain('已从本地目录缓存移除');
     assertNoRefreshOrRetryButtons(container);
@@ -753,13 +755,14 @@ describe('ImportPicker (Variant A compact command palette)', () => {
     const input = container.querySelector<HTMLInputElement>('.folio-picker-input')!;
     inputText(input, 'Auth');
     await flushUi();
-    expect(container.querySelector('.folio-picker-error')).toBeNull();
+    expect(container.querySelector('.folio-picker-alert-slot')).toBeNull();
 
     mode = 'token_invalidated';
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     await flushUi();
 
-    const authBanner = container.querySelector('.folio-picker-error');
+    const authBanner = container.querySelector('.folio-picker-alert-slot .folio-alert');
+    expect(authBanner?.getAttribute('data-tone')).toBe('error');
     expect(authBanner?.textContent).toContain('Readwise Access Token 无效或已过期');
     assertNoRefreshOrRetryButtons(container);
 
@@ -923,14 +926,89 @@ describe('ImportPicker (Variant A compact command palette)', () => {
 
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     await flushUi();
-    expect(container.querySelector('.folio-picker-error')?.textContent).toContain(
+    expect(container.querySelector('.folio-picker-alert-slot .folio-alert')?.textContent).toContain(
       'Open Readwise Settings',
     );
 
     emit({ locale: 'zh-CN' });
     await flushUi();
-    expect(container.querySelector('.folio-picker-error')?.textContent).toContain(
+    expect(container.querySelector('.folio-picker-alert-slot .folio-alert')?.textContent).toContain(
       'Readwise Access Token 无效或已过期',
     );
+  });
+
+  it('renders import_duplicate_page AlertNotice with C2 copy links, Click/Shift+Click forwarding, and dismiss action', async () => {
+    const conflict: DuplicateAnchorConflict = {
+      kind: 'page',
+      sourceId: 'readwise-reader',
+      key: 'readwise-reader:doc:dup-1',
+      remoteDocId: 'dup-1',
+      docTitle: 'Duplicate Notes',
+      copies: [
+        { entityId: 1, uuid: 'uuid-dup-1', title: 'Duplicate Notes', isPage: true },
+        { entityId: 2, uuid: 'uuid-dup-2', title: 'Duplicate Notes', isPage: true },
+        { entityId: 3, uuid: 'uuid-dup-3', title: 'Duplicate Notes (Copy)', isPage: true },
+        { entityId: 4, uuid: 'uuid-dup-4', title: 'Duplicate Notes (Extra)', isPage: true },
+      ],
+    };
+
+    const onOpenNodeRef = vi.fn();
+    const { controller } = createFakePickerController({
+      entries: [makeEntry({ remoteDocId: 'dup-1', title: 'Duplicate Notes' })],
+      confirmImport: async () => ({
+        ok: false,
+        kind: 'duplicate_page',
+        descriptor: { kind: 'import_duplicate_page', conflict },
+        message: 'duplicate page',
+      }),
+    });
+
+    const container = createContainer();
+    render(
+      h(ImportPicker, {
+        controller,
+        sourceId: 'readwise-reader',
+        onOpenSettings: vi.fn(),
+        onOpenNodeRef,
+      }),
+      container,
+    );
+    await flushUi();
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await flushUi();
+
+    const alert = container.querySelector('.folio-picker-alert-slot .folio-alert');
+    expect(alert?.getAttribute('data-tone')).toBe('error');
+    expect(alert?.textContent).toContain('无法导入：图谱中存在 4 个重复页面');
+    expect(container.querySelectorAll('.folio-node-link')).toHaveLength(3);
+
+    const moreBtn = container.querySelector<HTMLButtonElement>('.folio-dup-more')!;
+    expect(moreBtn.textContent).toContain('+1');
+    moreBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await flushUi();
+    expect(container.querySelectorAll('.folio-node-link')).toHaveLength(4);
+
+    const links = Array.from(container.querySelectorAll<HTMLButtonElement>('.folio-node-link'));
+    links[0]?.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: false }));
+    links[1]?.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true }));
+    expect(onOpenNodeRef).toHaveBeenNthCalledWith(
+      1,
+      { uuid: 'uuid-dup-1', isPage: true, title: 'Duplicate Notes' },
+      { shiftKey: false },
+    );
+    expect(onOpenNodeRef).toHaveBeenNthCalledWith(
+      2,
+      { uuid: 'uuid-dup-2', isPage: true, title: 'Duplicate Notes' },
+      { shiftKey: true },
+    );
+
+    const dismissBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('.folio-alert-right button'),
+    ).find((btn) => btn.textContent?.includes('忽略'));
+    expect(dismissBtn).toBeDefined();
+    dismissBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await flushUi();
+    expect(container.querySelector('.folio-picker-alert-slot')).toBeNull();
   });
 });

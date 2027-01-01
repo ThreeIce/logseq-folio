@@ -24,13 +24,16 @@ import {
   PUBLIC_TAG_SLOTS,
 } from '../../src/domain/schema-specs';
 import type {
+  DuplicateAnchorConflict,
   GraphLifecycleState,
   GraphSchemaCatalog,
   SnapshotPropertySchema,
   SnapshotTagSchema,
   SourceId,
   SourceLifecycleState,
+  SyncReport,
 } from '../../src/domain/types';
+import { SOURCE_ERROR_CODES } from '../../src/i18n/descriptors';
 import type {
   ControllerListener,
   ControllerSnapshot,
@@ -38,12 +41,16 @@ import type {
   SettingsTabId,
 } from '../../src/runtime/folio-controller';
 import type { SourceCollectionOption } from '../../src/sources/types';
+import { AlertNotice } from '../../src/ui/AlertNotice';
 import { App } from '../../src/ui/App';
 import {
   getToolbarBadgeState,
   mountPluginUI,
   registerLocalizedCommandPalette,
 } from '../../src/ui/bridge';
+import { DuplicateConflictList } from '../../src/ui/DuplicateConflictList';
+import { I18nProvider } from '../../src/ui/i18n';
+import { openLogseqNodeRef } from '../../src/ui/node-navigation';
 
 function flushUi(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
@@ -1399,5 +1406,369 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     await flushUi();
 
     expect(submitBtn().disabled).toBe(false);
+  });
+
+  it('renders AlertNotice Language 1 + H1 tones and collapsible toggle', async () => {
+    const container = createContainer();
+    const tones = ['error', 'warn', 'ok', 'muted'] as const;
+    const onToggle = vi.fn();
+
+    render(
+      <I18nProvider locale="zh-CN">
+        <div>
+          {tones.map((tone) => (
+            <AlertNotice
+              key={tone}
+              tone={tone}
+              title={`Title ${tone}`}
+              subtitle={`Sub ${tone}`}
+              meta="12:00"
+              collapsible
+              defaultOpen={false}
+              onToggle={onToggle}
+            >
+              <div class={`body-${tone}`}>{`Body ${tone}`}</div>
+            </AlertNotice>
+          ))}
+        </div>
+      </I18nProvider>,
+      container,
+    );
+    await flushUi();
+
+    expect(container.querySelectorAll('.folio-alert')).toHaveLength(4);
+    for (const tone of tones) {
+      const card = container.querySelector(`.folio-alert[data-tone="${tone}"]`)!;
+      expect(card.querySelector(`.folio-alert-dot--${tone}`)).not.toBeNull();
+      expect(card.querySelector(`.folio-alert-title--${tone}`)?.textContent).toBe(`Title ${tone}`);
+      expect(card.querySelector('.folio-alert-sub')?.textContent).toBe(`Sub ${tone}`);
+      expect(card.querySelector(`.body-${tone}`)).toBeNull();
+    }
+
+    const toggleBtn = container.querySelector(
+      '.folio-alert[data-tone="warn"] .folio-alert-toggle',
+    ) as HTMLButtonElement;
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+    clickElement(toggleBtn);
+    await flushUi();
+    expect(onToggle).toHaveBeenCalledWith(true);
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(container.querySelector('.body-warn')?.textContent).toBe('Body warn');
+
+    clickElement(toggleBtn);
+    await flushUi();
+    expect(onToggle).toHaveBeenCalledWith(false);
+    expect(container.querySelector('.body-warn')).toBeNull();
+  });
+
+  it('renders DuplicateConflictList C2 links, folds more than 3 copies, disambiguates labels, and forwards Click/Shift+Click', async () => {
+    const container = createContainer();
+    const onOpenNodeRef = vi.fn();
+    const conflicts: DuplicateAnchorConflict[] = [
+      {
+        kind: 'block',
+        sourceId: 'readwise-reader',
+        key: 'readwise-reader:highlight:h1',
+        docTitle: 'Smart Notes',
+        blockRole: 'highlight',
+        snippet: 'Slip-box note',
+        copies: [
+          {
+            entityId: 1,
+            uuid: 'blk-1',
+            title: 'Slip-box note',
+            isPage: false,
+            pageTitle: 'Smart Notes',
+          },
+          {
+            entityId: 2,
+            uuid: 'blk-2',
+            title: 'Slip-box note',
+            isPage: false,
+            pageTitle: 'Smart Notes',
+          },
+          {
+            entityId: 3,
+            uuid: 'blk-3',
+            title: 'Slip-box note',
+            isPage: false,
+            pageTitle: 'Smart Notes',
+          },
+          {
+            entityId: 4,
+            uuid: 'blk-4',
+            title: 'Slip-box note',
+            isPage: false,
+            pageTitle: 'Smart Notes',
+          },
+          {
+            entityId: 5,
+            uuid: 'blk-5',
+            title: 'Slip-box note',
+            isPage: false,
+            pageTitle: 'Smart Notes',
+          },
+        ],
+      },
+    ];
+
+    render(
+      <I18nProvider locale="zh-CN">
+        <DuplicateConflictList conflicts={conflicts} onOpenNodeRef={onOpenNodeRef} />
+      </I18nProvider>,
+      container,
+    );
+    await flushUi();
+
+    expect(container.querySelector('.folio-kind-pill')?.textContent).toBe('高亮块');
+    const initialLinks = Array.from(container.querySelectorAll<HTMLButtonElement>('.folio-node-link'));
+    expect(initialLinks).toHaveLength(3);
+    expect(initialLinks[0]?.textContent).toContain('#1');
+    expect(initialLinks[1]?.textContent).toContain('#2');
+
+    const moreBtn = container.querySelector('.folio-dup-more') as HTMLButtonElement;
+    expect(moreBtn.textContent).toContain('+2');
+    clickElement(moreBtn);
+    await flushUi();
+
+    const expandedLinks = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('.folio-node-link'),
+    );
+    expect(expandedLinks).toHaveLength(5);
+    expect(moreBtn.textContent).toContain('收起');
+
+    expandedLinks[0]?.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: false }));
+    expandedLinks[2]?.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true }));
+    expect(onOpenNodeRef).toHaveBeenNthCalledWith(
+      1,
+      { uuid: 'blk-1', isPage: false, title: 'Slip-box note', pageTitle: 'Smart Notes' },
+      { shiftKey: false },
+    );
+    expect(onOpenNodeRef).toHaveBeenNthCalledWith(
+      2,
+      { uuid: 'blk-3', isPage: false, title: 'Slip-box note', pageTitle: 'Smart Notes' },
+      { shiftKey: true },
+    );
+  });
+
+  it('handles openLogseqNodeRef normal Click vs Shift+Click and block scroll fallback', async () => {
+    const calls: string[] = [];
+    const onCloseUi = vi.fn(() => calls.push('close'));
+    const pushState = vi.fn(async (name: string, payload: unknown) => {
+      calls.push(`push:${name}:${(payload as { name: string }).name}`);
+    });
+    const scrollToBlockInPage = vi.fn(async (page: string, uuid: string) => {
+      calls.push(`scroll:${page}:${uuid}`);
+      if (uuid === 'blk-fail') {
+        throw new Error('scroll failed');
+      }
+    });
+    const openInRightSidebar = vi.fn(async (uuid: string) => {
+      calls.push(`sidebar:${uuid}`);
+    });
+
+    const sdk = {
+      App: { pushState },
+      Editor: { scrollToBlockInPage, openInRightSidebar },
+    } as unknown as Pick<ILSPluginUser, 'App' | 'Editor'>;
+
+    await openLogseqNodeRef(
+      sdk,
+      { uuid: 'page-uuid-1', isPage: true, title: 'My Page' },
+      { shiftKey: true, onCloseUi },
+    );
+    expect(calls).toEqual(['sidebar:page-uuid-1']);
+    expect(onCloseUi).not.toHaveBeenCalled();
+
+    calls.length = 0;
+    await openLogseqNodeRef(
+      sdk,
+      { uuid: 'page-uuid-2', isPage: true, title: 'My Page' },
+      { shiftKey: false, onCloseUi },
+    );
+    expect(calls).toEqual(['close', 'push:page:page-uuid-2']);
+
+    calls.length = 0;
+    await openLogseqNodeRef(
+      sdk,
+      { uuid: 'blk-ok', isPage: false, pageTitle: 'Smart Notes' },
+      { shiftKey: false, onCloseUi },
+    );
+    expect(calls).toEqual(['close', 'scroll:Smart Notes:blk-ok']);
+
+    calls.length = 0;
+    await openLogseqNodeRef(
+      sdk,
+      { uuid: 'blk-fail', isPage: false, pageTitle: 'Smart Notes' },
+      { shiftKey: false, onCloseUi },
+    );
+    expect(calls).toEqual(['close', 'scroll:Smart Notes:blk-fail', 'push:page:blk-fail']);
+  });
+
+  it('merges duplicate conflicts in SyncStatusTab without redundant duplicate docError cards and computes toolbar badge warning/error states', async () => {
+    const pageConflict: DuplicateAnchorConflict = {
+      kind: 'page',
+      sourceId: 'readwise-reader',
+      key: 'readwise-reader:doc:doc-dup',
+      remoteDocId: 'doc-dup',
+      docTitle: 'Dup Page Title',
+      copies: [
+        { entityId: 1, uuid: 'p-1', title: 'Dup Page Title', isPage: true },
+        { entityId: 2, uuid: 'p-2', title: 'Dup Page Title', isPage: true },
+      ],
+    };
+    const blockConflict: DuplicateAnchorConflict = {
+      kind: 'block',
+      sourceId: 'readwise-reader',
+      key: 'readwise-reader:highlight:h-1',
+      docTitle: 'Healthy Page',
+      blockRole: 'highlight',
+      snippet: 'Dup highlight text',
+      copies: [
+        { entityId: 10, uuid: 'b-1', title: 'Dup highlight text', isPage: false, pageTitle: 'Healthy Page' },
+        { entityId: 11, uuid: 'b-2', title: 'Dup highlight text', isPage: false, pageTitle: 'Healthy Page' },
+      ],
+    };
+    const reportWithPageDup: SyncReport = {
+      runId: 'run-1',
+      trigger: 'manual',
+      startedAt: '2026-12-07T09:59:00.000Z',
+      finishedAt: '2026-12-07T10:00:00.000Z',
+      status: 'partial_failure',
+      fullRescan: false,
+      fetchedDocCount: 2,
+      admittedDocCount: 2,
+      createdPages: 0,
+      updatedPages: 1,
+      noOpDocs: 0,
+      createdBlocks: 0,
+      updatedBlocks: 0,
+      totalWriteCalls: 1,
+      warnings: [],
+      docErrors: [
+        {
+          sourceId: 'readwise-reader',
+          remoteDocId: 'doc-dup',
+          title: 'Dup Page Title',
+          code: SOURCE_ERROR_CODES.duplicateSourceAnchor,
+          rawMessage: 'duplicate anchor',
+          occurredAt: '2026-12-07T10:00:00.000Z',
+        },
+        {
+          sourceId: 'readwise-reader',
+          remoteDocId: 'doc-other',
+          title: 'Other Broken Doc',
+          code: 'HTTP_500',
+          rawMessage: 'server exploded',
+          occurredAt: '2026-12-07T10:00:00.000Z',
+        },
+      ],
+      fatalError: null,
+      duplicateConflicts: [pageConflict],
+    };
+
+    const container = createContainer();
+    const { controller } = createFakeController({
+      graph: { status: 'ready', graphKey: 'dup-db', configPageUuid: 'cfg-dup' },
+      graphConfig: createDefaultGraphConfig('2026-12-07T00:00:00.000Z'),
+      configPageUuid: 'cfg-dup',
+      localState: makeReadyLocalState(),
+      schemaCatalog: makeCatalog(),
+      sources: makeDefaultSources({
+        'readwise-reader': {
+          status: 'idle',
+          nextPollAt: null,
+          lastReport: reportWithPageDup,
+          importDuplicateConflicts: [pageConflict, blockConflict],
+        },
+      }),
+    });
+
+    const onOpenNodeRef = vi.fn();
+    render(h(App, { controller, initialTab: 'sync', onOpenNodeRef }), container);
+    await flushUi();
+
+    const rwSection = container.querySelector('[data-source-id="readwise-reader"]')!;
+    const alerts = rwSection.querySelectorAll('.folio-alert');
+    expect(alerts).toHaveLength(2);
+    expect(alerts[0]?.textContent).toContain('Other Broken Doc');
+    expect(alerts[0]?.textContent).not.toContain('Dup Page Title');
+    expect(alerts[1]?.getAttribute('data-tone')).toBe('error');
+    expect(rwSection.querySelectorAll('.folio-dup-item')).toHaveLength(2);
+
+    const graphReady: GraphLifecycleState = {
+      status: 'ready',
+      graphKey: 'dup-db',
+      configPageUuid: 'cfg-dup',
+    };
+    expect(
+      getToolbarBadgeState(
+        graphReady,
+        makeDefaultSources({
+          'readwise-reader': {
+            status: 'idle',
+            nextPollAt: null,
+            lastReport: reportWithPageDup,
+          },
+        }),
+        'zh-CN',
+      ).status,
+    ).toBe('error');
+
+    expect(
+      getToolbarBadgeState(
+        graphReady,
+        makeDefaultSources({
+          'readwise-reader': {
+            status: 'idle',
+            nextPollAt: null,
+            lastReport: null,
+            importDuplicateConflicts: [pageConflict],
+          },
+        }),
+        'zh-CN',
+      ).status,
+    ).toBe('error');
+
+    expect(
+      getToolbarBadgeState(
+        graphReady,
+        makeDefaultSources({
+          'readwise-reader': {
+            status: 'idle',
+            nextPollAt: null,
+            lastReport: null,
+            importDuplicateConflicts: [blockConflict],
+          },
+        }),
+        'zh-CN',
+      ).status,
+    ).toBe('warning');
+
+    expect(
+      getToolbarBadgeState(
+        graphReady,
+        makeDefaultSources({
+          'readwise-reader': {
+            status: 'idle',
+            nextPollAt: null,
+            lastReport: {
+              ...reportWithPageDup,
+              status: 'success',
+              docErrors: [],
+              duplicateConflicts: [],
+              warnings: [
+                {
+                  code: 'INVALID_DATETIME_VALUE',
+                  slot: 'publishedDate',
+                  value: 'not-a-date',
+                },
+              ],
+            },
+          },
+        }),
+        'zh-CN',
+      ).status,
+    ).toBe('warning');
   });
 });

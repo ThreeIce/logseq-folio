@@ -5,6 +5,7 @@ import { MIN_POLL_INTERVAL_MINUTES } from '../config/local-config';
 import type { GraphLifecycleState, SourceLifecycleState } from '../domain/types';
 import { formatUserError } from '../i18n/dictionary';
 import type { SourceCredentialTestResult } from '../runtime/folio-controller';
+import { AlertNotice } from './AlertNotice';
 import { useI18n } from './i18n';
 import { FlatSwitch, formatCacheTime, summarizeCatalogFreshness } from './source-controls';
 import { getProgressResumeAtMs, useCountdownNow } from './useCountdownNow';
@@ -170,12 +171,18 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
   return (
     <div class="folio-groups">
       {showSchemaBanner && (
-        <div class="folio-notice folio-schema-banner" role="status">
-          <span>{t.schema.schemaNotInitializedHint}</span>
-          <button type="button" class="folio-btn folio-btn--sm" onClick={onGoToSchema}>
-            {t.schema.goToSchema}
-          </button>
-        </div>
+        <AlertNotice
+          tone="warn"
+          role="status"
+          compact
+          className="folio-schema-banner"
+          title={t.schema.schemaNotInitializedHint}
+          action={
+            <button type="button" class="folio-btn folio-btn--sm" onClick={onGoToSchema}>
+              {t.schema.goToSchema}
+            </button>
+          }
+        />
       )}
 
       <section class="folio-group" aria-label={t.readwise.connection.sectionTitle}>
@@ -238,20 +245,31 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
           </div>
 
           {tokenTest.status === 'ok' && (
-            <div class="folio-notice folio-notice--ok">{t.readwise.connection.testOk}</div>
+            <AlertNotice
+              tone="ok"
+              role="status"
+              compact
+              title={t.readwise.connection.testOk}
+            />
           )}
           {tokenTest.status === 'error' && (
-            <div class="folio-notice folio-notice--err">
-              {t.readwise.connection.testError(tokenTest.message)}
-            </div>
+            <AlertNotice
+              tone="error"
+              role="alert"
+              compact
+              title={t.readwise.connection.testError(tokenTest.message)}
+            />
           )}
           {tokenTest.status === 'idle' &&
             sourceState.status === 'disconnected' &&
             sourceState.reason === 'token_invalidated' &&
             sourceState.lastError && (
-              <div class="folio-notice folio-notice--err" role="alert">
-                {formatUserError(locale, sourceState.lastError)}
-              </div>
+              <AlertNotice
+                tone="error"
+                role="alert"
+                compact
+                title={formatUserError(locale, sourceState.lastError)}
+              />
             )}
         </div>
       </section>
@@ -461,19 +479,28 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
           </div>
 
           {isRebuildingNow && (
-            <div class="folio-notice" role="status">
-              {cacheSummary.detail ?? t.readwise.importSettings.rebuildingFallback}
-            </div>
+            <AlertNotice
+              tone="muted"
+              role="status"
+              compact
+              title={cacheSummary.detail ?? t.readwise.importSettings.rebuildingFallback}
+            />
           )}
           {!isRebuildingNow && rebuildState.status === 'error' && (
-            <div class="folio-notice folio-notice--err" role="alert">
-              {t.readwise.importSettings.rebuildError(rebuildState.detail)}
-            </div>
+            <AlertNotice
+              tone="error"
+              role="alert"
+              compact
+              title={t.readwise.importSettings.rebuildError(rebuildState.detail)}
+            />
           )}
           {!isRebuildingNow && rebuildState.status !== 'error' && cacheSummary.errorMessage && (
-            <div class="folio-notice folio-notice--err" role="alert">
-              {t.readwise.importSettings.cacheError(cacheSummary.errorMessage)}
-            </div>
+            <AlertNotice
+              tone="error"
+              role="alert"
+              compact
+              title={t.readwise.importSettings.cacheError(cacheSummary.errorMessage)}
+            />
           )}
         </div>
       </section>

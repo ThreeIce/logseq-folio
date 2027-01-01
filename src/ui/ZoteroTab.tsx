@@ -10,6 +10,7 @@ import type {
 import { formatUserError } from '../i18n/dictionary';
 import type { SourceCredentialTestResult } from '../runtime/folio-controller';
 import type { SourceCollectionOption, VerifyCredentialsResult } from '../sources/types';
+import { AlertNotice } from './AlertNotice';
 import { useI18n } from './i18n';
 import { FlatSwitch, formatCacheTime, summarizeCatalogFreshness } from './source-controls';
 import { getProgressResumeAtMs, useCountdownNow } from './useCountdownNow';
@@ -308,12 +309,18 @@ export function ZoteroTab(props: ZoteroTabProps) {
   return (
     <div class="folio-groups">
       {showSchemaBanner && (
-        <div class="folio-notice folio-schema-banner" role="status">
-          <span>{t.schema.schemaNotInitializedHint}</span>
-          <button type="button" class="folio-btn folio-btn--sm" onClick={onGoToSchema}>
-            {t.schema.goToSchema}
-          </button>
-        </div>
+        <AlertNotice
+          tone="warn"
+          role="status"
+          compact
+          className="folio-schema-banner"
+          title={t.schema.schemaNotInitializedHint}
+          action={
+            <button type="button" class="folio-btn folio-btn--sm" onClick={onGoToSchema}>
+              {t.schema.goToSchema}
+            </button>
+          }
+        />
       )}
 
       <section class="folio-group" aria-label={t.zotero.connection.sectionTitle}>
@@ -382,25 +389,39 @@ export function ZoteroTab(props: ZoteroTabProps) {
           )}
 
           {testState.status === 'ok' && (
-            <div class="folio-notice folio-notice--ok">{t.zotero.connection.testOk}</div>
+            <AlertNotice
+              tone="ok"
+              role="status"
+              compact
+              title={t.zotero.connection.testOk}
+            />
           )}
           {testState.status === 'error' && (
-            <div class="folio-notice folio-notice--err">
-              {t.zotero.connection.testError(testState.message)}
-            </div>
+            <AlertNotice
+              tone="error"
+              role="alert"
+              compact
+              title={t.zotero.connection.testError(testState.message)}
+            />
           )}
           {testState.status === 'idle' &&
             sourceState.status === 'disconnected' &&
             sourceState.reason === 'token_invalidated' &&
             sourceState.lastError && (
-              <div class="folio-notice folio-notice--err" role="alert">
-                {formatUserError(locale, sourceState.lastError)}
-              </div>
+              <AlertNotice
+                tone="error"
+                role="alert"
+                compact
+                title={formatUserError(locale, sourceState.lastError)}
+              />
             )}
           {showNotesPermissionWarning && (
-            <div class="folio-notice" role="status">
-              {t.zotero.connection.notesPermissionWarning}
-            </div>
+            <AlertNotice
+              tone="warn"
+              role="status"
+              compact
+              title={t.zotero.connection.notesPermissionWarning}
+            />
           )}
         </div>
       </section>
@@ -559,11 +580,16 @@ export function ZoteroTab(props: ZoteroTabProps) {
             </button>
           </div>
           {collectionsStatus === 'error' && collectionsError && (
-            <div class="folio-notice folio-notice--err" role="alert">
-              {collectionsError.userError
-                ? formatUserError(locale, collectionsError.userError)
-                : collectionsError.fallback}
-            </div>
+            <AlertNotice
+              tone="error"
+              role="alert"
+              compact
+              title={
+                collectionsError.userError
+                  ? formatUserError(locale, collectionsError.userError)
+                  : collectionsError.fallback
+              }
+            />
           )}
           {admission.syncCollectionKeys.length > 0 && (
             <div class="folio-chips">
@@ -640,19 +666,28 @@ export function ZoteroTab(props: ZoteroTabProps) {
           </div>
 
           {isRebuildingNow && (
-            <div class="folio-notice" role="status">
-              {cacheSummary.detail ?? t.zotero.importSettings.rebuildingFallback}
-            </div>
+            <AlertNotice
+              tone="muted"
+              role="status"
+              compact
+              title={cacheSummary.detail ?? t.zotero.importSettings.rebuildingFallback}
+            />
           )}
           {!isRebuildingNow && rebuildState.status === 'error' && (
-            <div class="folio-notice folio-notice--err" role="alert">
-              {t.zotero.importSettings.rebuildError(rebuildState.detail)}
-            </div>
+            <AlertNotice
+              tone="error"
+              role="alert"
+              compact
+              title={t.zotero.importSettings.rebuildError(rebuildState.detail)}
+            />
           )}
           {!isRebuildingNow && rebuildState.status !== 'error' && cacheSummary.errorMessage && (
-            <div class="folio-notice folio-notice--err" role="alert">
-              {t.zotero.importSettings.cacheError(cacheSummary.errorMessage)}
-            </div>
+            <AlertNotice
+              tone="error"
+              role="alert"
+              compact
+              title={t.zotero.importSettings.cacheError(cacheSummary.errorMessage)}
+            />
           )}
         </div>
       </section>

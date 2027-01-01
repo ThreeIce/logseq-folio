@@ -9,6 +9,7 @@ import {
   type SourceLifecycleState,
   type SyncReport,
 } from '../domain/types';
+import { SOURCE_ERROR_CODES } from '../i18n/descriptors';
 import {
   formatProgress,
   formatSourceStatus,
@@ -17,7 +18,14 @@ import {
   formatUserError,
   type I18nDictionary,
 } from '../i18n/dictionary';
+import { AlertNotice } from './AlertNotice';
+import {
+  countDuplicateConflicts,
+  DuplicateConflictList,
+  mergeDuplicateConflicts,
+} from './DuplicateConflictList';
 import { useI18n } from './i18n';
+import type { OpenNodeRefHandler } from './node-navigation';
 import { FlatSwitch } from './source-controls';
 import { getProgressResumeAtMs, useCountdownNow } from './useCountdownNow';
 
@@ -32,6 +40,7 @@ export interface SyncStatusTabProps {
   readonly onEnableAutoSync: (sourceId: SourceId) => Promise<void>;
   readonly onDisableAutoSync: (sourceId: SourceId) => Promise<void>;
   readonly onCancelSync: (sourceId: SourceId) => void;
+  readonly onOpenNodeRef?: OpenNodeRefHandler;
 }
 
 function formatShortTime(iso: string | null | undefined): string {
@@ -78,6 +87,7 @@ function SourceStatusSection(props: {
   readonly onEnableAutoSync: (sourceId: SourceId) => Promise<void>;
   readonly onDisableAutoSync: (sourceId: SourceId) => Promise<void>;
   readonly onCancelSync: (sourceId: SourceId) => void;
+  readonly onOpenNodeRef?: OpenNodeRefHandler;
 }) {
   const {
     sourceId,
@@ -89,6 +99,7 @@ function SourceStatusSection(props: {
     onEnableAutoSync,
     onDisableAutoSync,
     onCancelSync,
+    onOpenNodeRef,
   } = props;
   const { locale, t } = useI18n();
   const countdownNowMs = useCountdownNow(
@@ -144,12 +155,31 @@ function SourceStatusSection(props: {
   const effectivePollMinutes = sourceLocal?.pollIntervalMinutes ?? DEFAULT_POLL_INTERVAL_MINUTES;
   const lastSuccessAt = sourceLocal?.cursor.lastSuccessAt ?? null;
   const lastReport = source.lastReport;
+  const mergedDuplicates = mergeDuplicateConflicts(
+    lastReport?.duplicateConflicts,
+    source.importDuplicateConflicts,
+  );
+  const dupCounts = countDuplicateConflicts(mergedDuplicates);
+  const hasPageDuplicate = dupCounts.page > 0;
+  const hasAnyDuplicate = mergedDuplicates.length > 0;
+  const dupPageRemoteIds = new Set<string>();
+  for (const conflict of mergedDuplicates) {
+    if (conflict.kind === 'page' && conflict.remoteDocId !== undefined) {
+      dupPageRemoteIds.add(conflict.remoteDocId);
+    }
+  }
+  const nonDupDocErrors = lastReport
+    ? lastReport.docErrors.filter(
+        (err) =>
+          !(
+            err.code === SOURCE_ERROR_CODES.duplicateSourceAnchor &&
+            dupPageRemoteIds.has(err.remoteDocId)
+          ),
+      )
+    : [];
   const hasReportError =
-    lastReport !== null &&
-    (lastReport.status === 'failed' ||
-      lastReport.status === 'partial_failure' ||
-      lastReport.docErrors.length > 0 ||
-      lastReport.fatalError !== null);
+    lastReport !== null && (lastReport.fatalError !== null || nonDupDocErrors.length > 0);
+  const hasWarnings = lastReport !== null && lastReport.warnings.length > 0;
 
   const isSyncing = source.status === 'syncing';
   const isImporting = source.status === 'importing';
@@ -158,11 +188,13 @@ function SourceStatusSection(props: {
   const dotClass =
     isSyncing || isImporting || isQueued
       ? 'folio-dot--run'
-      : hasReportError
+      : hasReportError || hasPageDuplicate
         ? 'folio-dot--err'
-        : isAuto
-          ? 'folio-dot--ok'
-          : 'folio-dot--idle';
+        : hasAnyDuplicate || hasWarnings
+          ? 'folio-dot--warn'
+          : isAuto
+            ? 'folio-dot--ok'
+            : 'folio-dot--idle';
 
   const renderPrimaryRow = () => {
     if (source.status === 'syncing') {
@@ -277,32 +309,7 @@ function SourceStatusSection(props: {
 
       {renderPrimaryRow()}
 
-      {lastReport && (lastReport.fatalError !== null || lastReport.docErrors.length > 0) ? (
-        <div class="folio-notice folio-notice--err" role="alert">
-          <div>
-            <strong>{t.syncStatus.lastSyncErrorPrefix(formatShortTime(lastReport.finishedAt))}</strong>
-            {formatReportSummary(lastReport, t.syncStatus.reportSummary)}
-          </div>
-          {lastReport.fatalError && (
-            <div class="folio-row-desc">
-              {lastReport.fatalError.code}
-              {t.syncStatus.codeMessageSeparator}
-              {formatUserError(locale, lastReport.fatalError)}
-            </div>
-          )}
-          {lastReport.docErrors.length > 0 && (
-            <ul class="folio-err-list">
-              {lastReport.docErrors.map((err) => (
-                <li key={err.remoteDocId}>
-                  <strong>{err.title ?? err.remoteDocId}</strong>
-                  {t.syncStatus.codeMessageSeparator}
-                  {err.rawMessage}
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      ) : (
+      {!hasReportError && (
         <div class="folio-row">
           <div class="folio-row-text">
             <div class="folio-row-title">{t.syncStatus.lastSyncTitle}</div>
@@ -321,16 +328,69 @@ function SourceStatusSection(props: {
         </div>
       )}
 
-      {lastReport && lastReport.warnings.length > 0 && (
-        <div class="folio-notice">
-          <div class="folio-notice-title">
-            {t.syncStatus.warningsTitle(lastReport.warnings.length)}
-          </div>
-          <ul class="folio-err-list">
-            {lastReport.warnings.map((warning, idx) => (
-              <li key={idx}>{formatSyncWarning(locale, warning)}</li>
-            ))}
-          </ul>
+      {(hasReportError || hasAnyDuplicate || hasWarnings) && (
+        <div class="folio-source-alerts">
+          {lastReport && hasReportError && (
+            <AlertNotice
+              tone="error"
+              role="alert"
+              title={`${t.syncStatus.lastSyncErrorPrefix(formatShortTime(lastReport.finishedAt))}${formatReportSummary(
+                dupPageRemoteIds.size > 0 ? { ...lastReport, docErrors: nonDupDocErrors } : lastReport,
+                t.syncStatus.reportSummary,
+              )}`}
+              subtitle={
+                lastReport.fatalError
+                  ? `${lastReport.fatalError.code}${t.syncStatus.codeMessageSeparator}${formatUserError(locale, lastReport.fatalError)}`
+                  : undefined
+              }
+              collapsible={nonDupDocErrors.length > 0}
+              defaultOpen
+            >
+              {nonDupDocErrors.length > 0 && (
+                <ul class="folio-err-list">
+                  {nonDupDocErrors.map((err) => (
+                    <li key={err.remoteDocId}>
+                      <strong>{err.title ?? err.remoteDocId}</strong>
+                      {t.syncStatus.codeMessageSeparator}
+                      {err.rawMessage}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </AlertNotice>
+          )}
+
+          {hasAnyDuplicate && (
+            <AlertNotice
+              tone={hasPageDuplicate ? 'error' : 'warn'}
+              role="alert"
+              title={t.duplicateConflicts.headerTitle(dupCounts)}
+              subtitle={t.duplicateConflicts.headerSubtitle}
+              collapsible
+              defaultOpen
+            >
+              <DuplicateConflictList
+                conflicts={mergedDuplicates}
+                onOpenNodeRef={onOpenNodeRef}
+              />
+            </AlertNotice>
+          )}
+
+          {lastReport && hasWarnings && (
+            <AlertNotice
+              tone="warn"
+              role="status"
+              title={t.syncStatus.warningsTitle(lastReport.warnings.length)}
+              collapsible
+              defaultOpen={lastReport.warnings.length <= 3}
+            >
+              <ul class="folio-err-list">
+                {lastReport.warnings.map((warning, idx) => (
+                  <li key={idx}>{formatSyncWarning(locale, warning)}</li>
+                ))}
+              </ul>
+            </AlertNotice>
+          )}
         </div>
       )}
     </section>
@@ -349,6 +409,7 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
     onEnableAutoSync,
     onDisableAutoSync,
     onCancelSync,
+    onOpenNodeRef,
   } = props;
   const { locale, t } = useI18n();
 
@@ -367,10 +428,12 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
 
   if (graph.status === 'unsupported_graph') {
     return (
-      <div class="folio-notice" role="alert">
-        <div class="folio-notice-title">{t.app.unsupportedGraphTitle}</div>
-        <div>{formatUnsupportedGraphReason(locale, graph.reason)}</div>
-      </div>
+      <AlertNotice
+        tone="warn"
+        role="alert"
+        title={t.app.unsupportedGraphTitle}
+        subtitle={formatUnsupportedGraphReason(locale, graph.reason)}
+      />
     );
   }
 
@@ -462,6 +525,7 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
           onEnableAutoSync={onEnableAutoSync}
           onDisableAutoSync={onDisableAutoSync}
           onCancelSync={onCancelSync}
+          onOpenNodeRef={onOpenNodeRef}
         />
       ))}
     </div>

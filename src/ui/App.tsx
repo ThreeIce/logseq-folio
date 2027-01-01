@@ -48,7 +48,10 @@ import type {
   FolioController,
   SettingsTabId,
 } from '../runtime/folio-controller';
+import { AlertNotice } from './AlertNotice';
+import { mergeDuplicateConflicts } from './DuplicateConflictList';
 import { I18nProvider, useI18n } from './i18n';
+import type { OpenNodeRefHandler } from './node-navigation';
 import { ReadwiseTab } from './ReadwiseTab';
 import { SchemaTab } from './SchemaTab';
 import { SyncStatusTab } from './SyncStatusTab';
@@ -62,6 +65,7 @@ export interface AppProps {
   readonly onClose?: () => void;
   readonly initialTab?: AppTab;
   readonly onOpenExternalLink?: (url: string) => void;
+  readonly onOpenNodeRef?: OpenNodeRefHandler;
 }
 
 interface SchemaDraft {
@@ -237,16 +241,35 @@ function getSidebarDotClass(snapshot: ControllerSnapshot): string {
     if (source.status === 'disconnected' && source.reason === 'token_invalidated') {
       return 'folio-dot--err';
     }
-    if (source.status !== 'disconnected' && source.lastReport !== null) {
+    if (source.status !== 'disconnected') {
       const report = source.lastReport;
+      const mergedDuplicates = mergeDuplicateConflicts(
+        report?.duplicateConflicts,
+        source.importDuplicateConflicts,
+      );
       if (
-        report.status === 'failed' ||
-        report.status === 'partial_failure' ||
-        report.docErrors.length > 0 ||
-        report.fatalError !== null
+        (report !== null &&
+          (report.status === 'failed' ||
+            report.status === 'partial_failure' ||
+            report.docErrors.length > 0 ||
+            report.fatalError !== null)) ||
+        mergedDuplicates.some((conflict) => conflict.kind === 'page')
       ) {
         return 'folio-dot--err';
       }
+    }
+  }
+  for (const sourceId of SOURCE_IDS) {
+    const source = sources[sourceId];
+    if (source.status === 'disconnected') {
+      continue;
+    }
+    const mergedDuplicates = mergeDuplicateConflicts(
+      source.lastReport?.duplicateConflicts,
+      source.importDuplicateConflicts,
+    );
+    if (mergedDuplicates.length > 0 || (source.lastReport?.warnings.length ?? 0) > 0) {
+      return 'folio-dot--warn';
     }
   }
   if (graph.status === 'ready') {
@@ -270,7 +293,7 @@ function resolvePropTargetIdent(target: PropBindingTarget): string {
 }
 
 export function App(props: AppProps) {
-  const { controller, onClose, initialTab, onOpenExternalLink } = props;
+  const { controller, onClose, initialTab, onOpenExternalLink, onOpenNodeRef } = props;
   const [snapshot, setSnapshot] = useState<ControllerSnapshot>(() => controller.getSnapshot());
 
   useEffect(() => {
@@ -286,6 +309,7 @@ export function App(props: AppProps) {
         onClose={onClose}
         initialTab={initialTab}
         onOpenExternalLink={onOpenExternalLink}
+        onOpenNodeRef={onOpenNodeRef}
       />
     </I18nProvider>
   );
@@ -297,8 +321,9 @@ function AppContent(props: {
   readonly onClose?: () => void;
   readonly initialTab?: AppTab;
   readonly onOpenExternalLink?: (url: string) => void;
+  readonly onOpenNodeRef?: OpenNodeRefHandler;
 }) {
-  const { controller, snapshot, onClose, initialTab, onOpenExternalLink } = props;
+  const { controller, snapshot, onClose, initialTab, onOpenExternalLink, onOpenNodeRef } = props;
   const { locale, t } = useI18n();
 
   const defaultConfigRef = useRef<GraphSharedConfigV3 | null>(null);
@@ -1069,10 +1094,12 @@ function AppContent(props: {
 
           <main class="folio-content">
             {isUnsupported && activeTab !== 'sync' && (
-              <div class="folio-notice" role="alert">
-                <div class="folio-notice-title">{t.app.unsupportedGraphTitle}</div>
-                <div>{formatUnsupportedGraphReason(locale, graph.reason)}</div>
-              </div>
+              <AlertNotice
+                tone="warn"
+                role="alert"
+                title={t.app.unsupportedGraphTitle}
+                subtitle={formatUnsupportedGraphReason(locale, graph.reason)}
+              />
             )}
 
             {activeTab === 'sync' && (
@@ -1091,6 +1118,7 @@ function AppContent(props: {
                 onCancelSync={(sourceId) => {
                   controller.cancelSync(sourceId);
                 }}
+                onOpenNodeRef={onOpenNodeRef}
               />
             )}
 
@@ -1180,8 +1208,7 @@ function AppContent(props: {
           {(hasValidationErrors || feedback !== null) && (
             <div class="folio-alerts">
               {hasValidationErrors && validation && !validation.ok && (
-                <div class="folio-notice folio-notice--err" role="alert">
-                  <div class="folio-notice-title">{t.app.validationFailedTitle}</div>
+                <AlertNotice tone="error" role="alert" title={t.app.validationFailedTitle}>
                   <ul class="folio-err-list">
                     {validation.issues.map((issue, idx) => (
                       <li key={`${issue.code}-${issue.slot}-${idx}`}>
@@ -1189,18 +1216,16 @@ function AppContent(props: {
                       </li>
                     ))}
                   </ul>
-                </div>
+                </AlertNotice>
               )}
 
               {feedback && (
-                <div
-                  class={`folio-notice ${
-                    feedback.tone === 'success' ? 'folio-notice--ok' : 'folio-notice--err'
-                  }`}
+                <AlertNotice
+                  tone={feedback.tone === 'success' ? 'ok' : 'error'}
                   role={feedback.tone === 'error' ? 'alert' : 'status'}
-                >
-                  {formatActionFeedback(locale, feedback)}
-                </div>
+                  compact
+                  title={formatActionFeedback(locale, feedback)}
+                />
               )}
             </div>
           )}
