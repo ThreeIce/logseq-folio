@@ -662,6 +662,23 @@ function createMockControllerEnv(
       }),
       upsertBlockProperty: vi.fn(async (target: unknown, key: string, value: unknown) => {
         graphWriteCalls.push(`upsertBlockProperty:${String(target)}:${key}`);
+        if (typeof target === 'number' && key === ':logseq.property.class/properties') {
+          const tag = Array.from(activeGraph.tags.values()).find((t) => t.id === target);
+          if (tag && Array.isArray(value)) {
+            const idents: string[] = [];
+            for (const propId of value) {
+              const prop =
+                typeof propId === 'number'
+                  ? Array.from(activeGraph.props.values()).find((p) => p.id === propId)
+                  : undefined;
+              if (prop) {
+                idents.push(prop.ident);
+              }
+            }
+            tag.propertyIdents = idents;
+          }
+          return;
+        }
         if (
           key === INTERNAL_PROPS.config.ident &&
           activeGraph.configPage &&

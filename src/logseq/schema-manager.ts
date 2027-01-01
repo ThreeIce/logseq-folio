@@ -1,4 +1,3 @@
-import type { BlockIdentity } from '@logseq/libs/dist/LSPlugin';
 import * as Effect from 'effect/Effect';
 import * as Schema from 'effect/Schema';
 import {
@@ -127,48 +126,47 @@ export function ensureInternalProperty(
   });
 }
 
+export function attachPropertiesToTag(
+  tag: TagAttachTarget,
+  props: readonly PropAttachTarget[],
+): Effect.Effect<{ readonly writeCalls: number }, LogseqSdkError, LogseqSdk> {
+  return Effect.gen(function* () {
+    const mergedPropIds: number[] = [];
+    const seen = new Set<number>();
+    for (const id of tag.existingPropIds) {
+      if (Number.isInteger(id) && id > 0 && !seen.has(id)) {
+        seen.add(id);
+        mergedPropIds.push(id);
+      }
+    }
+    const existingCount = mergedPropIds.length;
+    for (const prop of props) {
+      if (Number.isInteger(prop.id) && prop.id > 0 && !seen.has(prop.id)) {
+        seen.add(prop.id);
+        mergedPropIds.push(prop.id);
+      }
+    }
+    if (mergedPropIds.length === existingCount) {
+      return { writeCalls: 0 } as const;
+    }
+
+    const sdk = yield* LogseqSdk;
+    return yield* trySdkPromise('Editor.upsertBlockProperty', () =>
+      sdk.Editor.upsertBlockProperty(
+        tag.id,
+        ':logseq.property.class/properties',
+        mergedPropIds,
+        { entityId: true, reset: true },
+      ),
+    ).pipe(Effect.as({ writeCalls: 1 } as const));
+  });
+}
+
 export function attachPropertyToTag(
   tag: TagAttachTarget,
   prop: PropAttachTarget,
-): Effect.Effect<
-  { readonly usedFallback: boolean; readonly writeCalls: number },
-  LogseqSdkError,
-  LogseqSdk
-> {
-  return Effect.gen(function* () {
-    const sdk = yield* LogseqSdk;
-
-    const primary = trySdkPromise('Editor.addTagProperty', () =>
-      sdk.Editor.addTagProperty(
-        tag.id as unknown as BlockIdentity,
-        prop.ident as unknown as BlockIdentity,
-      ),
-    ).pipe(Effect.as({ usedFallback: false, writeCalls: 1 } as const));
-
-    const fallback = Effect.suspend(() => {
-      const mergedPropIds: number[] = [];
-      const seen = new Set<number>();
-      for (const id of tag.existingPropIds) {
-        if (Number.isInteger(id) && id > 0 && !seen.has(id)) {
-          seen.add(id);
-          mergedPropIds.push(id);
-        }
-      }
-      if (Number.isInteger(prop.id) && prop.id > 0 && !seen.has(prop.id)) {
-        mergedPropIds.push(prop.id);
-      }
-      return trySdkPromise('Editor.upsertBlockProperty', () =>
-        sdk.Editor.upsertBlockProperty(
-          tag.id,
-          ':logseq.property.class/properties',
-          mergedPropIds,
-          { entityId: true, reset: true },
-        ),
-      ).pipe(Effect.as({ usedFallback: true, writeCalls: 1 } as const));
-    });
-
-    return yield* primary.pipe(Effect.catch(() => fallback));
-  });
+): Effect.Effect<{ readonly writeCalls: number }, LogseqSdkError, LogseqSdk> {
+  return attachPropertiesToTag(tag, [prop]);
 }
 
 export function provisionSchemaAndMounts(
@@ -419,37 +417,51 @@ export function provisionSchemaAndMounts(
         continue;
       }
       const mountedPropSlots = getMountedPropSlotsForTag(tagSlot, enabledProps);
+      const missingProps: PropAttachTarget[] = [];
+      const seenMissingIdents = new Set<string>();
       for (const propSlot of mountedPropSlots) {
         const propIdent = resolvePropIdentForSlot(propSlot);
         const prop = propsByIdent.get(propIdent);
-        if (!prop) {
+        if (
+          !prop ||
+          tag.propertyIdents.includes(prop.ident) ||
+          seenMissingIdents.has(prop.ident)
+        ) {
           continue;
         }
-        if (tag.propertyIdents.includes(prop.ident)) {
-          continue;
-        }
+        seenMissingIdents.add(prop.ident);
+        missingProps.push({
+          id: prop.entityId,
+          ident: prop.ident,
+        });
+      }
+      if (missingProps.length === 0) {
+        continue;
+      }
 
-        const existingPropIds: number[] = [];
-        for (const existingIdent of tag.propertyIdents) {
-          const existingProp = propsByIdent.get(existingIdent);
-          if (existingProp && existingProp.entityId > 0) {
-            existingPropIds.push(existingProp.entityId);
+      const existingPropIds: number[] = [];
+      for (const existingIdent of tag.propertyIdents) {
+        const existingProp = propsByIdent.get(existingIdent);
+        if (existingProp && existingProp.entityId > 0) {
+          existingPropIds.push(existingProp.entityId);
+        }
+      }
+
+      const attachResult = yield* attachPropertiesToTag(
+        {
+          id: tag.entityId,
+          ident: tag.ident,
+          existingPropIds,
+        },
+        missingProps,
+      );
+      writeCalls += attachResult.writeCalls;
+      if (attachResult.writeCalls > 0) {
+        for (const prop of missingProps) {
+          if (Number.isInteger(prop.id) && prop.id > 0) {
+            tag.propertyIdents.push(prop.ident);
           }
         }
-
-        const attachResult = yield* attachPropertyToTag(
-          {
-            id: tag.entityId,
-            ident: tag.ident,
-            existingPropIds,
-          },
-          {
-            id: prop.entityId,
-            ident: prop.ident,
-          },
-        );
-        writeCalls += attachResult.writeCalls;
-        tag.propertyIdents.push(prop.ident);
       }
     }
 

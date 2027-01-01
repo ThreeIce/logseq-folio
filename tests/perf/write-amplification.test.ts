@@ -620,6 +620,20 @@ class BenchLogseqDb {
               return;
             }
           }
+          if (typeof target === 'number' && key === ':logseq.property.class/properties') {
+            const tag = this.resolveTag(target);
+            if (tag && Array.isArray(value)) {
+              const idents: string[] = [];
+              for (const propId of value) {
+                const prop = typeof propId === 'number' ? this.findPropById(propId) : undefined;
+                if (prop) {
+                  idents.push(prop.ident);
+                }
+              }
+              tag.propertyIdents = idents;
+              return;
+            }
+          }
           const entity =
             typeof target === 'number'
               ? this.entitiesById.get(target)

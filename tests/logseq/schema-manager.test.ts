@@ -14,7 +14,11 @@ import {
 } from '../../src/domain/schema-specs';
 import type { GraphSchemaCatalog } from '../../src/domain/types';
 import { LogseqSdk } from '../../src/logseq/logseq-sdk';
-import { attachPropertyToTag, provisionSchemaAndMounts } from '../../src/logseq/schema-manager';
+import {
+  attachPropertiesToTag,
+  attachPropertyToTag,
+  provisionSchemaAndMounts,
+} from '../../src/logseq/schema-manager';
 import { runEffect } from '../helpers/effect-test';
 
 function emptyCatalog(): GraphSchemaCatalog {
@@ -27,9 +31,12 @@ function emptyCatalog(): GraphSchemaCatalog {
 describe('schema-manager', () => {
   it('creates missing internal props, deduplicated default public props (with A1 rename + hide-empty-value), 3 flat default tags, 0 extends, and mounts', async () => {
     let nextId = 100;
+    const propIdentById = new Map<number, string>();
     const upsertProperty = vi.fn(async (key: string) => {
       nextId += 1;
-      return { id: nextId, ident: `:plugin.property.logseq-folio/${key}`, uuid: `uuid-${key}` };
+      const ident = `:plugin.property.logseq-folio/${key}`;
+      propIdentById.set(nextId, ident);
+      return { id: nextId, ident, uuid: `uuid-${key}` };
     });
     const updateBlock = vi.fn<(...args: unknown[]) => Promise<void>>(async () => undefined);
     const upsertBlockProperty = vi.fn<(...args: unknown[]) => Promise<void>>(async () => undefined);
@@ -73,27 +80,43 @@ describe('schema-manager', () => {
     expect(upsertedKeys).toHaveLength(4 + 14);
 
     expect(updateBlock).toHaveBeenCalledTimes(14);
-    expect(upsertBlockProperty).toHaveBeenCalledTimes(14);
-    for (const call of upsertBlockProperty.mock.calls) {
-      expect(call[1]).toBe(':logseq.property/hide-empty-value');
+    const hideEmptyCalls = upsertBlockProperty.mock.calls.filter(
+      (c) => c[1] === ':logseq.property/hide-empty-value',
+    );
+    expect(hideEmptyCalls).toHaveLength(14);
+    for (const call of hideEmptyCalls) {
       expect(call[2]).toBe(true);
     }
 
     expect(createTag).toHaveBeenCalledTimes(3);
     expect(addTagExtends).not.toHaveBeenCalled();
+    expect(addTagProperty).not.toHaveBeenCalled();
 
-    const mountedIdents = addTagProperty.mock.calls.map((c) => c[1]);
+    const classPropCalls = upsertBlockProperty.mock.calls.filter(
+      (c) => c[1] === ':logseq.property.class/properties',
+    );
+    expect(classPropCalls).toHaveLength(3);
+    const createdTagIds = createTag.mock.results.map(async (r) => (await r.value).id);
+    const resolvedTagIds = await Promise.all(createdTagIds);
+    expect(classPropCalls.map((c) => c[0])).toEqual(resolvedTagIds);
+    for (const call of classPropCalls) {
+      expect(call[3]).toEqual({ entityId: true, reset: true });
+    }
+
+    const mountedIdents = classPropCalls.flatMap((c) =>
+      (c[2] as number[]).map((id) => propIdentById.get(id)),
+    );
     for (const internalSpec of Object.values(INTERNAL_PROPS)) {
       expect(mountedIdents).not.toContain(internalSpec.ident);
     }
     expect(
-      addTagProperty.mock.calls.filter((c) => c[1] === DEFAULT_PROP_TARGETS['zotero-url'].ident),
+      mountedIdents.filter((ident) => ident === DEFAULT_PROP_TARGETS['zotero-url'].ident),
     ).toHaveLength(3);
     expect(
-      addTagProperty.mock.calls.filter((c) => c[1] === DEFAULT_PROP_TARGETS['reader-url'].ident),
+      mountedIdents.filter((ident) => ident === DEFAULT_PROP_TARGETS['reader-url'].ident),
     ).toHaveLength(2);
     expect(
-      addTagProperty.mock.calls.filter((c) => c[1] === DEFAULT_PROP_TARGETS.tags.ident),
+      mountedIdents.filter((ident) => ident === DEFAULT_PROP_TARGETS.tags.ident),
     ).toHaveLength(2);
     expect(result.updatedConfig.bindings.props.readwiseTags).toEqual({
       enabled: true,
@@ -112,17 +135,20 @@ describe('schema-manager', () => {
       },
     });
     expect(result.createdCount).toBe(4 + 14 + 3);
-    expect(result.writeCalls).toBeGreaterThan(0);
+    expect(result.writeCalls).toBe(4 + 14 * 3 + 3 + 3);
   });
 
   it('deduplicates by target.defaultKey so unused collections is not created when zoteroCollections targets tags', async () => {
     let nextId = 300;
+    const propIdentById = new Map<number, string>();
     const upsertProperty = vi.fn(async (key: string) => {
       nextId += 1;
-      return { id: nextId, ident: `:plugin.property.logseq-folio/${key}`, uuid: `uuid-${key}` };
+      const ident = `:plugin.property.logseq-folio/${key}`;
+      propIdentById.set(nextId, ident);
+      return { id: nextId, ident, uuid: `uuid-${key}` };
     });
     const updateBlock = vi.fn(async () => undefined);
-    const upsertBlockProperty = vi.fn(async () => undefined);
+    const upsertBlockProperty = vi.fn<(...args: unknown[]) => Promise<void>>(async () => undefined);
     const createTag = vi.fn(async (name: string) => {
       nextId += 1;
       return { id: nextId, uuid: `tag-uuid-${name}`, ident: `:plugin.class.logseq-folio/${name}`, title: name };
@@ -172,8 +198,16 @@ describe('schema-manager', () => {
         resolvedIdent: DEFAULT_PROP_TARGETS.tags.ident,
       },
     });
+    expect(addTagProperty).not.toHaveBeenCalled();
+    const classPropCalls = upsertBlockProperty.mock.calls.filter(
+      (c) => c[1] === ':logseq.property.class/properties',
+    );
+    expect(classPropCalls).toHaveLength(3);
+    const mountedIdents = classPropCalls.flatMap((c) =>
+      (c[2] as number[]).map((id) => propIdentById.get(id)),
+    );
     expect(
-      addTagProperty.mock.calls.filter((c) => c[1] === DEFAULT_PROP_TARGETS.tags.ident),
+      mountedIdents.filter((ident) => ident === DEFAULT_PROP_TARGETS.tags.ident),
     ).toHaveLength(2);
   });
 
@@ -327,20 +361,27 @@ describe('schema-manager', () => {
 
     expect(upsertProperty).not.toHaveBeenCalled();
     expect(updateBlock).not.toHaveBeenCalled();
-    expect(upsertBlockProperty).not.toHaveBeenCalled();
     expect(createTag).not.toHaveBeenCalled();
     expect(addTagExtends).not.toHaveBeenCalled();
+    expect(addTagProperty).not.toHaveBeenCalled();
 
-    expect(addTagProperty).toHaveBeenCalledTimes(1);
-    expect(addTagProperty).toHaveBeenCalledWith(601, DEFAULT_PROP_TARGETS['reader-url'].ident);
+    const refExistingIds = tagsByIdent
+      .get(TAG_SPECS.reference.defaultIdent)!
+      .propertyIdents.map((ident) => propertiesByIdent.get(ident)!.entityId);
+    const readerUrlId = propertiesByIdent.get(DEFAULT_PROP_TARGETS['reader-url'].ident)!.entityId;
+    expect(upsertBlockProperty).toHaveBeenCalledTimes(1);
+    expect(upsertBlockProperty).toHaveBeenCalledWith(
+      601,
+      ':logseq.property.class/properties',
+      [...refExistingIds, readerUrlId],
+      { entityId: true, reset: true },
+    );
     expect(result.createdCount).toBe(0);
     expect(result.writeCalls).toBe(1);
   });
 
-  it('A2: falls back to upsertBlockProperty(:logseq.property.class/properties) preserving existing user props when addTagProperty throws', async () => {
-    const addTagProperty = vi.fn(async () => {
-      throw new Error('Not a valid tag');
-    });
+  it('attachPropertiesToTag deduplicates IDs, preserves order, skips non-positive IDs, and no-ops when nothing new is added', async () => {
+    const addTagProperty = vi.fn(async () => undefined);
     const upsertBlockProperty = vi.fn(async () => undefined);
     const sdk = {
       Editor: {
@@ -349,7 +390,61 @@ describe('schema-manager', () => {
       },
     } as unknown as ILSPluginUser;
 
-    const res = await runEffect(
+    const addRes = await runEffect(
+      attachPropertiesToTag(
+        { id: 601, ident: TAG_SPECS.reference.defaultIdent, existingPropIds: [11, 22, 11, 0, -5] },
+        [
+          { id: 22, ident: DEFAULT_PROP_TARGETS.summary.ident },
+          { id: 33, ident: DEFAULT_PROP_TARGETS.title.ident },
+          { id: 33, ident: DEFAULT_PROP_TARGETS.title.ident },
+          { id: 0, ident: ':invalid/zero' },
+          { id: 1.5, ident: ':invalid/float' },
+          { id: 44, ident: DEFAULT_PROP_TARGETS.author.ident },
+        ],
+      ),
+      LogseqSdk.layer(sdk),
+    );
+
+    expect(addRes).toEqual({ writeCalls: 1 });
+    expect(addTagProperty).not.toHaveBeenCalled();
+    expect(upsertBlockProperty).toHaveBeenCalledTimes(1);
+    expect(upsertBlockProperty).toHaveBeenCalledWith(
+      601,
+      ':logseq.property.class/properties',
+      [11, 22, 33, 44],
+      { entityId: true, reset: true },
+    );
+
+    upsertBlockProperty.mockClear();
+
+    const noopRes = await runEffect(
+      attachPropertiesToTag(
+        { id: 601, ident: TAG_SPECS.reference.defaultIdent, existingPropIds: [11, 22] },
+        [
+          { id: 11, ident: DEFAULT_PROP_TARGETS.title.ident },
+          { id: 22, ident: DEFAULT_PROP_TARGETS.author.ident },
+          { id: -1, ident: ':invalid/neg' },
+        ],
+      ),
+      LogseqSdk.layer(sdk),
+    );
+
+    expect(noopRes).toEqual({ writeCalls: 0 });
+    expect(addTagProperty).not.toHaveBeenCalled();
+    expect(upsertBlockProperty).not.toHaveBeenCalled();
+  });
+
+  it('attachPropertyToTag writes via upsertBlockProperty without calling addTagProperty and no-ops when already present', async () => {
+    const addTagProperty = vi.fn(async () => undefined);
+    const upsertBlockProperty = vi.fn(async () => undefined);
+    const sdk = {
+      Editor: {
+        addTagProperty,
+        upsertBlockProperty,
+      },
+    } as unknown as ILSPluginUser;
+
+    const addRes = await runEffect(
       attachPropertyToTag(
         { id: 601, ident: TAG_SPECS.reference.defaultIdent, existingPropIds: [11, 22] },
         { id: 33, ident: DEFAULT_PROP_TARGETS.title.ident },
@@ -357,15 +452,28 @@ describe('schema-manager', () => {
       LogseqSdk.layer(sdk),
     );
 
-    expect(res.usedFallback).toBe(true);
-    expect(res.writeCalls).toBe(1);
-    expect(addTagProperty).toHaveBeenCalledWith(601, DEFAULT_PROP_TARGETS.title.ident);
+    expect(addRes).toEqual({ writeCalls: 1 });
+    expect(addTagProperty).not.toHaveBeenCalled();
     expect(upsertBlockProperty).toHaveBeenCalledWith(
       601,
       ':logseq.property.class/properties',
       [11, 22, 33],
       { entityId: true, reset: true },
     );
+
+    upsertBlockProperty.mockClear();
+
+    const noopRes = await runEffect(
+      attachPropertyToTag(
+        { id: 601, ident: TAG_SPECS.reference.defaultIdent, existingPropIds: [11, 22, 33] },
+        { id: 33, ident: DEFAULT_PROP_TARGETS.title.ident },
+      ),
+      LogseqSdk.layer(sdk),
+    );
+
+    expect(noopRes).toEqual({ writeCalls: 0 });
+    expect(addTagProperty).not.toHaveBeenCalled();
+    expect(upsertBlockProperty).not.toHaveBeenCalled();
   });
 
   it('skips creating and mounting disabled tags/properties, keeps shared defaultKey untouched for disabled sibling, and supports zero-enabled config', async () => {
@@ -384,7 +492,7 @@ describe('schema-manager', () => {
       return createdProps.get(`:plugin.property.logseq-folio/${key}`) ?? null;
     });
     const updateBlock = vi.fn(async () => undefined);
-    const upsertBlockProperty = vi.fn(async () => undefined);
+    const upsertBlockProperty = vi.fn<(...args: unknown[]) => Promise<void>>(async () => undefined);
     const createTag = vi.fn(async (name: string) => {
       nextId += 1;
       const ident = `:plugin.class.logseq-folio/${name}`;
@@ -439,9 +547,13 @@ describe('schema-manager', () => {
     ]);
     expect(createTag).not.toHaveBeenCalled();
     expect(addTagProperty).not.toHaveBeenCalled();
+    expect(
+      upsertBlockProperty.mock.calls.filter((c) => c[1] === ':logseq.property.class/properties'),
+    ).toHaveLength(0);
     expect(zeroResult.createdCount).toBe(4);
 
     upsertProperty.mockClear();
+    upsertBlockProperty.mockClear();
     createTag.mockClear();
     addTagProperty.mockClear();
 
@@ -468,11 +580,16 @@ describe('schema-manager', () => {
     const partialPropKeys = upsertProperty.mock.calls.map((c) => c[0]);
     expect(partialPropKeys).toEqual(['title', 'tags']);
     expect(createTag.mock.calls.map((c) => c[0])).toEqual(['Highlight']);
-    expect(addTagProperty).toHaveBeenCalledTimes(1);
-    expect(addTagProperty).toHaveBeenCalledWith(
-      expect.any(Number),
-      DEFAULT_PROP_TARGETS.tags.ident,
+    expect(addTagProperty).not.toHaveBeenCalled();
+    const partialClassPropCalls = upsertBlockProperty.mock.calls.filter(
+      (c) => c[1] === ':logseq.property.class/properties',
     );
+    const titlePropId = createdProps.get(DEFAULT_PROP_TARGETS.title.ident)!.id;
+    const tagsPropId = createdProps.get(DEFAULT_PROP_TARGETS.tags.ident)!.id;
+    const highlightTagId = createdTags.get(TAG_SPECS.highlight.defaultIdent)!.id;
+    expect(partialClassPropCalls).toEqual([
+      [highlightTagId, ':logseq.property.class/properties', [tagsPropId], { entityId: true, reset: true }],
+    ]);
     expect(partialResult.updatedConfig.bindings.props.zoteroTags).toEqual({
       enabled: false,
       target: { mode: 'default', defaultKey: 'tags' },
@@ -483,6 +600,7 @@ describe('schema-manager', () => {
     });
 
     upsertProperty.mockClear();
+    upsertBlockProperty.mockClear();
     createTag.mockClear();
     addTagProperty.mockClear();
 
@@ -507,8 +625,25 @@ describe('schema-manager', () => {
     );
     expect(upsertProperty).not.toHaveBeenCalled();
     expect(createTag.mock.calls.map((c) => c[0])).toEqual(['Reference']);
-    expect(addTagProperty).toHaveBeenCalledWith(expect.any(Number), DEFAULT_PROP_TARGETS.title.ident);
-    expect(addTagProperty).toHaveBeenCalledWith(expect.any(Number), DEFAULT_PROP_TARGETS.tags.ident);
+    expect(addTagProperty).not.toHaveBeenCalled();
+    const reenabledClassPropCalls = upsertBlockProperty.mock.calls.filter(
+      (c) => c[1] === ':logseq.property.class/properties',
+    );
+    const refTagId = createdTags.get(TAG_SPECS.reference.defaultIdent)!.id;
+    expect(reenabledClassPropCalls).toEqual([
+      [
+        refTagId,
+        ':logseq.property.class/properties',
+        [titlePropId, tagsPropId],
+        { entityId: true, reset: true },
+      ],
+      [
+        highlightTagId,
+        ':logseq.property.class/properties',
+        [tagsPropId],
+        { entityId: true, reset: true },
+      ],
+    ]);
     expect(reenabledResult.updatedConfig.bindings.props.zoteroTags).toEqual({
       enabled: true,
       target: { mode: 'default', defaultKey: 'tags', resolvedIdent: DEFAULT_PROP_TARGETS.tags.ident },
