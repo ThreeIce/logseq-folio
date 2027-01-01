@@ -1269,6 +1269,8 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     document.head.appendChild(styleEl);
 
     expect(styleEl.textContent).toContain('.folio-sanitization-toggle');
+    expect(styleEl.textContent).not.toContain('.folio-modal-summary');
+    expect(styleEl.textContent).not.toContain('.folio-modal-text--strong');
 
     const appRoot = document.createElement('div');
     appRoot.id = 'app';

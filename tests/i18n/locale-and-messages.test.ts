@@ -536,6 +536,18 @@ describe('i18n dictionaries and formatters', () => {
     expect(en.zoteroMigration.sectionTitle).toBe('Migrate from Zotero Local');
     expect(zh.zoteroMigration.migrateRow.cancelButton).toBe('取消迁移');
     expect(en.zoteroMigration.migrateRow.cancelButton).toBe('Cancel migration');
+    expect(zh.zoteroMigration.migrationReport.subtitleAccountMismatchWithFailures).toContain(
+      'Shift + 点击',
+    );
+    expect(en.zoteroMigration.migrationReport.subtitleAccountMismatchWithFailures).toContain(
+      'Shift + Click',
+    );
+    expect(zh.zoteroMigration.migrationModal.candidateSummary(7, 5, 1, 2)).toContain(
+      '预计待迁移 7 篇（可执行 5 篇，续跑 1 篇，预检失败 2 篇）',
+    );
+    expect(en.zoteroMigration.migrationModal.candidateSummary(7, 5, 1, 2)).toContain(
+      '7 candidate pages to migrate (5 runnable, 1 resuming, 2 preflight failures)',
+    );
     expect(zh.zoteroMigration.cleanupReport.kindLabels).toEqual({ tag: '标签', property: '属性' });
     expect(en.zoteroMigration.cleanupReport.kindLabels).toEqual({ tag: 'Tag', property: 'Prop' });
     expect(zh.zoteroMigration.cleanupModal.allSafeSummary(3)).toBe(

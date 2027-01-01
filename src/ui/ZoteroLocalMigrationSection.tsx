@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { GraphLifecycleState, UserFacingError } from '../domain/types';
-import { formatUserError } from '../i18n/dictionary';
+import { formatUserError, type I18nDictionary } from '../i18n/dictionary';
+import type { SupportedLocale } from '../i18n/locale';
 import type {
   LegacySchemaAuditResult,
   LegacySchemaCleanupMode,
@@ -29,10 +30,7 @@ import type { OpenNodeRefHandler } from './node-navigation';
 
 const DEFAULT_VISIBLE_RELATED = 3;
 
-export interface ZoteroLocalMigrationSectionProps {
-  readonly graphKey: string | null;
-  readonly graphStatus: GraphLifecycleState['status'];
-  readonly zoteroConnected: boolean;
+export interface ZoteroLocalMigrationBindings {
   readonly activeMainOp: ActiveMainOperation | null;
   readonly zoteroMigration: ZoteroMigrationSessionState;
   readonly legacySchemaCleanup: LegacySchemaCleanupSessionState;
@@ -46,38 +44,166 @@ export interface ZoteroLocalMigrationSectionProps {
   readonly onOpenNodeRef?: OpenNodeRefHandler;
 }
 
-function formatShortTime(iso: string | null | undefined): string {
-  if (!iso) {
-    return '—';
-  }
-  const timestamp = Date.parse(iso);
-  if (Number.isNaN(timestamp)) {
-    return iso;
-  }
-  const d = new Date(timestamp);
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
-  return `${hh}:${mm}`;
+export interface ZoteroLocalMigrationSectionProps {
+  readonly graphKey: string | null;
+  readonly graphStatus: GraphLifecycleState['status'];
+  readonly zoteroConnected: boolean;
+  readonly bindings: ZoteroLocalMigrationBindings;
 }
 
-function getMigrationReportTone(report: MigrationReport): AlertTone {
-  if (report.status === 'success' && report.failures.length === 0) {
-    return 'ok';
-  }
-  if (report.status === 'failed' || report.status === 'aborted_auth') {
-    return 'error';
-  }
-  return 'warn';
+interface ReportAlertView {
+  readonly tone: AlertTone;
+  readonly role: 'alert' | 'status';
+  readonly compact: boolean;
+  readonly collapsible: boolean;
+  readonly title: string;
+  readonly subtitle?: string;
 }
 
-function getCleanupReportTone(report: LegacySchemaCleanupReport): AlertTone {
-  if (report.status === 'success' && report.failures.length === 0) {
-    return 'ok';
+function toFallbackUserError(error: unknown): UserFacingError {
+  const detail = error instanceof Error ? error.message : String(error);
+  return {
+    code: 'UNEXPECTED_ERROR',
+    descriptor: { kind: 'raw', detail },
+    recoverable: true,
+    occurredAt: new Date().toISOString(),
+  };
+}
+
+function resolveActionHint(params: {
+  readonly isSchemaReady: boolean;
+  readonly requiresZotero: boolean;
+  readonly zoteroConnected: boolean;
+  readonly isOtherMainOpBusy: boolean;
+  readonly hintNeedSchema: string;
+  readonly hintNeedZotero?: string;
+  readonly hintBusy: string;
+}): string | null {
+  if (!params.isSchemaReady) {
+    return params.hintNeedSchema;
+  }
+  if (params.requiresZotero && !params.zoteroConnected) {
+    return params.hintNeedZotero ?? null;
+  }
+  if (params.isOtherMainOpBusy) {
+    return params.hintBusy;
+  }
+  return null;
+}
+
+function resolveCleanupButtonLabel(
+  isAuditing: boolean,
+  cleanupStatus: LegacySchemaCleanupSessionState['status'],
+  copy: I18nDictionary['zoteroMigration']['cleanupRow'],
+): string {
+  if (isAuditing) {
+    return copy.auditingButton;
+  }
+  if (cleanupStatus === 'running') {
+    return copy.runningTitle;
+  }
+  return copy.button;
+}
+
+function resolveMigrationSubtitle(
+  report: MigrationReport,
+  locale: SupportedLocale,
+  copy: I18nDictionary['zoteroMigration']['migrationReport'],
+): string {
+  if (report.suspectedAccountMismatch) {
+    if (report.failures.length > 0) {
+      return copy.subtitleAccountMismatchWithFailures;
+    }
+    return copy.subtitleAccountMismatch;
+  }
+  if (report.status === 'aborted_auth') {
+    return copy.subtitleAuthAborted;
+  }
+  if (report.status === 'aborted_rate_limit') {
+    return copy.subtitleRateLimitAborted;
+  }
+  if (report.status === 'cancelled') {
+    return copy.subtitleCancelled;
+  }
+  if (report.failures.length > 0) {
+    return copy.subtitleWithFailures;
+  }
+  if (report.fatalError !== null) {
+    return formatUserError(locale, report.fatalError);
+  }
+  return copy.subtitleOk;
+}
+
+function buildMigrationReportView(
+  report: MigrationReport,
+  locale: SupportedLocale,
+  copy: I18nDictionary['zoteroMigration']['migrationReport'],
+): ReportAlertView {
+  const hasFailures = report.failures.length > 0;
+  let tone: AlertTone = 'warn';
+  if (report.status === 'success' && !hasFailures) {
+    tone = 'ok';
+  } else if (report.status === 'failed' || report.status === 'aborted_auth') {
+    tone = 'error';
+  }
+  const isErrorRole = report.status === 'failed' || report.status === 'aborted_auth';
+  const baseTitle = copy.countsLine(
+    report.succeededCount,
+    report.failedCount,
+    report.unprocessedCount,
+  );
+  const title =
+    report.skippedCompletedCount > 0
+      ? `${baseTitle}${copy.skippedCompletedSuffix(report.skippedCompletedCount)}`
+      : baseTitle;
+
+  return {
+    tone,
+    role: isErrorRole ? 'alert' : 'status',
+    compact: false,
+    collapsible: hasFailures,
+    title,
+    subtitle: resolveMigrationSubtitle(report, locale, copy),
+  };
+}
+
+function buildCleanupReportView(
+  report: LegacySchemaCleanupReport,
+  copy: I18nDictionary['zoteroMigration']['cleanupReport'],
+): ReportAlertView {
+  const hasFailures = report.failures.length > 0;
+  const title = copy.countsLine(
+    report.deletedCount,
+    report.skippedInUseCount,
+    report.preservedProtectedCount,
+  );
+  if (report.status === 'success' && !hasFailures) {
+    return {
+      tone: 'ok',
+      role: 'status',
+      compact: true,
+      collapsible: false,
+      title,
+    };
   }
   if (report.status === 'failed') {
-    return 'error';
+    return {
+      tone: 'error',
+      role: 'alert',
+      compact: false,
+      collapsible: hasFailures,
+      title,
+      subtitle: copy.subtitleFailed,
+    };
   }
-  return 'warn';
+  return {
+    tone: 'warn',
+    role: 'status',
+    compact: false,
+    collapsible: hasFailures,
+    title,
+    subtitle: copy.subtitlePartial,
+  };
 }
 
 function MigrationFailureItem(props: {
@@ -192,10 +318,8 @@ function MigrationFailureItem(props: {
 }
 
 export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionProps) {
+  const { graphKey, graphStatus, zoteroConnected, bindings } = props;
   const {
-    graphKey,
-    graphStatus,
-    zoteroConnected,
     activeMainOp,
     zoteroMigration,
     legacySchemaCleanup,
@@ -205,7 +329,7 @@ export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionPr
     onAuditLegacySchema,
     onRunLegacySchemaCleanup,
     onOpenNodeRef,
-  } = props;
+  } = bindings;
   const { locale, t } = useI18n();
   const copy = t.zoteroMigration;
 
@@ -215,8 +339,23 @@ export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionPr
   const [cleanupModal, setCleanupModal] = useState<LegacySchemaAuditResult | null>(null);
   const [migrationError, setMigrationError] = useState<UserFacingError | null>(null);
   const [cleanupError, setCleanupError] = useState<UserFacingError | null>(null);
+  const actionSeqRef = useRef(0);
+  const prevGraphKeyRef = useRef<string | null>(graphKey);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    return () => {
+      actionSeqRef.current += 1;
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (prevGraphKeyRef.current === graphKey) {
+      return;
+    }
+    prevGraphKeyRef.current = graphKey;
+    actionSeqRef.current += 1;
+    setIsPrescanning(false);
+    setIsAuditing(false);
     setPrescanModal(null);
     setCleanupModal(null);
     setMigrationError(null);
@@ -228,80 +367,124 @@ export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionPr
   const isMigrating = zoteroMigration.status === 'running';
   const isCleaning =
     legacySchemaCleanup.status === 'running' || legacySchemaCleanup.status === 'auditing';
+  const isAnyBusy = isMainOpBusy || isMigrating || isCleaning || isPrescanning || isAuditing;
 
-  const migrateDisabled =
-    !isSchemaReady ||
-    !zoteroConnected ||
-    isMainOpBusy ||
-    isMigrating ||
-    isCleaning ||
-    isPrescanning ||
-    isAuditing;
-  const cleanupDisabled =
-    !isSchemaReady || isMainOpBusy || isMigrating || isCleaning || isPrescanning || isAuditing;
+  const migrateDisabled = !isSchemaReady || !zoteroConnected || isAnyBusy;
+  const cleanupDisabled = !isSchemaReady || isAnyBusy;
 
-  const migrateHint = !isSchemaReady
-    ? copy.migrateRow.hintNeedSchema
-    : !zoteroConnected
-      ? copy.migrateRow.hintNeedZotero
-      : isMainOpBusy && !isMigrating
-        ? copy.migrateRow.hintBusy
-        : null;
+  const migrateHint = resolveActionHint({
+    isSchemaReady,
+    requiresZotero: true,
+    zoteroConnected,
+    isOtherMainOpBusy: isMainOpBusy && !isMigrating,
+    hintNeedSchema: copy.migrateRow.hintNeedSchema,
+    hintNeedZotero: copy.migrateRow.hintNeedZotero,
+    hintBusy: copy.migrateRow.hintBusy,
+  });
 
-  const cleanupHint = !isSchemaReady
-    ? copy.cleanupRow.hintNeedSchema
-    : isMainOpBusy && !isCleaning
-      ? copy.cleanupRow.hintBusy
-      : null;
+  const cleanupHint = resolveActionHint({
+    isSchemaReady,
+    requiresZotero: false,
+    zoteroConnected,
+    isOtherMainOpBusy: isMainOpBusy && !isCleaning,
+    hintNeedSchema: copy.cleanupRow.hintNeedSchema,
+    hintBusy: copy.cleanupRow.hintBusy,
+  });
 
   const handleOpenMigrationModal = async () => {
+    const seq = actionSeqRef.current + 1;
+    actionSeqRef.current = seq;
     setMigrationError(null);
     setIsPrescanning(true);
     try {
       const result = await onPrescanMigration();
+      if (actionSeqRef.current !== seq) {
+        return;
+      }
       if (result.ok) {
         setPrescanModal(result.result);
       } else {
         setMigrationError(result.error);
       }
+    } catch (error) {
+      if (actionSeqRef.current !== seq) {
+        return;
+      }
+      setMigrationError(toFallbackUserError(error));
     } finally {
-      setIsPrescanning(false);
+      if (actionSeqRef.current === seq) {
+        setIsPrescanning(false);
+      }
     }
   };
 
-  const handleConfirmMigration = () => {
+  const handleConfirmMigration = async () => {
+    const seq = actionSeqRef.current + 1;
+    actionSeqRef.current = seq;
     setPrescanModal(null);
     setMigrationError(null);
-    void onStartMigration().then((result) => {
+    try {
+      const result = await onStartMigration();
+      if (actionSeqRef.current !== seq) {
+        return;
+      }
       if (!result.ok && result.report === undefined) {
         setMigrationError(result.error);
       }
-    });
+    } catch (error) {
+      if (actionSeqRef.current !== seq) {
+        return;
+      }
+      setMigrationError(toFallbackUserError(error));
+    }
   };
 
   const handleOpenCleanupModal = async () => {
+    const seq = actionSeqRef.current + 1;
+    actionSeqRef.current = seq;
     setCleanupError(null);
     setIsAuditing(true);
     try {
       const result = await onAuditLegacySchema();
+      if (actionSeqRef.current !== seq) {
+        return;
+      }
       if (result.ok) {
         setCleanupModal(result.result);
       } else {
         setCleanupError(result.error);
       }
+    } catch (error) {
+      if (actionSeqRef.current !== seq) {
+        return;
+      }
+      setCleanupError(toFallbackUserError(error));
     } finally {
-      setIsAuditing(false);
+      if (actionSeqRef.current === seq) {
+        setIsAuditing(false);
+      }
     }
   };
 
-  const handleConfirmCleanup = (mode: LegacySchemaCleanupMode) => {
+  const handleConfirmCleanup = async (mode: LegacySchemaCleanupMode) => {
+    const seq = actionSeqRef.current + 1;
+    actionSeqRef.current = seq;
     setCleanupModal(null);
     setCleanupError(null);
-    void onRunLegacySchemaCleanup(mode).then((result) => {
+    try {
+      const result = await onRunLegacySchemaCleanup(mode);
+      if (actionSeqRef.current !== seq) {
+        return;
+      }
       if (!result.ok && result.report === undefined) {
         setCleanupError(result.error);
       }
-    });
+    } catch (error) {
+      if (actionSeqRef.current !== seq) {
+        return;
+      }
+      setCleanupError(toFallbackUserError(error));
+    }
   };
 
   const progress = zoteroMigration.progress;
@@ -312,30 +495,12 @@ export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionPr
 
   const migrationReport = zoteroMigration.lastReport;
   const cleanupReport = legacySchemaCleanup.lastReport;
-
-  const migrationSubtitle = migrationReport
-    ? migrationReport.suspectedAccountMismatch
-      ? copy.migrationReport.subtitleAccountMismatch
-      : migrationReport.status === 'aborted_auth'
-        ? copy.migrationReport.subtitleAuthAborted
-        : migrationReport.status === 'aborted_rate_limit'
-          ? copy.migrationReport.subtitleRateLimitAborted
-          : migrationReport.status === 'cancelled'
-            ? copy.migrationReport.subtitleCancelled
-            : migrationReport.failures.length > 0
-              ? copy.migrationReport.subtitleWithFailures
-              : migrationReport.fatalError !== null
-                ? formatUserError(locale, migrationReport.fatalError)
-                : copy.migrationReport.subtitleOk
-    : undefined;
-
-  const cleanupSubtitle = cleanupReport
-    ? cleanupReport.status === 'success' && cleanupReport.failures.length === 0
-      ? copy.cleanupReport.subtitleOk
-      : cleanupReport.status === 'failed'
-        ? copy.cleanupReport.subtitleFailed
-        : copy.cleanupReport.subtitlePartial
-    : undefined;
+  const migrationView = migrationReport
+    ? buildMigrationReportView(migrationReport, locale, copy.migrationReport)
+    : null;
+  const cleanupView = cleanupReport
+    ? buildCleanupReportView(cleanupReport, copy.cleanupReport)
+    : null;
 
   return (
     <section
@@ -399,7 +564,7 @@ export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionPr
           </div>
         )}
 
-        {(migrationError !== null || migrationReport !== null) && (
+        {(migrationError !== null || migrationView !== null) && (
           <div class="folio-source-alerts folio-migration-alerts">
             {migrationError !== null && (
               <AlertNotice
@@ -410,30 +575,16 @@ export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionPr
               />
             )}
 
-            {migrationReport !== null && (
+            {migrationReport !== null && migrationView !== null && (
               <AlertNotice
-                tone={getMigrationReportTone(migrationReport)}
-                role={
-                  migrationReport.status === 'failed' || migrationReport.status === 'aborted_auth'
-                    ? 'alert'
-                    : 'status'
-                }
-                collapsible={migrationReport.failures.length > 0}
-                defaultOpen={migrationReport.failures.length > 0}
+                tone={migrationView.tone}
+                role={migrationView.role}
+                compact={migrationView.compact}
+                collapsible={migrationView.collapsible}
+                defaultOpen={migrationView.collapsible}
                 bodyMaxHeight={240}
-                meta={formatShortTime(migrationReport.finishedAt)}
-                title={`${copy.migrationReport.countsLine(
-                  migrationReport.succeededCount,
-                  migrationReport.failedCount,
-                  migrationReport.unprocessedCount,
-                )}${
-                  migrationReport.skippedCompletedCount > 0
-                    ? copy.migrationReport.skippedCompletedSuffix(
-                        migrationReport.skippedCompletedCount,
-                      )
-                    : ''
-                }`}
-                subtitle={migrationSubtitle}
+                title={migrationView.title}
+                subtitle={migrationView.subtitle}
               >
                 {migrationReport.failures.length > 0 && (
                   <div class="folio-dup-list">
@@ -465,15 +616,11 @@ export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionPr
             disabled={cleanupDisabled}
             onClick={() => void handleOpenCleanupModal()}
           >
-            {isAuditing
-              ? copy.cleanupRow.auditingButton
-              : legacySchemaCleanup.status === 'running'
-                ? copy.cleanupRow.runningTitle
-                : copy.cleanupRow.button}
+            {resolveCleanupButtonLabel(isAuditing, legacySchemaCleanup.status, copy.cleanupRow)}
           </button>
         </div>
 
-        {(cleanupError !== null || cleanupReport !== null) && (
+        {(cleanupError !== null || cleanupView !== null) && (
           <div class="folio-source-alerts folio-migration-alerts">
             {cleanupError !== null && (
               <AlertNotice
@@ -484,20 +631,16 @@ export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionPr
               />
             )}
 
-            {cleanupReport !== null && (
+            {cleanupReport !== null && cleanupView !== null && (
               <AlertNotice
-                tone={getCleanupReportTone(cleanupReport)}
-                role={cleanupReport.status === 'failed' ? 'alert' : 'status'}
-                collapsible={cleanupReport.failures.length > 0}
-                defaultOpen={cleanupReport.failures.length > 0}
+                tone={cleanupView.tone}
+                role={cleanupView.role}
+                compact={cleanupView.compact}
+                collapsible={cleanupView.collapsible}
+                defaultOpen={cleanupView.collapsible}
                 bodyMaxHeight={240}
-                meta={formatShortTime(cleanupReport.finishedAt)}
-                title={copy.cleanupReport.countsLine(
-                  cleanupReport.deletedCount,
-                  cleanupReport.skippedInUseCount,
-                  cleanupReport.preservedProtectedCount,
-                )}
-                subtitle={cleanupSubtitle}
+                title={cleanupView.title}
+                subtitle={cleanupView.subtitle}
               >
                 {cleanupReport.failures.length > 0 && (
                   <div class="folio-legacy-list">
@@ -540,7 +683,7 @@ export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionPr
       {prescanModal !== null && (
         <MigrationConfirmModal
           prescan={prescanModal}
-          onConfirm={handleConfirmMigration}
+          onConfirm={() => void handleConfirmMigration()}
           onClose={() => setPrescanModal(null)}
         />
       )}
@@ -549,7 +692,7 @@ export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionPr
         <LegacySchemaCleanupModal
           key={cleanupModal.scannedAt}
           audit={cleanupModal}
-          onConfirm={handleConfirmCleanup}
+          onConfirm={(mode) => void handleConfirmCleanup(mode)}
           onClose={() => setCleanupModal(null)}
           onOpenNodeRef={onOpenNodeRef}
         />

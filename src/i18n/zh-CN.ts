@@ -450,6 +450,8 @@ export const zhCNMessages = {
       subtitleAuthAborted: 'Zotero 凭证失效或权限不足，迁移已中止。请更新 API Key 后重跑。',
       subtitleRateLimitAborted: '触发 Zotero 限流，迁移已中止（未误判为未找到）。请稍后重跑。',
       subtitleAccountMismatch: '远端未找到比例异常偏高，请核对当前连接的 Zotero 账户是否正确。',
+      subtitleAccountMismatchWithFailures:
+        '远端未找到比例异常偏高，请核对 Zotero 账户；点击失败页可跳转核对（Shift + 点击右侧栏打开）。',
       untitledPage: '未命名页面',
       moreRelated: (rest) => `+${rest} 个页面 ▾`,
       collapseRelated: '收起 ▴',
@@ -520,7 +522,6 @@ export const zhCNMessages = {
     cleanupReport: {
       countsLine: (deleted, skippedInUse, preservedProtected) =>
         `已删除 ${deleted} 项 · 跳过在用 ${skippedInUse} 项 · 保留受保护 ${preservedProtected} 项`,
-      subtitleOk: '旧 Schema 清理已完成。',
       subtitlePartial: '部分项清理失败（未计入成功），请展开查看原因；排除问题后可重跑。',
       subtitleFailed: '旧 Schema 清理未能完成，请展开查看失败详情。',
       kindLabels: {
@@ -531,14 +532,11 @@ export const zhCNMessages = {
     migrationModal: {
       ariaLabel: '确认从 Zotero Local 迁移',
       title: '从 Zotero Local 迁移',
+      candidateSummary: (total, runnable, resumed, preflightFailures) =>
+        `预计待迁移 ${total} 篇（可执行 ${runnable} 篇，续跑 ${resumed} 篇，预检失败 ${preflightFailures} 篇）。已有页面 UUID、反向链接与全部正文块将完整保留，迁移成功的页面将纳入后续 Sync。`,
+      zeroCandidatesSummary: '未在活跃图谱中检测到待迁移的旧 Zotero Local 页面。',
       backupNotice:
         '迁移前请先手动备份 Logseq DB 图谱。建议先停用 logseq-zoterolocal-plugin，并暂停其他设备的 Zotero 自动同步，以避免并发写入冲突。',
-      candidateCount: (count) => `预计待迁移页面：${count} 篇`,
-      runnableDetail: (runnable, preflightFailures, resumed) =>
-        `可执行 ${runnable} 篇（含续跑 ${resumed} 篇）· 预检失败 ${preflightFailures} 篇`,
-      zeroCandidates: '未在活跃图谱中检测到待迁移的旧 Zotero Local 页面。',
-      preserveNote:
-        '已有页面 UUID、反向链接与全部正文块（含 Local Block 与旧插件内容块）将完整保留。迁移成功的页面将纳入后续 Sync。',
       cancel: '取消',
       confirm: '开始迁移',
       close: '关闭',

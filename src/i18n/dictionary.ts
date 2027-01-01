@@ -387,6 +387,7 @@ export interface I18nDictionary {
       readonly subtitleAuthAborted: string;
       readonly subtitleRateLimitAborted: string;
       readonly subtitleAccountMismatch: string;
+      readonly subtitleAccountMismatchWithFailures: string;
       readonly untitledPage: string;
       readonly moreRelated: (rest: number) => string;
       readonly collapseRelated: string;
@@ -406,7 +407,6 @@ export interface I18nDictionary {
         skippedInUse: number,
         preservedProtected: number,
       ) => string;
-      readonly subtitleOk: string;
       readonly subtitlePartial: string;
       readonly subtitleFailed: string;
       readonly kindLabels: Readonly<Record<LegacySchemaItemKind, string>>;
@@ -414,15 +414,14 @@ export interface I18nDictionary {
     readonly migrationModal: {
       readonly ariaLabel: string;
       readonly title: string;
-      readonly backupNotice: string;
-      readonly candidateCount: (count: number) => string;
-      readonly runnableDetail: (
+      readonly candidateSummary: (
+        total: number,
         runnable: number,
-        preflightFailures: number,
         resumed: number,
+        preflightFailures: number,
       ) => string;
-      readonly zeroCandidates: string;
-      readonly preserveNote: string;
+      readonly zeroCandidatesSummary: string;
+      readonly backupNotice: string;
       readonly cancel: string;
       readonly confirm: string;
       readonly close: string;

@@ -471,6 +471,8 @@ export const enMessages = {
         'Migration aborted due to Zotero rate limiting (items were not marked missing). Please rerun later.',
       subtitleAccountMismatch:
         'An unusually high share of items were not found remotely. Please verify the connected Zotero account.',
+      subtitleAccountMismatchWithFailures:
+        'Unusually high remote not-found rate; verify your Zotero account. Click a page to inspect (Shift + Click opens in right sidebar).',
       untitledPage: 'Untitled page',
       moreRelated: (rest) => `+${rest} more ▾`,
       collapseRelated: 'Show less ▴',
@@ -541,7 +543,6 @@ export const enMessages = {
     cleanupReport: {
       countsLine: (deleted, skippedInUse, preservedProtected) =>
         `Deleted ${deleted} · Skipped in-use ${skippedInUse} · Preserved protected ${preservedProtected}`,
-      subtitleOk: 'Legacy schema cleanup completed.',
       subtitlePartial:
         'Some items failed to delete (not counted as succeeded). Expand to inspect reasons and rerun if needed.',
       subtitleFailed: 'Legacy schema cleanup failed. Expand to view failure details.',
@@ -553,14 +554,12 @@ export const enMessages = {
     migrationModal: {
       ariaLabel: 'Confirm Zotero Local migration',
       title: 'Migrate from Zotero Local',
+      candidateSummary: (total, runnable, resumed, preflightFailures) =>
+        `${total} candidate pages to migrate (${runnable} runnable, ${resumed} resuming, ${preflightFailures} preflight failures). Existing page UUIDs, backlinks, and body blocks will be preserved, and migrated pages will join future Sync.`,
+      zeroCandidatesSummary:
+        'No legacy Zotero Local pages were found to migrate in the active graph.',
       backupNotice:
         'Back up your Logseq DB graph manually before migrating. We recommend disabling logseq-zoterolocal-plugin and pausing Zotero auto-sync on other devices to avoid concurrent writes.',
-      candidateCount: (count) => `Candidate pages to migrate: ${count}`,
-      runnableDetail: (runnable, preflightFailures, resumed) =>
-        `${runnable} runnable (${resumed} resuming) · ${preflightFailures} preflight failures`,
-      zeroCandidates: 'No legacy Zotero Local pages were found to migrate in the active graph.',
-      preserveNote:
-        'Existing page UUIDs, backlinks, and body blocks (including Local Blocks and legacy content blocks) will be preserved. Migrated pages will join future Sync.',
       cancel: 'Cancel',
       confirm: 'Start migration',
       close: 'Close',

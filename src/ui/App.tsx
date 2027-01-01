@@ -55,6 +55,7 @@ import type { OpenNodeRefHandler } from './node-navigation';
 import { ReadwiseTab } from './ReadwiseTab';
 import { SchemaTab } from './SchemaTab';
 import { SyncStatusTab } from './SyncStatusTab';
+import type { ZoteroLocalMigrationBindings } from './ZoteroLocalMigrationSection';
 import { ZoteroTab } from './ZoteroTab';
 import './styles.css';
 
@@ -933,6 +934,27 @@ function AppContent(props: {
     [controller],
   );
 
+  const zoteroMigrationBindings = useMemo<ZoteroLocalMigrationBindings>(
+    () => ({
+      activeMainOp: snapshot.activeMainOp,
+      zoteroMigration: snapshot.zoteroMigration,
+      legacySchemaCleanup: snapshot.legacySchemaCleanup,
+      onPrescanMigration: () => controller.prescanZoteroLocalMigration(),
+      onStartMigration: () => controller.startZoteroLocalMigration(),
+      onCancelMigration: () => controller.cancelZoteroLocalMigration(),
+      onAuditLegacySchema: () => controller.auditLegacyZoteroSchema(),
+      onRunLegacySchemaCleanup: (mode) => controller.runLegacyZoteroSchemaCleanup(mode),
+      onOpenNodeRef,
+    }),
+    [
+      snapshot.activeMainOp,
+      snapshot.zoteroMigration,
+      snapshot.legacySchemaCleanup,
+      controller,
+      onOpenNodeRef,
+    ],
+  );
+
   const getFooterAction = (): { readonly label: string; readonly disabled: boolean } => {
     if (activeTab === 'schema') {
       if (graph.status === 'initializing' || (isSubmitting && graph.status === 'uninitialized')) {
@@ -1186,15 +1208,7 @@ function AppContent(props: {
                 onRebuildCatalogCache={() => controller.rebuildCatalogCache('zotero')}
                 onGoToSchema={() => handleSelectTab('schema')}
                 onOpenExternalLink={onOpenExternalLink}
-                activeMainOp={snapshot.activeMainOp}
-                zoteroMigration={snapshot.zoteroMigration}
-                legacySchemaCleanup={snapshot.legacySchemaCleanup}
-                onPrescanMigration={() => controller.prescanZoteroLocalMigration()}
-                onStartMigration={() => controller.startZoteroLocalMigration()}
-                onCancelMigration={() => controller.cancelZoteroLocalMigration()}
-                onAuditLegacySchema={() => controller.auditLegacyZoteroSchema()}
-                onRunLegacySchemaCleanup={(mode) => controller.runLegacyZoteroSchemaCleanup(mode)}
-                onOpenNodeRef={onOpenNodeRef}
+                migration={zoteroMigrationBindings}
               />
             )}
 
