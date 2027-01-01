@@ -85,9 +85,7 @@ export interface FetchZoteroSyncBatchParams extends ZoteroHydratorHooks {
   readonly cursor: ZoteroCursorState;
 }
 
-export interface FetchZoteroSingleDocParams {
-  readonly client: ZoteroHydratorClient;
-  readonly context: SourceSingleDocContext;
+export interface ZoteroCollectionCacheHooks {
   readonly getCachedCollections?: () => readonly RawZoteroCollection[] | null;
   readonly ensureCollectionsLoaded?: () => Effect.Effect<void>;
   readonly onCollectionsRefreshed?: (
@@ -96,15 +94,14 @@ export interface FetchZoteroSingleDocParams {
   ) => Effect.Effect<void>;
 }
 
-export interface FetchZoteroDocsBatchParams {
+export interface FetchZoteroSingleDocParams extends ZoteroCollectionCacheHooks {
+  readonly client: ZoteroHydratorClient;
+  readonly context: SourceSingleDocContext;
+}
+
+export interface FetchZoteroDocsBatchParams extends ZoteroCollectionCacheHooks {
   readonly client: ZoteroHydratorClient;
   readonly context: SourceBatchDocsContext;
-  readonly getCachedCollections?: () => readonly RawZoteroCollection[] | null;
-  readonly ensureCollectionsLoaded?: () => Effect.Effect<void>;
-  readonly onCollectionsRefreshed?: (
-    collections: readonly RawZoteroCollection[],
-    libraryVersion?: number | null,
-  ) => Effect.Effect<void>;
 }
 
 interface AssembledBundleResult {
@@ -1008,16 +1005,84 @@ export function fetchZoteroSyncBatch(
   });
 }
 
+function validateTopLevelZoteroDoc(rawDoc: RawZoteroItem): SourceNotFoundReason | null {
+  if (isZoteroTrashed(rawDoc)) {
+    return 'trashed';
+  }
+  const kind = classifyZoteroItem(rawDoc);
+  if (kind === 'child_attachment' || kind === 'child_note' || kind === 'annotation') {
+    return 'child_item';
+  }
+  if (kind !== 'top_item' && kind !== 'standalone_attachment') {
+    return 'unsupported_item_type';
+  }
+  return null;
+}
+
+function makeNotFoundBatchOutcome(
+  remoteDocId: string,
+  reason: SourceNotFoundReason,
+  secrets: readonly string[],
+): SourceBatchDocOutcome {
+  return {
+    kind: 'not_found',
+    remoteDocId,
+    reason,
+    message: makeZoteroNotFoundError(remoteDocId, undefined, secrets, reason).message,
+  };
+}
+
+function prepareCollectionsRefreshEffect(params: {
+  readonly client: Pick<ZoteroHttpClient, 'listCollections'>;
+  readonly apiKey: string;
+  readonly userId: string;
+  readonly rawDocs: readonly RawZoteroItem[];
+  readonly secrets: readonly string[];
+  readonly hooks: ZoteroCollectionCacheHooks;
+  readonly onProgress?: (progress: ProgressDescriptor) => void;
+}): Effect.Effect<Effect.Effect<readonly RawZoteroCollection[], SourceError>> {
+  const { client, apiKey, userId, rawDocs, secrets, hooks, onProgress } = params;
+  return Effect.gen(function* () {
+    if (hooks.ensureCollectionsLoaded) {
+      yield* hooks.ensureCollectionsLoaded();
+    }
+    const cachedCollections = hooks.getCachedCollections?.() ?? null;
+    const knownCollectionKeys = new Set<string>();
+    if (cachedCollections !== null) {
+      for (const col of cachedCollections) {
+        const colKey = readCollectionKey(col);
+        if (colKey !== null) {
+          knownCollectionKeys.add(colKey);
+        }
+      }
+    }
+    const needsRefresh =
+      cachedCollections === null ||
+      rawDocs.some((rawDoc) =>
+        extractRawCollectionKeys(rawDoc).some((colKey) => !knownCollectionKeys.has(colKey)),
+      );
+    if (!needsRefresh) {
+      return Effect.succeed(cachedCollections);
+    }
+    return Effect.flatMap(
+      client.listCollections(
+        apiKey,
+        userId,
+        {},
+        createRequestHooks({ kind: 'collections' }, secrets, onProgress),
+      ),
+      (res) =>
+        hooks.onCollectionsRefreshed
+          ? hooks.onCollectionsRefreshed(res.items, res.libraryVersion).pipe(Effect.as(res.items))
+          : Effect.succeed(res.items),
+    );
+  });
+}
+
 export function fetchZoteroSingleDoc(
   params: FetchZoteroSingleDocParams,
 ): Effect.Effect<RemoteDocBundle, SourceError> {
-  const {
-    client,
-    context,
-    getCachedCollections,
-    ensureCollectionsLoaded,
-    onCollectionsRefreshed,
-  } = params;
+  const { client, context } = params;
   const apiKey = context.credentials.token;
   const secrets = buildZoteroTokenSecrets(apiKey);
   const remoteDocId = context.remoteDocId;
@@ -1053,27 +1118,20 @@ export function fetchZoteroSingleDoc(
     }
 
     const rawDoc = itemResult.success;
-    if (isZoteroTrashed(rawDoc)) {
-      return yield* evictAndFail('trashed');
-    }
-    const kind = classifyZoteroItem(rawDoc);
-    if (kind === 'child_attachment' || kind === 'child_note' || kind === 'annotation') {
-      return yield* evictAndFail('child_item');
-    }
-    if (kind !== 'top_item' && kind !== 'standalone_attachment') {
-      return yield* evictAndFail('unsupported_item_type');
+    const invalidReason = validateTopLevelZoteroDoc(rawDoc);
+    if (invalidReason !== null) {
+      return yield* evictAndFail(invalidReason);
     }
 
-    if (ensureCollectionsLoaded) {
-      yield* ensureCollectionsLoaded();
-    }
-    const cachedCollections = getCachedCollections?.() ?? null;
-    const rawDocCollectionKeys = extractRawCollectionKeys(rawDoc);
-    const hasUnknownCachedCollection =
-      cachedCollections !== null &&
-      rawDocCollectionKeys.some(
-        (key) => !cachedCollections.some((col) => readCollectionKey(col) === key),
-      );
+    const collectionsEffect = yield* prepareCollectionsRefreshEffect({
+      client,
+      apiKey,
+      userId,
+      rawDocs: [rawDoc],
+      secrets,
+      hooks: params,
+      ...(context.onProgress !== undefined ? { onProgress: context.onProgress } : {}),
+    });
     const childrenHooks = createRequestHooks(
       { kind: 'hydrate_children' },
       secrets,
@@ -1082,22 +1140,7 @@ export function fetchZoteroSingleDoc(
 
     const [collections, children] = yield* Effect.all(
       [
-        cachedCollections !== null && !hasUnknownCachedCollection
-          ? Effect.succeed(cachedCollections)
-          : Effect.flatMap(
-              client.listCollections(
-                apiKey,
-                userId,
-                {},
-                createRequestHooks({ kind: 'collections' }, secrets, context.onProgress),
-              ),
-              (res) =>
-                onCollectionsRefreshed
-                  ? onCollectionsRefreshed(res.items, res.libraryVersion).pipe(
-                      Effect.as(res.items),
-                    )
-                  : Effect.succeed(res.items),
-            ),
+        collectionsEffect,
         fetchChildrenForDoc(client, apiKey, userId, rawDoc, remoteDocId, childrenHooks),
       ],
       { concurrency: 2 },
@@ -1125,13 +1168,7 @@ export function fetchZoteroSingleDoc(
 export function fetchZoteroDocsBatch(
   params: FetchZoteroDocsBatchParams,
 ): Effect.Effect<ReadonlyMap<string, SourceBatchDocOutcome>, SourceError> {
-  const {
-    client,
-    context,
-    getCachedCollections,
-    ensureCollectionsLoaded,
-    onCollectionsRefreshed,
-  } = params;
+  const { client, context } = params;
   const apiKey = context.credentials.token;
   const secrets = buildZoteroTokenSecrets(apiKey);
   const uniqueKeys = Array.from(new Set(context.remoteDocIds));
@@ -1157,41 +1194,12 @@ export function fetchZoteroDocsBatch(
     for (const key of uniqueKeys) {
       const rawDoc = rawItemsByKey.get(key);
       if (!rawDoc) {
-        outcomes.set(key, {
-          kind: 'not_found',
-          remoteDocId: key,
-          reason: 'not_found',
-          message: makeZoteroNotFoundError(key, undefined, secrets, 'not_found').message,
-        });
+        outcomes.set(key, makeNotFoundBatchOutcome(key, 'not_found', secrets));
         continue;
       }
-      if (isZoteroTrashed(rawDoc)) {
-        outcomes.set(key, {
-          kind: 'not_found',
-          remoteDocId: key,
-          reason: 'trashed',
-          message: makeZoteroNotFoundError(key, undefined, secrets, 'trashed').message,
-        });
-        continue;
-      }
-      const kind = classifyZoteroItem(rawDoc);
-      if (kind === 'child_attachment' || kind === 'child_note' || kind === 'annotation') {
-        outcomes.set(key, {
-          kind: 'not_found',
-          remoteDocId: key,
-          reason: 'child_item',
-          message: makeZoteroNotFoundError(key, undefined, secrets, 'child_item').message,
-        });
-        continue;
-      }
-      if (kind !== 'top_item' && kind !== 'standalone_attachment') {
-        outcomes.set(key, {
-          kind: 'not_found',
-          remoteDocId: key,
-          reason: 'unsupported_item_type',
-          message: makeZoteroNotFoundError(key, undefined, secrets, 'unsupported_item_type')
-            .message,
-        });
+      const invalidReason = validateTopLevelZoteroDoc(rawDoc);
+      if (invalidReason !== null) {
+        outcomes.set(key, makeNotFoundBatchOutcome(key, invalidReason, secrets));
         continue;
       }
       validDocs.push({ docKey: key, rawDoc });
@@ -1201,25 +1209,15 @@ export function fetchZoteroDocsBatch(
       return outcomes;
     }
 
-    if (ensureCollectionsLoaded) {
-      yield* ensureCollectionsLoaded();
-    }
-    const cachedCollections = getCachedCollections?.() ?? null;
-    const knownCollectionKeys = new Set<string>();
-    if (cachedCollections !== null) {
-      for (const col of cachedCollections) {
-        const colKey = readCollectionKey(col);
-        if (colKey !== null) {
-          knownCollectionKeys.add(colKey);
-        }
-      }
-    }
-    const needsCollectionsRefresh =
-      cachedCollections === null ||
-      validDocs.some(({ rawDoc }) =>
-        extractRawCollectionKeys(rawDoc).some((colKey) => !knownCollectionKeys.has(colKey)),
-      );
-
+    const collectionsEffect = yield* prepareCollectionsRefreshEffect({
+      client,
+      apiKey,
+      userId,
+      rawDocs: validDocs.map((entry) => entry.rawDoc),
+      secrets,
+      hooks: params,
+      ...(context.onProgress !== undefined ? { onProgress: context.onProgress } : {}),
+    });
     const childrenHooks = createRequestHooks(
       { kind: 'hydrate_children' },
       secrets,
@@ -1228,22 +1226,7 @@ export function fetchZoteroDocsBatch(
 
     const [collections, hydratedEntries] = yield* Effect.all(
       [
-        needsCollectionsRefresh
-          ? Effect.flatMap(
-              client.listCollections(
-                apiKey,
-                userId,
-                {},
-                createRequestHooks({ kind: 'collections' }, secrets, context.onProgress),
-              ),
-              (res) =>
-                onCollectionsRefreshed
-                  ? onCollectionsRefreshed(res.items, res.libraryVersion).pipe(
-                      Effect.as(res.items),
-                    )
-                  : Effect.succeed(res.items),
-            )
-          : Effect.succeed(cachedCollections),
+        collectionsEffect,
         Effect.forEach(
           validDocs,
           ({ docKey, rawDoc }) =>
@@ -1277,12 +1260,7 @@ export function fetchZoteroDocsBatch(
         continue;
       }
       if (entry.children.notFound) {
-        outcomes.set(entry.docKey, {
-          kind: 'not_found',
-          remoteDocId: entry.docKey,
-          reason: 'not_found',
-          message: makeZoteroNotFoundError(entry.docKey, undefined, secrets, 'not_found').message,
-        });
+        outcomes.set(entry.docKey, makeNotFoundBatchOutcome(entry.docKey, 'not_found', secrets));
         continue;
       }
       const assembled = assembleBundle(
@@ -1292,17 +1270,10 @@ export function fetchZoteroDocsBatch(
         collectionTree,
       );
       if (assembled === null) {
-        outcomes.set(entry.docKey, {
-          kind: 'not_found',
-          remoteDocId: entry.docKey,
-          reason: 'unsupported_item_type',
-          message: makeZoteroNotFoundError(
-            entry.docKey,
-            undefined,
-            secrets,
-            'unsupported_item_type',
-          ).message,
-        });
+        outcomes.set(
+          entry.docKey,
+          makeNotFoundBatchOutcome(entry.docKey, 'unsupported_item_type', secrets),
+        );
         continue;
       }
       outcomes.set(entry.docKey, {

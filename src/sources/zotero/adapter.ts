@@ -27,6 +27,7 @@ import {
   fetchZoteroDocsBatch,
   fetchZoteroSingleDoc,
   fetchZoteroSyncBatch,
+  type ZoteroCollectionCacheHooks,
   type ZoteroHydratorClient,
   type ZoteroSyncCatalogPayload,
 } from './hydrator';
@@ -89,6 +90,22 @@ export class ZoteroSourceAdapter implements SourceAdapter {
     });
   }
 
+  private buildCollectionCacheHooks(
+    token: string,
+    configPageUuid?: string | null,
+  ): ZoteroCollectionCacheHooks {
+    const catalog = this.catalog;
+    if (!catalog) {
+      return {};
+    }
+    return {
+      getCachedCollections: () => catalog.getCachedCollections(),
+      ensureCollectionsLoaded: () => catalog.ensureCollectionsLoadedForSync(token, configPageUuid),
+      onCollectionsRefreshed: (collections, libraryVersion) =>
+        catalog.updateCachedCollections(collections, libraryVersion),
+    };
+  }
+
   fetchSingleDoc(ctx: SourceSingleDocContext): Effect.Effect<RemoteDocBundle, SourceError> {
     const coordinator = ctx.catalogCoordinator ?? this.catalogCoordinator;
     const context: SourceSingleDocContext =
@@ -96,18 +113,7 @@ export class ZoteroSourceAdapter implements SourceAdapter {
     return fetchZoteroSingleDoc({
       client: this.client,
       context,
-      ...(this.catalog
-        ? {
-            getCachedCollections: () => this.catalog!.getCachedCollections(),
-            ensureCollectionsLoaded: () =>
-              this.catalog!.ensureCollectionsLoadedForSync(
-                context.credentials.token,
-                context.configPageUuid,
-              ),
-            onCollectionsRefreshed: (collections, libraryVersion) =>
-              this.catalog!.updateCachedCollections(collections, libraryVersion),
-          }
-        : {}),
+      ...this.buildCollectionCacheHooks(context.credentials.token, context.configPageUuid),
     });
   }
 
@@ -117,18 +123,7 @@ export class ZoteroSourceAdapter implements SourceAdapter {
     return fetchZoteroDocsBatch({
       client: this.client,
       context: ctx,
-      ...(this.catalog
-        ? {
-            getCachedCollections: () => this.catalog!.getCachedCollections(),
-            ensureCollectionsLoaded: () =>
-              this.catalog!.ensureCollectionsLoadedForSync(
-                ctx.credentials.token,
-                ctx.configPageUuid,
-              ),
-            onCollectionsRefreshed: (collections, libraryVersion) =>
-              this.catalog!.updateCachedCollections(collections, libraryVersion),
-          }
-        : {}),
+      ...this.buildCollectionCacheHooks(ctx.credentials.token, ctx.configPageUuid),
     });
   }
 

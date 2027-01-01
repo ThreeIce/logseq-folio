@@ -470,7 +470,51 @@ export function executeZoteroLocalMigration(
 
     emitProgress(null, null);
 
+    const credentials = {
+      token: session.token,
+      ...(params.userId !== undefined ? { userId: params.userId } : {}),
+    };
     const fetchBatchFn = params.zoteroAdapter.fetchDocsBatch?.bind(params.zoteroAdapter);
+    const chunkSize = fetchBatchFn !== undefined ? MIGRATION_FETCH_CHUNK_SIZE : 1;
+    const fetchChunk = (chunkKeys: readonly string[]) =>
+      fetchBatchFn !== undefined
+        ? fetchBatchFn({
+            credentials,
+            remoteDocIds: chunkKeys,
+            configPageUuid: session.configPageUuid,
+          })
+        : Effect.gen(function* () {
+            const key = chunkKeys[0]!;
+            const res = yield* Effect.result(
+              params.zoteroAdapter.fetchSingleDoc({
+                credentials,
+                remoteDocId: key,
+                configPageUuid: session.configPageUuid,
+                beforeCommit: Effect.succeed({ commit: false }),
+              }),
+            );
+            const map = new Map<string, SourceBatchDocOutcome>();
+            if (res._tag === 'Success') {
+              map.set(key, { kind: 'ok', remoteDocId: key, bundle: res.success });
+              return map;
+            }
+            const err = res.failure;
+            if (err instanceof SourceAuthError || err instanceof SourceRateLimitError) {
+              return yield* Effect.fail(err);
+            }
+            if (err instanceof SourceNotFoundError) {
+              map.set(key, {
+                kind: 'not_found',
+                remoteDocId: key,
+                reason: err.reason ?? 'not_found',
+                message: err.message,
+              });
+            } else {
+              map.set(key, { kind: 'error', remoteDocId: key, error: err });
+            }
+            return map;
+          });
+
     let chunkOutcomes: ReadonlyMap<string, SourceBatchDocOutcome> | null = null;
     let chunkEnd = 0;
 
@@ -490,103 +534,17 @@ export function executeZoteroLocalMigration(
 
       emitProgress(item.candidate.title, item.zoteroKey);
 
-      let resolvedOutcome: SourceBatchDocOutcome;
-      if (fetchBatchFn !== undefined) {
-        if (chunkOutcomes === null || index >= chunkEnd) {
-          const nextEnd = Math.min(totalRunnable, index + MIGRATION_FETCH_CHUNK_SIZE);
-          const chunkKeys = classification.runnable
-            .slice(index, nextEnd)
-            .map((entry) => entry.zoteroKey);
-          const batchFetchResult = yield* Effect.result(
-            control.runInterruptiblePhase(
-              fetchBatchFn({
-                credentials: {
-                  token: session.token,
-                  ...(params.userId !== undefined ? { userId: params.userId } : {}),
-                },
-                remoteDocIds: chunkKeys,
-                configPageUuid: session.configPageUuid,
-              }),
-            ),
-          );
-
-          if (batchFetchResult._tag === 'Failure') {
-            const err = batchFetchResult.failure;
-            if (err instanceof SourceAuthError) {
-              const nowMs = yield* Clock.currentTimeMillis;
-              const userError = createRedactedUserError(
-                err.code,
-                mapSourceAuthDescriptor('zotero', err),
-                true,
-                nowMs,
-                secrets,
-                err.message,
-              );
-              abortKind = 'auth';
-              fatalError = userError;
-              authErrorForTerminal = userError;
-              unprocessedCount = totalRunnable - index;
-              break;
-            }
-
-            if (err instanceof SourceRateLimitError) {
-              const nowMs = yield* Clock.currentTimeMillis;
-              fatalError = createRedactedUserError(
-                SOURCE_ERROR_CODES.migrationRateLimited,
-                { kind: 'rate_limited' },
-                true,
-                nowMs,
-                secrets,
-                err.message,
-              );
-              abortKind = 'rate_limit';
-              unprocessedCount = totalRunnable - index;
-              break;
-            }
-
-            const errorMap = new Map<string, SourceBatchDocOutcome>();
-            for (const key of chunkKeys) {
-              errorMap.set(key, { kind: 'error', remoteDocId: key, error: err });
-            }
-            chunkOutcomes = errorMap;
-            chunkEnd = nextEnd;
-          } else if (Option.isNone(batchFetchResult.success)) {
-            const abortReason = yield* control.getAbortReason;
-            if (abortReason === 'graph_changed' || abortReason === 'dispose') {
-              return yield* Effect.interrupt;
-            }
-            abortKind = 'cancelled';
-            unprocessedCount = totalRunnable - index;
-            break;
-          } else {
-            chunkOutcomes = batchFetchResult.success.value;
-            chunkEnd = nextEnd;
-          }
-        }
-
-        resolvedOutcome = chunkOutcomes.get(item.zoteroKey) ?? {
-          kind: 'not_found',
-          remoteDocId: item.zoteroKey,
-          reason: 'not_found',
-          message: `Zotero item ${item.zoteroKey} not found`,
-        };
-      } else {
-        const fetchOutcome = yield* Effect.result(
-          control.runInterruptiblePhase(
-            params.zoteroAdapter.fetchSingleDoc({
-              credentials: {
-                token: session.token,
-                ...(params.userId !== undefined ? { userId: params.userId } : {}),
-              },
-              remoteDocId: item.zoteroKey,
-              configPageUuid: session.configPageUuid,
-              beforeCommit: Effect.succeed({ commit: false }),
-            }),
-          ),
+      if (chunkOutcomes === null || index >= chunkEnd) {
+        const nextEnd = Math.min(totalRunnable, index + chunkSize);
+        const chunkKeys = classification.runnable
+          .slice(index, nextEnd)
+          .map((entry) => entry.zoteroKey);
+        const batchFetchResult = yield* Effect.result(
+          control.runInterruptiblePhase(fetchChunk(chunkKeys)),
         );
 
-        if (fetchOutcome._tag === 'Failure') {
-          const err = fetchOutcome.failure;
+        if (batchFetchResult._tag === 'Failure') {
+          const err = batchFetchResult.failure;
           if (err instanceof SourceAuthError) {
             const nowMs = yield* Clock.currentTimeMillis;
             const userError = createRedactedUserError(
@@ -619,21 +577,13 @@ export function executeZoteroLocalMigration(
             break;
           }
 
-          if (err instanceof SourceNotFoundError) {
-            resolvedOutcome = {
-              kind: 'not_found',
-              remoteDocId: item.zoteroKey,
-              reason: err.reason ?? 'not_found',
-              message: err.message,
-            };
-          } else {
-            resolvedOutcome = {
-              kind: 'error',
-              remoteDocId: item.zoteroKey,
-              error: err,
-            };
+          const errorMap = new Map<string, SourceBatchDocOutcome>();
+          for (const key of chunkKeys) {
+            errorMap.set(key, { kind: 'error', remoteDocId: key, error: err });
           }
-        } else if (Option.isNone(fetchOutcome.success)) {
+          chunkOutcomes = errorMap;
+          chunkEnd = nextEnd;
+        } else if (Option.isNone(batchFetchResult.success)) {
           const abortReason = yield* control.getAbortReason;
           if (abortReason === 'graph_changed' || abortReason === 'dispose') {
             return yield* Effect.interrupt;
@@ -642,13 +592,17 @@ export function executeZoteroLocalMigration(
           unprocessedCount = totalRunnable - index;
           break;
         } else {
-          resolvedOutcome = {
-            kind: 'ok',
-            remoteDocId: item.zoteroKey,
-            bundle: fetchOutcome.success.value,
-          };
+          chunkOutcomes = batchFetchResult.success.value;
+          chunkEnd = nextEnd;
         }
       }
+
+      const resolvedOutcome: SourceBatchDocOutcome = chunkOutcomes.get(item.zoteroKey) ?? {
+        kind: 'not_found',
+        remoteDocId: item.zoteroKey,
+        reason: 'not_found',
+        message: `Zotero item ${item.zoteroKey} not found`,
+      };
 
       if (resolvedOutcome.kind === 'not_found') {
         attemptedRemoteCount += 1;
