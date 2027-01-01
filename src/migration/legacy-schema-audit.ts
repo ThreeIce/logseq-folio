@@ -161,8 +161,16 @@ export function collectLegacySchemaEntities(
   return Array.from(byEntityId.values()).sort(compareLegacySchemaItems);
 }
 
+const SYSTEM_VIEWS_PAGE_TITLE = '$$$views';
+
 export function isIgnoredLegacyReferenceEdge(edge: LegacyRawReferenceEdge): boolean {
   if (edge.sourceEntityId === edge.targetEntityId) {
+    return true;
+  }
+  if (
+    edge.sourcePageTitle === SYSTEM_VIEWS_PAGE_TITLE ||
+    edge.sourceTitle === SYSTEM_VIEWS_PAGE_TITLE
+  ) {
     return true;
   }
   return normalizeLegacySchemaIdent(edge.attrIdent) === SYSTEM_VIEW_FOR_ATTR;

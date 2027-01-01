@@ -335,4 +335,31 @@ describe('legacy-schema-audit', () => {
     expect(result.inUse).toHaveLength(1);
     expect(result.inUse[0]?.refCount).toBe(2);
   });
+
+  it('ignores non-view-for reference edges originating from the $$$views system page', () => {
+    const legacyTag = makeTag(201, 'ZoteroRef', 'ZoteroRef');
+    const legacyProp = makeProp(101, 'cite-key', 'cite-key');
+    const schema = makeSchema([legacyProp], [legacyTag]);
+    const config = createDefaultGraphConfig();
+
+    const rawEdges: LegacyRawReferenceEdge[] = [
+      makeEdge(201, 901, ':block/refs', {
+        sourceTitle: 'Table view block',
+        sourcePageTitle: '$$$views',
+      }),
+      makeEdge(101, 902, ':logseq.property.table/columns', {
+        sourceTitle: '$$$views',
+      }),
+    ];
+
+    const result = auditLegacySchemaReferences({
+      schema,
+      config,
+      rawEdges,
+      scannedAt: '2027-01-01T00:00:00.000Z',
+    });
+
+    expect(result.inUse).toEqual([]);
+    expect(result.safeToDelete.map((item) => item.entityId)).toEqual([201, 101]);
+  });
 });

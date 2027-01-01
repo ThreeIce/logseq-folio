@@ -356,7 +356,7 @@ export function executeImportRun(
       page = {
         entityId: resolved.entityId,
         uuid: resolved.uuid,
-        title: plan.targetPage.title,
+        title: resolved.title ?? plan.targetPage.title,
       };
     }
 

@@ -97,6 +97,7 @@ function runWriteStep<T>(
 export interface ResolvedTempRef {
   readonly entityId: number;
   readonly uuid: string;
+  readonly title?: string;
   readonly alreadyKnown?: boolean;
   readonly appliedTagIdents?: ReadonlySet<string>;
 }
@@ -912,17 +913,17 @@ export function executeDocumentMutationPlan(
                 {
                   tempId: op.tempId,
                   anchor: op.sourceAnchor,
-                  titlePreview: truncatePreview(op.title),
+                  titlePreview: truncatePreview(targetTitle),
                   collidedUuid: page.uuid,
                 },
                 new Error(
-                  `createPage for reference page "${op.title}" collided with existing page UUID "${page.uuid}"`,
+                  `createPage for reference page "${targetTitle}" collided with existing page UUID "${page.uuid}"`,
                 ),
               ),
             );
           }
           counters.createdPages += 1;
-          tempRefs.set(op.tempId, { entityId: page.id, uuid: page.uuid });
+          tempRefs.set(op.tempId, { entityId: page.id, uuid: page.uuid, title: targetTitle });
 
           yield* runWriteStep(
             `upsert-property(${INTERNAL_PROPS.sourceAnchors.ident})`,

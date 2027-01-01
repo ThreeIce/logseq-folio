@@ -501,23 +501,34 @@ export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionPr
               >
                 {cleanupReport.failures.length > 0 && (
                   <div class="folio-legacy-list">
-                    {cleanupReport.failures.map((failure) => (
-                      <div
-                        key={`${failure.kind}-${failure.ident}`}
-                        class="folio-legacy-failure-item"
-                      >
-                        <div class="folio-legacy-item-left">
-                          <span class="folio-kind-pill">
-                            {copy.cleanupReport.kindLabels[failure.kind]}
-                          </span>
-                          <span class="folio-legacy-failure-title">{failure.title}</span>
-                          <span class="folio-mono folio-legacy-suffix" title={failure.ident}>
-                            {failure.shortSuffix}
-                          </span>
+                    {cleanupReport.failures.map((failure, index) => {
+                      const hasTargetMeta =
+                        failure.title.trim().length > 0 || failure.ident.trim().length > 0;
+                      return (
+                        <div
+                          key={`${failure.kind}-${failure.ident}-${index}`}
+                          class="folio-legacy-failure-item"
+                        >
+                          {hasTargetMeta && (
+                            <div class="folio-legacy-item-left">
+                              <span class="folio-kind-pill">
+                                {copy.cleanupReport.kindLabels[failure.kind]}
+                              </span>
+                              <span class="folio-legacy-failure-title">{failure.title}</span>
+                              {failure.shortSuffix.length > 0 && (
+                                <span
+                                  class="folio-mono folio-legacy-suffix"
+                                  title={failure.ident}
+                                >
+                                  {failure.shortSuffix}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          <div class="folio-dup-reason">{failure.reason}</div>
                         </div>
-                        <div class="folio-dup-reason">{failure.reason}</div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </AlertNotice>
