@@ -52,117 +52,147 @@ function tokenizeQuery(rawQuery: string): readonly string[] {
   return trimmed.split(/\s+/).filter((token) => token.length > 0);
 }
 
-interface IndexedMetadata {
-  readonly titleLower: string;
-  readonly localTitleLower: string | null;
-  readonly exactIdentifiersLower: readonly string[];
-  readonly isbnStrippedLower: readonly string[];
-  readonly metaFieldsLower: readonly string[];
-  readonly urlFieldsLower: readonly string[];
-}
-
-function buildIndexedMetadata(
-  entry: CatalogEntry,
-  localPage: ReferencePageIdentity | null,
-): IndexedMetadata {
-  const exactIdentifiersLower: string[] = [];
-  const isbnStrippedLower: string[] = [];
-  const metaFieldsLower: string[] = [];
-  for (const author of entry.authors) {
-    if (author.length > 0) {
-      metaFieldsLower.push(author.toLowerCase());
+function mayTransformHostname(urlLower: string): boolean {
+  for (let i = 0; i < urlLower.length; i += 1) {
+    const code = urlLower.charCodeAt(i);
+    if (code > 127 || code === 37) {
+      return true;
     }
   }
-  if (entry.publication !== null && entry.publication.length > 0) {
-    metaFieldsLower.push(entry.publication.toLowerCase());
+  return false;
+}
+
+function matchesIdentifierExact(
+  entry: CatalogEntry,
+  token: string,
+  strippedToken: string,
+): boolean {
+  if (entry.doi && entry.doi.length > 0 && entry.doi.toLowerCase() === token) {
+    return true;
   }
-  const domain = extractSourceDomain(entry.sourceUrl);
-  if (domain !== null) {
-    metaFieldsLower.push(domain);
+  if (entry.isbn && entry.isbn.length > 0) {
+    const isbnLower = entry.isbn.toLowerCase();
+    if (isbnLower === token) {
+      return true;
+    }
+    const isbnStripped = isbnLower.includes('-') ? isbnLower.replace(/-/g, '') : isbnLower;
+    if (
+      isbnStripped.length > 0 &&
+      (isbnStripped === token || (strippedToken.length > 0 && isbnStripped === strippedToken))
+    ) {
+      return true;
+    }
+  }
+  if (
+    entry.citationKey &&
+    entry.citationKey.length > 0 &&
+    entry.citationKey.toLowerCase() === token
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function scoreEntryToken(
+  entry: CatalogEntry,
+  titleLower: string,
+  localTitleLower: string | null,
+  token: string,
+  strippedToken: string,
+): number | null {
+  if (titleLower === token || localTitleLower === token) {
+    return 0;
+  }
+  if (
+    titleLower.startsWith(token) ||
+    (localTitleLower !== null && localTitleLower.startsWith(token))
+  ) {
+    return 1;
+  }
+  if (
+    titleLower.includes(token) ||
+    (localTitleLower !== null && localTitleLower.includes(token)) ||
+    matchesIdentifierExact(entry, token, strippedToken)
+  ) {
+    return 2;
+  }
+
+  for (const author of entry.authors) {
+    if (author.length > 0 && author.toLowerCase().includes(token)) {
+      return 3;
+    }
+  }
+  if (
+    entry.publication !== null &&
+    entry.publication.length > 0 &&
+    entry.publication.toLowerCase().includes(token)
+  ) {
+    return 3;
   }
   for (const tag of entry.tags) {
-    if (tag.length > 0) {
-      metaFieldsLower.push(tag.toLowerCase());
+    if (tag.length > 0 && tag.toLowerCase().includes(token)) {
+      return 3;
     }
   }
   if (entry.collections) {
     for (const collection of entry.collections) {
-      if (collection.length > 0) {
-        metaFieldsLower.push(collection.toLowerCase());
+      if (collection.length > 0 && collection.toLowerCase().includes(token)) {
+        return 3;
       }
     }
   }
-  if (entry.doi && entry.doi.length > 0) {
-    const doiLower = entry.doi.toLowerCase();
-    exactIdentifiersLower.push(doiLower);
-    metaFieldsLower.push(doiLower);
+  if (entry.doi && entry.doi.length > 0 && entry.doi.toLowerCase().includes(token)) {
+    return 3;
   }
   if (entry.isbn && entry.isbn.length > 0) {
     const isbnLower = entry.isbn.toLowerCase();
-    exactIdentifiersLower.push(isbnLower);
-    metaFieldsLower.push(isbnLower);
-    const isbnStripped = isbnLower.replace(/-/g, '');
-    if (isbnStripped.length > 0) {
-      isbnStrippedLower.push(isbnStripped);
-      if (isbnStripped !== isbnLower) {
-        exactIdentifiersLower.push(isbnStripped);
-        metaFieldsLower.push(isbnStripped);
-      }
+    if (isbnLower.includes(token)) {
+      return 3;
+    }
+    const isbnStripped = isbnLower.includes('-') ? isbnLower.replace(/-/g, '') : isbnLower;
+    if (
+      isbnStripped.length > 0 &&
+      (isbnStripped.includes(token) ||
+        (strippedToken.length > 0 && isbnStripped.includes(strippedToken)))
+    ) {
+      return 3;
     }
   }
-  if (entry.citationKey && entry.citationKey.length > 0) {
-    const citationKeyLower = entry.citationKey.toLowerCase();
-    exactIdentifiersLower.push(citationKeyLower);
-    metaFieldsLower.push(citationKeyLower);
-  }
-
-  const urlFieldsLower: string[] = [];
-  if (entry.sourceUrl !== null && entry.sourceUrl.length > 0) {
-    urlFieldsLower.push(entry.sourceUrl.toLowerCase());
-  }
-  if (entry.readerUrl !== null && entry.readerUrl.length > 0) {
-    urlFieldsLower.push(entry.readerUrl.toLowerCase());
-  }
-  if (entry.sourceItemUrl && entry.sourceItemUrl.length > 0) {
-    urlFieldsLower.push(entry.sourceItemUrl.toLowerCase());
-  }
-
-  return {
-    titleLower: entry.title.toLowerCase(),
-    localTitleLower: localPage ? localPage.title.toLowerCase() : null,
-    exactIdentifiersLower,
-    isbnStrippedLower,
-    metaFieldsLower,
-    urlFieldsLower,
-  };
-}
-
-function scoreToken(token: string, meta: IndexedMetadata): number | null {
-  if (meta.titleLower === token || meta.localTitleLower === token) {
-    return 0;
-  }
   if (
-    meta.titleLower.startsWith(token) ||
-    (meta.localTitleLower !== null && meta.localTitleLower.startsWith(token))
-  ) {
-    return 1;
-  }
-  const strippedToken = token.includes('-') ? token.replace(/-/g, '') : '';
-  if (
-    meta.titleLower.includes(token) ||
-    (meta.localTitleLower !== null && meta.localTitleLower.includes(token)) ||
-    meta.exactIdentifiersLower.includes(token) ||
-    (strippedToken.length > 0 && meta.isbnStrippedLower.includes(strippedToken))
-  ) {
-    return 2;
-  }
-  if (
-    meta.metaFieldsLower.some((field) => field.includes(token)) ||
-    (strippedToken.length > 0 && meta.isbnStrippedLower.some((field) => field.includes(strippedToken)))
+    entry.citationKey &&
+    entry.citationKey.length > 0 &&
+    entry.citationKey.toLowerCase().includes(token)
   ) {
     return 3;
   }
-  if (meta.urlFieldsLower.some((field) => field.includes(token))) {
+
+  let sourceUrlMatches = false;
+  if (entry.sourceUrl !== null && entry.sourceUrl.length > 0) {
+    const sourceUrlLower = entry.sourceUrl.toLowerCase();
+    sourceUrlMatches = sourceUrlLower.includes(token);
+    if (sourceUrlMatches || mayTransformHostname(sourceUrlLower)) {
+      const domain = extractSourceDomain(entry.sourceUrl);
+      if (domain !== null && domain.includes(token)) {
+        return 3;
+      }
+    }
+  }
+
+  if (sourceUrlMatches) {
+    return 4;
+  }
+  if (
+    entry.readerUrl !== null &&
+    entry.readerUrl.length > 0 &&
+    entry.readerUrl.toLowerCase().includes(token)
+  ) {
+    return 4;
+  }
+  if (
+    entry.sourceItemUrl &&
+    entry.sourceItemUrl.length > 0 &&
+    entry.sourceItemUrl.toLowerCase().includes(token)
+  ) {
     return 4;
   }
   return null;
@@ -199,18 +229,28 @@ export function filterAndRankCatalog(
   }
 
   const normalizedQuery = tokens.join(' ');
+  const strippedTokens = tokens.map((token) =>
+    token.includes('-') ? token.replace(/-/g, '') : '',
+  );
+  const hasLocalPages = localPagesByDocId.size > 0;
   const scored: ScoredResult[] = [];
 
   for (const entry of entries) {
-    const localPage = localPagesByDocId.get(entry.remoteDocId) ?? null;
-    const meta = buildIndexedMetadata(entry, localPage);
+    const localPage = hasLocalPages ? (localPagesByDocId.get(entry.remoteDocId) ?? null) : null;
+    const titleLower = entry.title.toLowerCase();
+    const localTitleLower = localPage !== null ? localPage.title.toLowerCase() : null;
 
     let maxTokenTier = 0;
     let tokenTierSum = 0;
     let matchedAll = true;
 
-    for (const token of tokens) {
-      const tier = scoreToken(token, meta);
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i];
+      if (token === undefined) {
+        continue;
+      }
+      const strippedToken = strippedTokens[i] ?? '';
+      const tier = scoreEntryToken(entry, titleLower, localTitleLower, token, strippedToken);
       if (tier === null) {
         matchedAll = false;
         break;
@@ -226,11 +266,11 @@ export function filterAndRankCatalog(
     }
 
     let primaryTier = maxTokenTier;
-    if (meta.titleLower === normalizedQuery || meta.localTitleLower === normalizedQuery) {
+    if (titleLower === normalizedQuery || localTitleLower === normalizedQuery) {
       primaryTier = 0;
     } else if (
-      meta.titleLower.startsWith(normalizedQuery) ||
-      (meta.localTitleLower !== null && meta.localTitleLower.startsWith(normalizedQuery))
+      titleLower.startsWith(normalizedQuery) ||
+      (localTitleLower !== null && localTitleLower.startsWith(normalizedQuery))
     ) {
       primaryTier = 1;
     }

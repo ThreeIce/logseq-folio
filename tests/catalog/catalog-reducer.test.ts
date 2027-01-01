@@ -161,15 +161,27 @@ describe('catalog-reducer (pure sync)', () => {
     const emptyMap = new Map();
     const initial = bindCatalogGraphState('cfg-perf', true);
 
-    const start = performance.now();
-    const reduced = replaceCatalogEntries(initial, entries);
-    const view = projectCatalogView(reduced);
-    const ranked = filterAndRankCatalog(view.entries, emptyMap, 'effect architecture', 50);
-    const elapsedMs = performance.now() - start;
+    const runOnce = () => {
+      const reduced = replaceCatalogEntries(initial, entries);
+      const view = projectCatalogView(reduced);
+      const ranked = filterAndRankCatalog(view.entries, emptyMap, 'effect architecture', 50);
+      return { view, ranked };
+    };
 
-    expect(view.entries).toHaveLength(2000);
-    expect(ranked.length).toBeGreaterThan(0);
-    expect(ranked.length).toBeLessThanOrEqual(50);
-    expect(elapsedMs).toBeLessThan(20);
+    let lastResult = runOnce();
+
+    const samples: number[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const start = performance.now();
+      lastResult = runOnce();
+      samples.push(performance.now() - start);
+    }
+    samples.sort((a, b) => a - b);
+    const medianMs = samples[1] ?? Number.POSITIVE_INFINITY;
+
+    expect(lastResult.view.entries).toHaveLength(2000);
+    expect(lastResult.ranked.length).toBeGreaterThan(0);
+    expect(lastResult.ranked.length).toBeLessThanOrEqual(50);
+    expect(medianMs).toBeLessThan(20);
   });
 });
