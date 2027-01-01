@@ -1722,20 +1722,6 @@ input[type='checkbox'] {
   margin: 0;
 }
 
-.folio-modal-warn-line {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--folio-warn-fg);
-}
-
-.folio-modal-warn-text {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
 .folio-modal-cards {
   display: flex;
   flex-direction: column;

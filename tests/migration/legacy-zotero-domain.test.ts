@@ -390,11 +390,13 @@ describe('classifyMigrationCandidates', () => {
       totalCandidatePages: 6,
       runnableCount: 2,
       preflightFailureCount: 4,
+      preflightFailures: classification.preflightFailures,
       skippedCompletedCount: 1,
       resumedCount: 1,
       protectedPropCount: 1,
       protectedTagCount: 0,
     });
+    expect(prescan.preflightFailures).toHaveLength(4);
   });
 });
 

@@ -9,7 +9,6 @@ import type {
   LegacySchemaCleanupSessionState,
 } from '../migration/legacy-schema-audit';
 import type {
-  MigrationPageFailure,
   MigrationPrescanResult,
   MigrationReport,
   ZoteroMigrationSessionState,
@@ -22,13 +21,11 @@ import type {
   StartZoteroLocalMigrationResult,
 } from '../runtime/folio-controller';
 import { AlertNotice, type AlertTone } from './AlertNotice';
-import { DuplicateConflictList } from './DuplicateConflictList';
 import { useI18n } from './i18n';
 import { LegacySchemaCleanupModal } from './LegacySchemaCleanupModal';
 import { MigrationConfirmModal } from './MigrationConfirmModal';
+import { MigrationFailureList } from './MigrationFailureList';
 import type { OpenNodeRefHandler } from './node-navigation';
-
-const DEFAULT_VISIBLE_RELATED = 3;
 
 export interface ZoteroLocalMigrationBindings {
   readonly activeMainOp: ActiveMainOperation | null;
@@ -206,117 +203,6 @@ function buildCleanupReportView(
   };
 }
 
-function MigrationFailureItem(props: {
-  readonly failure: MigrationPageFailure;
-  readonly onOpenNodeRef?: OpenNodeRefHandler;
-}) {
-  const { failure, onOpenNodeRef } = props;
-  const { locale, t } = useI18n();
-  const reportCopy = t.zoteroMigration.migrationReport;
-  const [expandedRelated, setExpandedRelated] = useState(false);
-
-  const pageTitle = failure.pageTitle.trim().length > 0 ? failure.pageTitle : reportCopy.untitledPage;
-  const reasonBadge = reportCopy.reasonBadge(failure.reason, failure.subReason);
-  const baseReason = reportCopy.reasonText(failure.reason, failure.subReason);
-  const detailText =
-    failure.reason === 'fetch_or_write_error' &&
-    failure.detail !== undefined &&
-    failure.detail.trim().length > 0 &&
-    (failure.zoteroKey === null || !failure.detail.includes(failure.zoteroKey))
-      ? `${baseReason} (${failure.detail.trim()})`
-      : baseReason;
-
-  const reasonSep = locale === 'zh-CN' ? '：' : ': ';
-  const visibleRelated = expandedRelated
-    ? failure.relatedNodes
-    : failure.relatedNodes.slice(0, DEFAULT_VISIBLE_RELATED);
-  const hiddenRelatedCount = failure.relatedNodes.length - visibleRelated.length;
-
-  return (
-    <div
-      class="folio-dup-item"
-      data-failure-reason={failure.reason}
-      data-page-uuid={failure.pageUuid}
-    >
-      <div class="folio-dup-title-line">
-        <span class="folio-kind-pill">{reasonBadge}</span>
-        <button
-          type="button"
-          class="folio-node-link"
-          title={reportCopy.linkTitle}
-          onClick={(e) =>
-            onOpenNodeRef?.(
-              { uuid: failure.pageUuid, isPage: true, title: pageTitle },
-              { shiftKey: e.shiftKey },
-            )
-          }
-        >
-          {pageTitle}
-        </button>
-        {failure.zoteroKey && (
-          <span class="folio-mono folio-migration-key">{failure.zoteroKey}</span>
-        )}
-      </div>
-
-      <div class="folio-dup-reason">
-        {detailText}
-        {failure.relatedNodes.length > 0 && (
-          <>
-            {reasonSep}
-            {visibleRelated.map((node, index) => {
-              const label = node.title.trim().length > 0 ? node.title : reportCopy.untitledPage;
-              return (
-                <span key={`${node.uuid}-${index}`}>
-                  {index > 0 ? ' · ' : ''}
-                  <button
-                    type="button"
-                    class="folio-node-link folio-node-link--sub"
-                    title={reportCopy.linkTitle}
-                    onClick={(e) =>
-                      onOpenNodeRef?.(
-                        { uuid: node.uuid, isPage: node.isPage, title: label },
-                        { shiftKey: e.shiftKey },
-                      )
-                    }
-                  >
-                    {label}
-                  </button>
-                </span>
-              );
-            })}
-            {failure.relatedNodes.length > DEFAULT_VISIBLE_RELATED && (
-              <span>
-                {' · '}
-                <button
-                  type="button"
-                  class="folio-alert-toggle folio-dup-more"
-                  aria-expanded={expandedRelated}
-                  onClick={() => setExpandedRelated((prev) => !prev)}
-                >
-                  {expandedRelated
-                    ? reportCopy.collapseRelated
-                    : reportCopy.moreRelated(hiddenRelatedCount)}
-                </button>
-              </span>
-            )}
-          </>
-        )}
-      </div>
-
-      {failure.reason === 'resumed_duplicate_conflict' &&
-        failure.duplicateConflicts !== undefined &&
-        failure.duplicateConflicts.length > 0 && (
-          <div class="folio-migration-dup-wrap">
-            <DuplicateConflictList
-              conflicts={failure.duplicateConflicts}
-              onOpenNodeRef={onOpenNodeRef}
-            />
-          </div>
-        )}
-    </div>
-  );
-}
-
 export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionProps) {
   const { graphKey, graphStatus, zoteroConnected, bindings } = props;
   const {
@@ -335,7 +221,10 @@ export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionPr
 
   const [isPrescanning, setIsPrescanning] = useState(false);
   const [isAuditing, setIsAuditing] = useState(false);
-  const [prescanModal, setPrescanModal] = useState<MigrationPrescanResult | null>(null);
+  const [prescanModal, setPrescanModal] = useState<{
+    readonly key: number;
+    readonly prescan: MigrationPrescanResult;
+  } | null>(null);
   const [cleanupModal, setCleanupModal] = useState<LegacySchemaAuditResult | null>(null);
   const [migrationError, setMigrationError] = useState<UserFacingError | null>(null);
   const [cleanupError, setCleanupError] = useState<UserFacingError | null>(null);
@@ -402,7 +291,7 @@ export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionPr
         return;
       }
       if (result.ok) {
-        setPrescanModal(result.result);
+        setPrescanModal({ key: seq, prescan: result.result });
       } else {
         setMigrationError(result.error);
       }
@@ -587,15 +476,10 @@ export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionPr
                 subtitle={migrationView.subtitle}
               >
                 {migrationReport.failures.length > 0 && (
-                  <div class="folio-dup-list">
-                    {migrationReport.failures.map((failure, index) => (
-                      <MigrationFailureItem
-                        key={`${failure.pageUuid}-${failure.reason}-${index}`}
-                        failure={failure}
-                        onOpenNodeRef={onOpenNodeRef}
-                      />
-                    ))}
-                  </div>
+                  <MigrationFailureList
+                    failures={migrationReport.failures}
+                    onOpenNodeRef={onOpenNodeRef}
+                  />
                 )}
               </AlertNotice>
             )}
@@ -682,9 +566,11 @@ export function ZoteroLocalMigrationSection(props: ZoteroLocalMigrationSectionPr
 
       {prescanModal !== null && (
         <MigrationConfirmModal
-          prescan={prescanModal}
+          key={prescanModal.key}
+          prescan={prescanModal.prescan}
           onConfirm={() => void handleConfirmMigration()}
           onClose={() => setPrescanModal(null)}
+          onOpenNodeRef={onOpenNodeRef}
         />
       )}
 

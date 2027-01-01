@@ -536,18 +536,74 @@ describe('i18n dictionaries and formatters', () => {
     expect(en.zoteroMigration.sectionTitle).toBe('Migrate from Zotero Local');
     expect(zh.zoteroMigration.migrateRow.cancelButton).toBe('取消迁移');
     expect(en.zoteroMigration.migrateRow.cancelButton).toBe('Cancel migration');
-    expect(zh.zoteroMigration.migrationReport.subtitleAccountMismatchWithFailures).toContain(
+    expect(zh.zoteroMigration.migrationReport.subtitleWithFailures).toBe(
+      '失败页面已保留原样，处理后可重跑迁移。',
+    );
+    expect(en.zoteroMigration.migrationReport.subtitleWithFailures).toBe(
+      'Failed pages were left unchanged; resolve the issues and rerun.',
+    );
+    expect(zh.zoteroMigration.migrationReport.subtitleAccountMismatchWithFailures).toBe(
+      '远端未找到比例异常偏高，请核对当前连接的 Zotero 账户。',
+    );
+    expect(en.zoteroMigration.migrationReport.subtitleAccountMismatchWithFailures).toBe(
+      'An unusually high share of items were not found remotely. Please verify the connected Zotero account.',
+    );
+    expect(zh.zoteroMigration.migrationReport.subtitleWithFailures).not.toContain('Shift + 点击');
+    expect(en.zoteroMigration.migrationReport.subtitleWithFailures).not.toContain('Shift + Click');
+    expect(zh.zoteroMigration.migrationReport.subtitleAccountMismatchWithFailures).not.toContain(
       'Shift + 点击',
     );
-    expect(en.zoteroMigration.migrationReport.subtitleAccountMismatchWithFailures).toContain(
+    expect(en.zoteroMigration.migrationReport.subtitleAccountMismatchWithFailures).not.toContain(
       'Shift + Click',
     );
-    expect(zh.zoteroMigration.migrationModal.candidateSummary(7, 5, 1, 2)).toContain(
-      '预计待迁移 7 篇（可执行 5 篇，续跑 1 篇，预检失败 2 篇）',
+    expect(zh.zoteroMigration.migrationReport.linkTitle).toContain('Shift + 点击');
+    expect(en.zoteroMigration.migrationReport.linkTitle).toContain('Shift + Click');
+    expect(zh.zoteroMigration.migrationReport.relatedFormat).toEqual({
+      duplicateFolioPrefix: '与已有 Folio 页面重复',
+      duplicateFolioAdvice: '合并或移除多余页面后重跑',
+      duplicateLegacyPrefix: '与其他旧页指向同一条目',
+      duplicateLegacyAdvice: '保留一页后重跑',
+    });
+    expect(en.zoteroMigration.migrationReport.relatedFormat).toEqual({
+      duplicateFolioPrefix: 'Duplicate of existing Folio page',
+      duplicateFolioAdvice: 'merge or remove extra pages and rerun',
+      duplicateLegacyPrefix: 'Shares item with other legacy pages',
+      duplicateLegacyAdvice: 'keep one page and rerun',
+    });
+    expect(zh.zoteroMigration.migrationModal.emptySummary).toBe(
+      '未在活跃图谱中检测到待迁移的旧 Zotero Local 页面。',
     );
-    expect(en.zoteroMigration.migrationModal.candidateSummary(7, 5, 1, 2)).toContain(
-      '7 candidate pages to migrate (5 runnable, 1 resuming, 2 preflight failures)',
+    expect(en.zoteroMigration.migrationModal.emptySummary).toBe(
+      'No legacy Zotero Local pages were found to migrate in the active graph.',
     );
+    expect(zh.zoteroMigration.migrationModal.allBlockedSummary(4)).toBe(
+      '共检测到 4 篇旧 Zotero 页面，当前均无法迁移，请先处理以下问题后重试。',
+    );
+    expect(en.zoteroMigration.migrationModal.allBlockedSummary(4)).toBe(
+      'Found 4 legacy Zotero pages. None can be migrated yet; resolve the issues below and retry.',
+    );
+    expect(zh.zoteroMigration.migrationModal.mixedSummary(8, 4, 4)).toBe(
+      '共检测到 8 篇旧 Zotero 页面，其中 4 篇可迁移，4 篇暂时无法迁移。',
+    );
+    expect(en.zoteroMigration.migrationModal.mixedSummary(8, 4, 4)).toBe(
+      'Found 8 legacy Zotero pages: 4 ready to migrate, 4 cannot be migrated yet.',
+    );
+    expect(zh.zoteroMigration.migrationModal.allRunnableSummary(7)).toBe(
+      '共检测到 7 篇旧 Zotero 页面，确认后将原地刷新数据并清理非受保护旧字段。',
+    );
+    expect(en.zoteroMigration.migrationModal.allRunnableSummary(7)).toBe(
+      'Found 7 legacy Zotero pages to migrate in place and clear unprotected legacy fields.',
+    );
+    expect(zh.zoteroMigration.migrationModal.blockedCardTitle(4)).toBe('4 篇页面暂时无法迁移');
+    expect(en.zoteroMigration.migrationModal.blockedCardTitle(4)).toBe(
+      '4 pages cannot be migrated yet',
+    );
+    expect(zh.zoteroMigration.migrationModal.backupCheckboxLabel).toBe('我已手动备份图谱');
+    expect(en.zoteroMigration.migrationModal.backupCheckboxLabel).toBe(
+      'I have manually backed up my graph',
+    );
+    expect(zh.zoteroMigration.migrationModal.confirm(4)).toBe('开始迁移 (4)');
+    expect(en.zoteroMigration.migrationModal.confirm(4)).toBe('Start migration (4)');
     expect(zh.zoteroMigration.cleanupReport.kindLabels).toEqual({ tag: '标签', property: '属性' });
     expect(en.zoteroMigration.cleanupReport.kindLabels).toEqual({ tag: 'Tag', property: 'Prop' });
     expect(zh.zoteroMigration.cleanupModal.allSafeSummary(3)).toBe(
@@ -556,12 +612,10 @@ describe('i18n dictionaries and formatters', () => {
     expect(en.zoteroMigration.cleanupModal.allSafeSummary(3)).toBe(
       'Found 3 legacy properties and tags. All can be safely cleaned up.',
     );
-    expect(zh.zoteroMigration.cleanupModal.hasInUseSummary(5)).toBe(
-      '共发现 5 个可清理项（点击名称跳转查看，Shift + 点击在右侧栏打开）。',
-    );
-    expect(en.zoteroMigration.cleanupModal.hasInUseSummary(5)).toBe(
-      'Found 5 cleanable items (click a name to inspect, Shift + Click opens in right sidebar).',
-    );
+    expect(zh.zoteroMigration.cleanupModal.hasInUseSummary(5)).toBe('共发现 5 个可清理项。');
+    expect(en.zoteroMigration.cleanupModal.hasInUseSummary(5)).toBe('Found 5 cleanable items.');
+    expect(zh.zoteroMigration.cleanupModal.itemLinkTitle(':p/a')).toContain('Shift + 点击');
+    expect(en.zoteroMigration.cleanupModal.itemLinkTitle(':p/a')).toContain('Shift + Click');
     expect(zh.zoteroMigration.cleanupModal.inUseCardTitle(4)).toBe(
       '4 个旧 Schema 仍在图谱中被使用',
     );
@@ -607,12 +661,6 @@ describe('i18n dictionaries and formatters', () => {
     ] as const;
     for (const reason of reasons) {
       for (const subReason of subReasons) {
-        expect(
-          zh.zoteroMigration.migrationReport.reasonBadge(reason, subReason).trim().length,
-        ).toBeGreaterThan(0);
-        expect(
-          en.zoteroMigration.migrationReport.reasonBadge(reason, subReason).trim().length,
-        ).toBeGreaterThan(0);
         expect(
           zh.zoteroMigration.migrationReport.reasonText(reason, subReason).trim().length,
         ).toBeGreaterThan(0);

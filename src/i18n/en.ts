@@ -461,8 +461,7 @@ export const enMessages = {
         `Migrated ${succeeded} · Failed ${failed} · Unprocessed ${unprocessed}`,
       skippedCompletedSuffix: (count) => ` · ${count} already completed`,
       subtitleOk: 'All candidate pages migrated and will join future Sync runs.',
-      subtitleWithFailures:
-        'Failed pages were left unchanged. Click a page or related link to inspect (Shift + Click opens in right sidebar).',
+      subtitleWithFailures: 'Failed pages were left unchanged; resolve the issues and rerun.',
       subtitleCancelled:
         'Migration was cancelled at a page boundary; unprocessed pages remain unchanged and can be resumed.',
       subtitleAuthAborted:
@@ -472,40 +471,16 @@ export const enMessages = {
       subtitleAccountMismatch:
         'An unusually high share of items were not found remotely. Please verify the connected Zotero account.',
       subtitleAccountMismatchWithFailures:
-        'Unusually high remote not-found rate; verify your Zotero account. Click a page to inspect (Shift + Click opens in right sidebar).',
+        'An unusually high share of items were not found remotely. Please verify the connected Zotero account.',
       untitledPage: 'Untitled page',
       moreRelated: (rest) => `+${rest} more ▾`,
       collapseRelated: 'Show less ▴',
       linkTitle: 'Click to open · Shift + Click for right sidebar',
-      reasonBadge: (reason, subReason) => {
-        switch (reason) {
-          case 'duplicate_folio_page':
-          case 'duplicate_legacy_pages':
-            return 'Duplicate';
-          case 'same_page_key_conflict':
-          case 'same_page_anchor_conflict':
-            return 'Key conflict';
-          case 'invalid_or_unsupported':
-            if (subReason === 'group_library') {
-              return 'Group library';
-            }
-            if (subReason === 'child_item') {
-              return 'Child item';
-            }
-            return 'Invalid key';
-          case 'not_found_remote':
-            if (subReason === 'trashed') {
-              return 'In Trash';
-            }
-            if (subReason === 'unsupported_item_type') {
-              return 'Unsupported';
-            }
-            return 'Not found';
-          case 'resumed_duplicate_conflict':
-            return 'Block conflict';
-          case 'fetch_or_write_error':
-            return 'Sync error';
-        }
+      relatedFormat: {
+        duplicateFolioPrefix: 'Duplicate of existing Folio page',
+        duplicateFolioAdvice: 'merge or remove extra pages and rerun',
+        duplicateLegacyPrefix: 'Shares item with other legacy pages',
+        duplicateLegacyAdvice: 'keep one page and rerun',
       },
       reasonText: (reason, subReason) => {
         switch (reason) {
@@ -554,14 +529,17 @@ export const enMessages = {
     migrationModal: {
       ariaLabel: 'Confirm Zotero Local migration',
       title: 'Migrate from Zotero Local',
-      candidateSummary: (total, runnable, resumed, preflightFailures) =>
-        `${total} candidate pages to migrate (${runnable} runnable, ${resumed} resuming, ${preflightFailures} preflight failures). Existing page UUIDs, backlinks, and body blocks will be preserved, and migrated pages will join future Sync.`,
-      zeroCandidatesSummary:
-        'No legacy Zotero Local pages were found to migrate in the active graph.',
-      backupNotice:
-        'Back up your Logseq DB graph manually before migrating. We recommend disabling logseq-zoterolocal-plugin and pausing Zotero auto-sync on other devices to avoid concurrent writes.',
+      emptySummary: 'No legacy Zotero Local pages were found to migrate in the active graph.',
+      allBlockedSummary: (total) =>
+        `Found ${total} legacy Zotero pages. None can be migrated yet; resolve the issues below and retry.`,
+      mixedSummary: (total, runnable, blocked) =>
+        `Found ${total} legacy Zotero pages: ${runnable} ready to migrate, ${blocked} cannot be migrated yet.`,
+      allRunnableSummary: (total) =>
+        `Found ${total} legacy Zotero pages to migrate in place and clear unprotected legacy fields.`,
+      blockedCardTitle: (count) => `${count} pages cannot be migrated yet`,
+      backupCheckboxLabel: 'I have manually backed up my graph',
       cancel: 'Cancel',
-      confirm: 'Start migration',
+      confirm: (runnable) => `Start migration (${runnable})`,
       close: 'Close',
     },
     cleanupModal: {
@@ -570,8 +548,7 @@ export const enMessages = {
       emptySummary: 'No cleanable legacy Zotero Local properties or tags were found.',
       allSafeSummary: (totalCleanable) =>
         `Found ${totalCleanable} legacy properties and tags. All can be safely cleaned up.`,
-      hasInUseSummary: (totalCleanable) =>
-        `Found ${totalCleanable} cleanable items (click a name to inspect, Shift + Click opens in right sidebar).`,
+      hasInUseSummary: (totalCleanable) => `Found ${totalCleanable} cleanable items.`,
       inUseCardTitle: (count) => `${count} legacy schema items still in use`,
       protectedCardTitle: (count) => `${count} legacy schema items used by Folio will be kept`,
       itemLinkTitle: (ident) => `${ident} (click to open · Shift + Click for right sidebar)`,

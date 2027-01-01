@@ -894,6 +894,14 @@ describe('prescanZoteroLocalMigration & executeZoteroLocalMigration', () => {
       totalCandidatePages: 2,
       runnableCount: 1,
       preflightFailureCount: 1,
+      preflightFailures: [
+        expect.objectContaining({
+          pageTitle: 'Group Library Paper',
+          zoteroKey: null,
+          reason: 'invalid_or_unsupported',
+          subReason: 'group_library',
+        }),
+      ],
       skippedCompletedCount: 0,
       resumedCount: 0,
       protectedPropCount: 0,

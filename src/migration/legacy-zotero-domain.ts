@@ -124,6 +124,7 @@ export interface MigrationPrescanResult {
   readonly totalCandidatePages: number;
   readonly runnableCount: number;
   readonly preflightFailureCount: number;
+  readonly preflightFailures: readonly MigrationPageFailure[];
   readonly skippedCompletedCount: number;
   readonly resumedCount: number;
   readonly protectedPropCount: number;
@@ -582,6 +583,7 @@ export function buildMigrationPrescanResult(
     totalCandidatePages: runnableCount + preflightFailureCount,
     runnableCount,
     preflightFailureCount,
+    preflightFailures: classification.preflightFailures,
     skippedCompletedCount: classification.skippedCompletedCount,
     resumedCount,
     protectedPropCount: protectedSet.propIdents.size,

@@ -340,6 +340,7 @@ function createFakeController(
           totalCandidatePages: 0,
           runnableCount: 0,
           preflightFailureCount: 0,
+          preflightFailures: [],
           skippedCompletedCount: 0,
           resumedCount: 0,
           protectedPropCount: 0,

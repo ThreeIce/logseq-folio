@@ -26,6 +26,7 @@ import type {
 } from '../../src/runtime/folio-controller';
 import { App } from '../../src/ui/App';
 import { getToolbarBadgeState } from '../../src/ui/bridge';
+import { groupMigrationFailuresForDisplay } from '../../src/ui/MigrationFailureList';
 
 function flushUi(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
@@ -147,6 +148,17 @@ function createFakeController(initial: ControllerSnapshot) {
           totalCandidatePages: 3,
           runnableCount: 2,
           preflightFailureCount: 1,
+          preflightFailures: [
+            {
+              pageEntityId: 90,
+              pageUuid: 'pre-grp',
+              pageTitle: '群组库文献示例',
+              zoteroKey: null,
+              reason: 'invalid_or_unsupported',
+              subReason: 'group_library',
+              relatedNodes: [],
+            },
+          ],
           skippedCompletedCount: 1,
           resumedCount: 1,
           protectedPropCount: 1,
@@ -289,69 +301,390 @@ describe('ZoteroLocalMigrationSection & modals', () => {
     expect(container.querySelector('.folio-sidebar .folio-dot--run')).not.toBeNull();
   });
 
-  it('runs prescan, opens MigrationConfirmModal, disables confirm when 0 candidates, and starts migration on confirm', async () => {
+  it('handles all 4 MigrationConfirmModal states with S1 preflight card, backup checkbox gating, grouped duplicate_legacy_pages, and Shift+Click links', async () => {
     const container = createContainer();
+    const onOpenNodeRef = vi.fn();
     const { controller, spies } = createFakeController(makeSnapshot());
+
     const prescanEmpty: MigrationPrescanResult = {
       totalCandidatePages: 0,
       runnableCount: 0,
       preflightFailureCount: 0,
+      preflightFailures: [],
       skippedCompletedCount: 2,
       resumedCount: 0,
       protectedPropCount: 0,
       protectedTagCount: 0,
     };
-    spies.prescanZoteroLocalMigration.mockResolvedValueOnce({ ok: true, result: prescanEmpty });
 
-    render(h(App, { controller, initialTab: 'zotero' }), container);
+    const groupedPreflightFailures: MigrationPageFailure[] = [
+      {
+        pageEntityId: 101,
+        pageUuid: 'pre-folio',
+        pageTitle: 'Zettelkasten 方法简介',
+        zoteroKey: 'BBQZQ22I',
+        reason: 'duplicate_folio_page',
+        relatedNodes: [
+          { entityId: 201, uuid: 'f-1', title: 'Folio Copy 1', isPage: true },
+          { entityId: 202, uuid: 'f-2', title: 'Folio Copy 2', isPage: true },
+          { entityId: 203, uuid: 'f-3', title: 'Folio Copy 3', isPage: true },
+          { entityId: 204, uuid: 'f-4', title: 'Folio Copy 4', isPage: true },
+        ],
+      },
+      {
+        pageEntityId: 102,
+        pageUuid: 'pre-leg-a',
+        pageTitle: '重复文献 A',
+        zoteroKey: 'MIGDOC02',
+        reason: 'duplicate_legacy_pages',
+        relatedNodes: [{ entityId: 103, uuid: 'pre-leg-b', title: '重复文献 B', isPage: true }],
+      },
+      {
+        pageEntityId: 103,
+        pageUuid: 'pre-leg-b',
+        pageTitle: '重复文献 B',
+        zoteroKey: 'MIGDOC02',
+        reason: 'duplicate_legacy_pages',
+        relatedNodes: [{ entityId: 102, uuid: 'pre-leg-a', title: '重复文献 A', isPage: true }],
+      },
+      {
+        pageEntityId: 104,
+        pageUuid: 'pre-grp',
+        pageTitle: '群组库文献示例',
+        zoteroKey: null,
+        reason: 'invalid_or_unsupported',
+        subReason: 'group_library',
+        relatedNodes: [],
+      },
+    ];
+
+    const prescanAllBlocked: MigrationPrescanResult = {
+      totalCandidatePages: 4,
+      runnableCount: 0,
+      preflightFailureCount: 4,
+      preflightFailures: groupedPreflightFailures,
+      skippedCompletedCount: 0,
+      resumedCount: 0,
+      protectedPropCount: 0,
+      protectedTagCount: 0,
+    };
+
+    const prescanMixed: MigrationPrescanResult = {
+      totalCandidatePages: 8,
+      runnableCount: 4,
+      preflightFailureCount: 4,
+      preflightFailures: groupedPreflightFailures,
+      skippedCompletedCount: 0,
+      resumedCount: 1,
+      protectedPropCount: 1,
+      protectedTagCount: 0,
+    };
+
+    const prescanAllOk: MigrationPrescanResult = {
+      totalCandidatePages: 7,
+      runnableCount: 7,
+      preflightFailureCount: 0,
+      preflightFailures: [],
+      skippedCompletedCount: 0,
+      resumedCount: 0,
+      protectedPropCount: 0,
+      protectedTagCount: 0,
+    };
+
+    spies.prescanZoteroLocalMigration
+      .mockResolvedValueOnce({ ok: true, result: prescanEmpty })
+      .mockResolvedValueOnce({ ok: true, result: prescanAllBlocked })
+      .mockResolvedValueOnce({ ok: true, result: prescanMixed })
+      .mockResolvedValueOnce({ ok: true, result: prescanAllOk });
+
+    render(h(App, { controller, initialTab: 'zotero', onOpenNodeRef }), container);
     await flushUi();
 
     const migrateBtn = Array.from(container.querySelectorAll('button')).find(
       (b) => b.textContent?.trim() === '迁移旧 Zotero 页面',
     ) as HTMLButtonElement;
+
     click(migrateBtn);
     await flushUi();
-
-    const emptyDialog = container.querySelector('[role="dialog"][aria-label="确认从 Zotero Local 迁移"]')!;
-    expect(emptyDialog).not.toBeNull();
+    const emptyDialog = container.querySelector(
+      '[role="dialog"][aria-label="确认从 Zotero Local 迁移"]',
+    )!;
     expect(emptyDialog.getAttribute('aria-modal')).toBe('true');
     expect(emptyDialog.querySelectorAll('.folio-confirm-title')).toHaveLength(1);
-    expect(emptyDialog.querySelector('.folio-modal-text--strong')).toBeNull();
-    expect(emptyDialog.querySelector('.folio-modal-summary')).toBeNull();
-    expect(emptyDialog.querySelector('.folio-alert')).toBeNull();
     expect(emptyDialog.querySelector('.folio-modal-sub')?.textContent).toBe(
       '未在活跃图谱中检测到待迁移的旧 Zotero Local 页面。',
     );
-    expect(emptyDialog.querySelector('.folio-modal-warn-line .folio-alert-dot--warn')).not.toBeNull();
-    expect(emptyDialog.querySelector('.folio-modal-foot')).not.toBeNull();
-    expect(emptyDialog.textContent).toContain('logseq-zoterolocal-plugin');
-    const confirmEmptyBtn = Array.from(emptyDialog.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === '开始迁移',
-    ) as HTMLButtonElement;
-    expect(confirmEmptyBtn.disabled).toBe(true);
-
+    expect(emptyDialog.querySelector('.folio-alert')).toBeNull();
+    expect(emptyDialog.querySelector('.folio-modal-warn-line')).toBeNull();
+    expect(emptyDialog.querySelector('.folio-modal-checkbox')).toBeNull();
+    const emptyFootBtns = Array.from(emptyDialog.querySelectorAll('.folio-modal-foot button'));
+    expect(emptyFootBtns.map((b) => b.textContent?.trim())).toEqual(['关闭']);
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     await flushUi();
-    expect(container.querySelector('[role="dialog"][aria-label="确认从 Zotero Local 迁移"]')).toBeNull();
+    expect(
+      container.querySelector('[role="dialog"][aria-label="确认从 Zotero Local 迁移"]'),
+    ).toBeNull();
 
     click(migrateBtn);
     await flushUi();
-    const dialog = container.querySelector('[role="dialog"][aria-label="确认从 Zotero Local 迁移"]')!;
-    expect(dialog.querySelectorAll('.folio-confirm-title')).toHaveLength(1);
-    expect(dialog.querySelector('.folio-modal-text--strong')).toBeNull();
-    expect(dialog.querySelector('.folio-alert')).toBeNull();
-    expect(dialog.querySelector('.folio-modal-sub')?.textContent).toBe(
-      '预计待迁移 3 篇（可执行 2 篇，续跑 1 篇，预检失败 1 篇）。已有页面 UUID、反向链接与全部正文块将完整保留，迁移成功的页面将纳入后续 Sync。',
+    const blockedDialog = container.querySelector(
+      '[role="dialog"][aria-label="确认从 Zotero Local 迁移"]',
+    )!;
+    expect(blockedDialog.querySelector('.folio-modal-sub')?.textContent).toBe(
+      '共检测到 4 篇旧 Zotero 页面，当前均无法迁移，请先处理以下问题后重试。',
     );
-    const confirmBtn = Array.from(dialog.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === '开始迁移',
-    ) as HTMLButtonElement;
-    expect(confirmBtn.disabled).toBe(false);
-    click(confirmBtn);
+    expect(blockedDialog.querySelector('.folio-modal-checkbox')).toBeNull();
+    expect(
+      Array.from(blockedDialog.querySelectorAll('.folio-modal-foot button')).map((b) =>
+        b.textContent?.trim(),
+      ),
+    ).toEqual(['关闭']);
+    const blockedCard = blockedDialog.querySelector('.folio-alert')!;
+    expect(blockedCard.getAttribute('data-tone')).toBe('warn');
+    expect(blockedCard.querySelector('.folio-alert-head--compact')).not.toBeNull();
+    expect(blockedCard.querySelector('.folio-alert-sub')).toBeNull();
+    expect(blockedCard.querySelector('.folio-alert-title')?.textContent).toBe(
+      '4 篇页面暂时无法迁移',
+    );
+    expect(blockedCard.querySelector('.folio-kind-pill')).toBeNull();
+    expect(blockedCard.querySelectorAll('.folio-dup-item')).toHaveLength(3);
+    expect(blockedCard.querySelectorAll('[data-failure-reason="duplicate_legacy_pages"]')).toHaveLength(
+      1,
+    );
+    const legacyRow = blockedCard.querySelector('[data-failure-reason="duplicate_legacy_pages"]')!;
+    expect(legacyRow.querySelector('.folio-dup-title-line .folio-node-link')?.textContent).toBe(
+      '重复文献 A',
+    );
+    expect(legacyRow.querySelector('.folio-migration-key')?.textContent).toBe('MIGDOC02');
+    expect(legacyRow.querySelector('.folio-dup-reason')?.textContent).toBe(
+      '与其他旧页指向同一条目：重复文献 B（保留一页后重跑）',
+    );
+    expect(countOccurrences(blockedCard.textContent ?? '', '重复文献 A')).toBe(1);
+    expect(countOccurrences(blockedCard.textContent ?? '', '重复文献 B')).toBe(1);
+    click(blockedDialog.querySelector('.folio-modal-foot button')!);
     await flushUi();
 
+    click(migrateBtn);
+    await flushUi();
+    const mixedDialog = container.querySelector(
+      '[role="dialog"][aria-label="确认从 Zotero Local 迁移"]',
+    )!;
+    expect(mixedDialog.querySelector('.folio-modal-sub')?.textContent).toBe(
+      '共检测到 8 篇旧 Zotero 页面，其中 4 篇可迁移，4 篇暂时无法迁移。',
+    );
+    expect(mixedDialog.textContent).not.toContain('续跑');
+    expect(mixedDialog.textContent).not.toContain('预检失败');
+    expect(mixedDialog.textContent).not.toContain('Shift + 点击');
+    expect(mixedDialog.querySelector('.folio-modal-warn-line')).toBeNull();
+
+    const modalCard = mixedDialog.querySelector('.folio-alert')!;
+    expect(modalCard.querySelector('.folio-alert-body')).not.toBeNull();
+    const firstModalLink = modalCard.querySelector('.folio-dup-title-line .folio-node-link')!;
+    expect(firstModalLink.getAttribute('title')).toContain('Shift + 点击');
+    click(firstModalLink);
+    clickWithShift(firstModalLink);
+    expect(onOpenNodeRef).toHaveBeenNthCalledWith(
+      1,
+      { uuid: 'pre-folio', isPage: true, title: 'Zettelkasten 方法简介' },
+      { shiftKey: false },
+    );
+    expect(onOpenNodeRef).toHaveBeenNthCalledWith(
+      2,
+      { uuid: 'pre-folio', isPage: true, title: 'Zettelkasten 方法简介' },
+      { shiftKey: true },
+    );
+    const modalSubLink = modalCard.querySelector('.folio-dup-reason .folio-node-link')!;
+    clickWithShift(modalSubLink);
+    expect(onOpenNodeRef).toHaveBeenNthCalledWith(
+      3,
+      { uuid: 'f-1', isPage: true, title: 'Folio Copy 1' },
+      { shiftKey: true },
+    );
+
+    const mixedFootBtns = Array.from(
+      mixedDialog.querySelectorAll('.folio-modal-foot button'),
+    ) as HTMLButtonElement[];
+    expect(mixedFootBtns.map((b) => b.textContent?.trim())).toEqual(['取消', '开始迁移 (4)']);
+    const startMixedBtn = mixedFootBtns[1]!;
+    expect(startMixedBtn.disabled).toBe(true);
+    const mixedCheckbox = mixedDialog.querySelector(
+      '.folio-modal-checkbox input[type="checkbox"]',
+    ) as HTMLInputElement;
+    expect(mixedDialog.querySelector('.folio-modal-checkbox')?.textContent).toBe(
+      '我已手动备份图谱',
+    );
+    expect(mixedCheckbox.checked).toBe(false);
+    click(mixedCheckbox);
+    await flushUi();
+    expect(startMixedBtn.disabled).toBe(false);
+    click(startMixedBtn);
+    await flushUi();
     expect(spies.startZoteroLocalMigration).toHaveBeenCalledTimes(1);
-    expect(container.querySelector('[role="dialog"][aria-label="确认从 Zotero Local 迁移"]')).toBeNull();
+    expect(
+      container.querySelector('[role="dialog"][aria-label="确认从 Zotero Local 迁移"]'),
+    ).toBeNull();
+
+    click(migrateBtn);
+    await flushUi();
+    const okDialog = container.querySelector(
+      '[role="dialog"][aria-label="确认从 Zotero Local 迁移"]',
+    )!;
+    expect(okDialog.querySelector('.folio-modal-sub')?.textContent).toBe(
+      '共检测到 7 篇旧 Zotero 页面，确认后将原地刷新数据并清理非受保护旧字段。',
+    );
+    expect(okDialog.querySelector('.folio-alert')).toBeNull();
+    const okCheckbox = okDialog.querySelector(
+      '.folio-modal-checkbox input[type="checkbox"]',
+    ) as HTMLInputElement;
+    expect(okCheckbox.checked).toBe(false);
+    const okStartBtn = Array.from(okDialog.querySelectorAll('.folio-modal-foot button')).find(
+      (b) => b.textContent?.trim() === '开始迁移 (7)',
+    ) as HTMLButtonElement;
+    expect(okStartBtn.disabled).toBe(true);
+  });
+
+  it('groups duplicate_legacy_pages by zoteroKey without duplicating any page entityId', () => {
+    const raw: MigrationPageFailure[] = [
+      {
+        pageEntityId: 1,
+        pageUuid: 'u-1',
+        pageTitle: 'Non-duplicate failure',
+        zoteroKey: 'KEY00001',
+        reason: 'not_found_remote',
+        relatedNodes: [],
+      },
+      {
+        pageEntityId: 2,
+        pageUuid: 'u-2',
+        pageTitle: 'Legacy A',
+        zoteroKey: 'DUPKEY01',
+        reason: 'duplicate_legacy_pages',
+        relatedNodes: [
+          { entityId: 3, uuid: 'u-3', title: 'Legacy B', isPage: true },
+          { entityId: 4, uuid: 'u-4', title: 'Legacy C', isPage: true },
+        ],
+      },
+      {
+        pageEntityId: 3,
+        pageUuid: 'u-3',
+        pageTitle: 'Legacy B',
+        zoteroKey: 'DUPKEY01',
+        reason: 'duplicate_legacy_pages',
+        relatedNodes: [
+          { entityId: 2, uuid: 'u-2', title: 'Legacy A', isPage: true },
+          { entityId: 4, uuid: 'u-4', title: 'Legacy C', isPage: true },
+        ],
+      },
+      {
+        pageEntityId: 4,
+        pageUuid: 'u-4',
+        pageTitle: 'Legacy C',
+        zoteroKey: 'DUPKEY01',
+        reason: 'duplicate_legacy_pages',
+        relatedNodes: [
+          { entityId: 2, uuid: 'u-2', title: 'Legacy A', isPage: true },
+          { entityId: 3, uuid: 'u-3', title: 'Legacy B', isPage: true },
+        ],
+      },
+      {
+        pageEntityId: 5,
+        pageUuid: 'u-5',
+        pageTitle: 'Group library',
+        zoteroKey: null,
+        reason: 'invalid_or_unsupported',
+        subReason: 'group_library',
+        relatedNodes: [],
+      },
+    ];
+
+    const grouped = groupMigrationFailuresForDisplay(raw);
+    expect(grouped).toHaveLength(3);
+    expect(grouped[0]?.pageUuid).toBe('u-1');
+    expect(grouped[1]?.pageUuid).toBe('u-2');
+    expect(grouped[1]?.zoteroKey).toBe('DUPKEY01');
+    expect(grouped[1]?.relatedNodes.map((n) => n.entityId)).toEqual([3, 4]);
+    expect(grouped[2]?.pageUuid).toBe('u-5');
+  });
+
+  it('renders English MigrationConfirmModal and C2 related failure lines cleanly', async () => {
+    const container = createContainer();
+    const { controller, spies } = createFakeController(makeSnapshot({ locale: 'en' }));
+    spies.prescanZoteroLocalMigration.mockResolvedValueOnce({
+      ok: true,
+      result: {
+        totalCandidatePages: 6,
+        runnableCount: 3,
+        preflightFailureCount: 3,
+        preflightFailures: [
+          {
+            pageEntityId: 11,
+            pageUuid: 'en-folio',
+            pageTitle: 'Smart Notes',
+            zoteroKey: 'ENKEY001',
+            reason: 'duplicate_folio_page',
+            relatedNodes: [{ entityId: 12, uuid: 'en-rel', title: 'Smart Notes (Folio)', isPage: true }],
+          },
+          {
+            pageEntityId: 13,
+            pageUuid: 'en-leg-1',
+            pageTitle: 'Legacy Paper 1',
+            zoteroKey: 'ENKEY002',
+            reason: 'duplicate_legacy_pages',
+            relatedNodes: [{ entityId: 14, uuid: 'en-leg-2', title: 'Legacy Paper 2', isPage: true }],
+          },
+          {
+            pageEntityId: 14,
+            pageUuid: 'en-leg-2',
+            pageTitle: 'Legacy Paper 2',
+            zoteroKey: 'ENKEY002',
+            reason: 'duplicate_legacy_pages',
+            relatedNodes: [{ entityId: 13, uuid: 'en-leg-1', title: 'Legacy Paper 1', isPage: true }],
+          },
+        ],
+        skippedCompletedCount: 0,
+        resumedCount: 0,
+        protectedPropCount: 0,
+        protectedTagCount: 0,
+      },
+    });
+
+    render(h(App, { controller, initialTab: 'zotero' }), container);
+    await flushUi();
+
+    const migrateBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Migrate legacy Zotero pages',
+    ) as HTMLButtonElement;
+    click(migrateBtn);
+    await flushUi();
+
+    const dialog = container.querySelector(
+      '[role="dialog"][aria-label="Confirm Zotero Local migration"]',
+    )!;
+    expect(dialog.querySelector('.folio-modal-sub')?.textContent).toBe(
+      'Found 6 legacy Zotero pages: 3 ready to migrate, 3 cannot be migrated yet.',
+    );
+    expect(dialog.querySelector('.folio-alert-title')?.textContent).toBe(
+      '3 pages cannot be migrated yet',
+    );
+    expect(dialog.querySelector('.folio-kind-pill')).toBeNull();
+    expect(
+      dialog.querySelector('[data-failure-reason="duplicate_folio_page"] .folio-dup-reason')
+        ?.textContent,
+    ).toBe(
+      'Duplicate of existing Folio page: Smart Notes (Folio) (merge or remove extra pages and rerun)',
+    );
+    expect(
+      dialog.querySelector('[data-failure-reason="duplicate_legacy_pages"] .folio-dup-reason')
+        ?.textContent,
+    ).toBe('Shares item with other legacy pages: Legacy Paper 2 (keep one page and rerun)');
+    expect(dialog.querySelector('.folio-modal-checkbox')?.textContent).toBe(
+      'I have manually backed up my graph',
+    );
+    expect(
+      Array.from(dialog.querySelectorAll('.folio-modal-foot button')).map((b) =>
+        b.textContent?.trim(),
+      ),
+    ).toEqual(['Cancel', 'Start migration (3)']);
   });
 
   it('shows live progress with cancel button and does not cancel on panel close/reopen', async () => {
@@ -433,15 +766,31 @@ describe('ZoteroLocalMigrationSection & modals', () => {
         relatedNodes: [],
         duplicateConflicts: [dupConflict],
       },
+      {
+        pageEntityId: 8,
+        pageUuid: 'p-leg-1',
+        pageTitle: 'Legacy Dup One',
+        zoteroKey: 'DUPLEG99',
+        reason: 'duplicate_legacy_pages',
+        relatedNodes: [{ entityId: 9, uuid: 'p-leg-2', title: 'Legacy Dup Two', isPage: true }],
+      },
+      {
+        pageEntityId: 9,
+        pageUuid: 'p-leg-2',
+        pageTitle: 'Legacy Dup Two',
+        zoteroKey: 'DUPLEG99',
+        reason: 'duplicate_legacy_pages',
+        relatedNodes: [{ entityId: 8, uuid: 'p-leg-1', title: 'Legacy Dup One', isPage: true }],
+      },
     ];
     const report: MigrationReport = {
       runId: 'mig-2',
       startedAt: '2026-12-31T10:00:00.000Z',
       finishedAt: '2026-12-31T10:05:00.000Z',
       status: 'partial_failure',
-      totalCandidates: 5,
+      totalCandidates: 7,
       succeededCount: 2,
-      failedCount: 2,
+      failedCount: 4,
       unprocessedCount: 1,
       skippedCompletedCount: 0,
       suspectedAccountMismatch: true,
@@ -468,15 +817,13 @@ describe('ZoteroLocalMigrationSection & modals', () => {
     expect(migrateGroup.querySelector('.folio-alert')?.getAttribute('data-tone')).toBe('warn');
     expect(migrateGroup.querySelector('.folio-alert-meta')).toBeNull();
     expect(cleanupGroup.querySelector('.folio-alert')).toBeNull();
-    expect(migrateGroup.textContent).toContain('已迁移 2 篇 · 失败 2 篇 · 未处理 1 篇');
+    expect(migrateGroup.textContent).toContain('已迁移 2 篇 · 失败 4 篇 · 未处理 1 篇');
     const migrationSub = migrateGroup.querySelector('.folio-alert-sub')?.textContent ?? '';
-    expect(migrationSub).toContain('核对 Zotero 账户');
-    expect(migrationSub).toContain('Shift + 点击');
+    expect(migrationSub).toBe('远端未找到比例异常偏高，请核对当前连接的 Zotero 账户。');
+    expect(migrationSub).not.toContain('Shift + 点击');
 
     const firstFailure = migrateGroup.querySelector('[data-failure-reason="duplicate_folio_page"]')!;
-    expect(firstFailure.querySelector('.folio-dup-title-line .folio-kind-pill')?.textContent).toBe(
-      '重复页',
-    );
+    expect(firstFailure.querySelector('.folio-dup-title-line .folio-kind-pill')).toBeNull();
     expect(firstFailure.querySelector('.folio-dup-title-line .folio-migration-key')?.textContent).toBe(
       'KEYA1234',
     );
@@ -484,7 +831,9 @@ describe('ZoteroLocalMigrationSection & modals', () => {
 
     const reasonLines = firstFailure.querySelectorAll('.folio-dup-reason');
     expect(reasonLines).toHaveLength(1);
-    expect(reasonLines[0]?.textContent).toContain('：Rel 1 · Rel 2 · Rel 3');
+    expect(reasonLines[0]?.textContent).toBe(
+      '与已有 Folio 页面重复：Rel 1 · Rel 2 · Rel 3 · +2 个页面 ▾（合并或移除多余页面后重跑）',
+    );
 
     const relLinksBefore = Array.from(firstFailure.querySelectorAll('.folio-dup-reason .folio-node-link'));
     expect(relLinksBefore).toHaveLength(3);
@@ -495,6 +844,7 @@ describe('ZoteroLocalMigrationSection & modals', () => {
     expect(firstFailure.querySelectorAll('.folio-dup-reason .folio-node-link')).toHaveLength(5);
 
     const pageLink = firstFailure.querySelector('.folio-dup-title-line .folio-node-link')!;
+    expect(pageLink.getAttribute('title')).toContain('Shift + 点击');
     click(pageLink);
     clickWithShift(pageLink);
     expect(onOpenNodeRef).toHaveBeenNthCalledWith(
@@ -508,12 +858,24 @@ describe('ZoteroLocalMigrationSection & modals', () => {
       { shiftKey: true },
     );
 
+    const dupLegacyRows = migrateGroup.querySelectorAll(
+      '[data-failure-reason="duplicate_legacy_pages"]',
+    );
+    expect(dupLegacyRows).toHaveLength(1);
+    expect(dupLegacyRows[0]?.querySelector('.folio-dup-title-line .folio-kind-pill')).toBeNull();
+    expect(dupLegacyRows[0]?.querySelector('.folio-dup-title-line .folio-node-link')?.textContent).toBe(
+      'Legacy Dup One',
+    );
+    expect(dupLegacyRows[0]?.querySelector('.folio-dup-reason')?.textContent).toBe(
+      '与其他旧页指向同一条目：Legacy Dup Two（保留一页后重跑）',
+    );
+    expect(countOccurrences(migrateGroup.textContent ?? '', 'Legacy Dup One')).toBe(1);
+    expect(countOccurrences(migrateGroup.textContent ?? '', 'Legacy Dup Two')).toBe(1);
+
     const resumedFailure = migrateGroup.querySelector(
       '[data-failure-reason="resumed_duplicate_conflict"]',
     )!;
-    expect(resumedFailure.querySelector('.folio-dup-title-line .folio-kind-pill')?.textContent).toBe(
-      '块冲突',
-    );
+    expect(resumedFailure.querySelector(':scope > .folio-dup-title-line .folio-kind-pill')).toBeNull();
     expect(resumedFailure.querySelector('.folio-dup-list')).not.toBeNull();
   });
 
@@ -605,9 +967,8 @@ describe('ZoteroLocalMigrationSection & modals', () => {
     await flushUi();
 
     dialog = container.querySelector('[role="dialog"][aria-label="确认清理旧 Zotero Local Schema"]')!;
-    expect(dialog.textContent).toContain(
-      '共发现 2 个可清理项（点击名称跳转查看，Shift + 点击在右侧栏打开）。',
-    );
+    expect(dialog.querySelector('.folio-modal-sub')?.textContent).toBe('共发现 2 个可清理项。');
+    expect(dialog.textContent).not.toContain('Shift + 点击');
     const cards = dialog.querySelectorAll('.folio-modal-cards .folio-alert');
     expect(cards).toHaveLength(2);
     expect(dialog.querySelectorAll('.folio-modal-cards .folio-alert-sub')).toHaveLength(0);
@@ -841,6 +1202,7 @@ describe('ZoteroLocalMigrationSection & modals', () => {
         totalCandidatePages: 4,
         runnableCount: 4,
         preflightFailureCount: 0,
+        preflightFailures: [],
         skippedCompletedCount: 0,
         resumedCount: 0,
         protectedPropCount: 0,

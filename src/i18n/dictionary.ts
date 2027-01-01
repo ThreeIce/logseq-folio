@@ -392,10 +392,12 @@ export interface I18nDictionary {
       readonly moreRelated: (rest: number) => string;
       readonly collapseRelated: string;
       readonly linkTitle: string;
-      readonly reasonBadge: (
-        reason: MigrationFailureReason,
-        subReason?: MigrationFailureSubReason,
-      ) => string;
+      readonly relatedFormat: {
+        readonly duplicateFolioPrefix: string;
+        readonly duplicateFolioAdvice: string;
+        readonly duplicateLegacyPrefix: string;
+        readonly duplicateLegacyAdvice: string;
+      };
       readonly reasonText: (
         reason: MigrationFailureReason,
         subReason?: MigrationFailureSubReason,
@@ -414,16 +416,14 @@ export interface I18nDictionary {
     readonly migrationModal: {
       readonly ariaLabel: string;
       readonly title: string;
-      readonly candidateSummary: (
-        total: number,
-        runnable: number,
-        resumed: number,
-        preflightFailures: number,
-      ) => string;
-      readonly zeroCandidatesSummary: string;
-      readonly backupNotice: string;
+      readonly emptySummary: string;
+      readonly allBlockedSummary: (total: number) => string;
+      readonly mixedSummary: (total: number, runnable: number, blocked: number) => string;
+      readonly allRunnableSummary: (total: number) => string;
+      readonly blockedCardTitle: (count: number) => string;
+      readonly backupCheckboxLabel: string;
       readonly cancel: string;
-      readonly confirm: string;
+      readonly confirm: (runnable: number) => string;
       readonly close: string;
     };
     readonly cleanupModal: {

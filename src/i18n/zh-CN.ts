@@ -444,47 +444,21 @@ export const zhCNMessages = {
         `已迁移 ${succeeded} 篇 · 失败 ${failed} 篇 · 未处理 ${unprocessed} 篇`,
       skippedCompletedSuffix: (count) => ` · 已跳过 ${count} 篇已完成`,
       subtitleOk: '所有待迁移页面均已完成迁移，并已纳入后续 Sync。',
-      subtitleWithFailures:
-        '失败页面已保留原样。点击页面名或关联链接可跳转核对（Shift + 点击在右侧栏打开）。',
+      subtitleWithFailures: '失败页面已保留原样，处理后可重跑迁移。',
       subtitleCancelled: '迁移已在页面边界取消，未处理页面保持原样；重跑可继续。',
       subtitleAuthAborted: 'Zotero 凭证失效或权限不足，迁移已中止。请更新 API Key 后重跑。',
       subtitleRateLimitAborted: '触发 Zotero 限流，迁移已中止（未误判为未找到）。请稍后重跑。',
       subtitleAccountMismatch: '远端未找到比例异常偏高，请核对当前连接的 Zotero 账户是否正确。',
-      subtitleAccountMismatchWithFailures:
-        '远端未找到比例异常偏高，请核对 Zotero 账户；点击失败页可跳转核对（Shift + 点击右侧栏打开）。',
+      subtitleAccountMismatchWithFailures: '远端未找到比例异常偏高，请核对当前连接的 Zotero 账户。',
       untitledPage: '未命名页面',
       moreRelated: (rest) => `+${rest} 个页面 ▾`,
       collapseRelated: '收起 ▴',
       linkTitle: '点击打开 · Shift + 点击在右侧栏打开',
-      reasonBadge: (reason, subReason) => {
-        switch (reason) {
-          case 'duplicate_folio_page':
-          case 'duplicate_legacy_pages':
-            return '重复页';
-          case 'same_page_key_conflict':
-          case 'same_page_anchor_conflict':
-            return '标识冲突';
-          case 'invalid_or_unsupported':
-            if (subReason === 'group_library') {
-              return '群组库';
-            }
-            if (subReason === 'child_item') {
-              return '子条目';
-            }
-            return '标识无效';
-          case 'not_found_remote':
-            if (subReason === 'trashed') {
-              return '回收站';
-            }
-            if (subReason === 'unsupported_item_type') {
-              return '类型不支持';
-            }
-            return 'Zotero 未找到';
-          case 'resumed_duplicate_conflict':
-            return '块冲突';
-          case 'fetch_or_write_error':
-            return '同步失败';
-        }
+      relatedFormat: {
+        duplicateFolioPrefix: '与已有 Folio 页面重复',
+        duplicateFolioAdvice: '合并或移除多余页面后重跑',
+        duplicateLegacyPrefix: '与其他旧页指向同一条目',
+        duplicateLegacyAdvice: '保留一页后重跑',
       },
       reasonText: (reason, subReason) => {
         switch (reason) {
@@ -532,13 +506,17 @@ export const zhCNMessages = {
     migrationModal: {
       ariaLabel: '确认从 Zotero Local 迁移',
       title: '从 Zotero Local 迁移',
-      candidateSummary: (total, runnable, resumed, preflightFailures) =>
-        `预计待迁移 ${total} 篇（可执行 ${runnable} 篇，续跑 ${resumed} 篇，预检失败 ${preflightFailures} 篇）。已有页面 UUID、反向链接与全部正文块将完整保留，迁移成功的页面将纳入后续 Sync。`,
-      zeroCandidatesSummary: '未在活跃图谱中检测到待迁移的旧 Zotero Local 页面。',
-      backupNotice:
-        '迁移前请先手动备份 Logseq DB 图谱。建议先停用 logseq-zoterolocal-plugin，并暂停其他设备的 Zotero 自动同步，以避免并发写入冲突。',
+      emptySummary: '未在活跃图谱中检测到待迁移的旧 Zotero Local 页面。',
+      allBlockedSummary: (total) =>
+        `共检测到 ${total} 篇旧 Zotero 页面，当前均无法迁移，请先处理以下问题后重试。`,
+      mixedSummary: (total, runnable, blocked) =>
+        `共检测到 ${total} 篇旧 Zotero 页面，其中 ${runnable} 篇可迁移，${blocked} 篇暂时无法迁移。`,
+      allRunnableSummary: (total) =>
+        `共检测到 ${total} 篇旧 Zotero 页面，确认后将原地刷新数据并清理非受保护旧字段。`,
+      blockedCardTitle: (count) => `${count} 篇页面暂时无法迁移`,
+      backupCheckboxLabel: '我已手动备份图谱',
       cancel: '取消',
-      confirm: '开始迁移',
+      confirm: (runnable) => `开始迁移 (${runnable})`,
       close: '关闭',
     },
     cleanupModal: {
@@ -547,8 +525,7 @@ export const zhCNMessages = {
       emptySummary: '未发现可清理的旧 Zotero Local 属性或标签。',
       allSafeSummary: (totalCleanable) =>
         `共发现 ${totalCleanable} 个旧插件属性与标签，当前均可安全清理。`,
-      hasInUseSummary: (totalCleanable) =>
-        `共发现 ${totalCleanable} 个可清理项（点击名称跳转查看，Shift + 点击在右侧栏打开）。`,
+      hasInUseSummary: (totalCleanable) => `共发现 ${totalCleanable} 个可清理项。`,
       inUseCardTitle: (count) => `${count} 个旧 Schema 仍在图谱中被使用`,
       protectedCardTitle: (count) => `${count} 个旧 Schema 正被 Folio 使用，本次将保留`,
       itemLinkTitle: (ident) => `${ident}（点击打开 · Shift + 点击在右侧栏打开）`,
