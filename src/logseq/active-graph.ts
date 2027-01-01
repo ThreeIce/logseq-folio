@@ -8,7 +8,8 @@ export type ActiveQueryScope =
   | 'active_entities'
   | 'active_pages'
   | 'schema_catalog'
-  | 'uuid_collision';
+  | 'uuid_collision'
+  | 'recycled_title_collision';
 
 export interface ActiveDatalogQuery {
   readonly _brand: 'ActiveDatalogQuery';
@@ -296,6 +297,56 @@ export function findExistingUuids(
       const uuid = extractUuidString(value);
       if (uuid.length > 0) {
         existing.add(uuid.toLowerCase());
+      }
+    }
+    return existing;
+  });
+}
+
+export function findRecycledPageLowerTitles(
+  titles: readonly string[],
+): Effect.Effect<ReadonlySet<string>, LogseqSdkError, LogseqSdk> {
+  return Effect.gen(function* () {
+    const normalized: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of titles) {
+      const candidate = raw.trim().toLowerCase();
+      if (candidate.length > 0 && !seen.has(candidate)) {
+        seen.add(candidate);
+        normalized.push(candidate);
+      }
+    }
+    if (normalized.length === 0) {
+      return new Set<string>();
+    }
+
+    const sdk = yield* LogseqSdk;
+    if (typeof sdk.DB?.datascriptQuery !== 'function') {
+      return new Set<string>();
+    }
+
+    const matchClause =
+      normalized.length === 1
+        ? `[(= ?name ${JSON.stringify(normalized[0])})]`
+        : `(or\n${normalized.map((name) => `[(= ?name ${JSON.stringify(name)})]`).join('\n')})`;
+    const query: ActiveDatalogQuery = {
+      _brand: 'ActiveDatalogQuery',
+      scope: 'recycled_title_collision',
+      query: `[:find ?name\n:where\n[?p ${RECYCLE_DELETED_AT_ATTR} _]\n[?p :block/name ?name]\n${matchClause}]`,
+    };
+    const rows = yield* runActiveDatascriptQuery<unknown>(
+      'DB.datascriptQuery(findRecycledPageLowerTitles)',
+      query,
+    );
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return new Set<string>();
+    }
+
+    const existing = new Set<string>();
+    for (const row of rows) {
+      const value = Array.isArray(row) ? row[0] : row;
+      if (typeof value === 'string' && value.trim().length > 0) {
+        existing.add(value.trim().toLowerCase());
       }
     }
     return existing;

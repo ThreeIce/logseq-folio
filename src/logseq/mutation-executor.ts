@@ -13,7 +13,12 @@ import type {
   SourceId,
 } from '../domain/types';
 import { resolveAndSerializeSyncBaseline } from '../reconcile/multi-value-merge';
-import { findExistingUuids } from './active-graph';
+import {
+  findExistingUuids,
+  findRecycledPageLowerTitles,
+  hasAnyPageTitleIncludingRecycled,
+  isRecycledRecord,
+} from './active-graph';
 import {
   encodeDateTimeValue,
   extractEntityIds,
@@ -677,6 +682,84 @@ function recordExistingMutation(
   counters.updatedBlockUuids.add(ref.uuid);
 }
 
+function collectPlannedCreateTitles(
+  plan: DocumentMutationPlan,
+  tempRefs: ReadonlyMap<string, ResolvedTempRef>,
+): readonly string[] {
+  const titles: string[] = [];
+  for (const op of plan.ops) {
+    if (op.kind === 'create-reference-page') {
+      titles.push(op.title);
+    } else if (op.kind === 'create-node-page' && !tempRefs.has(op.tempId)) {
+      titles.push(op.title);
+    }
+  }
+  return titles;
+}
+
+function resolveNonRecycledPageTitle(
+  baseTitle: string,
+  suffixHint: string,
+  recycledLowerTitles: ReadonlySet<string>,
+): Effect.Effect<string, MutationStepError, LogseqSdk> {
+  return Effect.gen(function* () {
+    const baseLower = baseTitle.trim().toLowerCase();
+    if (!recycledLowerTitles.has(baseLower)) {
+      return baseTitle;
+    }
+
+    const sdk = yield* LogseqSdk;
+    const canCheckTitle = typeof sdk.Editor?.getPage === 'function';
+    const isOccupied = (candidate: string) =>
+      Effect.gen(function* () {
+        if (recycledLowerTitles.has(candidate.trim().toLowerCase())) {
+          return true;
+        }
+        if (!canCheckTitle) {
+          return false;
+        }
+        return yield* hasAnyPageTitleIncludingRecycled(candidate).pipe(
+          Effect.mapError((err) =>
+            makeMutationStepError(
+              'check-recycled-page-title',
+              { titlePreview: truncatePreview(candidate) },
+              err.cause,
+            ),
+          ),
+        );
+      });
+
+    const sanitizedHint = suffixHint.replace(/[\\/#[\]\r\n\t]+/g, '').trim();
+    if (sanitizedHint.length > 0) {
+      const primary = `${baseTitle} (${sanitizedHint})`;
+      if (!(yield* isOccupied(primary))) {
+        return primary;
+      }
+      for (let attempt = 2; attempt <= 200; attempt += 1) {
+        const candidate = `${baseTitle} (${sanitizedHint}-${attempt})`;
+        if (!(yield* isOccupied(candidate))) {
+          return candidate;
+        }
+      }
+    } else {
+      for (let attempt = 2; attempt <= 200; attempt += 1) {
+        const candidate = `${baseTitle} (${attempt})`;
+        if (!(yield* isOccupied(candidate))) {
+          return candidate;
+        }
+      }
+    }
+
+    return yield* Effect.fail(
+      makeMutationStepError(
+        'check-recycled-page-title',
+        { titlePreview: truncatePreview(baseTitle) },
+        new Error(`Unable to find a non-recycled page title for "${baseTitle}"`),
+      ),
+    );
+  });
+}
+
 export function executeDocumentMutationPlan(
   plan: DocumentMutationPlan,
   ctx: MutationExecutionContext,
@@ -712,6 +795,19 @@ export function executeDocumentMutationPlan(
             ),
           )
         : new Set<string>();
+    const plannedCreateTitles = collectPlannedCreateTitles(plan, tempRefs);
+    const recycledLowerTitles =
+      plannedCreateTitles.length > 0
+        ? yield* findRecycledPageLowerTitles(plannedCreateTitles).pipe(
+            Effect.mapError((err) =>
+              makeMutationStepError(
+                'check-recycled-page-titles',
+                { count: plannedCreateTitles.length },
+                err.cause,
+              ),
+            ),
+          )
+        : new Set<string>();
     const counters: MutableExecutionCounters = {
       writeCalls: 0,
       createdPages: 0,
@@ -726,17 +822,29 @@ export function executeDocumentMutationPlan(
           if (tempRefs.has(op.tempId)) {
             break;
           }
+          const targetTitle = yield* resolveNonRecycledPageTitle(
+            op.title,
+            '',
+            recycledLowerTitles,
+          );
           const page = yield* runWriteStep(
             'create-node-page',
             () => ({
               tempId: op.tempId,
-              titlePreview: truncatePreview(op.title),
+              titlePreview: truncatePreview(targetTitle),
               tagIdents: op.tagIdents,
             }),
             async () => {
-              const created = await sdk.Editor.createPage(op.title, undefined, { redirect: false });
+              const created = await sdk.Editor.createPage(targetTitle, undefined, {
+                redirect: false,
+              });
               if (!created) {
-                throw new Error(`createPage returned null for node page "${op.title}"`);
+                throw new Error(`createPage returned null for node page "${targetTitle}"`);
+              }
+              if (isRecycledRecord(created)) {
+                throw new Error(
+                  `createPage returned a recycled page for node page "${targetTitle}"`,
+                );
               }
               return created;
             },
@@ -763,25 +871,35 @@ export function executeDocumentMutationPlan(
         }
 
         case 'create-reference-page': {
+          const targetTitle = yield* resolveNonRecycledPageTitle(
+            op.title,
+            plan.remoteDocId.slice(-6) || 'ref',
+            recycledLowerTitles,
+          );
           const page = yield* runWriteStep(
             'create-reference-page',
             () => ({
               tempId: op.tempId,
               anchor: op.sourceAnchor,
-              titlePreview: truncatePreview(op.title),
+              titlePreview: truncatePreview(targetTitle),
             }),
             async () => {
               const omitCustomUuid =
                 op.customUuid.length === 0 || collidingUuids.has(op.customUuid.toLowerCase());
               const created = await sdk.Editor.createPage(
-                op.title,
+                targetTitle,
                 undefined,
                 omitCustomUuid
                   ? { redirect: false }
                   : { customUUID: op.customUuid, redirect: false },
               );
               if (!created) {
-                throw new Error(`createPage returned null for reference page "${op.title}"`);
+                throw new Error(`createPage returned null for reference page "${targetTitle}"`);
+              }
+              if (isRecycledRecord(created)) {
+                throw new Error(
+                  `createPage returned a recycled page for reference page "${targetTitle}"`,
+                );
               }
               return created;
             },

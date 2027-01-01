@@ -7,6 +7,7 @@ import {
   buildActiveEntityQuery,
   buildActivePageQuery,
   findExistingUuids,
+  findRecycledPageLowerTitles,
   getActiveAllProperties,
   getActiveAllTags,
   getActivePage,
@@ -212,7 +213,9 @@ describe('active-graph', () => {
     const recycledPageUuid = '11111111-1111-5111-8111-111111111111';
     const recycledBlockUuid = '22222222-2222-5222-8222-222222222222';
     const freshBlockUuid = '33333333-3333-5333-8333-333333333333';
-    const datascriptQuery = vi.fn(async () => [[recycledPageUuid], [recycledBlockUuid]]);
+    const datascriptQuery = vi.fn(async (query: string) =>
+      query.includes(':block/name') ? [] : [[recycledPageUuid], [recycledBlockUuid]],
+    );
     const createPage = vi.fn(async (title: string, _props: unknown, opts?: { customUUID?: string }) => ({
       id: 101,
       uuid: opts?.customUUID ?? 'fresh-page-uuid',
@@ -295,7 +298,7 @@ describe('active-graph', () => {
     );
     expect(result.createdPages).toBe(1);
     expect(result.createdBlocks).toBe(2);
-    expect(datascriptQuery).toHaveBeenCalledTimes(1);
+    expect(datascriptQuery).toHaveBeenCalledTimes(2);
     expect(createPage).toHaveBeenCalledWith('Colliding Paper', undefined, { redirect: false });
     expect(insertBlock).toHaveBeenNthCalledWith(1, 'fresh-page-uuid', 'Colliding highlight', {
       sibling: false,
@@ -335,5 +338,73 @@ describe('active-graph', () => {
       LogseqSdk.layer(sdk),
     );
     expect(datascriptQuery).not.toHaveBeenCalled();
+  });
+
+  it('disambiguates page titles when a recycled page occupies the same :block/name', async () => {
+    const datascriptQuery = vi.fn(async (query: string) =>
+      query.includes(':block/name') ? [['duplicate collision study']] : [],
+    );
+    const getPage = vi.fn(async (title: string) =>
+      title.toLowerCase() === 'duplicate collision study'
+        ? ({ id: 50, uuid: 'recycled-uuid', title } as unknown as PageEntity)
+        : null,
+    );
+    const createPage = vi.fn(
+      async (title: string, _props: unknown, opts?: { customUUID?: string }) =>
+        ({
+          id: 201,
+          uuid: opts?.customUUID ?? 'new-active-uuid',
+          title,
+        }) as unknown as PageEntity,
+    );
+    const upsertBlockProperty = vi.fn(async () => undefined);
+    const addBlockTag = vi.fn(async () => undefined);
+
+    const sdk = {
+      DB: { datascriptQuery },
+      Editor: {
+        getPage,
+        createPage,
+        upsertBlockProperty,
+        addBlockTag,
+      },
+    } as unknown as ILSPluginUser;
+
+    const recycledTitles = await runEffect(
+      findRecycledPageLowerTitles(['Duplicate Collision Study']),
+      LogseqSdk.layer(sdk),
+    );
+    expect(recycledTitles).toEqual(new Set(['duplicate collision study']));
+
+    const plan: DocumentMutationPlan = {
+      sourceId: 'readwise-reader',
+      remoteDocId: 'doc_folio_04',
+      docAnchor: 'readwise-reader:doc:doc_folio_04',
+      targetPage: { kind: 'created', tempId: 'ref-dup', title: 'Duplicate Collision Study' },
+      isNoOp: false,
+      warnings: [],
+      ops: [
+        {
+          kind: 'create-reference-page',
+          tempId: 'ref-dup',
+          customUuid: '44444444-4444-5444-8444-444444444444',
+          title: 'Duplicate Collision Study',
+          sourceAnchor: 'readwise-reader:doc:doc_folio_04',
+          tagIdents: [TAG_SPECS.reference.defaultIdent],
+          propertyWrites: [],
+          syncFingerprint: 'readwise-reader=v1:cccc:1',
+        },
+      ],
+    };
+
+    const res = await runEffect(
+      executeDocumentMutationPlan(plan, createMutationCtx()),
+      LogseqSdk.layer(sdk),
+    );
+    expect(res.createdPages).toBe(1);
+    expect(createPage).toHaveBeenCalledWith('Duplicate Collision Study (lio_04)', undefined, {
+      customUUID: '44444444-4444-5444-8444-444444444444',
+      redirect: false,
+    });
   });
 });
