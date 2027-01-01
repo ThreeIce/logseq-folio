@@ -138,6 +138,23 @@ export interface SourceSingleDocContext {
   readonly onProgress?: (progress: ProgressDescriptor) => void;
 }
 
+export type SourceBatchDocOutcome =
+  | { readonly kind: 'ok'; readonly remoteDocId: string; readonly bundle: RemoteDocBundle }
+  | {
+      readonly kind: 'not_found';
+      readonly remoteDocId: string;
+      readonly reason: SourceNotFoundReason;
+      readonly message: string;
+    }
+  | { readonly kind: 'error'; readonly remoteDocId: string; readonly error: SourceError };
+
+export interface SourceBatchDocsContext {
+  readonly credentials: SourceCredentials;
+  readonly remoteDocIds: readonly string[];
+  readonly configPageUuid?: string | null;
+  readonly onProgress?: (progress: ProgressDescriptor) => void;
+}
+
 export interface CatalogDriverHost {
   readonly getState: Effect.Effect<CatalogState>;
   readonly updateState: (
@@ -225,6 +242,9 @@ export interface SourceAdapter {
   ): Effect.Effect<VerifyCredentialsResult, SourceError>;
   fetchSyncBatch(ctx: SourceSyncContext): Effect.Effect<SourceSyncBatch, SourceError>;
   fetchSingleDoc(ctx: SourceSingleDocContext): Effect.Effect<RemoteDocBundle, SourceError>;
+  fetchDocsBatch?(
+    ctx: SourceBatchDocsContext,
+  ): Effect.Effect<ReadonlyMap<string, SourceBatchDocOutcome>, SourceError>;
   advanceCursor(params: AdvanceCursorParams): SourceCursor;
   readonly listCollections?: (
     credentials: SourceCredentials,

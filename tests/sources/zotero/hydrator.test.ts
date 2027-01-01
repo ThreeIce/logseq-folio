@@ -24,6 +24,7 @@ import type {
 } from '../../../src/sources/zotero/http-client';
 import {
   ensureUserId,
+  fetchZoteroDocsBatch,
   fetchZoteroSingleDoc,
   fetchZoteroSyncBatch,
   type ZoteroHydratorClient,
@@ -927,5 +928,118 @@ describe('fetchZoteroSingleDoc', () => {
     expect(zeroBundle.doc.title).toBe('No children doc');
     expect(zeroBundle.documentNotes).toEqual([]);
     expect(spies.listItemChildren).not.toHaveBeenCalled();
+  });
+});
+
+describe('fetchZoteroDocsBatch', () => {
+  it('batches top-item fetches, hydrates children concurrently, classifies non-doc outcomes, and isolates per-doc transient errors', async () => {
+    const docOk: RawZoteroItem = {
+      ...makeDoc('OK1', 'Ok Paper', { collections: ['C1'] }),
+      meta: { numChildren: 1 },
+    };
+    const docZero: RawZoteroItem = {
+      ...makeDoc('ZERO1', 'Zero Children Paper'),
+      meta: { numChildren: 0 },
+    };
+    const docErr: RawZoteroItem = {
+      ...makeDoc('ERR1', 'Child Fail Paper'),
+      meta: { numChildren: 1 },
+    };
+    const trashedDoc = makeDoc('TRASH1', 'Trashed Paper', { deleted: 1 });
+    const childAtt = makeAttachment('CHATT1', 'OK1', 'paper.pdf', 0, {
+      linkMode: 'imported_file',
+      contentType: 'application/pdf',
+    });
+    const standaloneNote = makeNote('SNOTE1', null, '<p>Standalone</p>');
+    const okNote = makeNote('N_OK1', 'OK1', '<p>Doc note</p>');
+
+    const { client, spies } = createMockClient({
+      listCollections: () => Effect.succeed(makePaginated([makeCollection('C1', 'Col 1')], 20)),
+      listItems: () =>
+        Effect.succeed(
+          makePaginated([docOk, docZero, docErr, trashedDoc, childAtt, standaloneNote], 20),
+        ),
+      listItemChildren: (_k, _u, key) => {
+        if (key === 'OK1') {
+          return Effect.succeed(makePaginated([okNote], 20));
+        }
+        if (key === 'ERR1') {
+          return Effect.fail(
+            new SourceTransientError({
+              sourceId: 'zotero',
+              code: 'ZOTERO_HTTP_500',
+              status: 500,
+              retryAfterMs: null,
+              message: 'Temporary 500',
+            }),
+          );
+        }
+        return Effect.succeed(makePaginated([], 20));
+      },
+    });
+
+    const outcomes = await runEffect(
+      fetchZoteroDocsBatch({
+        client,
+        context: {
+          credentials: { token: 'zot-key', userId: '42' },
+          remoteDocIds: ['OK1', 'ZERO1', 'ERR1', 'TRASH1', 'CHATT1', 'SNOTE1', 'MISSING1'],
+        },
+        getCachedCollections: () => null,
+      }),
+    );
+
+    expect(spies.listItems).toHaveBeenCalledTimes(1);
+    expect(spies.listCollections).toHaveBeenCalledTimes(1);
+    expect(spies.getItem).not.toHaveBeenCalled();
+    expect(spies.listItemChildren.mock.calls.map((c) => c[2]).sort()).toEqual(['ERR1', 'OK1']);
+
+    const ok1 = outcomes.get('OK1');
+    expect(ok1?.kind).toBe('ok');
+    if (ok1?.kind === 'ok') {
+      expect(ok1.bundle.doc.collections).toEqual([{ segments: ['Col 1'] }]);
+      expect(ok1.bundle.documentNotes.map((n) => n.remoteNoteId)).toEqual(['N_OK1']);
+    }
+
+    expect(outcomes.get('ZERO1')?.kind).toBe('ok');
+    expect(outcomes.get('ERR1')?.kind).toBe('error');
+    expect(outcomes.get('TRASH1')).toMatchObject({ kind: 'not_found', reason: 'trashed' });
+    expect(outcomes.get('CHATT1')).toMatchObject({ kind: 'not_found', reason: 'child_item' });
+    expect(outcomes.get('SNOTE1')).toMatchObject({
+      kind: 'not_found',
+      reason: 'unsupported_item_type',
+    });
+    expect(outcomes.get('MISSING1')).toMatchObject({ kind: 'not_found', reason: 'not_found' });
+  });
+
+  it('aborts the entire batch immediately on SourceAuthError during child hydration', async () => {
+    const doc = { ...makeDoc('AUTH1', 'Auth Paper'), meta: { numChildren: 1 } };
+    const { client } = createMockClient({
+      listItems: () => Effect.succeed(makePaginated([doc], 5)),
+      listItemChildren: () =>
+        Effect.fail(
+          new SourceAuthError({
+            sourceId: 'zotero',
+            code: 'ZOTERO_HTTP_403',
+            status: 403,
+            message: 'Forbidden',
+          }),
+        ),
+    });
+
+    const exit = await runEffect(
+      Effect.exit(
+        fetchZoteroDocsBatch({
+          client,
+          context: {
+            credentials: { token: 'zot-key', userId: '42' },
+            remoteDocIds: ['AUTH1'],
+          },
+          getCachedCollections: () => [],
+        }),
+      ),
+    );
+
+    expect(unwrapFailure(exit)).toBeInstanceOf(SourceAuthError);
   });
 });

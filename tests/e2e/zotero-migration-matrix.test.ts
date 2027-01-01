@@ -2300,7 +2300,10 @@ describe('Zotero Local migration, multi-value merge, Recycle Bin, WriteLane & le
       const migStarted = createDeferredSignal();
       const migRelease = createDeferredSignal();
       zotero.beforeRequestGate = async (_req, url) => {
-        if (url.pathname.endsWith('/items/WLMIG001')) {
+        if (
+          url.pathname.endsWith('/items/WLMIG001') ||
+          (url.searchParams.get('itemKey') ?? '').includes('WLMIG001')
+        ) {
           migStarted.resolve();
           await migRelease.promise;
         }
@@ -2440,7 +2443,10 @@ describe('Zotero Local migration, multi-value merge, Recycle Bin, WriteLane & le
       const migStarted = createDeferredSignal();
       const migRelease = createDeferredSignal();
       zotero.beforeRequestGate = async (_req, url) => {
-        if (url.pathname.endsWith('/items/WLBUSY01')) {
+        if (
+          url.pathname.endsWith('/items/WLBUSY01') ||
+          (url.searchParams.get('itemKey') ?? '').includes('WLBUSY01')
+        ) {
           migStarted.resolve();
           await migRelease.promise;
         }
@@ -2614,7 +2620,10 @@ describe('Zotero Local migration, multi-value merge, Recycle Bin, WriteLane & le
       const gcMigStarted = createDeferredSignal();
       const gcMigRelease = createDeferredSignal();
       zotero.beforeRequestGate = async (_req, url) => {
-        if (url.pathname.endsWith('/items/WLGC0001')) {
+        if (
+          url.pathname.endsWith('/items/WLGC0001') ||
+          (url.searchParams.get('itemKey') ?? '').includes('WLGC0001')
+        ) {
           gcMigStarted.resolve();
           await gcMigRelease.promise;
         }
@@ -3103,7 +3112,10 @@ describe('Zotero Local migration, multi-value merge, Recycle Bin, WriteLane & le
       const firstDoneGate = createDeferredSignal();
       const allowSecondGate = createDeferredSignal();
       zotero.beforeRequestGate = async (_req, url) => {
-        if (url.pathname.endsWith('/items/CANC0001')) {
+        if (
+          url.pathname.endsWith('/items/CANC0001') ||
+          (url.searchParams.get('itemKey') ?? '').includes('CANC0001')
+        ) {
           firstDoneGate.resolve();
           await allowSecondGate.promise;
         }

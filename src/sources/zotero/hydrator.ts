@@ -14,7 +14,11 @@ import {
   type SourceFetchScope,
 } from '../../i18n/descriptors';
 import {
+  SourceAuthError,
   SourceNotFoundError,
+  SourceRateLimitError,
+  type SourceBatchDocOutcome,
+  type SourceBatchDocsContext,
   type SourceCredentials,
   type SourceError,
   type SourceNotFoundReason,
@@ -84,6 +88,17 @@ export interface FetchZoteroSyncBatchParams extends ZoteroHydratorHooks {
 export interface FetchZoteroSingleDocParams {
   readonly client: ZoteroHydratorClient;
   readonly context: SourceSingleDocContext;
+  readonly getCachedCollections?: () => readonly RawZoteroCollection[] | null;
+  readonly ensureCollectionsLoaded?: () => Effect.Effect<void>;
+  readonly onCollectionsRefreshed?: (
+    collections: readonly RawZoteroCollection[],
+    libraryVersion?: number | null,
+  ) => Effect.Effect<void>;
+}
+
+export interface FetchZoteroDocsBatchParams {
+  readonly client: ZoteroHydratorClient;
+  readonly context: SourceBatchDocsContext;
   readonly getCachedCollections?: () => readonly RawZoteroCollection[] | null;
   readonly ensureCollectionsLoaded?: () => Effect.Effect<void>;
   readonly onCollectionsRefreshed?: (
@@ -1104,5 +1119,199 @@ export function fetchZoteroSingleDoc(
     }
 
     return assembled.bundle;
+  });
+}
+
+export function fetchZoteroDocsBatch(
+  params: FetchZoteroDocsBatchParams,
+): Effect.Effect<ReadonlyMap<string, SourceBatchDocOutcome>, SourceError> {
+  const {
+    client,
+    context,
+    getCachedCollections,
+    ensureCollectionsLoaded,
+    onCollectionsRefreshed,
+  } = params;
+  const apiKey = context.credentials.token;
+  const secrets = buildZoteroTokenSecrets(apiKey);
+  const uniqueKeys = Array.from(new Set(context.remoteDocIds));
+
+  return Effect.gen(function* () {
+    const outcomes = new Map<string, SourceBatchDocOutcome>();
+    if (uniqueKeys.length === 0) {
+      return outcomes;
+    }
+
+    const userId = yield* ensureUserId(client, context.credentials);
+    const fetchHooks = createRequestHooks({ kind: 'fetch_doc' }, secrets, context.onProgress);
+    const rawItemsByKey = yield* batchFetchItemsByKeys(
+      client,
+      apiKey,
+      userId,
+      uniqueKeys,
+      true,
+      fetchHooks,
+    );
+
+    const validDocs: { readonly docKey: string; readonly rawDoc: RawZoteroItem }[] = [];
+    for (const key of uniqueKeys) {
+      const rawDoc = rawItemsByKey.get(key);
+      if (!rawDoc) {
+        outcomes.set(key, {
+          kind: 'not_found',
+          remoteDocId: key,
+          reason: 'not_found',
+          message: makeZoteroNotFoundError(key, undefined, secrets, 'not_found').message,
+        });
+        continue;
+      }
+      if (isZoteroTrashed(rawDoc)) {
+        outcomes.set(key, {
+          kind: 'not_found',
+          remoteDocId: key,
+          reason: 'trashed',
+          message: makeZoteroNotFoundError(key, undefined, secrets, 'trashed').message,
+        });
+        continue;
+      }
+      const kind = classifyZoteroItem(rawDoc);
+      if (kind === 'child_attachment' || kind === 'child_note' || kind === 'annotation') {
+        outcomes.set(key, {
+          kind: 'not_found',
+          remoteDocId: key,
+          reason: 'child_item',
+          message: makeZoteroNotFoundError(key, undefined, secrets, 'child_item').message,
+        });
+        continue;
+      }
+      if (kind !== 'top_item' && kind !== 'standalone_attachment') {
+        outcomes.set(key, {
+          kind: 'not_found',
+          remoteDocId: key,
+          reason: 'unsupported_item_type',
+          message: makeZoteroNotFoundError(key, undefined, secrets, 'unsupported_item_type')
+            .message,
+        });
+        continue;
+      }
+      validDocs.push({ docKey: key, rawDoc });
+    }
+
+    if (validDocs.length === 0) {
+      return outcomes;
+    }
+
+    if (ensureCollectionsLoaded) {
+      yield* ensureCollectionsLoaded();
+    }
+    const cachedCollections = getCachedCollections?.() ?? null;
+    const knownCollectionKeys = new Set<string>();
+    if (cachedCollections !== null) {
+      for (const col of cachedCollections) {
+        const colKey = readCollectionKey(col);
+        if (colKey !== null) {
+          knownCollectionKeys.add(colKey);
+        }
+      }
+    }
+    const needsCollectionsRefresh =
+      cachedCollections === null ||
+      validDocs.some(({ rawDoc }) =>
+        extractRawCollectionKeys(rawDoc).some((colKey) => !knownCollectionKeys.has(colKey)),
+      );
+
+    const childrenHooks = createRequestHooks(
+      { kind: 'hydrate_children' },
+      secrets,
+      context.onProgress,
+    );
+
+    const [collections, hydratedEntries] = yield* Effect.all(
+      [
+        needsCollectionsRefresh
+          ? Effect.flatMap(
+              client.listCollections(
+                apiKey,
+                userId,
+                {},
+                createRequestHooks({ kind: 'collections' }, secrets, context.onProgress),
+              ),
+              (res) =>
+                onCollectionsRefreshed
+                  ? onCollectionsRefreshed(res.items, res.libraryVersion).pipe(
+                      Effect.as(res.items),
+                    )
+                  : Effect.succeed(res.items),
+            )
+          : Effect.succeed(cachedCollections),
+        Effect.forEach(
+          validDocs,
+          ({ docKey, rawDoc }) =>
+            Effect.gen(function* () {
+              const childResult = yield* Effect.result(
+                fetchChildrenForDoc(client, apiKey, userId, rawDoc, docKey, childrenHooks),
+              );
+              if (childResult._tag === 'Failure') {
+                const err = childResult.failure;
+                if (err instanceof SourceAuthError || err instanceof SourceRateLimitError) {
+                  return yield* Effect.fail(err);
+                }
+                return { kind: 'error' as const, docKey, error: err };
+              }
+              return { kind: 'ok' as const, docKey, rawDoc, children: childResult.success };
+            }),
+          { concurrency: ZOTERO_MAX_CONCURRENCY },
+        ),
+      ],
+      { concurrency: 2 },
+    );
+
+    const collectionTree = buildCollectionTree(collections);
+    for (const entry of hydratedEntries) {
+      if (entry.kind === 'error') {
+        outcomes.set(entry.docKey, {
+          kind: 'error',
+          remoteDocId: entry.docKey,
+          error: entry.error,
+        });
+        continue;
+      }
+      if (entry.children.notFound) {
+        outcomes.set(entry.docKey, {
+          kind: 'not_found',
+          remoteDocId: entry.docKey,
+          reason: 'not_found',
+          message: makeZoteroNotFoundError(entry.docKey, undefined, secrets, 'not_found').message,
+        });
+        continue;
+      }
+      const assembled = assembleBundle(
+        entry.rawDoc,
+        entry.children.childNotes,
+        entry.children.annotations,
+        collectionTree,
+      );
+      if (assembled === null) {
+        outcomes.set(entry.docKey, {
+          kind: 'not_found',
+          remoteDocId: entry.docKey,
+          reason: 'unsupported_item_type',
+          message: makeZoteroNotFoundError(
+            entry.docKey,
+            undefined,
+            secrets,
+            'unsupported_item_type',
+          ).message,
+        });
+        continue;
+      }
+      outcomes.set(entry.docKey, {
+        kind: 'ok',
+        remoteDocId: entry.docKey,
+        bundle: assembled.bundle,
+      });
+    }
+
+    return outcomes;
   });
 }

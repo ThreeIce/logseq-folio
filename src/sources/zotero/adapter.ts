@@ -5,6 +5,8 @@ import type { RemoteDocBundle } from '../../domain/types';
 import type {
   AdvanceCursorParams,
   SourceAdapter,
+  SourceBatchDocOutcome,
+  SourceBatchDocsContext,
   SourceCollectionOption,
   SourceCredentials,
   SourceError,
@@ -22,6 +24,7 @@ import {
 } from './errors';
 import {
   ensureUserId,
+  fetchZoteroDocsBatch,
   fetchZoteroSingleDoc,
   fetchZoteroSyncBatch,
   type ZoteroHydratorClient,
@@ -100,6 +103,27 @@ export class ZoteroSourceAdapter implements SourceAdapter {
               this.catalog!.ensureCollectionsLoadedForSync(
                 context.credentials.token,
                 context.configPageUuid,
+              ),
+            onCollectionsRefreshed: (collections, libraryVersion) =>
+              this.catalog!.updateCachedCollections(collections, libraryVersion),
+          }
+        : {}),
+    });
+  }
+
+  fetchDocsBatch(
+    ctx: SourceBatchDocsContext,
+  ): Effect.Effect<ReadonlyMap<string, SourceBatchDocOutcome>, SourceError> {
+    return fetchZoteroDocsBatch({
+      client: this.client,
+      context: ctx,
+      ...(this.catalog
+        ? {
+            getCachedCollections: () => this.catalog!.getCachedCollections(),
+            ensureCollectionsLoaded: () =>
+              this.catalog!.ensureCollectionsLoadedForSync(
+                ctx.credentials.token,
+                ctx.configPageUuid,
               ),
             onCollectionsRefreshed: (collections, libraryVersion) =>
               this.catalog!.updateCachedCollections(collections, libraryVersion),
