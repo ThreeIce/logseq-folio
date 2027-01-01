@@ -238,23 +238,54 @@ export function prescanZoteroLocalMigration(
         }
 
         const sharedConfig = loadedConfig.config;
-        const activeBoundPropIdents = collectActiveBoundPropIdents(sharedConfig);
+        const activeBoundPropIdents = collectActiveBoundPropIdents(sharedConfig, 'zotero');
         const snapshot = yield* loadGraphSnapshot(activeBoundPropIdents);
 
-        const validation = validateAndResolveConfig(sharedConfig, snapshot.schema, {
+        const sharedValidation = validateAndResolveConfig(sharedConfig, snapshot.schema, {
+          scope: { kind: 'shared' },
           allowPendingDefaults: false,
           allowMultiClassFallback: true,
         });
-        if (!validation.ok) {
+        if (!sharedValidation.ok) {
           const nowMs = yield* Clock.currentTimeMillis;
           return {
             ok: false as const,
             failure: {
               kind: 'invalid_config' as const,
               configPageUuid: loadedConfig.pageUuid,
+              schemaCatalog: snapshot.schema,
               error: createRedactedUserError(
                 'INVALID_CONFIG_BINDINGS',
-                { kind: 'config_bindings_invalid', issues: validation.issues },
+                { kind: 'config_bindings_invalid', issues: sharedValidation.issues },
+                true,
+                nowMs,
+                secrets,
+              ),
+            },
+          };
+        }
+
+        const zoteroValidation = validateAndResolveConfig(sharedConfig, snapshot.schema, {
+          scope: { kind: 'source_only', sourceId: 'zotero' },
+          allowPendingDefaults: false,
+          allowMultiClassFallback: true,
+        });
+        if (!zoteroValidation.ok) {
+          const nowMs = yield* Clock.currentTimeMillis;
+          return {
+            ok: false as const,
+            failure: {
+              kind: 'source_schema_invalid' as const,
+              sourceId: 'zotero' as const,
+              configPageUuid: loadedConfig.pageUuid,
+              schemaCatalog: snapshot.schema,
+              error: createRedactedUserError(
+                SOURCE_ERROR_CODES.sourceSchemaInvalid,
+                {
+                  kind: 'source_schema_invalid',
+                  sourceId: 'zotero',
+                  issues: zoteroValidation.issues,
+                },
                 true,
                 nowMs,
                 secrets,
@@ -395,7 +426,7 @@ export function executeZoteroLocalMigration(
 
     const { session } = prepared;
     const protectedSet = collectProtectedLegacySchema(session.sharedConfig);
-    const activeBoundPropIdents = collectActiveBoundPropIdents(session.sharedConfig);
+    const activeBoundPropIdents = collectActiveBoundPropIdents(session.sharedConfig, 'zotero');
 
     const candidatesResult = yield* Effect.result(
       loadLegacyMigrationCandidates(session.snapshot.schema, activeBoundPropIdents, protectedSet),

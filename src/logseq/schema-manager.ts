@@ -13,7 +13,6 @@ import {
 import {
   DEFAULT_PROP_TARGETS,
   INTERNAL_PROPS,
-  PUBLIC_PROP_SLOTS,
   PUBLIC_TAG_SLOTS,
   SHARED_PROP_SLOTS,
   TAG_SPECS,
@@ -55,8 +54,7 @@ export interface PropAttachTarget {
 
 export type SchemaProvisionScope =
   | { readonly kind: 'shared' }
-  | { readonly kind: 'source'; readonly sourceId: SourceId }
-  | { readonly kind: 'all' };
+  | { readonly kind: 'source'; readonly sourceId: SourceId };
 
 export interface ProvisionSchemaResult {
   readonly updatedConfig: GraphSharedConfigV3;
@@ -181,8 +179,6 @@ export function attachPropertyToTag(
 
 function getPropSlotsForScope(scope: SchemaProvisionScope): readonly PublicPropSlot[] {
   switch (scope.kind) {
-    case 'all':
-      return PUBLIC_PROP_SLOTS;
     case 'shared':
       return SHARED_PROP_SLOTS;
     case 'source':
@@ -196,8 +192,6 @@ function getMountablePropSlotsForScope(
   catalog: GraphSchemaCatalog,
 ): ReadonlySet<PublicPropSlot> {
   switch (scope.kind) {
-    case 'all':
-      return new Set(PUBLIC_PROP_SLOTS);
     case 'shared': {
       const slots = new Set<PublicPropSlot>(SHARED_PROP_SLOTS);
       for (const sourceId of SOURCE_IDS) {
@@ -217,7 +211,7 @@ function getMountablePropSlotsForScope(
 export function provisionSchemaAndMounts(
   config: GraphSharedConfigV3,
   catalog: GraphSchemaCatalog,
-  scope: SchemaProvisionScope = { kind: 'all' },
+  scope: SchemaProvisionScope,
 ): Effect.Effect<ProvisionSchemaResult, LogseqSdkError | SchemaManagerError, LogseqSdk> {
   return Effect.gen(function* () {
     const sdk = yield* LogseqSdk;

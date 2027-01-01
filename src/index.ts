@@ -110,7 +110,11 @@ export async function initializePlugin(sdk: ILSPluginUser = logseq): Promise<Plu
           }
           if (result.reason === 'not_initialized' || result.reason === 'invalid_config') {
             controller.openSettingsPanel('schema');
-          } else if (result.reason === 'token_invalidated' || result.reason === 'not_configured') {
+          } else if (
+            result.reason === 'token_invalidated' ||
+            result.reason === 'disabled' ||
+            result.reason === 'source_schema_invalid'
+          ) {
             controller.openSettingsPanel(settingsTab);
           }
         }

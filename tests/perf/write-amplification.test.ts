@@ -815,7 +815,9 @@ async function setupControllerWithDocs(
   await controller.boot();
   const initRes = await controller.initializeSchema(createDefaultGraphConfig(baseTs));
   expect(initRes.ok).toBe(true);
-  const saveRes = await controller.saveSourceSettings('readwise-reader', {
+  const srcInitRes = await controller.initializeSourceSchema('readwise-reader');
+  expect(srcInitRes.ok).toBe(true);
+  const saveRes = await controller.enableSource('readwise-reader', {
     token: 'rw_bench_token',
     pollIntervalMinutes: 30,
   });

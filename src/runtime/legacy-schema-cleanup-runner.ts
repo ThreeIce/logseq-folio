@@ -130,6 +130,7 @@ function loadAndAuditLiveGraph(
         const schema = yield* loadSchemaCatalog();
 
         const validation = validateAndResolveConfig(sharedConfig, schema, {
+          scope: { kind: 'shared' },
           allowPendingDefaults: false,
           allowMultiClassFallback: true,
         });
@@ -140,6 +141,7 @@ function loadAndAuditLiveGraph(
             failure: {
               kind: 'invalid_config' as const,
               configPageUuid: loadedConfig.pageUuid,
+              schemaCatalog: schema,
               error: createRedactedUserError(
                 'INVALID_CONFIG_BINDINGS',
                 { kind: 'config_bindings_invalid', issues: validation.issues },

@@ -538,7 +538,6 @@ export type GraphLifecycleState =
 export type SourceStage = 'uninitialized' | 'disabled' | 'active';
 
 export type SourceDisconnectedReason =
-  | 'not_configured'
   | 'schema_uninitialized'
   | 'disabled'
   | 'shared_schema_paused'

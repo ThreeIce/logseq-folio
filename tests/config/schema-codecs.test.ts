@@ -417,7 +417,7 @@ describe('LocalPluginSettingsV2 Schema codec', () => {
       sources: {
         'readwise-reader': {
           accessToken: '',
-          connected: false,
+          enabled: false,
           autoSyncEnabled: true,
           pollIntervalMinutes: MIN_POLL_INTERVAL_MINUTES,
           startupDelaySeconds: 0,
@@ -437,7 +437,7 @@ describe('LocalPluginSettingsV2 Schema codec', () => {
             libraryRead: true,
             notesRead: false,
           },
-          connected: true,
+          enabled: true,
           autoSyncEnabled: false,
           pollIntervalMinutes: 15,
           startupDelaySeconds: 10,
@@ -490,20 +490,20 @@ describe('LocalPluginSettingsV2 Schema codec', () => {
       },
     });
 
-    expect(parsed.byConfigPageUuid['cfg-enabled-only']?.sources['readwise-reader'].connected).toBe(
+    expect(parsed.byConfigPageUuid['cfg-enabled-only']?.sources['readwise-reader'].enabled).toBe(
       true,
     );
-    expect(parsed.byConfigPageUuid['cfg-enabled-only']?.sources.zotero.connected).toBe(true);
+    expect(parsed.byConfigPageUuid['cfg-enabled-only']?.sources.zotero.enabled).toBe(true);
 
     expect(
-      parsed.byConfigPageUuid['cfg-enabled-precedence']?.sources['readwise-reader'].connected,
+      parsed.byConfigPageUuid['cfg-enabled-precedence']?.sources['readwise-reader'].enabled,
     ).toBe(false);
-    expect(parsed.byConfigPageUuid['cfg-enabled-precedence']?.sources.zotero.connected).toBe(true);
+    expect(parsed.byConfigPageUuid['cfg-enabled-precedence']?.sources.zotero.enabled).toBe(true);
 
     expect(
-      parsed.byConfigPageUuid['cfg-legacy-fallback']?.sources['readwise-reader'].connected,
+      parsed.byConfigPageUuid['cfg-legacy-fallback']?.sources['readwise-reader'].enabled,
     ).toBe(true);
-    expect(parsed.byConfigPageUuid['cfg-legacy-fallback']?.sources.zotero.connected).toBe(true);
+    expect(parsed.byConfigPageUuid['cfg-legacy-fallback']?.sources.zotero.enabled).toBe(true);
   });
 });
 

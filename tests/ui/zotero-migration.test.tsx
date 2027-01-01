@@ -54,7 +54,7 @@ function makeSources(
   return {
     'readwise-reader': overrides?.['readwise-reader'] ?? {
       status: 'disconnected',
-      reason: 'not_configured',
+      reason: 'disabled',
       lastError: null,
     },
     zotero: overrides?.zotero ?? {
@@ -83,11 +83,15 @@ function makeSnapshot(overrides?: Partial<ControllerSnapshot>): ControllerSnapsh
         zotero: {
           ...local.sources.zotero,
           apiKey: 'zt_test',
-          connected: true,
+          enabled: true,
         },
       },
     },
     schemaCatalog: overrides?.schemaCatalog ?? makeEmptySchema(),
+    sourceSchemaReadiness: overrides?.sourceSchemaReadiness ?? {
+      'readwise-reader': { status: 'ready', warnings: [] },
+      zotero: { status: 'ready', warnings: [] },
+    },
     catalogs: overrides?.catalogs ?? {
       'readwise-reader': makeEmptyCatalog(),
       zotero: makeEmptyCatalog(),
@@ -256,7 +260,7 @@ describe('ZoteroLocalMigrationSection & modals', () => {
       makeSnapshot({
         graph: { status: 'uninitialized', graphKey: 'db-1', lastError: null },
         sources: makeSources({
-          zotero: { status: 'disconnected', reason: 'not_configured', lastError: null },
+          zotero: { status: 'disconnected', reason: 'disabled', lastError: null },
         }),
       }),
     );
@@ -276,7 +280,7 @@ describe('ZoteroLocalMigrationSection & modals', () => {
       makeSnapshot({
         graph: { status: 'ready', graphKey: 'db-1', configPageUuid: 'cfg-1' },
         sources: makeSources({
-          zotero: { status: 'disconnected', reason: 'not_configured', lastError: null },
+          zotero: { status: 'disconnected', reason: 'disabled', lastError: null },
         }),
       }),
     );

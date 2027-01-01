@@ -793,7 +793,7 @@ function makeSettingsAdapter(configPageUuid: string): LocalSettingsAdapter {
           zotero: {
             ...local.sources.zotero,
             apiKey: 'secret-zotero-key',
-            connected: true,
+            enabled: true,
             keyInfo: {
               userId: '12345',
               username: 'tester',
@@ -1430,6 +1430,83 @@ describe('FolioController Zotero Local migration lifecycle', () => {
       await deferredSyncPromise;
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(syncRanAfterMigration).toBe(true);
+    } finally {
+      await controller.dispose();
+    }
+  });
+
+  it('scopes prescan and execution to shared + zotero so missing Readwise props do not block Zotero migration, while missing Zotero props fail with source_schema_invalid', async () => {
+    const dbRwMissing = new InMemoryMigrationDb();
+    dbRwMissing.propsByIdent.delete(DEFAULT_PROP_TARGETS['reader-url'].ident);
+    const cfg = dbRwMissing.addConfigPage(createDefaultGraphConfig('2026-12-31T00:00:00.000Z'));
+    dbRwMissing.addPage({
+      title: 'Zotero Only Mig',
+      props: { [LEGACY_LOCATOR_PROP_IDENTS.zoteroCode]: 'ZISO0001' },
+    });
+
+    const prescanOk = await runEffect(
+      prescanZoteroLocalMigration({ token: 'secret-zotero-key' }),
+      LogseqSdk.layer(dbRwMissing.createSdk()),
+    );
+    expect(prescanOk.ok).toBe(true);
+    if (prescanOk.ok) {
+      expect(prescanOk.result.runnableCount).toBe(1);
+    }
+
+    const execOk = await runEffect(
+      executeZoteroLocalMigration({
+        zoteroAdapter: makeZoteroAdapterStub((ctx) => Effect.succeed(makeZoteroBundle(ctx.remoteDocId))),
+        token: 'secret-zotero-key',
+      }),
+      LogseqSdk.layer(dbRwMissing.createSdk()),
+    );
+    expect(execOk.kind).toBe('completed');
+    if (execOk.kind === 'completed') {
+      expect(execOk.report.succeededCount).toBe(1);
+    }
+
+    const dbZoteroMissing = new InMemoryMigrationDb();
+    dbZoteroMissing.propsByIdent.delete(DEFAULT_PROP_TARGETS['zotero-url'].ident);
+    dbZoteroMissing.addConfigPage(createDefaultGraphConfig('2026-12-31T00:00:00.000Z'));
+
+    const prescanZFail = await runEffect(
+      prescanZoteroLocalMigration({ token: 'secret-zotero-key' }),
+      LogseqSdk.layer(dbZoteroMissing.createSdk()),
+    );
+    expect(prescanZFail.ok).toBe(false);
+    if (!prescanZFail.ok && 'failure' in prescanZFail) {
+      expect(prescanZFail.failure.kind).toBe('source_schema_invalid');
+      if (prescanZFail.failure.kind === 'source_schema_invalid') {
+        expect(prescanZFail.failure.sourceId).toBe('zotero');
+      }
+    }
+
+    const execZFail = await runEffect(
+      executeZoteroLocalMigration({
+        zoteroAdapter: makeZoteroAdapterStub((ctx) => Effect.succeed(makeZoteroBundle(ctx.remoteDocId))),
+        token: 'secret-zotero-key',
+      }),
+      LogseqSdk.layer(dbZoteroMissing.createSdk()),
+    );
+    expect(execZFail.kind).toBe('source_schema_invalid');
+    if (execZFail.kind === 'source_schema_invalid') {
+      expect(execZFail.sourceId).toBe('zotero');
+    }
+
+    const controller = createPluginController({
+      sdk: dbRwMissing.createSdk(),
+      sourceRegistry: createSourceRegistry([
+        makeZoteroAdapterStub((ctx) => Effect.succeed(makeZoteroBundle(ctx.remoteDocId))),
+      ]),
+      settingsAdapter: makeSettingsAdapter(cfg.uuid),
+    });
+    try {
+      await controller.boot();
+      expect(controller.getSnapshot().graph.status).toBe('ready');
+      expect(controller.getSnapshot().sourceSchemaReadiness['readwise-reader'].status).toBe('unready');
+      expect(controller.getSnapshot().sourceSchemaReadiness.zotero.status).toBe('ready');
+      const ctrlPrescan = await controller.prescanZoteroLocalMigration();
+      expect(ctrlPrescan.ok).toBe(true);
     } finally {
       await controller.dispose();
     }

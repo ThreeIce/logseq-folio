@@ -26,6 +26,12 @@ import {
   type ZoteroKeyInfo,
   type ZoteroLocalState,
 } from '../config/local-config';
+import {
+  evaluateSharedSchemaReadiness,
+  evaluateSourceSchemaReadiness,
+  validateAndResolveConfig,
+  type ValidationIssue,
+} from '../config/validator';
 import { redactError } from '../dev/redact';
 import { makeAnchorKey } from '../domain/anchors';
 import {
@@ -72,18 +78,29 @@ import {
   SourceAuthError,
   SourceRateLimitError,
   type SourceCollectionOption,
+  type VerifyCredentialsResult,
 } from '../sources/types';
 import {
   clampPollIntervalMinutes,
   clampStartupDelaySeconds,
-  executeSchemaSavePipeline,
-  executeSourceSavePipeline,
-  type SaveReadwiseSourceSettingsInput,
+  computeAllowedPendingDefaultPropSlots,
+  executeSharedSchemaSavePipeline,
+  executeSourceSchemaSavePipeline,
+  hasSourcePropBindingChanges,
+  hasSourceSharedConfigChanges,
+  mergeSharedSchemaIntoConfig,
+  mergeSourceDraftIntoConfig,
+  verifySourceCredentialsWithError,
+  type DisableSourceResult,
+  type EnableSourceInput,
+  type EnableSourceResult,
+  type InitializeSourceSchemaInput,
+  type InitializeSourceSchemaResult,
   type SaveSchemaResult,
   type SaveSourceSettingsInput,
   type SaveSourceSettingsResult,
-  type SaveZoteroSourceSettingsInput,
 } from './config-actions';
+import { isSourceImportAvailable } from './import-availability';
 import { executeImportRun } from './import-runner';
 import {
   auditLegacyZoteroSchema as runLegacySchemaAudit,
@@ -145,7 +162,8 @@ export type OpenImportPickerResult =
       readonly reason:
         | 'unsupported_graph'
         | 'not_initialized'
-        | 'not_configured'
+        | 'source_schema_invalid'
+        | 'disabled'
         | 'token_invalidated'
         | 'invalid_config'
         | 'busy_importing'
@@ -292,16 +310,27 @@ function safeFormatDescriptor(
 }
 
 function makeMainOpBusyDescriptor(activeOp: ActiveMainOperation): ErrorDescriptor {
-  return activeOp.kind === 'sync' || activeOp.kind === 'import'
-    ? {
-        kind: 'main_operation_busy',
-        activeOpKind: activeOp.kind,
-        sourceId: activeOp.sourceId,
-      }
-    : {
-        kind: 'main_operation_busy',
-        activeOpKind: activeOp.kind,
-      };
+  if (activeOp.kind === 'sync' || activeOp.kind === 'import') {
+    return {
+      kind: 'main_operation_busy',
+      activeOpKind: activeOp.kind,
+      sourceId: activeOp.sourceId,
+    };
+  }
+  if (
+    (activeOp.kind === 'schema_init' || activeOp.kind === 'schema_save') &&
+    activeOp.sourceId !== undefined
+  ) {
+    return {
+      kind: 'main_operation_busy',
+      activeOpKind: activeOp.kind,
+      sourceId: activeOp.sourceId,
+    };
+  }
+  return {
+    kind: 'main_operation_busy',
+    activeOpKind: activeOp.kind,
+  };
 }
 
 function getBlockingOpForImport(laneState: WriteLaneState): ActiveMainOperation | null {
@@ -324,6 +353,13 @@ function getBlockingOpForImport(laneState: WriteLaneState): ActiveMainOperation 
         remoteDocId: laneState.remoteDocId,
       };
     case 'running_exclusive':
+      if (laneState.opKind === 'schema_init' || laneState.opKind === 'schema_save') {
+        return {
+          kind: laneState.opKind,
+          opId: laneState.opId,
+          ...(laneState.sourceId !== undefined ? { sourceId: laneState.sourceId } : {}),
+        };
+      }
       return {
         kind: laneState.opKind,
         opId: laneState.opId,
@@ -430,10 +466,19 @@ export interface GraphSessionShape {
   readonly refreshSchemaCatalog: () => Effect.Effect<GraphSchemaCatalog>;
   readonly initializeSchema: (draftConfig: GraphSharedConfigV3) => Effect.Effect<SaveSchemaResult>;
   readonly saveSchemaConfig: (nextConfig: GraphSharedConfigV3) => Effect.Effect<SaveSchemaResult>;
+  readonly initializeSourceSchema: (
+    sourceId: SourceId,
+    input?: InitializeSourceSchemaInput,
+  ) => Effect.Effect<InitializeSourceSchemaResult>;
   readonly saveSourceSettings: (
     sourceId: SourceId,
     input: SaveSourceSettingsInput,
   ) => Effect.Effect<SaveSourceSettingsResult>;
+  readonly enableSource: (
+    sourceId: SourceId,
+    input?: EnableSourceInput,
+  ) => Effect.Effect<EnableSourceResult>;
+  readonly disableSource: (sourceId: SourceId) => Effect.Effect<DisableSourceResult>;
   readonly enableAutoSync: (sourceId: SourceId) => Effect.Effect<SyncExecutionOutcome | null>;
   readonly disableAutoSync: (sourceId: SourceId) => Effect.Effect<void>;
   readonly triggerSync: (
@@ -499,6 +544,7 @@ export function makeGraphSession(
     let active = true;
     let runSequence = 0;
     const lastSyncNotifySignature = new Map<SourceId, string>();
+    let lastSharedNotifySignature: string | null = null;
     const activeSyncDeferreds: Partial<
       Record<SourceId, Deferred.Deferred<SyncExecutionOutcome | null>>
     > = {};
@@ -640,6 +686,25 @@ export function makeGraphSession(
         console.error(label, redactError(error, secrets));
       });
 
+    const maybeNotifySharedSchemaIssue = (error: UserFacingError): Effect.Effect<void> => {
+      const snap = store.getSnapshot();
+      if (snap.uiSurface.kind === 'panel') {
+        return Effect.void;
+      }
+      if (typeof deps.sdk.UI?.showMsg !== 'function') {
+        return Effect.void;
+      }
+      const summary = formatUserError(snap.locale, error);
+      const signature = `shared|${error.code}|${summary}`;
+      if (lastSharedNotifySignature === signature) {
+        return Effect.void;
+      }
+      lastSharedNotifySignature = signature;
+      return Effect.promise(() =>
+        Promise.resolve(deps.sdk.UI.showMsg(summary, 'error')).catch(() => undefined),
+      );
+    };
+
     const maybeNotifySyncIssue = (
       sourceId: SourceId,
       trigger: SyncTrigger,
@@ -649,7 +714,13 @@ export function makeGraphSession(
             readonly kind: 'terminal_failure';
             readonly failure: Extract<
               GraphJobTerminalFailure,
-              { readonly kind: 'token_invalidated' | 'config_missing' | 'invalid_config' }
+              {
+                readonly kind:
+                  | 'token_invalidated'
+                  | 'source_schema_invalid'
+                  | 'config_missing'
+                  | 'invalid_config';
+              }
             >;
           },
     ): Effect.Effect<void> => {
@@ -662,7 +733,11 @@ export function makeGraphSession(
       let signature: string;
 
       if (subject.kind === 'terminal_failure') {
-        summary = messages.duplicateConflicts.syncSummaryFatal(sourceLabel);
+        if (subject.failure.kind === 'source_schema_invalid') {
+          summary = formatUserError(snap.locale, subject.failure.error);
+        } else {
+          summary = messages.duplicateConflicts.syncSummaryFatal(sourceLabel);
+        }
         severity = 'error';
         signature = `terminal|${subject.failure.kind}|${subject.failure.error.code}`;
       } else {
@@ -849,6 +924,184 @@ export function makeGraphSession(
         }
       });
 
+    const clearSourceLocalCache = (
+      sourceId: SourceId,
+      configPageUuid: string,
+    ): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        yield* writeLane.cancelActiveSync(sourceId, 'user');
+        yield* writeLane.dropDeferredSync(sourceId);
+        const coord = catalogs[sourceId];
+        if (coord) {
+          yield* coord.unbindGraph().pipe(Effect.catchDefect(() => Effect.void));
+        }
+        yield* deps.catalogStorage.removeDocs(configPageUuid, sourceId).pipe(Effect.ignore);
+        const adapter = deps.sourceRegistry.get(sourceId);
+        if (adapter?.catalog?.onCacheReset) {
+          yield* adapter.catalog.onCacheReset().pipe(Effect.ignore);
+        }
+      });
+
+    const pauseSourcesForSharedSchemaInvalid = (
+      localState: PerGraphLocalState | null,
+      graphConfig: GraphSharedConfigV3 | null,
+      schemaCatalog: GraphSchemaCatalog | null,
+    ): void => {
+      const snap = store.getSnapshot();
+      for (const sid of SOURCE_IDS) {
+        const wasEnabled =
+          localState?.sources[sid].enabled === true ||
+          snap.sources[sid].status !== 'disconnected';
+        if (wasEnabled) {
+          store.dispatchSource(sid, { type: 'SOURCE_SHARED_PAUSED' });
+        } else {
+          const readiness = evaluateSourceSchemaReadiness(sid, graphConfig, schemaCatalog);
+          if (readiness.status === 'ready') {
+            store.dispatchSource(sid, {
+              type: 'SOURCE_DISCONNECTED',
+              reason: 'disabled',
+              error: null,
+            });
+          } else {
+            store.dispatchSource(sid, {
+              type: 'SOURCE_SCHEMA_INVALIDATED',
+              error: null,
+            });
+          }
+        }
+      }
+    };
+
+    const degradeSharedSchema = (
+      configPageUuid: string,
+      error: UserFacingError,
+      localStateFallback: PerGraphLocalState | null,
+      options?: {
+        readonly mode?: 'boot' | 'job';
+        readonly graphKey?: string;
+        readonly schemaCatalog?: GraphSchemaCatalog;
+        readonly notifyIfPanelClosed?: boolean;
+      },
+    ): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        if (!active) {
+          return;
+        }
+        const snap = store.getSnapshot();
+        const effectiveLocal = snap.localState ?? localStateFallback;
+        const hadEnabledSource =
+          effectiveLocal !== null &&
+          SOURCE_IDS.some((sid) => effectiveLocal.sources[sid].enabled === true);
+
+        yield* stopAllSchedulersAndDeferred();
+        yield* cancelAllCatalogScans();
+        if (options?.schemaCatalog !== undefined) {
+          store.patch({ schemaCatalog: options.schemaCatalog });
+        }
+        if (options?.mode === 'boot') {
+          store.dispatchGraph({
+            type: 'BOOT_INVALID_CONFIG',
+            graphKey: options.graphKey ?? snap.graph.graphKey ?? '',
+            configPageUuid,
+            error,
+          });
+        } else {
+          store.dispatchGraph({
+            type: 'JOB_INVALID_CONFIG',
+            configPageUuid,
+            error,
+          });
+        }
+        const latestSnap = store.getSnapshot();
+        pauseSourcesForSharedSchemaInvalid(
+          latestSnap.localState ?? effectiveLocal,
+          latestSnap.graphConfig,
+          latestSnap.schemaCatalog,
+        );
+        if (options?.notifyIfPanelClosed && hadEnabledSource) {
+          yield* maybeNotifySharedSchemaIssue(error);
+        }
+      });
+
+    const degradeSourceSchema = (
+      sourceId: SourceId,
+      configPageUuid: string | null,
+      error: UserFacingError,
+      localStateFallback: PerGraphLocalState | null,
+      options?: {
+        readonly schemaCatalog?: GraphSchemaCatalog;
+        readonly notify?: boolean;
+      },
+    ): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        if (!active) {
+          return;
+        }
+        if (options?.schemaCatalog !== undefined) {
+          store.patch({ schemaCatalog: options.schemaCatalog });
+        }
+        const snap = store.getSnapshot();
+        const baseLocal = snap.localState ?? localStateFallback;
+        const wasEnabled =
+          baseLocal?.sources[sourceId].enabled === true ||
+          snap.sources[sourceId].status !== 'disconnected';
+
+        yield* writeLane.cancelActiveSync(sourceId, 'user');
+        yield* writeLane.dropDeferredSync(sourceId);
+        yield* schedulers[sourceId].clear();
+        const coordinator = catalogs[sourceId];
+        if (coordinator) {
+          yield* forkBg(coordinator.cancelActiveScan());
+        }
+
+        if (wasEnabled) {
+          if (baseLocal !== null) {
+            const patchedLocal = updateSourceSlice(baseLocal, sourceId, (slice) => ({
+              ...slice,
+              enabled: false,
+            }));
+            store.patch({ localState: patchedLocal });
+            if (configPageUuid !== null) {
+              const persisted = yield* tryUpdateGraphLocalState(
+                configPageUuid,
+                (current) =>
+                  updateSourceSlice(current, sourceId, (slice) => ({
+                    ...slice,
+                    enabled: false,
+                  })),
+                buildTokenSecrets(getSourceLocalToken(baseLocal, sourceId)),
+              );
+              if (!active) {
+                return;
+              }
+              if (persisted !== null) {
+                store.patch({ localState: persisted });
+              }
+            }
+          }
+          store.dispatchSource(sourceId, {
+            type: 'SOURCE_SCHEMA_INVALIDATED',
+            error,
+          });
+          if (options?.notify && configPageUuid !== null) {
+            yield* maybeNotifySyncIssue(sourceId, 'poll', {
+              kind: 'terminal_failure',
+              failure: {
+                kind: 'source_schema_invalid',
+                sourceId,
+                configPageUuid,
+                error,
+              },
+            });
+          }
+        } else {
+          store.dispatchSource(sourceId, {
+            type: 'SOURCE_SCHEMA_INVALIDATED',
+            error: null,
+          });
+        }
+      });
+
     const applyJobTerminalFailure = (
       failure: GraphJobTerminalFailure,
       configPageUuid: string | null,
@@ -874,7 +1127,7 @@ export function makeGraphSession(
             if (baseLocal !== null) {
               const patchedLocal = updateSourceSlice(baseLocal, sid, (slice) => ({
                 ...slice,
-                connected: false,
+                enabled: false,
               }));
               store.patch({ localState: patchedLocal });
               if (configPageUuid !== null) {
@@ -883,7 +1136,7 @@ export function makeGraphSession(
                   (current) =>
                     updateSourceSlice(current, sid, (slice) => ({
                       ...slice,
-                      connected: false,
+                      enabled: false,
                     })),
                   buildTokenSecrets(getSourceLocalToken(baseLocal, sid)),
                 );
@@ -902,15 +1155,35 @@ export function makeGraphSession(
             break;
           }
 
+          case 'source_schema_invalid': {
+            yield* degradeSourceSchema(
+              failure.sourceId,
+              failure.configPageUuid ?? configPageUuid,
+              failure.error,
+              localStateFallback,
+              {
+                ...(failure.schemaCatalog !== undefined
+                  ? { schemaCatalog: failure.schemaCatalog }
+                  : {}),
+                notify: false,
+              },
+            );
+            break;
+          }
+
           case 'invalid_config': {
-            yield* stopAllSchedulersAndDeferred();
-            yield* cancelAllCatalogScans();
-            store.dispatchGraph({
-              type: 'JOB_INVALID_CONFIG',
-              configPageUuid: failure.configPageUuid,
-              error: failure.error,
-            });
-            store.resetAllSources();
+            yield* degradeSharedSchema(
+              failure.configPageUuid,
+              failure.error,
+              localStateFallback,
+              {
+                mode: 'job',
+                ...(failure.schemaCatalog !== undefined
+                  ? { schemaCatalog: failure.schemaCatalog }
+                  : {}),
+                notifyIfPanelClosed: false,
+              },
+            );
             break;
           }
 
@@ -1003,38 +1276,228 @@ export function makeGraphSession(
         yield* Effect.asVoid(triggerSync(sourceId, trigger));
       });
 
-    const connectBootedSources = (
+    const reconcileSourcesAfterSharedReady = (
       configPageUuid: string,
       graphConfig: GraphSharedConfigV3,
-      localState: PerGraphLocalState,
+      schemaCatalog: GraphSchemaCatalog,
+      initialLocalState: PerGraphLocalState,
+      options: { readonly isBoot: boolean; readonly notify: boolean },
     ): Effect.Effect<void> =>
       Effect.gen(function* () {
+        let currentLocal = initialLocalState;
         for (const sourceId of SOURCE_IDS) {
-          const slice = localState.sources[sourceId];
-          const token = getSourceLocalToken(localState, sourceId);
-          if (!slice.connected || token.trim().length === 0) {
+          const slice = currentLocal.sources[sourceId];
+          const token = getSourceLocalToken(currentLocal, sourceId);
+          const readiness = evaluateSourceSchemaReadiness(sourceId, graphConfig, schemaCatalog);
+
+          if (readiness.status !== 'ready') {
+            if (slice.enabled) {
+              const nowMs = yield* Clock.currentTimeMillis;
+              const issues: readonly ValidationIssue[] =
+                readiness.status === 'unready' ? readiness.issues : [];
+              const sourceError = store.makeError(
+                SOURCE_ERROR_CODES.sourceSchemaInvalid,
+                { kind: 'source_schema_invalid', sourceId, issues },
+                true,
+                nowMs,
+                buildTokenSecrets(token),
+              );
+              const patchedLocal = updateSourceSlice(currentLocal, sourceId, (s) => ({
+                ...s,
+                enabled: false,
+              }));
+              currentLocal = patchedLocal;
+              store.patch({ localState: patchedLocal });
+              const persisted = yield* tryUpdateGraphLocalState(
+                configPageUuid,
+                (existing) =>
+                  updateSourceSlice(existing, sourceId, (s) => ({
+                    ...s,
+                    enabled: false,
+                  })),
+                buildTokenSecrets(token),
+              );
+              if (!active) {
+                return;
+              }
+              if (persisted !== null) {
+                currentLocal = persisted;
+                store.patch({ localState: persisted });
+              }
+              store.dispatchSource(sourceId, {
+                type: 'SOURCE_SCHEMA_INVALIDATED',
+                error: sourceError,
+              });
+              if (options.notify) {
+                yield* maybeNotifySyncIssue(sourceId, 'poll', {
+                  kind: 'terminal_failure',
+                  failure: {
+                    kind: 'source_schema_invalid',
+                    sourceId,
+                    configPageUuid,
+                    error: sourceError,
+                  },
+                });
+              }
+            } else {
+              store.dispatchSource(sourceId, {
+                type: 'SOURCE_SCHEMA_INVALIDATED',
+                error: null,
+              });
+            }
             continue;
           }
-          const includePureFeed =
-            sourceId === 'readwise-reader'
-              ? graphConfig.sources['readwise-reader'].importRules.includePureFeed
-              : false;
-          const userId = getSourceUserId(localState, sourceId);
-          yield* tryBindCatalog(sourceId, configPageUuid, token, includePureFeed, userId);
 
-          let nextPollAt: string | null = null;
-          if (slice.autoSyncEnabled) {
-            nextPollAt = yield* schedulers[sourceId].scheduleAfterBootEnabled(
-              slice.startupDelaySeconds,
-              slice.pollIntervalMinutes,
-              (trigger) => handleScheduledTrigger(sourceId, trigger),
-            );
+          if (slice.enabled && token.trim().length > 0) {
+            const includePureFeed =
+              sourceId === 'readwise-reader'
+                ? graphConfig.sources['readwise-reader'].importRules.includePureFeed
+                : false;
+            const userId = getSourceUserId(currentLocal, sourceId);
+            yield* tryBindCatalog(sourceId, configPageUuid, token, includePureFeed, userId);
+
+            let nextPollAt: string | null = null;
+            if (slice.autoSyncEnabled) {
+              nextPollAt = options.isBoot
+                ? yield* schedulers[sourceId].scheduleAfterBootEnabled(
+                    slice.startupDelaySeconds,
+                    slice.pollIntervalMinutes,
+                    (trigger) => handleScheduledTrigger(sourceId, trigger),
+                  )
+                : yield* schedulers[sourceId].scheduleNextPoll(
+                    slice.pollIntervalMinutes,
+                    (trigger) => handleScheduledTrigger(sourceId, trigger),
+                  );
+            }
+
+            store.dispatchSource(sourceId, {
+              type: 'SOURCE_CONNECTED',
+              nextPollAt,
+            });
+          } else {
+            if (slice.enabled && token.trim().length === 0) {
+              const patchedLocal = updateSourceSlice(currentLocal, sourceId, (s) => ({
+                ...s,
+                enabled: false,
+              }));
+              currentLocal = patchedLocal;
+              store.patch({ localState: patchedLocal });
+              const persisted = yield* tryUpdateGraphLocalState(
+                configPageUuid,
+                (existing) =>
+                  updateSourceSlice(existing, sourceId, (s) => ({
+                    ...s,
+                    enabled: false,
+                  })),
+                [],
+              );
+              if (!active) {
+                return;
+              }
+              if (persisted !== null) {
+                currentLocal = persisted;
+                store.patch({ localState: persisted });
+              }
+            }
+            const currentSourceState = store.getSnapshot().sources[sourceId];
+            if (
+              currentSourceState.status !== 'disconnected' ||
+              currentSourceState.reason !== 'token_invalidated'
+            ) {
+              store.dispatchSource(sourceId, {
+                type: 'SOURCE_DISCONNECTED',
+                reason: 'disabled',
+                error: null,
+              });
+            }
           }
+        }
+      });
 
-          store.dispatchSource(sourceId, {
-            type: 'SOURCE_CONNECTED',
-            nextPollAt,
+    const reconcileLiveSchemaCatalog = (
+      catalog: GraphSchemaCatalog,
+    ): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        if (!active) {
+          return;
+        }
+        store.patch({ schemaCatalog: catalog });
+        const snap = store.getSnapshot();
+        if (
+          snap.graph.status !== 'ready' ||
+          snap.graphConfig === null ||
+          snap.configPageUuid === null
+        ) {
+          return;
+        }
+
+        const sharedReadiness = evaluateSharedSchemaReadiness(snap.graphConfig, catalog);
+        if (!sharedReadiness.ready) {
+          const nowMs = yield* Clock.currentTimeMillis;
+          const sharedError = store.makeError(
+            'INVALID_CONFIG_BINDINGS',
+            { kind: 'config_bindings_invalid', issues: sharedReadiness.issues },
+            true,
+            nowMs,
+          );
+          yield* degradeSharedSchema(snap.configPageUuid, sharedError, snap.localState, {
+            mode: 'job',
+            notifyIfPanelClosed: true,
           });
+          return;
+        }
+
+        for (const sourceId of SOURCE_IDS) {
+          const latestSnap = store.getSnapshot();
+          if (latestSnap.graph.status !== 'ready' || latestSnap.graphConfig === null) {
+            return;
+          }
+          const readiness = evaluateSourceSchemaReadiness(sourceId, latestSnap.graphConfig, catalog);
+          const currentSource = latestSnap.sources[sourceId];
+          const localSlice = latestSnap.localState?.sources[sourceId];
+          if (readiness.status !== 'ready') {
+            const nowMs = yield* Clock.currentTimeMillis;
+            const issues: readonly ValidationIssue[] =
+              readiness.status === 'unready' ? readiness.issues : [];
+            const token =
+              latestSnap.localState !== null
+                ? getSourceLocalToken(latestSnap.localState, sourceId)
+                : '';
+            const sourceError = store.makeError(
+              SOURCE_ERROR_CODES.sourceSchemaInvalid,
+              { kind: 'source_schema_invalid', sourceId, issues },
+              true,
+              nowMs,
+              buildTokenSecrets(token),
+            );
+            if (localSlice?.enabled === true || currentSource.status !== 'disconnected') {
+              yield* degradeSourceSchema(
+                sourceId,
+                latestSnap.configPageUuid,
+                sourceError,
+                latestSnap.localState,
+                { notify: true },
+              );
+            } else if (
+              currentSource.status === 'disconnected' &&
+              currentSource.reason !== 'schema_uninitialized'
+            ) {
+              store.dispatchSource(sourceId, {
+                type: 'SOURCE_SCHEMA_INVALIDATED',
+                error: null,
+              });
+            }
+          } else if (
+            currentSource.status === 'disconnected' &&
+            currentSource.reason === 'schema_uninitialized' &&
+            currentSource.lastError === null
+          ) {
+            store.dispatchSource(sourceId, {
+              type: 'SOURCE_DISCONNECTED',
+              reason: 'disabled',
+              error: null,
+            });
+          }
         }
       });
 
@@ -1091,37 +1554,62 @@ export function makeGraphSession(
               const allSettings = deps.settingsAdapter.read();
               const pageUuid = loadedConfig.pageUuid;
               const existingLocal = allSettings.byConfigPageUuid[pageUuid] ?? null;
+              const resolvedLocal = existingLocal ?? createDefaultGraphLocalState();
 
               if (loadedConfig.error !== undefined || !loadedConfig.config) {
                 const nowMs = yield* Clock.currentTimeMillis;
+                const malformedError = store.makeError(
+                  'INVALID_GRAPH_CONFIG',
+                  {
+                    kind: 'config_malformed',
+                    ...(loadedConfig.errorKind !== undefined
+                      ? { errorKind: loadedConfig.errorKind }
+                      : {}),
+                    ...(loadedConfig.error !== undefined ? { detail: loadedConfig.error } : {}),
+                  },
+                  true,
+                  nowMs,
+                  [],
+                  loadedConfig.error,
+                );
                 store.patch({
                   graphConfig: null,
                   configPageUuid: pageUuid,
-                  localState: existingLocal ?? createDefaultGraphLocalState(),
+                  localState: resolvedLocal,
                 });
-                store.dispatchGraph({
-                  type: 'BOOT_INVALID_CONFIG',
+                yield* degradeSharedSchema(pageUuid, malformedError, resolvedLocal, {
+                  mode: 'boot',
                   graphKey,
-                  configPageUuid: pageUuid,
-                  error: store.makeError(
-                    'INVALID_GRAPH_CONFIG',
-                    {
-                      kind: 'config_malformed',
-                      ...(loadedConfig.errorKind !== undefined
-                        ? { errorKind: loadedConfig.errorKind }
-                        : {}),
-                      ...(loadedConfig.error !== undefined ? { detail: loadedConfig.error } : {}),
-                    },
-                    true,
-                    nowMs,
-                    [],
-                    loadedConfig.error,
-                  ),
+                  notifyIfPanelClosed: true,
                 });
                 return store.getSnapshot();
               }
 
-              const resolvedLocal = existingLocal ?? createDefaultGraphLocalState();
+              const sharedReadiness = evaluateSharedSchemaReadiness(
+                loadedConfig.config,
+                schemaCatalog,
+              );
+              if (!sharedReadiness.ready) {
+                const nowMs = yield* Clock.currentTimeMillis;
+                const sharedError = store.makeError(
+                  'INVALID_CONFIG_BINDINGS',
+                  { kind: 'config_bindings_invalid', issues: sharedReadiness.issues },
+                  true,
+                  nowMs,
+                );
+                store.patch({
+                  graphConfig: loadedConfig.config,
+                  configPageUuid: pageUuid,
+                  localState: resolvedLocal,
+                });
+                yield* degradeSharedSchema(pageUuid, sharedError, resolvedLocal, {
+                  mode: 'boot',
+                  graphKey,
+                  notifyIfPanelClosed: true,
+                });
+                return store.getSnapshot();
+              }
+
               store.patch({
                 graphConfig: loadedConfig.config,
                 configPageUuid: pageUuid,
@@ -1133,9 +1621,13 @@ export function makeGraphSession(
                 configPageUuid: pageUuid,
               });
 
-              if (existingLocal !== null) {
-                yield* connectBootedSources(pageUuid, loadedConfig.config, existingLocal);
-              }
+              yield* reconcileSourcesAfterSharedReady(
+                pageUuid,
+                loadedConfig.config,
+                schemaCatalog,
+                resolvedLocal,
+                { isBoot: true, notify: true },
+              );
 
               return store.getSnapshot();
             }),
@@ -1183,7 +1675,11 @@ export function makeGraphSession(
       runInSession(
         Effect.gen(function* () {
           const catalog = yield* provideSdk(loadSchemaCatalog()).pipe(Effect.orDie);
-          store.patch({ schemaCatalog: catalog });
+          if (writeLane.getState().kind === 'idle') {
+            yield* reconcileLiveSchemaCatalog(catalog);
+          } else {
+            store.patch({ schemaCatalog: catalog });
+          }
           return catalog;
         }),
       );
@@ -1254,18 +1750,25 @@ export function makeGraphSession(
                   store.dispatchGraph({ type: 'INIT_START', graphKey });
 
                   const pipelineResult = yield* configWriteLock.withPermit(
-                    provideSdk(
-                      executeSchemaSavePipeline({
-                        mode: 'initialize',
-                        draftConfig,
-                        existingConfigPageUuid: prevConfigPageUuid,
-                        locale: snap.locale,
-                        onSchemaCatalogLoaded: (catalog) => {
-                          store.patch({ schemaCatalog: catalog });
-                        },
-                        makeError: store.makeError,
-                      }),
-                    ),
+                    Effect.gen(function* () {
+                      const lockedSnap = store.getSnapshot();
+                      const effectiveDraft =
+                        wasInvalidConfig && lockedSnap.graphConfig !== null
+                          ? mergeSharedSchemaIntoConfig(lockedSnap.graphConfig, draftConfig)
+                          : draftConfig;
+                      return yield* provideSdk(
+                        executeSharedSchemaSavePipeline({
+                          mode: 'initialize',
+                          draftConfig: effectiveDraft,
+                          existingConfigPageUuid: prevConfigPageUuid,
+                          locale: lockedSnap.locale,
+                          onSchemaCatalogLoaded: (catalog) => {
+                            store.patch({ schemaCatalog: catalog });
+                          },
+                          makeError: store.makeError,
+                        }),
+                      );
+                    }),
                   );
 
                   if (!pipelineResult.ok) {
@@ -1298,15 +1801,16 @@ export function makeGraphSession(
                     graphKey,
                     configPageUuid: pipelineResult.configPageUuid,
                   });
-                  if (wasInvalidConfig) {
-                    yield* connectBootedSources(
-                      pipelineResult.configPageUuid,
-                      pipelineResult.config,
-                      nextLocal,
-                    );
-                  }
+                  yield* reconcileSourcesAfterSharedReady(
+                    pipelineResult.configPageUuid,
+                    pipelineResult.config,
+                    pipelineResult.schemaCatalog,
+                    nextLocal,
+                    { isBoot: false, notify: false },
+                  );
 
                   lastSyncNotifySignature.clear();
+                  lastSharedNotifySignature = null;
 
                   return {
                     ok: true as const,
@@ -1404,15 +1908,12 @@ export function makeGraphSession(
                   const pipelineResult = yield* configWriteLock.withPermit(
                     Effect.gen(function* () {
                       const lockedSnap = store.getSnapshot();
-                      const mergedDraft: GraphSharedConfigV3 =
-                        lockedSnap.graphConfig !== null &&
-                        snap.graphConfig !== null &&
-                        lockedSnap.graphConfig !== snap.graphConfig &&
-                        nextConfig.sources === snap.graphConfig.sources
-                          ? { ...nextConfig, sources: lockedSnap.graphConfig.sources }
+                      const mergedDraft =
+                        lockedSnap.graphConfig !== null
+                          ? mergeSharedSchemaIntoConfig(lockedSnap.graphConfig, nextConfig)
                           : nextConfig;
                       const result = yield* provideSdk(
-                        executeSchemaSavePipeline({
+                        executeSharedSchemaSavePipeline({
                           mode: 'save_config',
                           draftConfig: mergedDraft,
                           existingConfigPageUuid: lockedSnap.configPageUuid ?? snap.configPageUuid,
@@ -1450,17 +1951,21 @@ export function makeGraphSession(
                       graphKey,
                       configPageUuid: pipelineResult.configPageUuid,
                     });
-                    const localAfterSave = store.getSnapshot().localState;
-                    if (localAfterSave !== null) {
-                      yield* connectBootedSources(
-                        pipelineResult.configPageUuid,
-                        pipelineResult.config,
-                        localAfterSave,
-                      );
-                    }
+                    const localAfterSave =
+                      store.getSnapshot().localState ?? createDefaultGraphLocalState();
+                    yield* reconcileSourcesAfterSharedReady(
+                      pipelineResult.configPageUuid,
+                      pipelineResult.config,
+                      pipelineResult.schemaCatalog,
+                      localAfterSave,
+                      { isBoot: false, notify: false },
+                    );
+                  } else {
+                    yield* reconcileLiveSchemaCatalog(pipelineResult.schemaCatalog);
                   }
 
                   lastSyncNotifySignature.clear();
+                  lastSharedNotifySignature = null;
 
                   return {
                     ok: true as const,
@@ -1482,6 +1987,281 @@ export function makeGraphSession(
             const nowMs = yield* Clock.currentTimeMillis;
             return {
               ok: false as const,
+              error: store.makeError(
+                error.code,
+                makeMainOpBusyDescriptor(error.activeOp),
+                true,
+                nowMs,
+              ),
+            };
+          }
+          return yield* Effect.die(error);
+        }),
+      );
+
+    const initializeSourceSchema = (
+      sourceId: SourceId,
+      input: InitializeSourceSchemaInput = {},
+    ): Effect.Effect<InitializeSourceSchemaResult> =>
+      runInSession(
+        Effect.gen(function* () {
+          const initialSnap = store.getSnapshot();
+          if (
+            writeLane.getState().kind === 'idle' &&
+            (initialSnap.graph.status !== 'ready' ||
+              initialSnap.configPageUuid === null ||
+              initialSnap.graphConfig === null)
+          ) {
+            const nowMs = yield* Clock.currentTimeMillis;
+            return {
+              ok: false as const,
+              sourceId,
+              error: store.makeError(
+                SOURCE_ERROR_CODES.schemaNotInitialized,
+                { kind: 'schema_not_initialized' },
+                true,
+                nowMs,
+              ),
+            };
+          }
+
+          runSequence += 1;
+          const opNowMs = yield* Clock.currentTimeMillis;
+          const opId = `source-schema-init-${sourceId}-${opNowMs.toString(36)}-${runSequence.toString(36)}`;
+
+          const exclusiveExit = yield* Effect.exit(
+            writeLane.runExclusive<InitializeSourceSchemaResult>({
+              opKind: 'schema_init',
+              opId,
+              sourceId,
+              task: () =>
+                Effect.gen(function* () {
+                  const snap = store.getSnapshot();
+                  if (
+                    snap.graph.status !== 'ready' ||
+                    snap.configPageUuid === null ||
+                    snap.graphConfig === null
+                  ) {
+                    const nowMs = yield* Clock.currentTimeMillis;
+                    return {
+                      ok: false as const,
+                      sourceId,
+                      error: store.makeError(
+                        SOURCE_ERROR_CODES.schemaNotInitialized,
+                        { kind: 'schema_not_initialized' },
+                        true,
+                        nowMs,
+                      ),
+                    };
+                  }
+
+                  const configPageUuid = snap.configPageUuid;
+                  const resultAndCleanup = yield* configWriteLock.withPermit(
+                    Effect.gen(function* () {
+                      const lockedSnap = store.getSnapshot();
+                      const persistedConfig = lockedSnap.graphConfig ?? snap.graphConfig!;
+                      const draftConfig = mergeSourceDraftIntoConfig(
+                        persistedConfig,
+                        sourceId,
+                        input,
+                      );
+
+                      const pipelineResult = yield* provideSdk(
+                        executeSourceSchemaSavePipeline({
+                          sourceId,
+                          mode: 'initialize',
+                          draftConfig,
+                          existingConfigPageUuid: configPageUuid,
+                          locale: lockedSnap.locale,
+                          allowPendingDefaults: true,
+                          onSchemaCatalogLoaded: (catalog) => {
+                            store.patch({ schemaCatalog: catalog });
+                          },
+                          makeError: store.makeError,
+                        }),
+                      );
+
+                      if (!pipelineResult.ok) {
+                        return {
+                          ok: false as const,
+                          pipelineResult,
+                        };
+                      }
+
+                      const baseLocal = lockedSnap.localState ?? createDefaultGraphLocalState();
+                      const prevToken = getSourceLocalToken(baseLocal, sourceId);
+                      const nextToken =
+                        input.token !== undefined ? input.token.trim() : prevToken;
+                      const tokenChanged = input.token !== undefined && nextToken !== prevToken;
+                      const tokenIsEmpty = nextToken.length === 0;
+                      const secrets = buildTokenSecrets(nextToken);
+
+                      const localExit = yield* Effect.exit(
+                        Effect.tryPromise(async () => {
+                          const all = deps.settingsAdapter.read();
+                          const currentGraphLocal =
+                            all.byConfigPageUuid[configPageUuid] ?? createDefaultGraphLocalState();
+                          const nextGraphLocal = updateSourceSlice(
+                            currentGraphLocal,
+                            sourceId,
+                            (slice) => {
+                              const common = {
+                                enabled: false,
+                                autoSyncEnabled: input.autoSyncEnabled ?? slice.autoSyncEnabled,
+                                pollIntervalMinutes:
+                                  input.pollIntervalMinutes !== undefined
+                                    ? clampPollIntervalMinutes(input.pollIntervalMinutes)
+                                    : slice.pollIntervalMinutes,
+                                startupDelaySeconds:
+                                  input.startupDelaySeconds !== undefined
+                                    ? clampStartupDelaySeconds(input.startupDelaySeconds)
+                                    : slice.startupDelaySeconds,
+                              };
+                              if (sourceId === 'zotero') {
+                                const zSlice = slice as ZoteroLocalState;
+                                return {
+                                  ...zSlice,
+                                  ...common,
+                                  apiKey: nextToken,
+                                  keyInfo: tokenIsEmpty || tokenChanged ? null : zSlice.keyInfo,
+                                  cursor: tokenIsEmpty ? createDefaultZoteroCursor() : zSlice.cursor,
+                                };
+                              }
+                              const rwSlice = slice as ReadwiseLocalState;
+                              return {
+                                ...rwSlice,
+                                ...common,
+                                accessToken: nextToken,
+                                cursor: tokenIsEmpty
+                                  ? createDefaultReadwiseCursor()
+                                  : rwSlice.cursor,
+                              };
+                            },
+                          );
+                          await deps.settingsAdapter.write({
+                            version: 2,
+                            byConfigPageUuid: {
+                              ...all.byConfigPageUuid,
+                              [configPageUuid]: nextGraphLocal,
+                            },
+                          });
+                          return nextGraphLocal;
+                        }),
+                      );
+
+                      if (Exit.isFailure(localExit)) {
+                        if (Exit.hasInterrupts(localExit)) {
+                          return yield* Effect.interrupt;
+                        }
+                        const detail = redactError(Cause.squash(localExit.cause), secrets);
+                        const nowMs = yield* Clock.currentTimeMillis;
+                        store.patch({
+                          graphConfig: pipelineResult.config,
+                          configPageUuid: pipelineResult.configPageUuid,
+                          schemaCatalog: pipelineResult.schemaCatalog,
+                        });
+                        return {
+                          ok: false as const,
+                          localError: store.makeError(
+                            'SAVE_SOURCE_SETTINGS_FAILED',
+                            { kind: 'raw', detail },
+                            true,
+                            nowMs,
+                            secrets,
+                            detail,
+                          ),
+                        };
+                      }
+
+                      store.patch({
+                        graphConfig: pipelineResult.config,
+                        configPageUuid: pipelineResult.configPageUuid,
+                        schemaCatalog: pipelineResult.schemaCatalog,
+                        localState: localExit.value,
+                      });
+
+                      return {
+                        ok: true as const,
+                        config: pipelineResult.config,
+                        localState: localExit.value,
+                        tokenIsEmpty,
+                      };
+                    }),
+                  );
+
+                  if (!resultAndCleanup.ok) {
+                    if ('localError' in resultAndCleanup && resultAndCleanup.localError !== undefined) {
+                      return {
+                        ok: false as const,
+                        sourceId,
+                        error: resultAndCleanup.localError,
+                      };
+                    }
+                    if (!('pipelineResult' in resultAndCleanup) || resultAndCleanup.pipelineResult === undefined) {
+                      const nowMs = yield* Clock.currentTimeMillis;
+                      return {
+                        ok: false as const,
+                        sourceId,
+                        error: store.makeError(
+                          'INIT_PROVISION_FAILED',
+                          { kind: 'raw', detail: 'Source schema initialization failed' },
+                          true,
+                          nowMs,
+                        ),
+                      };
+                    }
+                    const pr = resultAndCleanup.pipelineResult;
+                    if (pr.stage === 'shared_validation') {
+                      yield* degradeSharedSchema(configPageUuid, pr.error, snap.localState, {
+                        mode: 'job',
+                        ...(pr.schemaCatalog !== undefined
+                          ? { schemaCatalog: pr.schemaCatalog }
+                          : {}),
+                        notifyIfPanelClosed: false,
+                      });
+                    }
+                    return {
+                      ok: false as const,
+                      sourceId,
+                      error: pr.error,
+                      ...(pr.issues !== undefined ? { issues: pr.issues } : {}),
+                    };
+                  }
+
+                  if (resultAndCleanup.tokenIsEmpty) {
+                    yield* clearSourceLocalCache(sourceId, configPageUuid);
+                  }
+
+                  yield* schedulers[sourceId].clear();
+                  store.dispatchSource(sourceId, {
+                    type: 'SOURCE_DISCONNECTED',
+                    reason: 'disabled',
+                    error: null,
+                  });
+                  lastSyncNotifySignature.delete(sourceId);
+
+                  return {
+                    ok: true as const,
+                    sourceId,
+                    config: resultAndCleanup.config,
+                    localState: resultAndCleanup.localState,
+                  };
+                }),
+            }),
+          );
+
+          if (Exit.isSuccess(exclusiveExit)) {
+            return exclusiveExit.value;
+          }
+          if (Exit.hasInterrupts(exclusiveExit)) {
+            return yield* Effect.interrupt;
+          }
+          const error = Cause.squash(exclusiveExit.cause);
+          if (error instanceof MainOperationBusyError) {
+            const nowMs = yield* Clock.currentTimeMillis;
+            return {
+              ok: false as const,
+              sourceId,
               error: store.makeError(
                 error.code,
                 makeMainOpBusyDescriptor(error.activeOp),
@@ -1520,18 +2300,601 @@ export function makeGraphSession(
           }
 
           const configPageUuid = snap.configPageUuid;
+          const persistedConfig = snap.graphConfig;
           const baseLocal = snap.localState ?? createDefaultGraphLocalState();
           const prevSlice = baseLocal.sources[sourceId];
+          const prevSourceState = snap.sources[sourceId];
           const prevToken = getSourceLocalToken(baseLocal, sourceId);
           const prevIncludePureFeed =
             sourceId === 'readwise-reader'
-              ? snap.graphConfig.sources['readwise-reader'].importRules.includePureFeed
+              ? persistedConfig.sources['readwise-reader'].importRules.includePureFeed
               : false;
           const nextToken = input.token !== undefined ? input.token.trim() : prevToken;
           const tokenChanged = input.token !== undefined && nextToken !== prevToken;
-          const shouldVerify = input.token !== undefined && (tokenChanged || !prevSlice.connected);
+          const tokenIsEmpty = nextToken.length === 0;
+          const secrets = buildTokenSecrets(nextToken);
 
-          if (shouldVerify && nextToken.length === 0) {
+          const catalogExit = yield* Effect.exit(provideSdk(loadSchemaCatalog()));
+          if (Exit.isFailure(catalogExit)) {
+            if (Exit.hasInterrupts(catalogExit)) {
+              return yield* Effect.interrupt;
+            }
+            const detail = redactError(Cause.squash(catalogExit.cause), secrets);
+            const nowMs = yield* Clock.currentTimeMillis;
+            return {
+              ok: false as const,
+              sourceId,
+              error: store.makeError(
+                'SAVE_SOURCE_SETTINGS_FAILED',
+                { kind: 'raw', detail },
+                true,
+                nowMs,
+                secrets,
+                detail,
+              ),
+            };
+          }
+
+          const freshCatalog = catalogExit.value;
+          const sharedReadiness = evaluateSharedSchemaReadiness(persistedConfig, freshCatalog);
+          if (!sharedReadiness.ready) {
+            const nowMs = yield* Clock.currentTimeMillis;
+            const sharedError = store.makeError(
+              'INVALID_CONFIG_BINDINGS',
+              { kind: 'config_bindings_invalid', issues: sharedReadiness.issues },
+              true,
+              nowMs,
+              secrets,
+            );
+            yield* degradeSharedSchema(configPageUuid, sharedError, baseLocal, {
+              mode: 'job',
+              schemaCatalog: freshCatalog,
+              notifyIfPanelClosed: false,
+            });
+            return {
+              ok: false as const,
+              sourceId,
+              error: sharedError,
+              issues: sharedReadiness.issues,
+            };
+          }
+
+          const draftConfig = mergeSourceDraftIntoConfig(persistedConfig, sourceId, input);
+          const allowedPendingDefaultPropSlots = computeAllowedPendingDefaultPropSlots(
+            persistedConfig,
+            draftConfig,
+            sourceId,
+          );
+          const preflightValidation = validateAndResolveConfig(draftConfig, freshCatalog, {
+            scope: { kind: 'source_only', sourceId },
+            allowPendingDefaults: allowedPendingDefaultPropSlots.size > 0,
+            allowMultiClassFallback: false,
+            allowedPendingDefaultPropSlots,
+          });
+          if (!preflightValidation.ok) {
+            const nowMs = yield* Clock.currentTimeMillis;
+            const sourceError = store.makeError(
+              SOURCE_ERROR_CODES.sourceSchemaInvalid,
+              {
+                kind: 'source_schema_invalid',
+                sourceId,
+                issues: preflightValidation.issues,
+              },
+              true,
+              nowMs,
+              secrets,
+            );
+            store.patch({ schemaCatalog: freshCatalog });
+            const persistedReadiness = evaluateSourceSchemaReadiness(
+              sourceId,
+              persistedConfig,
+              freshCatalog,
+            );
+            if (persistedReadiness.status !== 'ready') {
+              const degradeError = store.makeError(
+                SOURCE_ERROR_CODES.sourceSchemaInvalid,
+                {
+                  kind: 'source_schema_invalid',
+                  sourceId,
+                  issues:
+                    persistedReadiness.status === 'unready'
+                      ? persistedReadiness.issues
+                      : preflightValidation.issues,
+                },
+                true,
+                nowMs,
+                secrets,
+              );
+              yield* degradeSourceSchema(sourceId, configPageUuid, degradeError, baseLocal, {
+                schemaCatalog: freshCatalog,
+                notify: false,
+              });
+            }
+            return {
+              ok: false as const,
+              sourceId,
+              error: sourceError,
+              issues: preflightValidation.issues,
+            };
+          }
+
+          const needsSchemaWriteLane = hasSourcePropBindingChanges(
+            persistedConfig,
+            draftConfig,
+            sourceId,
+          );
+
+          let savedConfig = persistedConfig;
+
+          if (needsSchemaWriteLane) {
+            runSequence += 1;
+            const opNowMs = yield* Clock.currentTimeMillis;
+            const opId = `source-schema-save-${sourceId}-${opNowMs.toString(36)}-${runSequence.toString(36)}`;
+
+            const schemaExit = yield* Effect.exit(
+              writeLane.runExclusive<
+                | { readonly ok: true; readonly config: GraphSharedConfigV3 }
+                | {
+                    readonly ok: false;
+                    readonly error: UserFacingError;
+                    readonly issues?: readonly ValidationIssue[];
+                  }
+              >({
+                opKind: 'schema_save',
+                opId,
+                sourceId,
+                task: () =>
+                  configWriteLock.withPermit(
+                    Effect.gen(function* () {
+                      const lockedSnap = store.getSnapshot();
+                      if (
+                        lockedSnap.graph.status !== 'ready' ||
+                        lockedSnap.graphConfig === null ||
+                        lockedSnap.configPageUuid === null
+                      ) {
+                        const nowMs = yield* Clock.currentTimeMillis;
+                        return {
+                          ok: false as const,
+                          error: store.makeError(
+                            SOURCE_ERROR_CODES.schemaNotInitialized,
+                            { kind: 'schema_not_initialized' },
+                            true,
+                            nowMs,
+                          ),
+                        };
+                      }
+                      const lockedPersisted = lockedSnap.graphConfig;
+                      const lockedDraft = mergeSourceDraftIntoConfig(
+                        lockedPersisted,
+                        sourceId,
+                        input,
+                      );
+                      const lockedAllowedPending = computeAllowedPendingDefaultPropSlots(
+                        lockedPersisted,
+                        lockedDraft,
+                        sourceId,
+                      );
+                      const pipelineResult = yield* provideSdk(
+                        executeSourceSchemaSavePipeline({
+                          sourceId,
+                          mode: 'save_config',
+                          draftConfig: lockedDraft,
+                          existingConfigPageUuid: lockedSnap.configPageUuid,
+                          locale: lockedSnap.locale,
+                          allowPendingDefaults: lockedAllowedPending.size > 0,
+                          allowedPendingDefaultPropSlots: lockedAllowedPending,
+                          onSchemaCatalogLoaded: (catalog) => {
+                            store.patch({ schemaCatalog: catalog });
+                          },
+                          makeError: store.makeError,
+                        }),
+                      );
+                      if (!pipelineResult.ok) {
+                        if (pipelineResult.stage === 'shared_validation') {
+                          yield* degradeSharedSchema(
+                            lockedSnap.configPageUuid,
+                            pipelineResult.error,
+                            lockedSnap.localState,
+                            {
+                              mode: 'job',
+                              ...(pipelineResult.schemaCatalog !== undefined
+                                ? { schemaCatalog: pipelineResult.schemaCatalog }
+                                : {}),
+                              notifyIfPanelClosed: false,
+                            },
+                          );
+                        } else if (
+                          pipelineResult.stage === 'source_validation' &&
+                          pipelineResult.schemaCatalog !== undefined
+                        ) {
+                          const lockedPersistedReadiness = evaluateSourceSchemaReadiness(
+                            sourceId,
+                            lockedPersisted,
+                            pipelineResult.schemaCatalog,
+                          );
+                          if (lockedPersistedReadiness.status !== 'ready') {
+                            const nowMs = yield* Clock.currentTimeMillis;
+                            const degradeError = store.makeError(
+                              SOURCE_ERROR_CODES.sourceSchemaInvalid,
+                              {
+                                kind: 'source_schema_invalid',
+                                sourceId,
+                                issues:
+                                  lockedPersistedReadiness.status === 'unready'
+                                    ? lockedPersistedReadiness.issues
+                                    : (pipelineResult.issues ?? []),
+                              },
+                              true,
+                              nowMs,
+                              secrets,
+                            );
+                            yield* degradeSourceSchema(
+                              sourceId,
+                              lockedSnap.configPageUuid,
+                              degradeError,
+                              lockedSnap.localState,
+                              {
+                                schemaCatalog: pipelineResult.schemaCatalog,
+                                notify: false,
+                              },
+                            );
+                          }
+                        }
+                        return {
+                          ok: false as const,
+                          error: pipelineResult.error,
+                          ...(pipelineResult.issues !== undefined
+                            ? { issues: pipelineResult.issues }
+                            : {}),
+                        };
+                      }
+                      store.patch({
+                        graphConfig: pipelineResult.config,
+                        configPageUuid: pipelineResult.configPageUuid,
+                        schemaCatalog: pipelineResult.schemaCatalog,
+                      });
+                      return {
+                        ok: true as const,
+                        config: pipelineResult.config,
+                      };
+                    }),
+                  ),
+              }),
+            );
+
+            if (Exit.isFailure(schemaExit)) {
+              if (Exit.hasInterrupts(schemaExit)) {
+                return yield* Effect.interrupt;
+              }
+              const error = Cause.squash(schemaExit.cause);
+              if (error instanceof MainOperationBusyError) {
+                const nowMs = yield* Clock.currentTimeMillis;
+                return {
+                  ok: false as const,
+                  sourceId,
+                  error: store.makeError(
+                    error.code,
+                    makeMainOpBusyDescriptor(error.activeOp),
+                    true,
+                    nowMs,
+                  ),
+                };
+              }
+              return yield* Effect.die(error);
+            }
+            if (!schemaExit.value.ok) {
+              return {
+                ok: false as const,
+                sourceId,
+                error: schemaExit.value.error,
+                ...(schemaExit.value.issues !== undefined
+                  ? { issues: schemaExit.value.issues }
+                  : {}),
+              };
+            }
+            savedConfig = schemaExit.value.config;
+          } else {
+            store.patch({ schemaCatalog: freshCatalog });
+            if (hasSourceSharedConfigChanges(persistedConfig, draftConfig, sourceId)) {
+              const saveConfigExit = yield* Effect.exit(
+                configWriteLock.withPermit(
+                  Effect.gen(function* () {
+                    const lockedSnap = store.getSnapshot();
+                    const lockedPersisted = lockedSnap.graphConfig ?? persistedConfig;
+                    const merged = mergeSourceDraftIntoConfig(lockedPersisted, sourceId, input);
+                    const nowIso = new Date(yield* Clock.currentTimeMillis).toISOString();
+                    const configToSave: GraphSharedConfigV3 = {
+                      ...merged,
+                      updatedAt: nowIso,
+                    };
+                    yield* provideSdk(
+                      saveSharedConfig(configToSave, configPageUuid, {
+                        locale: lockedSnap.locale,
+                      }),
+                    );
+                    store.patch({ graphConfig: configToSave });
+                    return configToSave;
+                  }),
+                ),
+              );
+              if (Exit.isFailure(saveConfigExit)) {
+                if (Exit.hasInterrupts(saveConfigExit)) {
+                  return yield* Effect.interrupt;
+                }
+                const detail = redactError(Cause.squash(saveConfigExit.cause), secrets);
+                const nowMs = yield* Clock.currentTimeMillis;
+                return {
+                  ok: false as const,
+                  sourceId,
+                  error: store.makeError(
+                    'SAVE_SOURCE_SETTINGS_FAILED',
+                    { kind: 'raw', detail },
+                    true,
+                    nowMs,
+                    secrets,
+                    detail,
+                  ),
+                };
+              }
+              savedConfig = saveConfigExit.value;
+            }
+          }
+
+          const isActiveStage = prevSlice.enabled && prevSourceState.status !== 'disconnected';
+          const adapter = deps.sourceRegistry.get(sourceId);
+
+          let verified: VerifyCredentialsResult | null = null;
+          let downgradedToDisabled: 'empty_credentials' | 'invalid_credentials' | undefined;
+          let credentialError: UserFacingError | undefined;
+          let nextEnabled = isActiveStage;
+          let shouldClearCacheAndCursor = false;
+          let shouldResetZoteroCache = false;
+          let zoteroNextUserId: string | null = getSourceUserId(baseLocal, sourceId);
+
+          if (!isActiveStage) {
+            nextEnabled = false;
+            if (tokenIsEmpty) {
+              shouldClearCacheAndCursor = true;
+            }
+          } else if (tokenChanged) {
+            if (tokenIsEmpty) {
+              nextEnabled = false;
+              downgradedToDisabled = 'empty_credentials';
+              shouldClearCacheAndCursor = true;
+            } else {
+              const verifyOutcome = yield* verifySourceCredentialsWithError({
+                sourceId,
+                sourceAdapter: adapter,
+                credentials: { token: nextToken },
+                makeError: store.makeError,
+              });
+              if (verifyOutcome.ok) {
+                verified = verifyOutcome.verified;
+                nextEnabled = true;
+              } else {
+                nextEnabled = false;
+                downgradedToDisabled = 'invalid_credentials';
+                credentialError = verifyOutcome.error;
+              }
+            }
+          }
+
+          if (downgradedToDisabled !== undefined) {
+            yield* writeLane.cancelActiveSync(sourceId, 'user');
+            yield* writeLane.dropDeferredSync(sourceId);
+            yield* schedulers[sourceId].clear();
+            const coord = catalogs[sourceId];
+            if (coord) {
+              yield* forkBg(coord.cancelActiveScan());
+            }
+          }
+
+          const localExit = yield* Effect.exit(
+            updateGraphLocalState(configPageUuid, (currentGraphLocal) =>
+              updateSourceSlice(currentGraphLocal, sourceId, (slice) => {
+                const common = {
+                  enabled: nextEnabled,
+                  autoSyncEnabled: input.autoSyncEnabled ?? slice.autoSyncEnabled,
+                  pollIntervalMinutes:
+                    input.pollIntervalMinutes !== undefined
+                      ? clampPollIntervalMinutes(input.pollIntervalMinutes)
+                      : slice.pollIntervalMinutes,
+                  startupDelaySeconds:
+                    input.startupDelaySeconds !== undefined
+                      ? clampStartupDelaySeconds(input.startupDelaySeconds)
+                      : slice.startupDelaySeconds,
+                };
+                if (sourceId === 'zotero') {
+                  const zSlice = slice as ZoteroLocalState;
+                  let nextKeyInfo: ZoteroKeyInfo | null = zSlice.keyInfo;
+                  let nextCursor = zSlice.cursor;
+                  if (shouldClearCacheAndCursor) {
+                    nextKeyInfo = null;
+                    nextCursor = createDefaultZoteroCursor();
+                    zoteroNextUserId = null;
+                  } else if (verified?.userId) {
+                    nextKeyInfo = {
+                      userId: verified.userId,
+                      username: verified.username ?? null,
+                      libraryRead: verified.permissions?.library ?? true,
+                      notesRead: verified.permissions?.notes ?? false,
+                    };
+                    if (
+                      zSlice.cursor.userId !== null &&
+                      zSlice.cursor.userId !== verified.userId
+                    ) {
+                      nextCursor = {
+                        ...createDefaultZoteroCursor(),
+                        userId: verified.userId,
+                      };
+                      shouldResetZoteroCache = true;
+                    } else if (zSlice.cursor.userId === null) {
+                      nextCursor = {
+                        ...zSlice.cursor,
+                        userId: verified.userId,
+                      };
+                    }
+                    zoteroNextUserId = verified.userId;
+                  } else if (tokenChanged) {
+                    nextKeyInfo = null;
+                  }
+                  return {
+                    ...zSlice,
+                    ...common,
+                    apiKey: nextToken,
+                    keyInfo: nextKeyInfo,
+                    cursor: nextCursor,
+                  };
+                }
+                const rwSlice = slice as ReadwiseLocalState;
+                return {
+                  ...rwSlice,
+                  ...common,
+                  accessToken: nextToken,
+                  cursor: shouldClearCacheAndCursor
+                    ? createDefaultReadwiseCursor()
+                    : rwSlice.cursor,
+                };
+              }),
+            ),
+          );
+
+          if (Exit.isFailure(localExit)) {
+            if (Exit.hasInterrupts(localExit)) {
+              return yield* Effect.interrupt;
+            }
+            const detail = redactError(Cause.squash(localExit.cause), secrets);
+            const nowMs = yield* Clock.currentTimeMillis;
+            return {
+              ok: false as const,
+              sourceId,
+              error: store.makeError(
+                'SAVE_SOURCE_SETTINGS_FAILED',
+                { kind: 'raw', detail },
+                true,
+                nowMs,
+                secrets,
+                detail,
+              ),
+            };
+          }
+
+          const nextLocal = localExit.value;
+          store.patch({ localState: nextLocal });
+
+          if (shouldClearCacheAndCursor || (sourceId === 'zotero' && shouldResetZoteroCache)) {
+            yield* clearSourceLocalCache(sourceId, configPageUuid);
+          }
+
+          const nextSlice = nextLocal.sources[sourceId];
+          const nextIncludePureFeed =
+            sourceId === 'readwise-reader'
+              ? savedConfig.sources['readwise-reader'].importRules.includePureFeed
+              : false;
+
+          if (downgradedToDisabled !== undefined) {
+            store.dispatchSource(sourceId, {
+              type: 'SOURCE_DISCONNECTED',
+              reason: 'disabled',
+              error: null,
+            });
+          } else if (nextSlice.enabled && nextToken.length > 0) {
+            const coordinator = catalogs[sourceId];
+            if (coordinator) {
+              if (tokenChanged || shouldResetZoteroCache) {
+                yield* tryBindCatalog(
+                  sourceId,
+                  configPageUuid,
+                  nextToken,
+                  nextIncludePureFeed,
+                  sourceId === 'zotero' ? zoteroNextUserId : undefined,
+                );
+              } else if (
+                sourceId === 'readwise-reader' &&
+                nextIncludePureFeed !== prevIncludePureFeed
+              ) {
+                yield* forkBg(
+                  coordinator.alignIncludePureFeed({
+                    token: nextToken,
+                    nextIncludePureFeed,
+                    onAuthError: createCatalogAuthErrorHandler(sourceId),
+                  }),
+                );
+              }
+            }
+
+            const latestSnap = store.getSnapshot();
+            if (latestSnap.graph.status === 'ready') {
+              let nextPollAt: string | null = null;
+              if (nextSlice.autoSyncEnabled) {
+                if (latestSnap.sources[sourceId].status === 'idle') {
+                  nextPollAt = yield* schedulers[sourceId].scheduleNextPoll(
+                    nextSlice.pollIntervalMinutes,
+                    (trigger) => handleScheduledTrigger(sourceId, trigger),
+                  );
+                }
+              } else {
+                yield* schedulers[sourceId].clear();
+                yield* writeLane.dropDeferredSync(sourceId);
+              }
+              if (latestSnap.sources[sourceId].status === 'idle') {
+                store.dispatchSource(sourceId, {
+                  type: 'SOURCE_SCHEDULE_UPDATED',
+                  nextPollAt,
+                });
+              }
+            }
+          } else {
+            yield* schedulers[sourceId].clear();
+          }
+
+          lastSyncNotifySignature.delete(sourceId);
+
+          return {
+            ok: true as const,
+            sourceId,
+            config: savedConfig,
+            localState: nextLocal,
+            verified,
+            ...(downgradedToDisabled !== undefined ? { downgradedToDisabled } : {}),
+            ...(credentialError !== undefined ? { credentialError } : {}),
+          };
+        }),
+      );
+
+    const enableSource = (
+      sourceId: SourceId,
+      input: EnableSourceInput = {},
+    ): Effect.Effect<EnableSourceResult> =>
+      runInSession(
+        Effect.gen(function* () {
+          const snap = store.getSnapshot();
+          if (
+            snap.graph.status !== 'ready' ||
+            snap.configPageUuid === null ||
+            snap.graphConfig === null
+          ) {
+            const nowMs = yield* Clock.currentTimeMillis;
+            return {
+              ok: false as const,
+              sourceId,
+              error: store.makeError(
+                SOURCE_ERROR_CODES.schemaNotInitialized,
+                { kind: 'schema_not_initialized' },
+                true,
+                nowMs,
+              ),
+            };
+          }
+
+          const configPageUuid = snap.configPageUuid;
+          const persistedConfig = snap.graphConfig;
+          const baseLocal = snap.localState ?? createDefaultGraphLocalState();
+          const prevToken = getSourceLocalToken(baseLocal, sourceId);
+          const nextToken = input.token !== undefined ? input.token.trim() : prevToken.trim();
+          const secrets = buildTokenSecrets(nextToken);
+
+          if (nextToken.length === 0) {
             const nowMs = yield* Clock.currentTimeMillis;
             return {
               ok: false as const,
@@ -1548,246 +2911,550 @@ export function makeGraphSession(
           }
 
           const adapter = deps.sourceRegistry.get(sourceId);
-          let shouldResetZoteroCache = false;
-          let zoteroNextUserId: string | null = getSourceUserId(baseLocal, sourceId);
-
-          const pipelineResult = yield* provideSdk(
-            executeSourceSavePipeline({
-              sourceId,
-              sourceAdapter: adapter,
-              verifyCredentials: shouldVerify,
-              credentials: { token: nextToken },
-              makeError: store.makeError,
-              persist: (verified) =>
-                configWriteLock.withPermit(
-                  Effect.gen(function* () {
-                    const latestSnap = store.getSnapshot();
-                    const latestConfig = latestSnap.graphConfig ?? snap.graphConfig!;
-                    let updatedConfig = latestConfig;
-                    let sharedConfigChanged = false;
-
-                    if (sourceId === 'readwise-reader') {
-                      const rwInput = input as SaveReadwiseSourceSettingsInput;
-                      if (rwInput.admission !== undefined || rwInput.importRules !== undefined) {
-                        const nowIso = new Date(yield* Clock.currentTimeMillis).toISOString();
-                        updatedConfig = {
-                          ...latestConfig,
-                          updatedAt: nowIso,
-                          sources: {
-                            ...latestConfig.sources,
-                            'readwise-reader': {
-                              admission:
-                                rwInput.admission ?? latestConfig.sources['readwise-reader'].admission,
-                              importRules:
-                                rwInput.importRules ??
-                                latestConfig.sources['readwise-reader'].importRules,
-                            },
-                          },
-                        };
-                        sharedConfigChanged = true;
-                      }
-                    } else {
-                      const zInput = input as SaveZoteroSourceSettingsInput;
-                      if (zInput.admission !== undefined) {
-                        const nowIso = new Date(yield* Clock.currentTimeMillis).toISOString();
-                        updatedConfig = {
-                          ...latestConfig,
-                          updatedAt: nowIso,
-                          sources: {
-                            ...latestConfig.sources,
-                            zotero: {
-                              admission: zInput.admission,
-                            },
-                          },
-                        };
-                        sharedConfigChanged = true;
-                      }
-                    }
-
-                    if (sharedConfigChanged) {
-                      yield* saveSharedConfig(updatedConfig, configPageUuid, {
-                        locale: latestSnap.locale,
-                      });
-                    }
-
-                    const nextLocal = yield* Effect.tryPromise(async () => {
-                      const all = deps.settingsAdapter.read();
-                      const currentGraphLocal =
-                        all.byConfigPageUuid[configPageUuid] ?? createDefaultGraphLocalState();
-                      const nextGraphLocal = updateSourceSlice(
-                        currentGraphLocal,
-                        sourceId,
-                        (slice) => {
-                          const common = {
-                            connected: verified !== null ? true : slice.connected,
-                            autoSyncEnabled: input.autoSyncEnabled ?? slice.autoSyncEnabled,
-                            pollIntervalMinutes:
-                              input.pollIntervalMinutes !== undefined
-                                ? clampPollIntervalMinutes(input.pollIntervalMinutes)
-                                : slice.pollIntervalMinutes,
-                            startupDelaySeconds:
-                              input.startupDelaySeconds !== undefined
-                                ? clampStartupDelaySeconds(input.startupDelaySeconds)
-                                : slice.startupDelaySeconds,
-                          };
-                          if (sourceId === 'zotero') {
-                            const zSlice = slice as ZoteroLocalState;
-                            let nextKeyInfo: ZoteroKeyInfo | null = zSlice.keyInfo;
-                            let nextCursor = zSlice.cursor;
-                            if (verified?.userId) {
-                              nextKeyInfo = {
-                                userId: verified.userId,
-                                username: verified.username ?? null,
-                                libraryRead: verified.permissions?.library ?? true,
-                                notesRead: verified.permissions?.notes ?? false,
-                              };
-                              if (
-                                zSlice.cursor.userId !== null &&
-                                zSlice.cursor.userId !== verified.userId
-                              ) {
-                                nextCursor = {
-                                  ...createDefaultZoteroCursor(),
-                                  userId: verified.userId,
-                                };
-                                shouldResetZoteroCache = true;
-                              } else if (zSlice.cursor.userId === null) {
-                                nextCursor = {
-                                  ...zSlice.cursor,
-                                  userId: verified.userId,
-                                };
-                              }
-                              zoteroNextUserId = verified.userId;
-                            }
-                            return {
-                              ...zSlice,
-                              ...common,
-                              apiKey: nextToken,
-                              keyInfo: nextKeyInfo,
-                              cursor: nextCursor,
-                            };
-                          }
-                          const rwSlice = slice as ReadwiseLocalState;
-                          return {
-                            ...rwSlice,
-                            ...common,
-                            accessToken: nextToken,
-                          };
-                        },
-                      );
-                      await deps.settingsAdapter.write({
-                        version: 2,
-                        byConfigPageUuid: {
-                          ...all.byConfigPageUuid,
-                          [configPageUuid]: nextGraphLocal,
-                        },
-                      });
-                      return nextGraphLocal;
-                    });
-
-                    store.patch({
-                      graphConfig: updatedConfig,
-                      localState: nextLocal,
-                    });
-
-                    return { config: updatedConfig, localState: nextLocal };
-                  }),
-                ),
-            }),
-          );
-
-          if (!pipelineResult.ok) {
+          if (!adapter) {
+            const nowMs = yield* Clock.currentTimeMillis;
             return {
               ok: false as const,
               sourceId,
-              error: pipelineResult.error,
+              error: store.makeError(
+                SOURCE_ERROR_CODES.sourceNotConfigured,
+                { kind: 'source_not_configured', sourceId },
+                true,
+                nowMs,
+                secrets,
+              ),
             };
           }
 
-          const nextSlice = pipelineResult.localState.sources[sourceId];
-          const justConnected = !prevSlice.connected && nextSlice.connected;
-          const nextIncludePureFeed =
-            sourceId === 'readwise-reader'
-              ? pipelineResult.config.sources['readwise-reader'].importRules.includePureFeed
-              : false;
+          const catalogExit = yield* Effect.exit(provideSdk(loadSchemaCatalog()));
+          if (Exit.isFailure(catalogExit)) {
+            if (Exit.hasInterrupts(catalogExit)) {
+              return yield* Effect.interrupt;
+            }
+            const detail = redactError(Cause.squash(catalogExit.cause), secrets);
+            const nowMs = yield* Clock.currentTimeMillis;
+            return {
+              ok: false as const,
+              sourceId,
+              error: store.makeError(
+                'ENABLE_SOURCE_FAILED',
+                { kind: 'raw', detail },
+                true,
+                nowMs,
+                secrets,
+                detail,
+              ),
+            };
+          }
+
+          const freshCatalog = catalogExit.value;
+          const sharedReadiness = evaluateSharedSchemaReadiness(persistedConfig, freshCatalog);
+          if (!sharedReadiness.ready) {
+            const nowMs = yield* Clock.currentTimeMillis;
+            const sharedError = store.makeError(
+              'INVALID_CONFIG_BINDINGS',
+              { kind: 'config_bindings_invalid', issues: sharedReadiness.issues },
+              true,
+              nowMs,
+              secrets,
+            );
+            yield* degradeSharedSchema(configPageUuid, sharedError, baseLocal, {
+              mode: 'job',
+              schemaCatalog: freshCatalog,
+              notifyIfPanelClosed: false,
+            });
+            return {
+              ok: false as const,
+              sourceId,
+              error: sharedError,
+              issues: sharedReadiness.issues,
+            };
+          }
+
+          const draftConfig = mergeSourceDraftIntoConfig(persistedConfig, sourceId, input);
+          const allowedPendingDefaultPropSlots = computeAllowedPendingDefaultPropSlots(
+            persistedConfig,
+            draftConfig,
+            sourceId,
+          );
+          const preflightValidation = validateAndResolveConfig(draftConfig, freshCatalog, {
+            scope: { kind: 'source_only', sourceId },
+            allowPendingDefaults: allowedPendingDefaultPropSlots.size > 0,
+            allowMultiClassFallback: false,
+            allowedPendingDefaultPropSlots,
+          });
+          if (!preflightValidation.ok) {
+            const nowMs = yield* Clock.currentTimeMillis;
+            const sourceError = store.makeError(
+              SOURCE_ERROR_CODES.sourceSchemaInvalid,
+              {
+                kind: 'source_schema_invalid',
+                sourceId,
+                issues: preflightValidation.issues,
+              },
+              true,
+              nowMs,
+              secrets,
+            );
+            store.patch({ schemaCatalog: freshCatalog });
+            const persistedReadiness = evaluateSourceSchemaReadiness(
+              sourceId,
+              persistedConfig,
+              freshCatalog,
+            );
+            if (persistedReadiness.status !== 'ready') {
+              const degradeError = store.makeError(
+                SOURCE_ERROR_CODES.sourceSchemaInvalid,
+                {
+                  kind: 'source_schema_invalid',
+                  sourceId,
+                  issues:
+                    persistedReadiness.status === 'unready'
+                      ? persistedReadiness.issues
+                      : preflightValidation.issues,
+                },
+                true,
+                nowMs,
+                secrets,
+              );
+              yield* degradeSourceSchema(sourceId, configPageUuid, degradeError, baseLocal, {
+                schemaCatalog: freshCatalog,
+                notify: false,
+              });
+            }
+            return {
+              ok: false as const,
+              sourceId,
+              error: sourceError,
+              issues: preflightValidation.issues,
+            };
+          }
+
+          const verifyOutcome = yield* verifySourceCredentialsWithError({
+            sourceId,
+            sourceAdapter: adapter,
+            credentials: { token: nextToken },
+            makeError: store.makeError,
+          });
+          if (!verifyOutcome.ok) {
+            return {
+              ok: false as const,
+              sourceId,
+              error: verifyOutcome.error,
+            };
+          }
+          const verified = verifyOutcome.verified;
+
+          const needsSchemaWriteLane = hasSourcePropBindingChanges(
+            persistedConfig,
+            draftConfig,
+            sourceId,
+          );
+
+          let savedConfig = persistedConfig;
+
+          if (needsSchemaWriteLane) {
+            runSequence += 1;
+            const opNowMs = yield* Clock.currentTimeMillis;
+            const opId = `source-enable-schema-${sourceId}-${opNowMs.toString(36)}-${runSequence.toString(36)}`;
+
+            const schemaExit = yield* Effect.exit(
+              writeLane.runExclusive<
+                | { readonly ok: true; readonly config: GraphSharedConfigV3 }
+                | {
+                    readonly ok: false;
+                    readonly error: UserFacingError;
+                    readonly issues?: readonly ValidationIssue[];
+                  }
+              >({
+                opKind: 'schema_save',
+                opId,
+                sourceId,
+                task: () =>
+                  configWriteLock.withPermit(
+                    Effect.gen(function* () {
+                      const lockedSnap = store.getSnapshot();
+                      if (
+                        lockedSnap.graph.status !== 'ready' ||
+                        lockedSnap.graphConfig === null ||
+                        lockedSnap.configPageUuid === null
+                      ) {
+                        const nowMs = yield* Clock.currentTimeMillis;
+                        return {
+                          ok: false as const,
+                          error: store.makeError(
+                            SOURCE_ERROR_CODES.schemaNotInitialized,
+                            { kind: 'schema_not_initialized' },
+                            true,
+                            nowMs,
+                          ),
+                        };
+                      }
+                      const lockedPersisted = lockedSnap.graphConfig;
+                      const lockedDraft = mergeSourceDraftIntoConfig(
+                        lockedPersisted,
+                        sourceId,
+                        input,
+                      );
+                      const lockedAllowedPending = computeAllowedPendingDefaultPropSlots(
+                        lockedPersisted,
+                        lockedDraft,
+                        sourceId,
+                      );
+                      const pipelineResult = yield* provideSdk(
+                        executeSourceSchemaSavePipeline({
+                          sourceId,
+                          mode: 'save_config',
+                          draftConfig: lockedDraft,
+                          existingConfigPageUuid: lockedSnap.configPageUuid,
+                          locale: lockedSnap.locale,
+                          allowPendingDefaults: lockedAllowedPending.size > 0,
+                          allowedPendingDefaultPropSlots: lockedAllowedPending,
+                          onSchemaCatalogLoaded: (catalog) => {
+                            store.patch({ schemaCatalog: catalog });
+                          },
+                          makeError: store.makeError,
+                        }),
+                      );
+                      if (!pipelineResult.ok) {
+                        if (pipelineResult.stage === 'shared_validation') {
+                          yield* degradeSharedSchema(
+                            lockedSnap.configPageUuid,
+                            pipelineResult.error,
+                            lockedSnap.localState,
+                            {
+                              mode: 'job',
+                              ...(pipelineResult.schemaCatalog !== undefined
+                                ? { schemaCatalog: pipelineResult.schemaCatalog }
+                                : {}),
+                              notifyIfPanelClosed: false,
+                            },
+                          );
+                        }
+                        return {
+                          ok: false as const,
+                          error: pipelineResult.error,
+                          ...(pipelineResult.issues !== undefined
+                            ? { issues: pipelineResult.issues }
+                            : {}),
+                        };
+                      }
+                      store.patch({
+                        graphConfig: pipelineResult.config,
+                        configPageUuid: pipelineResult.configPageUuid,
+                        schemaCatalog: pipelineResult.schemaCatalog,
+                      });
+                      return {
+                        ok: true as const,
+                        config: pipelineResult.config,
+                      };
+                    }),
+                  ),
+              }),
+            );
+
+            if (Exit.isFailure(schemaExit)) {
+              if (Exit.hasInterrupts(schemaExit)) {
+                return yield* Effect.interrupt;
+              }
+              const error = Cause.squash(schemaExit.cause);
+              if (error instanceof MainOperationBusyError) {
+                const nowMs = yield* Clock.currentTimeMillis;
+                return {
+                  ok: false as const,
+                  sourceId,
+                  error: store.makeError(
+                    error.code,
+                    makeMainOpBusyDescriptor(error.activeOp),
+                    true,
+                    nowMs,
+                  ),
+                };
+              }
+              return yield* Effect.die(error);
+            }
+            if (!schemaExit.value.ok) {
+              return {
+                ok: false as const,
+                sourceId,
+                error: schemaExit.value.error,
+                ...(schemaExit.value.issues !== undefined
+                  ? { issues: schemaExit.value.issues }
+                  : {}),
+              };
+            }
+            savedConfig = schemaExit.value.config;
+          } else {
+            store.patch({ schemaCatalog: freshCatalog });
+            if (hasSourceSharedConfigChanges(persistedConfig, draftConfig, sourceId)) {
+              const saveConfigExit = yield* Effect.exit(
+                configWriteLock.withPermit(
+                  Effect.gen(function* () {
+                    const lockedSnap = store.getSnapshot();
+                    const lockedPersisted = lockedSnap.graphConfig ?? persistedConfig;
+                    const merged = mergeSourceDraftIntoConfig(lockedPersisted, sourceId, input);
+                    const nowIso = new Date(yield* Clock.currentTimeMillis).toISOString();
+                    const configToSave: GraphSharedConfigV3 = {
+                      ...merged,
+                      updatedAt: nowIso,
+                    };
+                    yield* provideSdk(
+                      saveSharedConfig(configToSave, configPageUuid, {
+                        locale: lockedSnap.locale,
+                      }),
+                    );
+                    store.patch({ graphConfig: configToSave });
+                    return configToSave;
+                  }),
+                ),
+              );
+              if (Exit.isFailure(saveConfigExit)) {
+                if (Exit.hasInterrupts(saveConfigExit)) {
+                  return yield* Effect.interrupt;
+                }
+                const detail = redactError(Cause.squash(saveConfigExit.cause), secrets);
+                const nowMs = yield* Clock.currentTimeMillis;
+                return {
+                  ok: false as const,
+                  sourceId,
+                  error: store.makeError(
+                    'ENABLE_SOURCE_FAILED',
+                    { kind: 'raw', detail },
+                    true,
+                    nowMs,
+                    secrets,
+                    detail,
+                  ),
+                };
+              }
+              savedConfig = saveConfigExit.value;
+            }
+          }
+
+          let shouldResetZoteroCache = false;
+          let zoteroNextUserId: string | null = getSourceUserId(baseLocal, sourceId);
+
+          const localExit = yield* Effect.exit(
+            updateGraphLocalState(configPageUuid, (currentGraphLocal) =>
+              updateSourceSlice(currentGraphLocal, sourceId, (slice) => {
+                const common = {
+                  enabled: true,
+                  autoSyncEnabled: input.autoSyncEnabled ?? slice.autoSyncEnabled,
+                  pollIntervalMinutes:
+                    input.pollIntervalMinutes !== undefined
+                      ? clampPollIntervalMinutes(input.pollIntervalMinutes)
+                      : slice.pollIntervalMinutes,
+                  startupDelaySeconds:
+                    input.startupDelaySeconds !== undefined
+                      ? clampStartupDelaySeconds(input.startupDelaySeconds)
+                      : slice.startupDelaySeconds,
+                };
+                if (sourceId === 'zotero') {
+                  const zSlice = slice as ZoteroLocalState;
+                  let nextKeyInfo: ZoteroKeyInfo | null = zSlice.keyInfo;
+                  let nextCursor = zSlice.cursor;
+                  if (verified.userId) {
+                    nextKeyInfo = {
+                      userId: verified.userId,
+                      username: verified.username ?? null,
+                      libraryRead: verified.permissions?.library ?? true,
+                      notesRead: verified.permissions?.notes ?? false,
+                    };
+                    if (
+                      zSlice.cursor.userId !== null &&
+                      zSlice.cursor.userId !== verified.userId
+                    ) {
+                      nextCursor = {
+                        ...createDefaultZoteroCursor(),
+                        userId: verified.userId,
+                      };
+                      shouldResetZoteroCache = true;
+                    } else if (zSlice.cursor.userId === null) {
+                      nextCursor = {
+                        ...zSlice.cursor,
+                        userId: verified.userId,
+                      };
+                    }
+                    zoteroNextUserId = verified.userId;
+                  }
+                  return {
+                    ...zSlice,
+                    ...common,
+                    apiKey: nextToken,
+                    keyInfo: nextKeyInfo,
+                    cursor: nextCursor,
+                  };
+                }
+                const rwSlice = slice as ReadwiseLocalState;
+                return {
+                  ...rwSlice,
+                  ...common,
+                  accessToken: nextToken,
+                };
+              }),
+            ),
+          );
+
+          if (Exit.isFailure(localExit)) {
+            if (Exit.hasInterrupts(localExit)) {
+              return yield* Effect.interrupt;
+            }
+            const detail = redactError(Cause.squash(localExit.cause), secrets);
+            const nowMs = yield* Clock.currentTimeMillis;
+            return {
+              ok: false as const,
+              sourceId,
+              error: store.makeError(
+                'ENABLE_SOURCE_FAILED',
+                { kind: 'raw', detail },
+                true,
+                nowMs,
+                secrets,
+                detail,
+              ),
+            };
+          }
+
+          const nextLocal = localExit.value;
+          store.patch({ localState: nextLocal });
 
           if (sourceId === 'zotero' && shouldResetZoteroCache) {
-            yield* writeLane.cancelActiveSync('zotero', 'user');
-            const zCoord = catalogs.zotero;
-            if (zCoord) {
-              yield* zCoord.unbindGraph().pipe(Effect.catchDefect(() => Effect.void));
-            }
-            yield* deps.catalogStorage.removeDocs(configPageUuid, 'zotero').pipe(Effect.ignore);
-            if (adapter?.catalog?.onCacheReset) {
-              yield* adapter.catalog.onCacheReset().pipe(Effect.ignore);
-            }
+            yield* clearSourceLocalCache('zotero', configPageUuid);
           }
 
-          const coordinator = catalogs[sourceId];
-          if (coordinator && nextSlice.connected && nextToken.length > 0) {
-            if (tokenChanged || justConnected || shouldResetZoteroCache) {
-              yield* tryBindCatalog(
-                sourceId,
-                configPageUuid,
-                nextToken,
-                nextIncludePureFeed,
-                sourceId === 'zotero' ? zoteroNextUserId : undefined,
-              );
-            } else if (
-              sourceId === 'readwise-reader' &&
-              nextIncludePureFeed !== prevIncludePureFeed
-            ) {
-              yield* forkBg(
-                coordinator.alignIncludePureFeed({
-                  token: nextToken,
-                  nextIncludePureFeed,
-                  onAuthError: createCatalogAuthErrorHandler(sourceId),
-                }),
-              );
-            }
-          }
+          const nextSlice = nextLocal.sources[sourceId];
+          const nextIncludePureFeed =
+            sourceId === 'readwise-reader'
+              ? savedConfig.sources['readwise-reader'].importRules.includePureFeed
+              : false;
+          yield* tryBindCatalog(
+            sourceId,
+            configPageUuid,
+            nextToken,
+            nextIncludePureFeed,
+            sourceId === 'zotero' ? zoteroNextUserId : undefined,
+          );
 
-          lastSyncNotifySignature.delete(sourceId);
-
-          const latestSnap = store.getSnapshot();
-          const currentSourceStatus = latestSnap.sources[sourceId].status;
-          if (nextSlice.connected && nextToken.length > 0 && latestSnap.graph.status === 'ready') {
-            let nextPollAt: string | null = null;
-            if (nextSlice.autoSyncEnabled) {
-              if (
-                currentSourceStatus === 'idle' ||
-                (currentSourceStatus === 'disconnected' && pipelineResult.verified !== null)
-              ) {
-                nextPollAt = yield* schedulers[sourceId].scheduleNextPoll(
-                  nextSlice.pollIntervalMinutes,
-                  (trigger) => handleScheduledTrigger(sourceId, trigger),
-                );
-              }
-            } else {
-              yield* schedulers[sourceId].clear();
-              yield* writeLane.dropDeferredSync(sourceId);
-            }
-
-            if (currentSourceStatus === 'disconnected' && pipelineResult.verified !== null) {
-              store.dispatchSource(sourceId, {
-                type: 'SOURCE_CONNECTED',
-                nextPollAt,
-              });
-            } else if (currentSourceStatus === 'idle') {
-              store.dispatchSource(sourceId, {
-                type: 'SOURCE_SCHEDULE_UPDATED',
-                nextPollAt,
-              });
-            }
+          let nextPollAt: string | null = null;
+          if (nextSlice.autoSyncEnabled) {
+            nextPollAt = yield* schedulers[sourceId].scheduleNextPoll(
+              nextSlice.pollIntervalMinutes,
+              (trigger) => handleScheduledTrigger(sourceId, trigger),
+            );
           } else {
             yield* schedulers[sourceId].clear();
           }
 
+          store.dispatchSource(sourceId, {
+            type: 'SOURCE_CONNECTED',
+            nextPollAt,
+          });
+          lastSyncNotifySignature.delete(sourceId);
+
           return {
             ok: true as const,
             sourceId,
-            config: pipelineResult.config,
-            localState: pipelineResult.localState,
-            verified: pipelineResult.verified,
+            config: savedConfig,
+            localState: nextLocal,
+            verified,
+          };
+        }),
+      );
+
+    const disableSource = (sourceId: SourceId): Effect.Effect<DisableSourceResult> =>
+      runInSession(
+        Effect.gen(function* () {
+          const snap = store.getSnapshot();
+          if (
+            snap.graph.status !== 'ready' ||
+            snap.configPageUuid === null ||
+            snap.localState === null
+          ) {
+            const nowMs = yield* Clock.currentTimeMillis;
+            return {
+              ok: false as const,
+              sourceId,
+              error: store.makeError(
+                SOURCE_ERROR_CODES.schemaNotInitialized,
+                { kind: 'schema_not_initialized' },
+                true,
+                nowMs,
+              ),
+            };
+          }
+
+          const laneState = writeLane.getState();
+          const isImportingSource =
+            snap.sources[sourceId].status === 'importing' ||
+            ((laneState.kind === 'running_import' || laneState.kind === 'preempting_sync') &&
+              laneState.sourceId === sourceId);
+          if (isImportingSource) {
+            const nowMs = yield* Clock.currentTimeMillis;
+            return {
+              ok: false as const,
+              sourceId,
+              error: store.makeError(
+                'MAIN_OPERATION_BUSY',
+                { kind: 'main_operation_busy', activeOpKind: 'import', sourceId },
+                true,
+                nowMs,
+              ),
+            };
+          }
+
+          const configPageUuid = snap.configPageUuid;
+          const secrets = buildTokenSecrets(getSourceLocalToken(snap.localState, sourceId));
+
+          yield* writeLane.cancelActiveSync(sourceId, 'user');
+          yield* writeLane.dropDeferredSync(sourceId);
+          yield* schedulers[sourceId].clear();
+          const coordinator = catalogs[sourceId];
+          if (coordinator) {
+            yield* forkBg(coordinator.cancelActiveScan());
+          }
+
+          const localExit = yield* Effect.exit(
+            updateGraphLocalState(configPageUuid, (current) =>
+              updateSourceSlice(current, sourceId, (slice) => ({
+                ...slice,
+                enabled: false,
+              })),
+            ),
+          );
+
+          if (Exit.isFailure(localExit)) {
+            if (Exit.hasInterrupts(localExit)) {
+              return yield* Effect.interrupt;
+            }
+            const detail = redactError(Cause.squash(localExit.cause), secrets);
+            const nowMs = yield* Clock.currentTimeMillis;
+            return {
+              ok: false as const,
+              sourceId,
+              error: store.makeError(
+                'DISABLE_SOURCE_FAILED',
+                { kind: 'raw', detail },
+                true,
+                nowMs,
+                secrets,
+                detail,
+              ),
+            };
+          }
+
+          const nextLocal = localExit.value;
+          store.patch({ localState: nextLocal });
+          store.dispatchSource(sourceId, {
+            type: 'SOURCE_DISCONNECTED',
+            reason: 'disabled',
+            error: null,
+          });
+          lastSyncNotifySignature.delete(sourceId);
+
+          return {
+            ok: true as const,
+            sourceId,
+            localState: nextLocal,
           };
         }),
       );
@@ -1964,6 +3631,7 @@ export function makeGraphSession(
 
                   switch (outcome.kind) {
                     case 'token_invalidated':
+                    case 'source_schema_invalid':
                     case 'config_missing':
                     case 'invalid_config':
                     case 'unsupported_graph': {
@@ -2183,27 +3851,46 @@ export function makeGraphSession(
           }
 
           const adapter = deps.sourceRegistry.get(sourceId);
-          if (!adapter) {
-            return pickerError('not_configured', { kind: 'source_not_configured', sourceId });
-          }
+          const hasAdapter = adapter !== undefined;
 
-          const sourceState = snap.sources[sourceId];
-          if (sourceState.status === 'disconnected') {
-            if (sourceState.reason === 'token_invalidated') {
+          if (!isSourceImportAvailable(snap, sourceId, hasAdapter)) {
+            if (!hasAdapter) {
+              return pickerError('disabled', { kind: 'source_not_configured', sourceId });
+            }
+            if (
+              snap.graphConfig !== null &&
+              snap.schemaCatalog !== null &&
+              !evaluateSharedSchemaReadiness(snap.graphConfig, snap.schemaCatalog).ready
+            ) {
+              return pickerError('invalid_config', { kind: 'picker_invalid_config' });
+            }
+            const sourceReadiness = snap.sourceSchemaReadiness[sourceId];
+            if (sourceReadiness.status !== 'ready') {
+              const sourceState = snap.sources[sourceId];
+              if (
+                sourceState.status === 'disconnected' &&
+                sourceState.reason === 'schema_uninitialized' &&
+                sourceState.lastError !== null
+              ) {
+                return pickerError(
+                  'source_schema_invalid',
+                  sourceState.lastError.descriptor,
+                  sourceState.lastError.rawDetail,
+                );
+              }
+              return pickerError('source_schema_invalid', {
+                kind: 'source_schema_not_initialized',
+                sourceId,
+              });
+            }
+            const sourceState = snap.sources[sourceId];
+            if (sourceState.status === 'disconnected' && sourceState.reason === 'token_invalidated') {
               return pickerError('token_invalidated', {
                 kind: 'picker_token_invalidated',
                 sourceId,
               });
             }
-            return pickerError('not_configured', { kind: 'source_not_configured', sourceId });
-          }
-
-          if (
-            snap.graphConfig === null ||
-            snap.localState === null ||
-            getSourceLocalToken(snap.localState, sourceId).trim().length === 0
-          ) {
-            return pickerError('not_configured', { kind: 'source_not_configured', sourceId });
+            return pickerError('disabled', { kind: 'source_not_configured', sourceId });
           }
 
           const editorContext = yield* provideSdk(captureEditorContext(slashEventUuid));
@@ -2216,8 +3903,7 @@ export function makeGraphSession(
           }
           const latest = store.getSnapshot();
           if (
-            latest.graph.status !== 'ready' ||
-            latest.sources[sourceId].status === 'disconnected' ||
+            !isSourceImportAvailable(latest, sourceId, hasAdapter) ||
             latest.graphConfig === null ||
             latest.localState === null
           ) {
@@ -2268,12 +3954,10 @@ export function makeGraphSession(
           const adapter = deps.sourceRegistry.get(sourceId);
           if (
             !adapter ||
-            snap.graph.status !== 'ready' ||
-            snap.sources[sourceId].status === 'disconnected' ||
+            !isSourceImportAvailable(snap, sourceId, true) ||
             snap.configPageUuid === null ||
             snap.graphConfig === null ||
-            snap.localState === null ||
-            getSourceLocalToken(snap.localState, sourceId).trim().length === 0
+            snap.localState === null
           ) {
             return confirmImportError('unavailable', { kind: 'import_unavailable_not_ready' });
           }
@@ -2443,6 +4127,7 @@ export function makeGraphSession(
                     }
 
                     case 'token_invalidated':
+                    case 'source_schema_invalid':
                     case 'config_missing':
                     case 'invalid_config':
                     case 'unsupported_graph': {
@@ -2652,6 +4337,18 @@ export function makeGraphSession(
             };
           }
 
+          if (snap.sourceSchemaReadiness.zotero.status !== 'ready') {
+            return {
+              ok: false as const,
+              error: store.makeError(
+                SOURCE_ERROR_CODES.sourceSchemaNotInitialized,
+                { kind: 'source_schema_not_initialized', sourceId: 'zotero' },
+                true,
+                nowMs,
+              ),
+            };
+          }
+
           const zoteroState = snap.sources.zotero;
           const token =
             snap.localState !== null ? getSourceLocalToken(snap.localState, 'zotero') : '';
@@ -2735,6 +4432,18 @@ export function makeGraphSession(
               };
             }
 
+            if (initialSnap.sourceSchemaReadiness.zotero.status !== 'ready') {
+              return {
+                ok: false as const,
+                error: store.makeError(
+                  SOURCE_ERROR_CODES.sourceSchemaNotInitialized,
+                  { kind: 'source_schema_not_initialized', sourceId: 'zotero' },
+                  true,
+                  nowMs,
+                ),
+              };
+            }
+
             const zoteroState = initialSnap.sources.zotero;
             const initialToken =
               initialSnap.localState !== null
@@ -2798,7 +4507,19 @@ export function makeGraphSession(
                   }
 
                   const adapter = deps.sourceRegistry.get('zotero');
-                  const zoteroState = snap.sources.zotero;
+                  if (snap.sourceSchemaReadiness.zotero.status !== 'ready') {
+            return {
+              ok: false as const,
+              error: store.makeError(
+                SOURCE_ERROR_CODES.sourceSchemaNotInitialized,
+                { kind: 'source_schema_not_initialized', sourceId: 'zotero' },
+                true,
+                nowMs,
+              ),
+            };
+          }
+
+          const zoteroState = snap.sources.zotero;
                   const localStateAtStart = snap.localState;
                   const token =
                     localStateAtStart !== null
@@ -2922,6 +4643,7 @@ export function makeGraphSession(
                       };
                     }
 
+                    case 'source_schema_invalid':
                     case 'config_missing':
                     case 'invalid_config':
                     case 'unsupported_graph': {
@@ -3117,6 +4839,8 @@ export function makeGraphSession(
           const opNowMs = yield* Clock.currentTimeMillis;
           const opId = `legacy-cleanup-${opNowMs.toString(36)}-${runSequence.toString(36)}`;
 
+          let postCleanupRefreshedSchema: GraphSchemaCatalog | null = null;
+
           const exclusiveExit = yield* Effect.exit(
             writeLane.runExclusive<RunLegacyZoteroSchemaCleanupResult>({
               opKind: 'legacy_schema_cleanup',
@@ -3190,6 +4914,7 @@ export function makeGraphSession(
 
                   switch (outcome.kind) {
                     case 'completed': {
+                      postCleanupRefreshedSchema = outcome.refreshedSchema;
                       store.patch({
                         ...(outcome.refreshedSchema !== null
                           ? { schemaCatalog: outcome.refreshedSchema }
@@ -3205,6 +4930,7 @@ export function makeGraphSession(
                       };
                     }
 
+                    case 'source_schema_invalid':
                     case 'config_missing':
                     case 'invalid_config':
                     case 'unsupported_graph': {
@@ -3237,6 +4963,9 @@ export function makeGraphSession(
           );
 
           if (Exit.isSuccess(exclusiveExit)) {
+            if (postCleanupRefreshedSchema !== null && writeLane.getState().kind === 'idle') {
+              yield* reconcileLiveSchemaCatalog(postCleanupRefreshedSchema);
+            }
             return exclusiveExit.value;
           }
           if (Exit.hasInterrupts(exclusiveExit)) {
@@ -3283,7 +5012,10 @@ export function makeGraphSession(
       refreshSchemaCatalog,
       initializeSchema,
       saveSchemaConfig,
+      initializeSourceSchema,
       saveSourceSettings,
+      enableSource,
+      disableSource,
       enableAutoSync,
       disableAutoSync,
       triggerSync,

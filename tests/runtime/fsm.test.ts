@@ -221,11 +221,11 @@ describe('runtime/fsm', () => {
   });
 
   describe('reduceSourceLifecycle', () => {
-    it('starts disconnected(not_configured) and transitions through idle, queued, syncing, importing', () => {
+    it('starts disconnected(schema_uninitialized) and transitions through idle, queued, syncing, importing', () => {
       let state: SourceLifecycleState = createInitialSourceLifecycleState();
       expect(state).toEqual({
         status: 'disconnected',
-        reason: 'not_configured',
+        reason: 'schema_uninitialized',
         lastError: null,
       });
 
@@ -356,7 +356,7 @@ describe('runtime/fsm', () => {
       });
     });
 
-    it('transitions only that source to disconnected(token_invalidated) or disconnected(not_configured)', () => {
+    it('transitions only that source to disconnected(token_invalidated), schema_uninitialized, shared_schema_paused, or disabled', () => {
       const activeStates: readonly SourceLifecycleState[] = [
         { status: 'idle', nextPollAt: null, lastReport: SAMPLE_REPORT },
         { status: 'queued', trigger: 'poll', lastReport: SAMPLE_REPORT },
@@ -372,9 +372,28 @@ describe('runtime/fsm', () => {
           reason: 'token_invalidated',
           lastError: SAMPLE_ERROR,
         });
+        expect(
+          reduceSourceLifecycle(state, { type: 'SOURCE_SCHEMA_INVALIDATED', error: SAMPLE_ERROR }),
+        ).toEqual({
+          status: 'disconnected',
+          reason: 'schema_uninitialized',
+          lastError: SAMPLE_ERROR,
+        });
+        expect(
+          reduceSourceLifecycle(state, { type: 'SOURCE_SCHEMA_INVALIDATED', error: null }),
+        ).toEqual({
+          status: 'disconnected',
+          reason: 'schema_uninitialized',
+          lastError: null,
+        });
+        expect(reduceSourceLifecycle(state, { type: 'SOURCE_SHARED_PAUSED' })).toEqual({
+          status: 'disconnected',
+          reason: 'shared_schema_paused',
+          lastError: null,
+        });
         expect(reduceSourceLifecycle(state, { type: 'SOURCE_DISCONNECTED' })).toEqual({
           status: 'disconnected',
-          reason: 'not_configured',
+          reason: 'disabled',
           lastError: null,
         });
       }

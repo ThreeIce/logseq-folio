@@ -106,12 +106,12 @@ function makeDefaultSources(
   return {
     'readwise-reader': overrides?.['readwise-reader'] ?? {
       status: 'disconnected',
-      reason: 'not_configured',
+      reason: 'disabled',
       lastError: null,
     },
     zotero: overrides?.zotero ?? {
       status: 'disconnected',
-      reason: 'not_configured',
+      reason: 'disabled',
       lastError: null,
     },
   };
@@ -134,13 +134,13 @@ function makeReadyLocalState(options?: {
       'readwise-reader': {
         ...base.sources['readwise-reader'],
         accessToken: options?.readwiseToken ?? 'rw_tok',
-        connected: options?.readwiseConnected ?? true,
+        enabled: options?.readwiseConnected ?? true,
         autoSyncEnabled: options?.readwiseAutoSync ?? false,
       },
       zotero: {
         ...base.sources.zotero,
         apiKey: options?.zoteroKey ?? '',
-        connected: options?.zoteroConnected ?? false,
+        enabled: options?.zoteroConnected ?? false,
         autoSyncEnabled: options?.zoteroAutoSync ?? false,
         keyInfo: options?.zoteroUserId
           ? {
@@ -179,6 +179,10 @@ function completeSnapshot(partial: PartialControllerSnapshot): ControllerSnapsho
     configPageUuid: partial.configPageUuid,
     localState: partial.localState,
     schemaCatalog: partial.schemaCatalog,
+    sourceSchemaReadiness: {
+      'readwise-reader': { status: 'ready', warnings: [] },
+      zotero: { status: 'ready', warnings: [] },
+    },
     catalogs: {
       'readwise-reader': partial.catalogs?.['readwise-reader'] ?? makeEmptyCatalog(),
       zotero: partial.catalogs?.zotero ?? makeEmptyCatalog(),
@@ -269,7 +273,7 @@ function createFakeController(
               accessToken: rw.token ?? prevLocal.sources['readwise-reader'].accessToken,
               pollIntervalMinutes:
                 rw.pollIntervalMinutes ?? prevLocal.sources['readwise-reader'].pollIntervalMinutes,
-              connected: true,
+              enabled: true,
             },
           },
         };
@@ -296,7 +300,7 @@ function createFakeController(
               apiKey: z.token ?? prevLocal.sources.zotero.apiKey,
               pollIntervalMinutes:
                 z.pollIntervalMinutes ?? prevLocal.sources.zotero.pollIntervalMinutes,
-              connected: true,
+              enabled: true,
             },
           },
         };

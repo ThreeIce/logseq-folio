@@ -117,17 +117,21 @@ function createFakePickerController(options: {
       sources: {
         'readwise-reader': {
           ...defaultLocal.sources['readwise-reader'],
-          connected: true,
+          enabled: true,
           accessToken: 'rw_tok',
         },
         zotero: {
           ...defaultLocal.sources.zotero,
-          connected: true,
+          enabled: true,
           apiKey: 'zt_key',
         },
       },
     },
     schemaCatalog: { propertiesByIdent: new Map(), tagsByIdent: new Map() },
+    sourceSchemaReadiness: {
+      'readwise-reader': { status: 'ready', warnings: [] },
+      zotero: { status: 'ready', warnings: [] },
+    },
     catalogs: {
       'readwise-reader': activeSourceId === 'readwise-reader' ? activeCatalog : makeEmptyCatalog(),
       zotero: activeSourceId === 'zotero' ? activeCatalog : makeEmptyCatalog(),

@@ -396,7 +396,7 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
 describe('local-config defaults, parsing, and graphKey derivation', () => {
   it('defaults both sources to disconnected with autoSyncEnabled false', () => {
     const state = createDefaultGraphLocalState();
-    expect(state.sources['readwise-reader'].connected).toBe(false);
+    expect(state.sources['readwise-reader'].enabled).toBe(false);
     expect(state.sources['readwise-reader'].autoSyncEnabled).toBe(false);
     expect(state.sources['readwise-reader'].pollIntervalMinutes).toBe(
       DEFAULT_POLL_INTERVAL_MINUTES,
@@ -406,7 +406,7 @@ describe('local-config defaults, parsing, and graphKey derivation', () => {
     );
     expect(state.sources['readwise-reader'].cursor.kind).toBe('readwise-reader');
 
-    expect(state.sources.zotero.connected).toBe(false);
+    expect(state.sources.zotero.enabled).toBe(false);
     expect(state.sources.zotero.autoSyncEnabled).toBe(false);
     expect(state.sources.zotero.keyInfo).toBeNull();
     expect(state.sources.zotero.cursor).toEqual({

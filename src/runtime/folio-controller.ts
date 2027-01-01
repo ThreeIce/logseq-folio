@@ -51,13 +51,20 @@ import {
   type SourceCollectionOption,
 } from '../sources/types';
 import type {
+  DisableSourceResult,
+  EnableSourceInput,
+  EnableSourceResult,
+  InitializeSourceSchemaInput,
+  InitializeSourceSchemaResult,
   SaveReadwiseSourceSettingsInput,
   SaveSchemaResult,
   SaveSourceSettingsInput,
   SaveSourceSettingsResult,
   SaveZoteroSourceSettingsInput,
   SourceCredentialTestResult,
+  SourceSchemaBindingsInput,
 } from './config-actions';
+import { isSourceImportAvailable } from './import-availability';
 import {
   buildCancelledSyncOutcome,
   createDefaultCursorForSource,
@@ -99,7 +106,12 @@ export type {
   ConfirmImportResult,
   ControllerListener,
   ControllerSnapshot,
+  DisableSourceResult,
+  EnableSourceInput,
+  EnableSourceResult,
   ExclusiveMainOpKind,
+  InitializeSourceSchemaInput,
+  InitializeSourceSchemaResult,
   LegacySchemaAuditResult,
   LegacySchemaCleanupFailure,
   LegacySchemaCleanupMode,
@@ -124,11 +136,12 @@ export type {
   SaveZoteroSourceSettingsInput,
   SettingsTabId,
   SourceCredentialTestResult,
+  SourceSchemaBindingsInput,
   StartZoteroLocalMigrationResult,
   UiSurfaceState,
   ZoteroMigrationSessionState,
 };
-export { createLogseqSettingsAdapter, MainOperationBusyError };
+export { createLogseqSettingsAdapter, isSourceImportAvailable, MainOperationBusyError };
 
 export interface FolioController {
   getSnapshot(): ControllerSnapshot;
@@ -139,11 +152,17 @@ export interface FolioController {
   refreshSchemaCatalog(): Promise<GraphSchemaCatalog>;
   initializeSchema(draftConfig: GraphSharedConfigV3): Promise<SaveSchemaResult>;
   saveSchemaConfig(nextConfig: GraphSharedConfigV3): Promise<SaveSchemaResult>;
+  initializeSourceSchema(
+    sourceId: SourceId,
+    input?: InitializeSourceSchemaInput,
+  ): Promise<InitializeSourceSchemaResult>;
   testSourceCredentials(sourceId: SourceId, token: string): Promise<SourceCredentialTestResult>;
   saveSourceSettings(
     sourceId: SourceId,
     input: SaveSourceSettingsInput,
   ): Promise<SaveSourceSettingsResult>;
+  enableSource(sourceId: SourceId, input?: EnableSourceInput): Promise<EnableSourceResult>;
+  disableSource(sourceId: SourceId): Promise<DisableSourceResult>;
   enableAutoSync(sourceId: SourceId): Promise<SyncExecutionOutcome | null>;
   disableAutoSync(sourceId: SourceId): Promise<void>;
   triggerSync(sourceId: SourceId, trigger?: SyncTrigger): Promise<SyncExecutionOutcome | null>;
@@ -498,6 +517,55 @@ export function createPluginController(options: PluginControllerOptions): FolioC
         session.saveSchemaConfig(nextConfig),
       ),
 
+    async initializeSourceSchema(sourceId, input = {}) {
+      if (disposed) {
+        return { ok: false, sourceId, error: makeGraphChangedError('initialize') };
+      }
+      const session = app.getSession();
+      if (!session) {
+        return {
+          ok: false,
+          sourceId,
+          error: app.store.makeError(
+            'INVALID_LIFECYCLE_STATE',
+            {
+              kind: 'invalid_lifecycle_state',
+              operation: 'initialize',
+              status: app.store.getSnapshot().graph.status,
+            },
+            true,
+            nowMs(),
+          ),
+        };
+      }
+      const exit = await runExit(session.initializeSourceSchema(sourceId, input));
+      if (Exit.isSuccess(exit)) {
+        return exit.value;
+      }
+      if (Exit.hasInterrupts(exit)) {
+        return { ok: false, sourceId, error: makeGraphChangedError('initialize') };
+      }
+      const fallbackToken =
+        input.token ??
+        (app.store.getSnapshot().localState
+          ? getSourceLocalToken(app.store.getSnapshot().localState!, sourceId)
+          : '');
+      const secrets = buildTokenSecrets(fallbackToken);
+      const detail = redactError(Cause.squash(exit.cause), secrets);
+      return {
+        ok: false,
+        sourceId,
+        error: app.store.makeError(
+          'INIT_PROVISION_FAILED',
+          { kind: 'raw', detail },
+          true,
+          nowMs(),
+          secrets,
+          detail,
+        ),
+      };
+    },
+
     async testSourceCredentials(sourceId, token) {
       if (disposed) {
         return { ok: false, message: 'Disposed' };
@@ -580,6 +648,102 @@ export function createPluginController(options: PluginControllerOptions): FolioC
         sourceId,
         error: app.store.makeError(
           'SAVE_SOURCE_SETTINGS_FAILED',
+          { kind: 'raw', detail },
+          true,
+          nowMs(),
+          secrets,
+          detail,
+        ),
+      };
+    },
+
+    async enableSource(sourceId, input = {}) {
+      if (disposed) {
+        return { ok: false, sourceId, error: makeGraphChangedError('save_config') };
+      }
+      const session = app.getSession();
+      if (!session) {
+        return {
+          ok: false,
+          sourceId,
+          error: app.store.makeError(
+            'INVALID_LIFECYCLE_STATE',
+            {
+              kind: 'invalid_lifecycle_state',
+              operation: 'save_config',
+              status: app.store.getSnapshot().graph.status,
+            },
+            true,
+            nowMs(),
+          ),
+        };
+      }
+      const exit = await runExit(session.enableSource(sourceId, input));
+      if (Exit.isSuccess(exit)) {
+        return exit.value;
+      }
+      if (Exit.hasInterrupts(exit)) {
+        return { ok: false, sourceId, error: makeGraphChangedError('save_config') };
+      }
+      const fallbackToken =
+        input.token ??
+        (app.store.getSnapshot().localState
+          ? getSourceLocalToken(app.store.getSnapshot().localState!, sourceId)
+          : '');
+      const secrets = buildTokenSecrets(fallbackToken);
+      const detail = redactError(Cause.squash(exit.cause), secrets);
+      return {
+        ok: false,
+        sourceId,
+        error: app.store.makeError(
+          'ENABLE_SOURCE_FAILED',
+          { kind: 'raw', detail },
+          true,
+          nowMs(),
+          secrets,
+          detail,
+        ),
+      };
+    },
+
+    async disableSource(sourceId) {
+      if (disposed) {
+        return { ok: false, sourceId, error: makeGraphChangedError('save_config') };
+      }
+      const session = app.getSession();
+      if (!session) {
+        return {
+          ok: false,
+          sourceId,
+          error: app.store.makeError(
+            'INVALID_LIFECYCLE_STATE',
+            {
+              kind: 'invalid_lifecycle_state',
+              operation: 'save_config',
+              status: app.store.getSnapshot().graph.status,
+            },
+            true,
+            nowMs(),
+          ),
+        };
+      }
+      const exit = await runExit(session.disableSource(sourceId));
+      if (Exit.isSuccess(exit)) {
+        return exit.value;
+      }
+      if (Exit.hasInterrupts(exit)) {
+        return { ok: false, sourceId, error: makeGraphChangedError('save_config') };
+      }
+      const fallbackToken = app.store.getSnapshot().localState
+        ? getSourceLocalToken(app.store.getSnapshot().localState!, sourceId)
+        : '';
+      const secrets = buildTokenSecrets(fallbackToken);
+      const detail = redactError(Cause.squash(exit.cause), secrets);
+      return {
+        ok: false,
+        sourceId,
+        error: app.store.makeError(
+          'DISABLE_SOURCE_FAILED',
           { kind: 'raw', detail },
           true,
           nowMs(),

@@ -4,6 +4,7 @@ import * as Effect from 'effect/Effect';
 import * as Exit from 'effect/Exit';
 import type {
   GraphSharedConfigV3,
+  PropSlotBindingConfig,
   ReadwiseAdmissionRules,
   ReadwiseImportRules,
   ZoteroAdmissionRules,
@@ -13,9 +14,24 @@ import {
   MIN_POLL_INTERVAL_MINUTES,
   type PerGraphLocalState,
 } from '../config/local-config';
-import { validateAndResolveConfig, type ValidationIssue } from '../config/validator';
+import {
+  validateAndResolveConfig,
+  type ValidationIssue,
+} from '../config/validator';
 import { redactError } from '../dev/redact';
-import type { GraphSchemaCatalog, SourceId, UserFacingError } from '../domain/types';
+import {
+  SHARED_NODE_PROP_SLOTS,
+  SHARED_PROP_SLOTS,
+  getSourceNodePropSlots,
+  getSourcePropSlots,
+} from '../domain/schema-specs';
+import type {
+  GraphSchemaCatalog,
+  NodePropSlot,
+  PublicPropSlot,
+  SourceId,
+  UserFacingError,
+} from '../domain/types';
 import { SOURCE_ERROR_CODES, type ErrorDescriptor } from '../i18n/descriptors';
 import type { SupportedLocale } from '../i18n/locale';
 import { saveSharedConfig } from '../logseq/config-page-repo';
@@ -30,6 +46,14 @@ import {
 } from '../sources/types';
 import { buildTokenSecrets, mapSourceAuthDescriptor } from './write-session';
 
+export interface SourceSchemaBindingsInput {
+  readonly props?: Partial<Record<PublicPropSlot, PropSlotBindingConfig>>;
+  readonly multiClassDefaultTagIdents?: Partial<Record<NodePropSlot, string | undefined>>;
+  readonly propOptions?: {
+    readonly zoteroTags?: { readonly excludeAutoTags: boolean };
+  };
+}
+
 export interface SaveReadwiseSourceSettingsInput {
   readonly token?: string;
   readonly autoSyncEnabled?: boolean;
@@ -37,6 +61,7 @@ export interface SaveReadwiseSourceSettingsInput {
   readonly startupDelaySeconds?: number;
   readonly admission?: ReadwiseAdmissionRules;
   readonly importRules?: ReadwiseImportRules;
+  readonly schema?: SourceSchemaBindingsInput;
 }
 
 export interface SaveZoteroSourceSettingsInput {
@@ -45,11 +70,16 @@ export interface SaveZoteroSourceSettingsInput {
   readonly pollIntervalMinutes?: number;
   readonly startupDelaySeconds?: number;
   readonly admission?: ZoteroAdmissionRules;
+  readonly schema?: SourceSchemaBindingsInput;
 }
 
 export type SaveSourceSettingsInput =
   | SaveReadwiseSourceSettingsInput
   | SaveZoteroSourceSettingsInput;
+
+export type InitializeSourceSchemaInput = SaveSourceSettingsInput;
+
+export type EnableSourceInput = SaveSourceSettingsInput;
 
 export type SaveSchemaResult =
   | {
@@ -63,6 +93,20 @@ export type SaveSchemaResult =
       readonly issues?: readonly ValidationIssue[];
     };
 
+export type InitializeSourceSchemaResult =
+  | {
+      readonly ok: true;
+      readonly sourceId: SourceId;
+      readonly config: GraphSharedConfigV3;
+      readonly localState: PerGraphLocalState;
+    }
+  | {
+      readonly ok: false;
+      readonly sourceId: SourceId;
+      readonly error: UserFacingError;
+      readonly issues?: readonly ValidationIssue[];
+    };
+
 export type SaveSourceSettingsResult =
   | {
       readonly ok: true;
@@ -70,6 +114,36 @@ export type SaveSourceSettingsResult =
       readonly config: GraphSharedConfigV3;
       readonly localState: PerGraphLocalState;
       readonly verified: VerifyCredentialsResult | null;
+      readonly downgradedToDisabled?: 'empty_credentials' | 'invalid_credentials';
+      readonly credentialError?: UserFacingError;
+    }
+  | {
+      readonly ok: false;
+      readonly sourceId: SourceId;
+      readonly error: UserFacingError;
+      readonly issues?: readonly ValidationIssue[];
+    };
+
+export type EnableSourceResult =
+  | {
+      readonly ok: true;
+      readonly sourceId: SourceId;
+      readonly config: GraphSharedConfigV3;
+      readonly localState: PerGraphLocalState;
+      readonly verified: VerifyCredentialsResult;
+    }
+  | {
+      readonly ok: false;
+      readonly sourceId: SourceId;
+      readonly error: UserFacingError;
+      readonly issues?: readonly ValidationIssue[];
+    };
+
+export type DisableSourceResult =
+  | {
+      readonly ok: true;
+      readonly sourceId: SourceId;
+      readonly localState: PerGraphLocalState;
     }
   | {
       readonly ok: false;
@@ -109,7 +183,226 @@ export function clampStartupDelaySeconds(seconds: number): number {
   return Math.max(0, Math.floor(seconds));
 }
 
-export interface SchemaSavePipelineParams {
+export function mergeSharedSchemaIntoConfig(
+  base: GraphSharedConfigV3,
+  nextShared: GraphSharedConfigV3,
+): GraphSharedConfigV3 {
+  const props: Record<PublicPropSlot, PropSlotBindingConfig> = {
+    ...base.bindings.props,
+  };
+  for (const slot of SHARED_PROP_SLOTS) {
+    props[slot] = nextShared.bindings.props[slot];
+  }
+
+  const multiClassDefaultTagIdents: Partial<Record<NodePropSlot, string>> = {
+    ...base.bindings.multiClassDefaultTagIdents,
+  };
+  for (const slot of SHARED_NODE_PROP_SLOTS) {
+    const nextValue = nextShared.bindings.multiClassDefaultTagIdents[slot];
+    if (nextValue !== undefined && nextValue.trim().length > 0) {
+      multiClassDefaultTagIdents[slot] = nextValue;
+    } else {
+      delete multiClassDefaultTagIdents[slot];
+    }
+  }
+
+  return {
+    ...base,
+    titleSanitization: nextShared.titleSanitization,
+    bindings: {
+      tags: nextShared.bindings.tags,
+      props,
+      multiClassDefaultTagIdents,
+      propOptions: {
+        ...base.bindings.propOptions,
+        author: nextShared.bindings.propOptions.author,
+      },
+    },
+  };
+}
+
+export function mergeSourceDraftIntoConfig(
+  base: GraphSharedConfigV3,
+  sourceId: SourceId,
+  input: SaveSourceSettingsInput,
+): GraphSharedConfigV3 {
+  const props: Record<PublicPropSlot, PropSlotBindingConfig> = {
+    ...base.bindings.props,
+  };
+  if (input.schema?.props !== undefined) {
+    for (const slot of getSourcePropSlots(sourceId)) {
+      const nextSlot = input.schema.props[slot];
+      if (nextSlot === undefined) {
+        continue;
+      }
+      const prevSlot = base.bindings.props[slot];
+      if (
+        prevSlot.target.mode === 'default' &&
+        nextSlot.target.mode === 'default' &&
+        prevSlot.target.defaultKey === nextSlot.target.defaultKey &&
+        nextSlot.target.resolvedIdent === undefined &&
+        prevSlot.target.resolvedIdent !== undefined
+      ) {
+        props[slot] = {
+          ...nextSlot,
+          target: {
+            mode: 'default',
+            defaultKey: nextSlot.target.defaultKey,
+            resolvedIdent: prevSlot.target.resolvedIdent,
+          },
+        };
+      } else {
+        props[slot] = nextSlot;
+      }
+    }
+  }
+
+  const multiClassDefaultTagIdents: Partial<Record<NodePropSlot, string>> = {
+    ...base.bindings.multiClassDefaultTagIdents,
+  };
+  if (input.schema?.multiClassDefaultTagIdents !== undefined) {
+    for (const slot of getSourceNodePropSlots(sourceId)) {
+      if (!(slot in input.schema.multiClassDefaultTagIdents)) {
+        continue;
+      }
+      const nextValue = input.schema.multiClassDefaultTagIdents[slot];
+      if (nextValue !== undefined && nextValue.trim().length > 0) {
+        multiClassDefaultTagIdents[slot] = nextValue;
+      } else {
+        delete multiClassDefaultTagIdents[slot];
+      }
+    }
+  }
+
+  const propOptions =
+    sourceId === 'zotero' && input.schema?.propOptions?.zoteroTags !== undefined
+      ? {
+          ...base.bindings.propOptions,
+          zoteroTags: input.schema.propOptions.zoteroTags,
+        }
+      : base.bindings.propOptions;
+
+  let sources = base.sources;
+  if (sourceId === 'readwise-reader') {
+    const rwInput = input as SaveReadwiseSourceSettingsInput;
+    if (rwInput.admission !== undefined || rwInput.importRules !== undefined) {
+      sources = {
+        ...base.sources,
+        'readwise-reader': {
+          admission: rwInput.admission ?? base.sources['readwise-reader'].admission,
+          importRules: rwInput.importRules ?? base.sources['readwise-reader'].importRules,
+        },
+      };
+    }
+  } else {
+    const zInput = input as SaveZoteroSourceSettingsInput;
+    if (zInput.admission !== undefined) {
+      sources = {
+        ...base.sources,
+        zotero: {
+          admission: zInput.admission,
+        },
+      };
+    }
+  }
+
+  return {
+    ...base,
+    sources,
+    bindings: {
+      ...base.bindings,
+      props,
+      multiClassDefaultTagIdents,
+      propOptions,
+    },
+  };
+}
+
+function isSamePropSlotBinding(
+  a: PropSlotBindingConfig,
+  b: PropSlotBindingConfig,
+): boolean {
+  if (a.enabled !== b.enabled || a.target.mode !== b.target.mode) {
+    return false;
+  }
+  if (a.target.mode === 'existing' && b.target.mode === 'existing') {
+    return a.target.ident === b.target.ident;
+  }
+  if (a.target.mode === 'default' && b.target.mode === 'default') {
+    return (
+      a.target.defaultKey === b.target.defaultKey &&
+      a.target.resolvedIdent === b.target.resolvedIdent
+    );
+  }
+  return false;
+}
+
+export function computeAllowedPendingDefaultPropSlots(
+  persisted: GraphSharedConfigV3,
+  draft: GraphSharedConfigV3,
+  sourceId: SourceId,
+): ReadonlySet<PublicPropSlot> {
+  const allowed = new Set<PublicPropSlot>();
+  for (const slot of getSourcePropSlots(sourceId)) {
+    const prev = persisted.bindings.props[slot];
+    const next = draft.bindings.props[slot];
+    if (!next.enabled || next.target.mode !== 'default') {
+      continue;
+    }
+    const newlyEnabled = !prev.enabled;
+    const reboundTarget =
+      prev.target.mode !== 'default' ||
+      prev.target.defaultKey !== next.target.defaultKey ||
+      (prev.target.resolvedIdent !== undefined &&
+        next.target.resolvedIdent !== undefined &&
+        prev.target.resolvedIdent !== next.target.resolvedIdent);
+    if (newlyEnabled || reboundTarget) {
+      allowed.add(slot);
+    }
+  }
+  return allowed;
+}
+
+export function hasSourcePropBindingChanges(
+  persisted: GraphSharedConfigV3,
+  draft: GraphSharedConfigV3,
+  sourceId: SourceId,
+): boolean {
+  for (const slot of getSourcePropSlots(sourceId)) {
+    if (!isSamePropSlotBinding(persisted.bindings.props[slot], draft.bindings.props[slot])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasSourceSharedConfigChanges(
+  persisted: GraphSharedConfigV3,
+  draft: GraphSharedConfigV3,
+  sourceId: SourceId,
+): boolean {
+  if (hasSourcePropBindingChanges(persisted, draft, sourceId)) {
+    return true;
+  }
+  for (const slot of getSourceNodePropSlots(sourceId)) {
+    if (
+      persisted.bindings.multiClassDefaultTagIdents[slot] !==
+      draft.bindings.multiClassDefaultTagIdents[slot]
+    ) {
+      return true;
+    }
+  }
+  if (
+    sourceId === 'zotero' &&
+    persisted.bindings.propOptions.zoteroTags.excludeAutoTags !==
+      draft.bindings.propOptions.zoteroTags.excludeAutoTags
+  ) {
+    return true;
+  }
+  return JSON.stringify(persisted.sources[sourceId]) !== JSON.stringify(draft.sources[sourceId]);
+}
+
+export interface SharedSchemaSavePipelineParams {
   readonly mode: 'initialize' | 'save_config';
   readonly draftConfig: GraphSharedConfigV3;
   readonly existingConfigPageUuid: string | null;
@@ -132,8 +425,8 @@ export type SchemaSavePipelineResult =
       readonly issues?: readonly ValidationIssue[];
     };
 
-export function executeSchemaSavePipeline(
-  params: SchemaSavePipelineParams,
+export function executeSharedSchemaSavePipeline(
+  params: SharedSchemaSavePipelineParams,
 ): Effect.Effect<SchemaSavePipelineResult, never, LogseqSdk> {
   return Effect.gen(function* () {
     const provisionFailure = (error: unknown): Effect.Effect<SchemaSavePipelineResult> =>
@@ -165,6 +458,7 @@ export function executeSchemaSavePipeline(
     params.onSchemaCatalogLoaded(catalog);
 
     const validation = validateAndResolveConfig(params.draftConfig, catalog, {
+      scope: { kind: 'shared' },
       allowPendingDefaults: true,
       allowMultiClassFallback: false,
     });
@@ -185,7 +479,9 @@ export function executeSchemaSavePipeline(
 
     const provisionExit = yield* Effect.exit(
       Effect.gen(function* () {
-        const provisioned = yield* provisionSchemaAndMounts(params.draftConfig, catalog);
+        const provisioned = yield* provisionSchemaAndMounts(params.draftConfig, catalog, {
+          kind: 'shared',
+        });
         const nowMs = yield* Clock.currentTimeMillis;
         const configToSave: GraphSharedConfigV3 = {
           ...provisioned.updatedConfig,
@@ -219,105 +515,205 @@ export function executeSchemaSavePipeline(
   });
 }
 
-export interface SourceSavePersistResult {
-  readonly config: GraphSharedConfigV3;
-  readonly localState: PerGraphLocalState;
-}
-
-export interface SourceSavePipelineParams {
+export interface SourceSchemaSavePipelineParams {
   readonly sourceId: SourceId;
-  readonly sourceAdapter: Pick<SourceAdapter, 'verifyCredentials'> | undefined;
-  readonly verifyCredentials: boolean;
-  readonly credentials: SourceCredentials;
-  readonly persist: (
-    verified: VerifyCredentialsResult | null,
-  ) => Effect.Effect<SourceSavePersistResult, unknown, LogseqSdk>;
+  readonly mode: 'initialize' | 'save_config';
+  readonly draftConfig: GraphSharedConfigV3;
+  readonly existingConfigPageUuid: string;
+  readonly locale: SupportedLocale;
+  readonly catalog?: GraphSchemaCatalog;
+  readonly allowPendingDefaults: boolean;
+  readonly allowedPendingDefaultPropSlots?: ReadonlySet<PublicPropSlot>;
+  readonly onSchemaCatalogLoaded: (catalog: GraphSchemaCatalog) => void;
   readonly makeError: MakeUserErrorFn;
 }
 
-export type SourceSavePipelineResult =
+export type SourceSchemaSavePipelineResult =
   | {
       readonly ok: true;
       readonly config: GraphSharedConfigV3;
-      readonly localState: PerGraphLocalState;
-      readonly verified: VerifyCredentialsResult | null;
+      readonly configPageUuid: string;
+      readonly schemaCatalog: GraphSchemaCatalog;
     }
   | {
       readonly ok: false;
-      readonly stage: 'auth' | 'persist';
+      readonly stage: 'shared_validation' | 'source_validation' | 'provision';
+      readonly schemaCatalog?: GraphSchemaCatalog;
+      readonly error: UserFacingError;
+      readonly issues?: readonly ValidationIssue[];
+    };
+
+export function executeSourceSchemaSavePipeline(
+  params: SourceSchemaSavePipelineParams,
+): Effect.Effect<SourceSchemaSavePipelineResult, never, LogseqSdk> {
+  return Effect.gen(function* () {
+    const provisionFailure = (error: unknown): Effect.Effect<SourceSchemaSavePipelineResult> =>
+      Effect.map(Clock.currentTimeMillis, (nowMs) => {
+        const detail = redactError(error);
+        return {
+          ok: false as const,
+          stage: 'provision' as const,
+          error: params.makeError(
+            params.mode === 'initialize' ? 'INIT_PROVISION_FAILED' : 'SAVE_SOURCE_SETTINGS_FAILED',
+            { kind: 'raw', detail },
+            true,
+            nowMs,
+            [],
+            detail,
+          ),
+        };
+      });
+
+    let catalog = params.catalog;
+    if (catalog === undefined) {
+      const catalogExit = yield* Effect.exit(loadSchemaCatalog());
+      if (Exit.isFailure(catalogExit)) {
+        if (Exit.hasInterrupts(catalogExit)) {
+          return yield* Effect.interrupt;
+        }
+        return yield* provisionFailure(Cause.squash(catalogExit.cause));
+      }
+      catalog = catalogExit.value;
+      params.onSchemaCatalogLoaded(catalog);
+    }
+
+    const sharedValidation = validateAndResolveConfig(params.draftConfig, catalog, {
+      scope: { kind: 'shared' },
+      allowPendingDefaults: false,
+      allowMultiClassFallback: true,
+    });
+    if (!sharedValidation.ok) {
+      const nowMs = yield* Clock.currentTimeMillis;
+      return {
+        ok: false as const,
+        stage: 'shared_validation' as const,
+        schemaCatalog: catalog,
+        error: params.makeError(
+          'INVALID_CONFIG_BINDINGS',
+          { kind: 'config_bindings_invalid', issues: sharedValidation.issues },
+          true,
+          nowMs,
+        ),
+        issues: sharedValidation.issues,
+      };
+    }
+
+    const sourceValidation = validateAndResolveConfig(params.draftConfig, catalog, {
+      scope: { kind: 'source_only', sourceId: params.sourceId },
+      allowPendingDefaults: params.allowPendingDefaults,
+      allowMultiClassFallback: false,
+      ...(params.allowedPendingDefaultPropSlots !== undefined
+        ? { allowedPendingDefaultPropSlots: params.allowedPendingDefaultPropSlots }
+        : {}),
+    });
+    if (!sourceValidation.ok) {
+      const nowMs = yield* Clock.currentTimeMillis;
+      return {
+        ok: false as const,
+        stage: 'source_validation' as const,
+        schemaCatalog: catalog,
+        error: params.makeError(
+          SOURCE_ERROR_CODES.sourceSchemaInvalid,
+          {
+            kind: 'source_schema_invalid',
+            sourceId: params.sourceId,
+            issues: sourceValidation.issues,
+          },
+          true,
+          nowMs,
+        ),
+        issues: sourceValidation.issues,
+      };
+    }
+
+    const liveCatalog = catalog;
+    const provisionExit = yield* Effect.exit(
+      Effect.gen(function* () {
+        const provisioned = yield* provisionSchemaAndMounts(params.draftConfig, liveCatalog, {
+          kind: 'source',
+          sourceId: params.sourceId,
+        });
+        const nowMs = yield* Clock.currentTimeMillis;
+        const configToSave: GraphSharedConfigV3 = {
+          ...provisioned.updatedConfig,
+          updatedAt: new Date(nowMs).toISOString(),
+        };
+        const saved = yield* saveSharedConfig(configToSave, params.existingConfigPageUuid, {
+          locale: params.locale,
+        });
+        const refreshedCatalog = yield* loadSchemaCatalog();
+        return {
+          config: configToSave,
+          configPageUuid: saved.pageUuid,
+          schemaCatalog: refreshedCatalog,
+        };
+      }),
+    );
+
+    if (Exit.isFailure(provisionExit)) {
+      if (Exit.hasInterrupts(provisionExit)) {
+        return yield* Effect.interrupt;
+      }
+      return yield* provisionFailure(Cause.squash(provisionExit.cause));
+    }
+
+    return {
+      ok: true as const,
+      ...provisionExit.value,
+    };
+  });
+}
+
+export type VerifySourceCredentialsOutcome =
+  | { readonly ok: true; readonly verified: VerifyCredentialsResult }
+  | {
+      readonly ok: false;
       readonly isAuthFailure: boolean;
       readonly error: UserFacingError;
     };
 
-export function executeSourceSavePipeline(
-  params: SourceSavePipelineParams,
-): Effect.Effect<SourceSavePipelineResult, never, LogseqSdk> {
+export function verifySourceCredentialsWithError(params: {
+  readonly sourceId: SourceId;
+  readonly sourceAdapter: Pick<SourceAdapter, 'verifyCredentials'> | undefined;
+  readonly credentials: SourceCredentials;
+  readonly makeError: MakeUserErrorFn;
+}): Effect.Effect<VerifySourceCredentialsOutcome> {
   return Effect.gen(function* () {
     const secrets = buildTokenSecrets(params.credentials.token);
-    let verified: VerifyCredentialsResult | null = null;
-
-    if (params.verifyCredentials) {
-      if (!params.sourceAdapter) {
-        const nowMs = yield* Clock.currentTimeMillis;
-        return {
-          ok: false as const,
-          stage: 'auth' as const,
-          isAuthFailure: false,
-          error: params.makeError(
-            SOURCE_ERROR_CODES.sourceNotConfigured,
-            { kind: 'source_not_configured', sourceId: params.sourceId },
-            true,
-            nowMs,
-            secrets,
-          ),
-        };
-      }
-
-      const authExit = yield* Effect.exit(
-        params.sourceAdapter.verifyCredentials(params.credentials),
-      );
-      if (Exit.isFailure(authExit)) {
-        if (Exit.hasInterrupts(authExit)) {
-          return yield* Effect.interrupt;
-        }
-        const error = Cause.squash(authExit.cause);
-        const isAuthFailure = error instanceof SourceAuthError;
-        const detail = redactError(error, secrets);
-        const nowMs = yield* Clock.currentTimeMillis;
-        return {
-          ok: false as const,
-          stage: 'auth' as const,
-          isAuthFailure,
-          error: params.makeError(
-            isAuthFailure ? error.code : 'TOKEN_VERIFY_FAILED',
-            isAuthFailure
-              ? mapSourceAuthDescriptor(params.sourceId, error)
-              : { kind: 'raw', detail },
-            true,
-            nowMs,
-            secrets,
-            detail,
-          ),
-        };
-      }
-      verified = authExit.value;
+    if (!params.sourceAdapter) {
+      const nowMs = yield* Clock.currentTimeMillis;
+      return {
+        ok: false as const,
+        isAuthFailure: false,
+        error: params.makeError(
+          SOURCE_ERROR_CODES.sourceNotConfigured,
+          { kind: 'source_not_configured', sourceId: params.sourceId },
+          true,
+          nowMs,
+          secrets,
+        ),
+      };
     }
 
-    const persistExit = yield* Effect.exit(params.persist(verified));
-    if (Exit.isFailure(persistExit)) {
-      if (Exit.hasInterrupts(persistExit)) {
+    const authExit = yield* Effect.exit(
+      params.sourceAdapter.verifyCredentials(params.credentials),
+    );
+    if (Exit.isFailure(authExit)) {
+      if (Exit.hasInterrupts(authExit)) {
         return yield* Effect.interrupt;
       }
-      const error = Cause.squash(persistExit.cause);
+      const error = Cause.squash(authExit.cause);
+      const isAuthFailure = error instanceof SourceAuthError;
       const detail = redactError(error, secrets);
       const nowMs = yield* Clock.currentTimeMillis;
       return {
         ok: false as const,
-        stage: 'persist' as const,
-        isAuthFailure: false,
+        isAuthFailure,
         error: params.makeError(
-          'SAVE_SOURCE_SETTINGS_FAILED',
-          { kind: 'raw', detail },
+          isAuthFailure ? error.code : 'TOKEN_VERIFY_FAILED',
+          isAuthFailure
+            ? mapSourceAuthDescriptor(params.sourceId, error)
+            : { kind: 'raw', detail },
           true,
           nowMs,
           secrets,
@@ -328,9 +724,7 @@ export function executeSourceSavePipeline(
 
     return {
       ok: true as const,
-      config: persistExit.value.config,
-      localState: persistExit.value.localState,
-      verified,
+      verified: authExit.value,
     };
   });
 }

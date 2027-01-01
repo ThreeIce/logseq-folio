@@ -105,7 +105,7 @@ export interface ZoteroKeyInfo {
 
 export const ReadwiseLocalStateSchema = Schema.Struct({
   accessToken: Schema.String,
-  connected: Schema.Boolean,
+  enabled: Schema.Boolean,
   autoSyncEnabled: Schema.Boolean,
   pollIntervalMinutes: PollIntervalMinutesSchema,
   startupDelaySeconds: StartupDelaySecondsSchema,
@@ -114,7 +114,7 @@ export const ReadwiseLocalStateSchema = Schema.Struct({
 
 export interface ReadwiseLocalState {
   readonly accessToken: string;
-  readonly connected: boolean;
+  readonly enabled: boolean;
   readonly autoSyncEnabled: boolean;
   readonly pollIntervalMinutes: number;
   readonly startupDelaySeconds: number;
@@ -124,7 +124,7 @@ export interface ReadwiseLocalState {
 export const ZoteroLocalStateSchema = Schema.Struct({
   apiKey: Schema.String,
   keyInfo: Schema.NullOr(ZoteroKeyInfoSchema),
-  connected: Schema.Boolean,
+  enabled: Schema.Boolean,
   autoSyncEnabled: Schema.Boolean,
   pollIntervalMinutes: PollIntervalMinutesSchema,
   startupDelaySeconds: StartupDelaySecondsSchema,
@@ -134,7 +134,7 @@ export const ZoteroLocalStateSchema = Schema.Struct({
 export interface ZoteroLocalState {
   readonly apiKey: string;
   readonly keyInfo: ZoteroKeyInfo | null;
-  readonly connected: boolean;
+  readonly enabled: boolean;
   readonly autoSyncEnabled: boolean;
   readonly pollIntervalMinutes: number;
   readonly startupDelaySeconds: number;
@@ -211,7 +211,7 @@ export function createDefaultZoteroCursor(): ZoteroCursorState {
 export function createDefaultReadwiseLocalState(): ReadwiseLocalState {
   return {
     accessToken: '',
-    connected: false,
+    enabled: false,
     autoSyncEnabled: false,
     pollIntervalMinutes: DEFAULT_POLL_INTERVAL_MINUTES,
     startupDelaySeconds: DEFAULT_STARTUP_DELAY_SECONDS,
@@ -223,7 +223,7 @@ export function createDefaultZoteroLocalState(): ZoteroLocalState {
   return {
     apiKey: '',
     keyInfo: null,
-    connected: false,
+    enabled: false,
     autoSyncEnabled: false,
     pollIntervalMinutes: DEFAULT_POLL_INTERVAL_MINUTES,
     startupDelaySeconds: DEFAULT_STARTUP_DELAY_SECONDS,
@@ -290,10 +290,10 @@ function parseReadwiseLocalState(raw: unknown): ReadwiseLocalState {
   }
   return {
     accessToken: decodeOrDefault(decodeStringOption, raw.accessToken, defaults.accessToken),
-    connected:
+    enabled:
       typeof raw.enabled === 'boolean'
         ? raw.enabled
-        : decodeOrDefault(decodeBooleanOption, raw.connected, defaults.connected),
+        : decodeOrDefault(decodeBooleanOption, raw.connected, defaults.enabled),
     autoSyncEnabled: decodeOrDefault(
       decodeBooleanOption,
       raw.autoSyncEnabled,
@@ -321,10 +321,10 @@ function parseZoteroLocalState(raw: unknown): ZoteroLocalState {
   return {
     apiKey: decodeOrDefault(decodeStringOption, raw.apiKey, defaults.apiKey),
     keyInfo: parseZoteroKeyInfo(raw.keyInfo),
-    connected:
+    enabled:
       typeof raw.enabled === 'boolean'
         ? raw.enabled
-        : decodeOrDefault(decodeBooleanOption, raw.connected, defaults.connected),
+        : decodeOrDefault(decodeBooleanOption, raw.connected, defaults.enabled),
     autoSyncEnabled: decodeOrDefault(
       decodeBooleanOption,
       raw.autoSyncEnabled,

@@ -9,6 +9,10 @@ import { createInitialCatalogState, projectCatalogView } from '../catalog/catalo
 import type { CatalogSnapshotView } from '../catalog/types';
 import type { GraphSharedConfigV3 } from '../config/graph-config';
 import type { PerGraphLocalState } from '../config/local-config';
+import {
+  evaluateSourceSchemaReadiness,
+  type SourceSchemaReadinessMap,
+} from '../config/validator';
 import { redactText } from '../dev/redact';
 import {
   SOURCE_IDS,
@@ -58,6 +62,7 @@ export interface ControllerSnapshot {
   readonly configPageUuid: string | null;
   readonly localState: PerGraphLocalState | null;
   readonly schemaCatalog: GraphSchemaCatalog | null;
+  readonly sourceSchemaReadiness: SourceSchemaReadinessMap;
   readonly catalogs: Readonly<Record<SourceId, CatalogSnapshotView>>;
   readonly uiSurface: UiSurfaceState;
   readonly activeMainOp: ActiveMainOperation | null;
@@ -120,6 +125,16 @@ function createInitialSourcesMap(): Readonly<Record<SourceId, SourceLifecycleSta
   return map;
 }
 
+function deriveSourceSchemaReadinessMap(
+  graphConfig: GraphSharedConfigV3 | null,
+  schemaCatalog: GraphSchemaCatalog | null,
+): SourceSchemaReadinessMap {
+  return {
+    'readwise-reader': evaluateSourceSchemaReadiness('readwise-reader', graphConfig, schemaCatalog),
+    zotero: evaluateSourceSchemaReadiness('zotero', graphConfig, schemaCatalog),
+  };
+}
+
 export function createEmptyCatalogsMap(): Readonly<Record<SourceId, CatalogSnapshotView>> {
   const map = {} as Record<SourceId, CatalogSnapshotView>;
   for (const sourceId of SOURCE_IDS) {
@@ -142,6 +157,7 @@ export function makeSessionStore(
       configPageUuid: null,
       localState: null,
       schemaCatalog: null,
+      sourceSchemaReadiness: deriveSourceSchemaReadinessMap(null, null),
       catalogs: createEmptyCatalogsMap(),
       uiSurface: { kind: 'closed' },
       activeMainOp: null,
@@ -160,7 +176,18 @@ export function makeSessionStore(
       if (disposed) {
         return currentSnapshot;
       }
-      const next = updater(currentSnapshot);
+      const rawNext = updater(currentSnapshot);
+      const next =
+        rawNext.graphConfig !== currentSnapshot.graphConfig ||
+        rawNext.schemaCatalog !== currentSnapshot.schemaCatalog
+          ? {
+              ...rawNext,
+              sourceSchemaReadiness: deriveSourceSchemaReadinessMap(
+                rawNext.graphConfig,
+                rawNext.schemaCatalog,
+              ),
+            }
+          : rawNext;
       currentSnapshot = next;
       Effect.runSync(SubscriptionRef.set(snapshotRef, next));
       for (const listener of listeners) {

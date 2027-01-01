@@ -35,20 +35,54 @@ function emptyCatalog(): GraphSchemaCatalog {
 }
 
 describe('schema-manager', () => {
-  it('creates missing internal props, deduplicated default public props (with A1 rename + hide-empty-value), 3 flat default tags, 0 extends, and mounts', async () => {
+  it('creates missing internal props, deduplicated default public props (with A1 rename + hide-empty-value), 3 flat default tags, 0 extends, and mounts across shared and source scopes', async () => {
     let nextId = 100;
     const propIdentById = new Map<number, string>();
-    const upsertProperty = vi.fn(async (key: string) => {
+    const createdProps = new Map<string, SnapshotPropertySchema>();
+    const createdTags = new Map<string, SnapshotTagSchema>();
+    const upsertProperty = vi.fn(async (key: string, opts?: { type?: string; cardinality?: 'one' | 'many'; hide?: boolean }) => {
       nextId += 1;
       const ident = `:plugin.property.logseq-folio/${key}`;
       propIdentById.set(nextId, ident);
+      createdProps.set(ident, {
+        entityId: nextId,
+        uuid: `uuid-${key}`,
+        ident,
+        title: key,
+        type: opts?.type ?? 'default',
+        cardinality: opts?.cardinality ?? 'one',
+        hide: opts?.hide ?? false,
+        classes: [],
+      });
       return { id: nextId, ident, uuid: `uuid-${key}` };
     });
     const updateBlock = vi.fn<(...args: unknown[]) => Promise<void>>(async () => undefined);
-    const upsertBlockProperty = vi.fn<(...args: unknown[]) => Promise<void>>(async () => undefined);
+    const upsertBlockProperty = vi.fn<(...args: unknown[]) => Promise<void>>(async (id, prop, val) => {
+      if (prop === ':logseq.property.class/properties' && Array.isArray(val)) {
+        for (const tag of createdTags.values()) {
+          if (tag.entityId === id) {
+            createdTags.set(tag.ident, {
+              ...tag,
+              propertyIdents: (val as number[])
+                .map((pid) => propIdentById.get(pid))
+                .filter((ident): ident is string => ident !== undefined),
+            });
+          }
+        }
+      }
+    });
     const createTag = vi.fn(async (name: string) => {
       nextId += 1;
-      return { id: nextId, uuid: `tag-uuid-${name}`, ident: `:plugin.class.logseq-folio/${name}`, title: name };
+      const ident = `:plugin.class.logseq-folio/${name}`;
+      createdTags.set(ident, {
+        entityId: nextId,
+        uuid: `tag-uuid-${name}`,
+        ident,
+        title: name,
+        extendsIdents: [],
+        propertyIdents: [],
+      });
+      return { id: nextId, uuid: `tag-uuid-${name}`, ident, title: name };
     });
     const addTagExtends = vi.fn<(...args: unknown[]) => Promise<void>>(async () => undefined);
     const addTagProperty = vi.fn<(...args: unknown[]) => Promise<void>>(async () => undefined);
@@ -67,9 +101,27 @@ describe('schema-manager', () => {
     } as unknown as ILSPluginUser;
 
     const config: GraphSharedConfigV3 = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
+    const liveCatalog = (): GraphSchemaCatalog => ({
+      propertiesByIdent: new Map(createdProps),
+      tagsByIdent: new Map(createdTags),
+    });
 
+    const sharedResult = await runEffect(
+      provisionSchemaAndMounts(config, liveCatalog(), { kind: 'shared' }),
+      LogseqSdk.layer(sdk),
+    );
+    const rwResult = await runEffect(
+      provisionSchemaAndMounts(sharedResult.updatedConfig, liveCatalog(), {
+        kind: 'source',
+        sourceId: 'readwise-reader',
+      }),
+      LogseqSdk.layer(sdk),
+    );
     const result = await runEffect(
-      provisionSchemaAndMounts(config, emptyCatalog()),
+      provisionSchemaAndMounts(rwResult.updatedConfig, liveCatalog(), {
+        kind: 'source',
+        sourceId: 'zotero',
+      }),
       LogseqSdk.layer(sdk),
     );
 
@@ -99,31 +151,21 @@ describe('schema-manager', () => {
     expect(addTagExtends).not.toHaveBeenCalled();
     expect(addTagProperty).not.toHaveBeenCalled();
 
-    const classPropCalls = upsertBlockProperty.mock.calls.filter(
-      (c) => c[1] === ':logseq.property.class/properties',
-    );
-    expect(classPropCalls).toHaveLength(3);
-    const createdTagIds = createTag.mock.results.map(async (r) => (await r.value).id);
-    const resolvedTagIds = await Promise.all(createdTagIds);
-    expect(classPropCalls.map((c) => c[0])).toEqual(resolvedTagIds);
-    for (const call of classPropCalls) {
-      expect(call[3]).toEqual({ entityId: true, reset: true });
-    }
-
-    const mountedIdents = classPropCalls.flatMap((c) =>
-      (c[2] as number[]).map((id) => propIdentById.get(id)),
-    );
+    const refMounted = createdTags.get(TAG_SPECS.reference.defaultIdent)!.propertyIdents;
+    const dnMounted = createdTags.get(TAG_SPECS.documentNote.defaultIdent)!.propertyIdents;
+    const hlMounted = createdTags.get(TAG_SPECS.highlight.defaultIdent)!.propertyIdents;
+    const allMounted = [...refMounted, ...dnMounted, ...hlMounted];
     for (const internalSpec of Object.values(INTERNAL_PROPS)) {
-      expect(mountedIdents).not.toContain(internalSpec.ident);
+      expect(allMounted).not.toContain(internalSpec.ident);
     }
     expect(
-      mountedIdents.filter((ident) => ident === DEFAULT_PROP_TARGETS['zotero-url'].ident),
+      allMounted.filter((ident) => ident === DEFAULT_PROP_TARGETS['zotero-url'].ident),
     ).toHaveLength(3);
     expect(
-      mountedIdents.filter((ident) => ident === DEFAULT_PROP_TARGETS['reader-url'].ident),
+      allMounted.filter((ident) => ident === DEFAULT_PROP_TARGETS['reader-url'].ident),
     ).toHaveLength(2);
     expect(
-      mountedIdents.filter((ident) => ident === DEFAULT_PROP_TARGETS.tags.ident),
+      allMounted.filter((ident) => ident === DEFAULT_PROP_TARGETS.tags.ident),
     ).toHaveLength(2);
     expect(result.updatedConfig.bindings.props.readwiseTags).toEqual({
       enabled: true,
@@ -141,24 +183,57 @@ describe('schema-manager', () => {
         resolvedIdent: DEFAULT_PROP_TARGETS.tags.ident,
       },
     });
-    expect(result.createdCount).toBe(5 + 14 + 3);
-    expect(result.writeCalls).toBe(5 + 14 * 3 + 3 + 3);
+    expect(sharedResult.createdCount + rwResult.createdCount + result.createdCount).toBe(5 + 14 + 3);
   });
 
   it('deduplicates by target.defaultKey so unused collections is not created when zoteroCollections targets tags', async () => {
     let nextId = 300;
     const propIdentById = new Map<number, string>();
-    const upsertProperty = vi.fn(async (key: string) => {
+    const createdProps = new Map<string, SnapshotPropertySchema>();
+    const createdTags = new Map<string, SnapshotTagSchema>();
+    const upsertProperty = vi.fn(async (key: string, opts?: { type?: string; cardinality?: 'one' | 'many'; hide?: boolean }) => {
       nextId += 1;
       const ident = `:plugin.property.logseq-folio/${key}`;
       propIdentById.set(nextId, ident);
+      createdProps.set(ident, {
+        entityId: nextId,
+        uuid: `uuid-${key}`,
+        ident,
+        title: key,
+        type: opts?.type ?? 'default',
+        cardinality: opts?.cardinality ?? 'one',
+        hide: opts?.hide ?? false,
+        classes: [],
+      });
       return { id: nextId, ident, uuid: `uuid-${key}` };
     });
     const updateBlock = vi.fn(async () => undefined);
-    const upsertBlockProperty = vi.fn<(...args: unknown[]) => Promise<void>>(async () => undefined);
+    const upsertBlockProperty = vi.fn<(...args: unknown[]) => Promise<void>>(async (id, prop, val) => {
+      if (prop === ':logseq.property.class/properties' && Array.isArray(val)) {
+        for (const tag of createdTags.values()) {
+          if (tag.entityId === id) {
+            createdTags.set(tag.ident, {
+              ...tag,
+              propertyIdents: (val as number[])
+                .map((pid) => propIdentById.get(pid))
+                .filter((ident): ident is string => ident !== undefined),
+            });
+          }
+        }
+      }
+    });
     const createTag = vi.fn(async (name: string) => {
       nextId += 1;
-      return { id: nextId, uuid: `tag-uuid-${name}`, ident: `:plugin.class.logseq-folio/${name}`, title: name };
+      const ident = `:plugin.class.logseq-folio/${name}`;
+      createdTags.set(ident, {
+        entityId: nextId,
+        uuid: `tag-uuid-${name}`,
+        ident,
+        title: name,
+        extendsIdents: [],
+        propertyIdents: [],
+      });
+      return { id: nextId, uuid: `tag-uuid-${name}`, ident, title: name };
     });
     const addTagProperty = vi.fn<(tag: string | number, prop: string | number) => Promise<void>>(
       async () => undefined,
@@ -189,9 +264,20 @@ describe('schema-manager', () => {
         },
       },
     };
+    const liveCatalog = (): GraphSchemaCatalog => ({
+      propertiesByIdent: new Map(createdProps),
+      tagsByIdent: new Map(createdTags),
+    });
 
+    const sharedRes = await runEffect(
+      provisionSchemaAndMounts(config, liveCatalog(), { kind: 'shared' }),
+      LogseqSdk.layer(sdk),
+    );
     const result = await runEffect(
-      provisionSchemaAndMounts(config, emptyCatalog()),
+      provisionSchemaAndMounts(sharedRes.updatedConfig, liveCatalog(), {
+        kind: 'source',
+        sourceId: 'zotero',
+      }),
       LogseqSdk.layer(sdk),
     );
     const upsertedKeys = upsertProperty.mock.calls.map((c) => c[0]);
@@ -206,15 +292,13 @@ describe('schema-manager', () => {
       },
     });
     expect(addTagProperty).not.toHaveBeenCalled();
-    const classPropCalls = upsertBlockProperty.mock.calls.filter(
-      (c) => c[1] === ':logseq.property.class/properties',
-    );
-    expect(classPropCalls).toHaveLength(3);
-    const mountedIdents = classPropCalls.flatMap((c) =>
-      (c[2] as number[]).map((id) => propIdentById.get(id)),
-    );
+    const allMounted = [
+      ...createdTags.get(TAG_SPECS.reference.defaultIdent)!.propertyIdents,
+      ...createdTags.get(TAG_SPECS.documentNote.defaultIdent)!.propertyIdents,
+      ...createdTags.get(TAG_SPECS.highlight.defaultIdent)!.propertyIdents,
+    ];
     expect(
-      mountedIdents.filter((ident) => ident === DEFAULT_PROP_TARGETS.tags.ident),
+      allMounted.filter((ident) => ident === DEFAULT_PROP_TARGETS.tags.ident),
     ).toHaveLength(2);
   });
 
@@ -359,10 +443,14 @@ describe('schema-manager', () => {
     } as unknown as ILSPluginUser;
 
     const result = await runEffect(
-      provisionSchemaAndMounts(config, {
-        propertiesByIdent,
-        tagsByIdent,
-      }),
+      provisionSchemaAndMounts(
+        config,
+        {
+          propertiesByIdent,
+          tagsByIdent,
+        },
+        { kind: 'shared' },
+      ),
       LogseqSdk.layer(sdk),
     );
 
@@ -543,7 +631,7 @@ describe('schema-manager', () => {
     };
 
     const zeroResult = await runEffect(
-      provisionSchemaAndMounts(zeroConfig, emptyCatalog()),
+      provisionSchemaAndMounts(zeroConfig, emptyCatalog(), { kind: 'shared' }),
       LogseqSdk.layer(sdk),
     );
     expect(upsertProperty.mock.calls.map((c) => c[0])).toEqual([
@@ -581,8 +669,45 @@ describe('schema-manager', () => {
       },
     };
 
+    const partialSharedResult = await runEffect(
+      provisionSchemaAndMounts(partialConfig, emptyCatalog(), { kind: 'shared' }),
+      LogseqSdk.layer(sdk),
+    );
+    const partialCatalog: GraphSchemaCatalog = {
+      propertiesByIdent: new Map(
+        Array.from(createdProps.values()).map((p) => [
+          p.ident,
+          {
+            entityId: p.id,
+            uuid: p.uuid,
+            ident: p.ident,
+            title: p.ident,
+            type: p.ident.endsWith('/tags') ? 'node' : 'default',
+            cardinality: p.ident.endsWith('/tags') ? 'many' : 'one',
+            hide: false,
+            classes: [],
+          },
+        ]),
+      ),
+      tagsByIdent: new Map(
+        Array.from(createdTags.values()).map((t) => [
+          t.ident,
+          {
+            entityId: t.id,
+            uuid: t.uuid,
+            ident: t.ident,
+            title: t.ident,
+            extendsIdents: [],
+            propertyIdents: [],
+          },
+        ]),
+      ),
+    };
     const partialResult = await runEffect(
-      provisionSchemaAndMounts(partialConfig, emptyCatalog()),
+      provisionSchemaAndMounts(partialSharedResult.updatedConfig, partialCatalog, {
+        kind: 'source',
+        sourceId: 'readwise-reader',
+      }),
       LogseqSdk.layer(sdk),
     );
     const partialPropKeys = upsertProperty.mock.calls.map((c) => c[0]);
@@ -627,8 +752,64 @@ describe('schema-manager', () => {
       },
     };
 
+    const reenabledCatalog: GraphSchemaCatalog = {
+      propertiesByIdent: new Map(
+        Array.from(createdProps.values()).map((p) => [
+          p.ident,
+          {
+            entityId: p.id,
+            uuid: p.uuid,
+            ident: p.ident,
+            title: p.ident,
+            type: p.ident.endsWith('/tags') ? 'node' : 'default',
+            cardinality: p.ident.endsWith('/tags') ? 'many' : 'one',
+            hide: false,
+            classes: [],
+          },
+        ]),
+      ),
+      tagsByIdent: new Map(
+        Array.from(createdTags.values()).map((t) => [
+          t.ident,
+          {
+            entityId: t.id,
+            uuid: t.uuid,
+            ident: t.ident,
+            title: t.ident,
+            extendsIdents: [],
+            propertyIdents: t.ident === TAG_SPECS.highlight.defaultIdent ? [DEFAULT_PROP_TARGETS.tags.ident] : [],
+          },
+        ]),
+      ),
+    };
+    const reenabledShared = await runEffect(
+      provisionSchemaAndMounts(reenabledConfig, reenabledCatalog, { kind: 'shared' }),
+      LogseqSdk.layer(sdk),
+    );
+    const postSharedCatalog: GraphSchemaCatalog = {
+      ...reenabledCatalog,
+      tagsByIdent: new Map(
+        Array.from(createdTags.values()).map((t) => [
+          t.ident,
+          {
+            entityId: t.id,
+            uuid: t.uuid,
+            ident: t.ident,
+            title: t.ident,
+            extendsIdents: [],
+            propertyIdents:
+              t.ident === TAG_SPECS.highlight.defaultIdent
+                ? [DEFAULT_PROP_TARGETS.tags.ident]
+                : [DEFAULT_PROP_TARGETS.title.ident, DEFAULT_PROP_TARGETS.tags.ident],
+          },
+        ]),
+      ),
+    };
     const reenabledResult = await runEffect(
-      provisionSchemaAndMounts(reenabledConfig, emptyCatalog()),
+      provisionSchemaAndMounts(reenabledShared.updatedConfig, postSharedCatalog, {
+        kind: 'source',
+        sourceId: 'zotero',
+      }),
       LogseqSdk.layer(sdk),
     );
     expect(upsertProperty).not.toHaveBeenCalled();
@@ -643,12 +824,6 @@ describe('schema-manager', () => {
         refTagId,
         ':logseq.property.class/properties',
         [titlePropId, tagsPropId],
-        { entityId: true, reset: true },
-      ],
-      [
-        highlightTagId,
-        ':logseq.property.class/properties',
-        [tagsPropId],
         { entityId: true, reset: true },
       ],
     ]);
@@ -715,7 +890,11 @@ describe('schema-manager', () => {
     }
 
     const result = await runEffect(
-      provisionSchemaAndMounts({ ...base, bindings: { ...base.bindings, tags, props } }, emptyCatalog()),
+      provisionSchemaAndMounts(
+        { ...base, bindings: { ...base.bindings, tags, props } },
+        emptyCatalog(),
+        { kind: 'shared' },
+      ),
       LogseqSdk.layer(sdk),
     );
     expect(upsertProperty.mock.calls.map((c) => c[0])).toContain('title');
