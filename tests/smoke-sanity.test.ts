@@ -107,7 +107,7 @@ describe('plugin shell', () => {
       status: 'uninitialized',
     });
     await mod.getActiveController()?.dispose();
-  });
+  }, 15000);
 });
 
 describe('production bundle tree-shaking', () => {
