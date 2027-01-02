@@ -1,7 +1,7 @@
 {
   "name": "logseq-folio",
   "version": "0.3.1",
-  "description": "One-way pull sync from Readwise Reader API v3 into Logseq DB #Reference pages",
+  "description": "A multi-source reference manager for Logseq DB. Sync or import from Readwise Reader and Zotero with customizable schemas.",
   "license": "MIT",
   "author": "ThreeIce",
   "homepage": "https://github.com/ThreeIce/logseq-folio",
@@ -16,8 +16,10 @@
     "logseq",
     "logseq-plugin",
     "logseq-db",
+    "reference-manager",
     "readwise",
-    "readwise-reader"
+    "readwise-reader",
+    "zotero"
   ],
   "type": "module",
   "main": "dist/index.html",
@@ -25,7 +27,8 @@
     "id": "logseq-folio",
     "title": "Logseq Folio",
     "main": "dist/index.html",
-    "icon": "./icon.svg"
+    "icon": "./icon.svg",
+    "unsupportedGraphType": "file"
   },
   "scripts": {
     "dev": "vite",

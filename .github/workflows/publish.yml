@@ -1,0 +1,75 @@
+name: Publish Plugin
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  PLUGIN_NAME: logseq-folio
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Verify tag matches package version
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          PKG_VERSION="v$(node -p "require('./package.json').version")"
+          if [ "${TAG_NAME}" != "${PKG_VERSION}" ]; then
+            echo "Tag ${TAG_NAME} does not match package.json version ${PKG_VERSION}"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Test
+        run: pnpm test
+
+      - name: Build
+        run: pnpm build
+
+      - name: Package release archive
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          STAGE_DIR="${PLUGIN_NAME}"
+          rm -rf "${STAGE_DIR}" "${PLUGIN_NAME}-${TAG_NAME}.zip"
+          mkdir -p "${STAGE_DIR}"
+          cp package.json icon.svg LICENSE README.md README.zh-CN.md "${STAGE_DIR}/"
+          cp -r dist "${STAGE_DIR}/dist"
+          zip -r "${PLUGIN_NAME}-${TAG_NAME}.zip" "${STAGE_DIR}"
+          unzip -l "${PLUGIN_NAME}-${TAG_NAME}.zip"
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            ${{ env.PLUGIN_NAME }}-${{ github.ref_name }}.zip
+            package.json
