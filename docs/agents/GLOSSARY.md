@@ -1,19 +1,19 @@
 # Logseq Folio Glossary
 
-Domain model for synchronizing reading materials between external reading sources and Logseq DB, defining unified terminology for reference pages, sources, notes, highlights, and sync boundaries.
+Domain model for managing and synchronizing external references between external sources and Logseq DB, defining unified terminology for reference pages, sources, notes, highlights, and sync boundaries.
 
 ## Language
 
 **Reference**:
-A source-agnostic Logseq DB page representing a piece of reading material (article, paper, book, PDF, EPUB, video, email, tweet, etc.), tagged `#Reference` by default; a single page may link to multiple external sources and share common core metadata across them.
+A source-agnostic Logseq DB page representing an external work or piece of content (article, paper, book, movie, TV show, novel, comic, PDF, EPUB, video, email, tweet, etc.), tagged `#Reference` by default; a single page may link to multiple external sources and share common core metadata across them.
 _Avoid_: Book, Article, Readwise Page
 
 **Source**:
-An external reading tool or knowledge base that supplies reading materials, highlights, or notes (such as Readwise Reader initially, and Zotero in the future).
+An external tool, service, or library that supplies references, highlights, or notes (such as Readwise Reader, Zotero, or future book, film, and media sources).
 _Avoid_: Platform, Provider (in user-facing docs)
 
 **Document**:
-A top-level reading item in an external `Source`, mapped and anchored to one `Reference` page in Logseq DB.
+A top-level item in an external `Source`, mapped and anchored to one `Reference` page in Logseq DB.
 _Avoid_: Item, Source file
 
 **Document Note**:
