@@ -906,12 +906,29 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     expect(chips).toContain('ml');
     expect(chips.filter((c) => c === 'ML')).toHaveLength(1);
 
-    const select = container.querySelector('#folio-zotero-collection-select') as HTMLSelectElement;
-    select.value = 'COL2';
-    select.dispatchEvent(new Event('change', { bubbles: true }));
+    const collectionTrigger = container.querySelector(
+      '#folio-zotero-collection-select',
+    ) as HTMLButtonElement;
+    expect(collectionTrigger.textContent).toContain('已选 1');
+    clickElement(collectionTrigger);
     await flushUi();
 
-    expect(container.textContent).toContain('Research / AI');
+    const searchInput = container.querySelector('.folio-ss-dropdown .folio-ss-search') as HTMLInputElement;
+    inputText(searchInput, 'AI');
+    await flushUi();
+
+    const colOption = container.querySelector(
+      '.folio-ss-dropdown [role="option"][data-collection-key="COL2"]',
+    ) as HTMLButtonElement;
+    expect(colOption).not.toBeNull();
+    clickElement(colOption);
+    await flushUi();
+
+    expect(colOption.getAttribute('aria-selected')).toBe('true');
+    expect(collectionTrigger.textContent).toContain('已选 2');
+    expect(container.querySelector('.folio-chip[data-collection-key="COL2"]')?.textContent).toContain(
+      'Research / AI',
+    );
 
     const saveBtn = container.querySelector('.folio-footer .folio-btn--primary') as HTMLButtonElement;
     clickElement(saveBtn);
@@ -927,6 +944,97 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
         }),
       }),
     );
+  });
+
+  it('CollectionPicker enforces ancestor-covered descendant states and shared keyboard navigation', async () => {
+    const container = createContainer();
+    const baseConfig = createDefaultGraphConfig('2026-12-06T00:00:00.000Z');
+    const collections: SourceCollectionOption[] = [
+      { key: 'ROOT_B', name: 'Reading List', parentKey: null, pathSegments: ['Reading List'], displayPath: 'Reading List' },
+      { key: 'ROOT_A', name: 'Research', parentKey: null, pathSegments: ['Research'], displayPath: 'Research' },
+      {
+        key: 'CHILD_A1',
+        name: 'AI',
+        parentKey: 'ROOT_A',
+        pathSegments: ['Research', 'AI'],
+        displayPath: 'Research / AI',
+      },
+      {
+        key: 'GRAND_A1',
+        name: 'Agents',
+        parentKey: 'CHILD_A1',
+        pathSegments: ['Research', 'AI', 'Agents'],
+        displayPath: 'Research / AI / Agents',
+      },
+    ];
+
+    const { controller } = createFakeController(
+      {
+        graph: { status: 'ready', graphKey: 'test-db', configPageUuid: 'cfg-1' },
+        sources: makeDefaultSources({
+          zotero: { status: 'idle', nextPollAt: null, lastReport: null },
+        }),
+        graphConfig: baseConfig,
+        configPageUuid: 'cfg-1',
+        localState: makeReadyLocalState({
+          zoteroKey: 'zt_tok',
+          zoteroConnected: true,
+          zoteroUserId: '9988',
+        }),
+        schemaCatalog: makeCatalog(),
+      },
+      { collections },
+    );
+
+    render(h(App, { controller, initialTab: 'zotero' }), container);
+    await flushUi();
+    await flushUi();
+
+    const trigger = container.querySelector('#folio-zotero-collection-select') as HTMLButtonElement;
+    clickElement(trigger);
+    await flushUi();
+
+    const orderedKeys = Array.from(
+      container.querySelectorAll('.folio-ss-dropdown [role="option"]'),
+    ).map((el) => el.getAttribute('data-collection-key'));
+    expect(orderedKeys).toEqual(['ROOT_B', 'ROOT_A', 'CHILD_A1', 'GRAND_A1']);
+
+    const rootA = container.querySelector('[role="option"][data-collection-key="ROOT_A"]') as HTMLButtonElement;
+    clickElement(rootA);
+    await flushUi();
+
+    const childA1 = container.querySelector('[role="option"][data-collection-key="CHILD_A1"]') as HTMLButtonElement;
+    const grandA1 = container.querySelector('[role="option"][data-collection-key="GRAND_A1"]') as HTMLButtonElement;
+    expect(childA1.disabled).toBe(true);
+    expect(childA1.textContent).toContain('已包含于上级');
+    expect(grandA1.disabled).toBe(true);
+    expect(grandA1.textContent).toContain('已包含于上级');
+
+    const searchInput = container.querySelector('.folio-ss-dropdown .folio-ss-search') as HTMLInputElement;
+    searchInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    await flushUi();
+    searchInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await flushUi();
+
+    expect(container.querySelector('.folio-chip[data-collection-key="ROOT_B"]')).not.toBeNull();
+    expect(trigger.textContent).toContain('已选 2');
+
+    clickElement(rootA);
+    await flushUi();
+    expect(childA1.disabled).toBe(false);
+    expect(grandA1.disabled).toBe(false);
+
+    clickElement(childA1);
+    await flushUi();
+    clickElement(rootA);
+    await flushUi();
+    expect(childA1.disabled).toBe(false);
+    expect(childA1.getAttribute('aria-selected')).toBe('true');
+    expect(childA1.textContent).toContain('已包含于上级');
+
+    searchInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await flushUi();
+    expect(container.querySelector('.folio-ss-dropdown')).toBeNull();
   });
 
   it('SyncStatusTab renders Readwise and Zotero sections independently with auto-sync switch and actions', async () => {

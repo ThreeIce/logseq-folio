@@ -420,6 +420,10 @@ export const enMessages = {
       syncCollectionsDesc:
         'Also sync items in any selected collection or its subcollections.',
       syncCollectionsPlaceholder: 'Select collections to sync...',
+      searchCollectionsPlaceholder: 'Search collections...',
+      selectedCollectionsCount: (count) => `${count} selected`,
+      includedByParent: 'Included by parent',
+      includedByParentTitle: (parentPath) => `Already included via "${parentPath}"`,
       refreshCollections: 'Refresh',
       loadingCollections: 'Loading collections...',
       noCollections: 'No collections found in your Zotero library',

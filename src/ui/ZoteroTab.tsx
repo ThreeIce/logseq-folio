@@ -21,6 +21,7 @@ import { formatUserError } from '../i18n/dictionary';
 import type { SourceCredentialTestResult } from '../runtime/folio-controller';
 import type { SourceCollectionOption, VerifyCredentialsResult } from '../sources/types';
 import { AlertNotice } from './AlertNotice';
+import { CollectionPicker } from './CollectionPicker';
 import { useI18n } from './i18n';
 import { SchemaPropMappingList } from './SchemaFieldList';
 import { FlatSwitch, formatCacheTime, summarizeCatalogFreshness } from './source-controls';
@@ -238,9 +239,16 @@ export function ZoteroTab(props: ZoteroTabProps) {
     });
   };
 
-  const addCollectionKey = (key: string) => {
+  const toggleCollectionKey = (key: string) => {
     const trimmed = key.trim();
-    if (trimmed.length === 0 || admission.syncCollectionKeys.includes(trimmed)) {
+    if (trimmed.length === 0) {
+      return;
+    }
+    if (admission.syncCollectionKeys.includes(trimmed)) {
+      onAdmissionChange({
+        ...admission,
+        syncCollectionKeys: admission.syncCollectionKeys.filter((existing) => existing !== trimmed),
+      });
       return;
     }
     onAdmissionChange({
@@ -280,11 +288,6 @@ export function ZoteroTab(props: ZoteroTabProps) {
   const selectedKeySet = useMemo(
     () => new Set(admission.syncCollectionKeys),
     [admission.syncCollectionKeys],
-  );
-
-  const availableCollections = useMemo(
-    () => collections.filter((col) => !selectedKeySet.has(col.key)),
-    [collections, selectedKeySet],
   );
 
   const verifiedInfo =
@@ -601,26 +604,23 @@ export function ZoteroTab(props: ZoteroTabProps) {
             </label>
             <div class="folio-row-desc">{t.zotero.syncSettings.syncCollectionsDesc}</div>
           </div>
-          <div class="folio-input-row">
-            <select
+          <div class="folio-input-row folio-input-row--stretch">
+            <CollectionPicker
               id="folio-zotero-collection-select"
-              class="folio-select"
-              aria-label={t.zotero.syncSettings.syncCollections}
-              disabled={disabled || !canFetchCollections || collectionsStatus === 'loading'}
-              value=""
-              onChange={(e) => {
-                const select = e.target as HTMLSelectElement;
-                addCollectionKey(select.value);
-                select.value = '';
-              }}
-            >
-              <option value="">{collectionPlaceholder}</option>
-              {availableCollections.map((col) => (
-                <option key={col.key} value={col.key}>
-                  {col.displayPath}
-                </option>
-              ))}
-            </select>
+              ariaLabel={t.zotero.syncSettings.syncCollections}
+              placeholder={collectionPlaceholder}
+              searchPlaceholder={t.zotero.syncSettings.searchCollectionsPlaceholder}
+              emptyText={t.zotero.syncSettings.noCollections}
+              options={collections}
+              selectedKeys={selectedKeySet}
+              disabled={
+                disabled ||
+                !canFetchCollections ||
+                collectionsStatus === 'loading' ||
+                (collectionsStatus === 'loaded' && collections.length === 0)
+              }
+              onToggle={toggleCollectionKey}
+            />
             <button
               type="button"
               class="folio-btn"

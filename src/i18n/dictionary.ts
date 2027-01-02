@@ -339,6 +339,10 @@ export interface I18nDictionary {
       readonly syncCollections: string;
       readonly syncCollectionsDesc: string;
       readonly syncCollectionsPlaceholder: string;
+      readonly searchCollectionsPlaceholder: string;
+      readonly selectedCollectionsCount: (count: number) => string;
+      readonly includedByParent: string;
+      readonly includedByParentTitle: (parentPath: string) => string;
       readonly refreshCollections: string;
       readonly loadingCollections: string;
       readonly noCollections: string;
