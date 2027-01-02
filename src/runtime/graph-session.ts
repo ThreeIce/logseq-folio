@@ -13,7 +13,11 @@ import {
   type CatalogCoordinator,
 } from '../catalog/catalog-coordinator';
 import type { CatalogStorageShape } from '../catalog/storage';
-import type { GraphSharedConfigV3 } from '../config/graph-config';
+import {
+  hasUnconfiguredSourceSlots,
+  withUnconfiguredSourceScopes,
+  type GraphSharedConfigV3,
+} from '../config/graph-config';
 import {
   createDefaultGraphLocalState,
   createDefaultReadwiseCursor,
@@ -84,9 +88,10 @@ import {
   clampPollIntervalMinutes,
   clampStartupDelaySeconds,
   computeAllowedPendingDefaultPropSlots,
+  computeAllowedPendingDefaultTagSlots,
   executeSharedSchemaSavePipeline,
   executeSourceSchemaSavePipeline,
-  hasSourcePropBindingChanges,
+  hasSourceSchemaBindingChanges,
   hasSourceSharedConfigChanges,
   mergeSharedSchemaIntoConfig,
   mergeSourceDraftIntoConfig,
@@ -980,6 +985,8 @@ export function makeGraphSession(
         readonly mode?: 'boot' | 'job';
         readonly graphKey?: string;
         readonly schemaCatalog?: GraphSchemaCatalog;
+        readonly graphConfig?: GraphSharedConfigV3;
+        readonly unconfiguredOnly?: boolean;
         readonly notifyIfPanelClosed?: boolean;
       },
     ): Effect.Effect<void> =>
@@ -995,10 +1002,29 @@ export function makeGraphSession(
 
         yield* stopAllSchedulersAndDeferred();
         yield* cancelAllCatalogScans();
-        if (options?.schemaCatalog !== undefined) {
-          store.patch({ schemaCatalog: options.schemaCatalog });
+        if (options?.schemaCatalog !== undefined || options?.graphConfig !== undefined) {
+          store.patch({
+            ...(options.schemaCatalog !== undefined
+              ? { schemaCatalog: options.schemaCatalog }
+              : {}),
+            ...(options.graphConfig !== undefined ? { graphConfig: options.graphConfig } : {}),
+          });
         }
-        if (options?.mode === 'boot') {
+        if (options?.unconfiguredOnly === true) {
+          if (options.mode === 'boot') {
+            store.dispatchGraph({
+              type: 'BOOT_UNINITIALIZED',
+              graphKey: options.graphKey ?? snap.graph.graphKey ?? '',
+              configPageUuid,
+            });
+          } else {
+            store.dispatchGraph({
+              type: 'JOB_UNINITIALIZED',
+              configPageUuid,
+              error: null,
+            });
+          }
+        } else if (options?.mode === 'boot') {
           store.dispatchGraph({
             type: 'BOOT_INVALID_CONFIG',
             graphKey: options.graphKey ?? snap.graph.graphKey ?? '',
@@ -1018,7 +1044,7 @@ export function makeGraphSession(
           latestSnap.graphConfig,
           latestSnap.schemaCatalog,
         );
-        if (options?.notifyIfPanelClosed && hadEnabledSource) {
+        if (options?.notifyIfPanelClosed && hadEnabledSource && options.unconfiguredOnly !== true) {
           yield* maybeNotifySharedSchemaIssue(error);
         }
       });
@@ -1026,10 +1052,11 @@ export function makeGraphSession(
     const degradeSourceSchema = (
       sourceId: SourceId,
       configPageUuid: string | null,
-      error: UserFacingError,
+      error: UserFacingError | null,
       localStateFallback: PerGraphLocalState | null,
       options?: {
         readonly schemaCatalog?: GraphSchemaCatalog;
+        readonly graphConfig?: GraphSharedConfigV3;
         readonly notify?: boolean;
       },
     ): Effect.Effect<void> =>
@@ -1037,8 +1064,13 @@ export function makeGraphSession(
         if (!active) {
           return;
         }
-        if (options?.schemaCatalog !== undefined) {
-          store.patch({ schemaCatalog: options.schemaCatalog });
+        if (options?.schemaCatalog !== undefined || options?.graphConfig !== undefined) {
+          store.patch({
+            ...(options.schemaCatalog !== undefined
+              ? { schemaCatalog: options.schemaCatalog }
+              : {}),
+            ...(options.graphConfig !== undefined ? { graphConfig: options.graphConfig } : {}),
+          });
         }
         const snap = store.getSnapshot();
         const baseLocal = snap.localState ?? localStateFallback;
@@ -1083,7 +1115,7 @@ export function makeGraphSession(
             type: 'SOURCE_SCHEMA_INVALIDATED',
             error,
           });
-          if (options?.notify && configPageUuid !== null) {
+          if (options?.notify && error !== null && configPageUuid !== null) {
             yield* maybeNotifySyncIssue(sourceId, 'poll', {
               kind: 'terminal_failure',
               failure: {
@@ -1159,11 +1191,14 @@ export function makeGraphSession(
             yield* degradeSourceSchema(
               failure.sourceId,
               failure.configPageUuid ?? configPageUuid,
-              failure.error,
+              failure.unconfiguredOnly === true ? null : failure.error,
               localStateFallback,
               {
                 ...(failure.schemaCatalog !== undefined
                   ? { schemaCatalog: failure.schemaCatalog }
+                  : {}),
+                ...(failure.graphConfig !== undefined
+                  ? { graphConfig: failure.graphConfig }
                   : {}),
                 notify: false,
               },
@@ -1181,6 +1216,10 @@ export function makeGraphSession(
                 ...(failure.schemaCatalog !== undefined
                   ? { schemaCatalog: failure.schemaCatalog }
                   : {}),
+                ...(failure.graphConfig !== undefined
+                  ? { graphConfig: failure.graphConfig }
+                  : {}),
+                ...(failure.unconfiguredOnly === true ? { unconfiguredOnly: true } : {}),
                 notifyIfPanelClosed: false,
               },
             );
@@ -1295,13 +1334,16 @@ export function makeGraphSession(
               const nowMs = yield* Clock.currentTimeMillis;
               const issues: readonly ValidationIssue[] =
                 readiness.status === 'unready' ? readiness.issues : [];
-              const sourceError = store.makeError(
-                SOURCE_ERROR_CODES.sourceSchemaInvalid,
-                { kind: 'source_schema_invalid', sourceId, issues },
-                true,
-                nowMs,
-                buildTokenSecrets(token),
-              );
+              const hasIssues = issues.length > 0;
+              const sourceError = hasIssues
+                ? store.makeError(
+                    SOURCE_ERROR_CODES.sourceSchemaInvalid,
+                    { kind: 'source_schema_invalid', sourceId, issues },
+                    true,
+                    nowMs,
+                    buildTokenSecrets(token),
+                  )
+                : null;
               const patchedLocal = updateSourceSlice(currentLocal, sourceId, (s) => ({
                 ...s,
                 enabled: false,
@@ -1328,7 +1370,7 @@ export function makeGraphSession(
                 type: 'SOURCE_SCHEMA_INVALIDATED',
                 error: sourceError,
               });
-              if (options.notify) {
+              if (options.notify && sourceError !== null) {
                 yield* maybeNotifySyncIssue(sourceId, 'poll', {
                   kind: 'terminal_failure',
                   failure: {
@@ -1434,15 +1476,21 @@ export function makeGraphSession(
         const sharedReadiness = evaluateSharedSchemaReadiness(snap.graphConfig, catalog);
         if (!sharedReadiness.ready) {
           const nowMs = yield* Clock.currentTimeMillis;
+          const unconfiguredOnly = sharedReadiness.issues.length === 0;
           const sharedError = store.makeError(
-            'INVALID_CONFIG_BINDINGS',
-            { kind: 'config_bindings_invalid', issues: sharedReadiness.issues },
+            unconfiguredOnly
+              ? SOURCE_ERROR_CODES.schemaNotInitialized
+              : 'INVALID_CONFIG_BINDINGS',
+            unconfiguredOnly
+              ? { kind: 'schema_not_initialized' }
+              : { kind: 'config_bindings_invalid', issues: sharedReadiness.issues },
             true,
             nowMs,
           );
           yield* degradeSharedSchema(snap.configPageUuid, sharedError, snap.localState, {
             mode: 'job',
-            notifyIfPanelClosed: true,
+            ...(unconfiguredOnly ? { unconfiguredOnly: true } : {}),
+            notifyIfPanelClosed: !unconfiguredOnly,
           });
           return;
         }
@@ -1463,20 +1511,23 @@ export function makeGraphSession(
               latestSnap.localState !== null
                 ? getSourceLocalToken(latestSnap.localState, sourceId)
                 : '';
-            const sourceError = store.makeError(
-              SOURCE_ERROR_CODES.sourceSchemaInvalid,
-              { kind: 'source_schema_invalid', sourceId, issues },
-              true,
-              nowMs,
-              buildTokenSecrets(token),
-            );
+            const sourceError =
+              issues.length > 0
+                ? store.makeError(
+                    SOURCE_ERROR_CODES.sourceSchemaInvalid,
+                    { kind: 'source_schema_invalid', sourceId, issues },
+                    true,
+                    nowMs,
+                    buildTokenSecrets(token),
+                  )
+                : null;
             if (localSlice?.enabled === true || currentSource.status !== 'disconnected') {
               yield* degradeSourceSchema(
                 sourceId,
                 latestSnap.configPageUuid,
                 sourceError,
                 latestSnap.localState,
-                { notify: true },
+                { notify: sourceError !== null },
               );
             } else if (
               currentSource.status === 'disconnected' &&
@@ -1589,6 +1640,24 @@ export function makeGraphSession(
                 schemaCatalog,
               );
               if (!sharedReadiness.ready) {
+                store.patch({
+                  graphConfig: loadedConfig.config,
+                  configPageUuid: pageUuid,
+                  localState: resolvedLocal,
+                });
+                if (sharedReadiness.issues.length === 0) {
+                  store.dispatchGraph({
+                    type: 'BOOT_UNINITIALIZED',
+                    graphKey,
+                    configPageUuid: pageUuid,
+                  });
+                  pauseSourcesForSharedSchemaInvalid(
+                    resolvedLocal,
+                    loadedConfig.config,
+                    schemaCatalog,
+                  );
+                  return store.getSnapshot();
+                }
                 const nowMs = yield* Clock.currentTimeMillis;
                 const sharedError = store.makeError(
                   'INVALID_CONFIG_BINDINGS',
@@ -1596,11 +1665,6 @@ export function makeGraphSession(
                   true,
                   nowMs,
                 );
-                store.patch({
-                  graphConfig: loadedConfig.config,
-                  configPageUuid: pageUuid,
-                  localState: resolvedLocal,
-                });
                 yield* degradeSharedSchema(pageUuid, sharedError, resolvedLocal, {
                   mode: 'boot',
                   graphKey,
@@ -1752,9 +1816,9 @@ export function makeGraphSession(
                     Effect.gen(function* () {
                       const lockedSnap = store.getSnapshot();
                       const effectiveDraft =
-                        wasInvalidConfig && lockedSnap.graphConfig !== null
+                        lockedSnap.graphConfig !== null
                           ? mergeSharedSchemaIntoConfig(lockedSnap.graphConfig, draftConfig)
-                          : draftConfig;
+                          : withUnconfiguredSourceScopes(draftConfig);
                       return yield* provideSdk(
                         executeSharedSchemaSavePipeline({
                           mode: 'initialize',
@@ -1775,8 +1839,11 @@ export function makeGraphSession(
                       type: 'INIT_FAILED',
                       graphKey,
                       error: pipelineResult.error,
-                      ...(wasInvalidConfig && prevConfigPageUuid !== null
-                        ? { configPageUuid: prevConfigPageUuid }
+                      ...(prevConfigPageUuid !== null
+                        ? {
+                            configPageUuid: prevConfigPageUuid,
+                            returnToInvalidConfig: wasInvalidConfig,
+                          }
                         : {}),
                     });
                     return {
@@ -1910,7 +1977,7 @@ export function makeGraphSession(
                       const mergedDraft =
                         lockedSnap.graphConfig !== null
                           ? mergeSharedSchemaIntoConfig(lockedSnap.graphConfig, nextConfig)
-                          : nextConfig;
+                          : withUnconfiguredSourceScopes(nextConfig);
                       const result = yield* provideSdk(
                         executeSharedSchemaSavePipeline({
                           mode: 'save_config',
@@ -2338,9 +2405,14 @@ export function makeGraphSession(
           const sharedReadiness = evaluateSharedSchemaReadiness(persistedConfig, freshCatalog);
           if (!sharedReadiness.ready) {
             const nowMs = yield* Clock.currentTimeMillis;
+            const unconfiguredOnly = sharedReadiness.issues.length === 0;
             const sharedError = store.makeError(
-              'INVALID_CONFIG_BINDINGS',
-              { kind: 'config_bindings_invalid', issues: sharedReadiness.issues },
+              unconfiguredOnly
+                ? SOURCE_ERROR_CODES.schemaNotInitialized
+                : 'INVALID_CONFIG_BINDINGS',
+              unconfiguredOnly
+                ? { kind: 'schema_not_initialized' }
+                : { kind: 'config_bindings_invalid', issues: sharedReadiness.issues },
               true,
               nowMs,
               secrets,
@@ -2348,6 +2420,7 @@ export function makeGraphSession(
             yield* degradeSharedSchema(configPageUuid, sharedError, baseLocal, {
               mode: 'job',
               schemaCatalog: freshCatalog,
+              ...(unconfiguredOnly ? { unconfiguredOnly: true } : {}),
               notifyIfPanelClosed: false,
             });
             return {
@@ -2358,17 +2431,45 @@ export function makeGraphSession(
             };
           }
 
+          if (hasUnconfiguredSourceSlots(persistedConfig, sourceId)) {
+            const nowMs = yield* Clock.currentTimeMillis;
+            const sourceError = store.makeError(
+              SOURCE_ERROR_CODES.sourceSchemaInvalid,
+              { kind: 'source_schema_not_initialized', sourceId },
+              true,
+              nowMs,
+              secrets,
+            );
+            yield* degradeSourceSchema(sourceId, configPageUuid, null, baseLocal, {
+              schemaCatalog: freshCatalog,
+              notify: false,
+            });
+            return {
+              ok: false as const,
+              sourceId,
+              error: sourceError,
+              issues: [],
+            };
+          }
+
           const draftConfig = mergeSourceDraftIntoConfig(persistedConfig, sourceId, input);
           const allowedPendingDefaultPropSlots = computeAllowedPendingDefaultPropSlots(
             persistedConfig,
             draftConfig,
             sourceId,
           );
+          const allowedPendingDefaultTagSlots = computeAllowedPendingDefaultTagSlots(
+            persistedConfig,
+            draftConfig,
+            sourceId,
+          );
           const preflightValidation = validateAndResolveConfig(draftConfig, freshCatalog, {
             scope: { kind: 'source_only', sourceId },
-            allowPendingDefaults: allowedPendingDefaultPropSlots.size > 0,
+            allowPendingDefaults:
+              allowedPendingDefaultPropSlots.size > 0 || allowedPendingDefaultTagSlots.size > 0,
             allowMultiClassFallback: false,
             allowedPendingDefaultPropSlots,
+            allowedPendingDefaultTagSlots,
           });
           if (!preflightValidation.ok) {
             const nowMs = yield* Clock.currentTimeMillis;
@@ -2417,7 +2518,7 @@ export function makeGraphSession(
             };
           }
 
-          const needsSchemaWriteLane = hasSourcePropBindingChanges(
+          const needsSchemaWriteLane = hasSourceSchemaBindingChanges(
             persistedConfig,
             draftConfig,
             sourceId,
@@ -2468,7 +2569,12 @@ export function makeGraphSession(
                         sourceId,
                         input,
                       );
-                      const lockedAllowedPending = computeAllowedPendingDefaultPropSlots(
+                      const lockedAllowedPendingProps = computeAllowedPendingDefaultPropSlots(
+                        lockedPersisted,
+                        lockedDraft,
+                        sourceId,
+                      );
+                      const lockedAllowedPendingTags = computeAllowedPendingDefaultTagSlots(
                         lockedPersisted,
                         lockedDraft,
                         sourceId,
@@ -2480,8 +2586,11 @@ export function makeGraphSession(
                           draftConfig: lockedDraft,
                           existingConfigPageUuid: lockedSnap.configPageUuid,
                           locale: lockedSnap.locale,
-                          allowPendingDefaults: lockedAllowedPending.size > 0,
-                          allowedPendingDefaultPropSlots: lockedAllowedPending,
+                          allowPendingDefaults:
+                            lockedAllowedPendingProps.size > 0 ||
+                            lockedAllowedPendingTags.size > 0,
+                          allowedPendingDefaultPropSlots: lockedAllowedPendingProps,
+                          allowedPendingDefaultTagSlots: lockedAllowedPendingTags,
                           onSchemaCatalogLoaded: (catalog) => {
                             store.patch({ schemaCatalog: catalog });
                           },
@@ -2490,6 +2599,7 @@ export function makeGraphSession(
                       );
                       if (!pipelineResult.ok) {
                         if (pipelineResult.stage === 'shared_validation') {
+                          const unconfiguredOnly = (pipelineResult.issues?.length ?? 0) === 0;
                           yield* degradeSharedSchema(
                             lockedSnap.configPageUuid,
                             pipelineResult.error,
@@ -2499,6 +2609,7 @@ export function makeGraphSession(
                               ...(pipelineResult.schemaCatalog !== undefined
                                 ? { schemaCatalog: pipelineResult.schemaCatalog }
                                 : {}),
+                              ...(unconfiguredOnly ? { unconfiguredOnly: true } : {}),
                               notifyIfPanelClosed: false,
                             },
                           );
@@ -2962,9 +3073,14 @@ export function makeGraphSession(
           const sharedReadiness = evaluateSharedSchemaReadiness(persistedConfig, freshCatalog);
           if (!sharedReadiness.ready) {
             const nowMs = yield* Clock.currentTimeMillis;
+            const unconfiguredOnly = sharedReadiness.issues.length === 0;
             const sharedError = store.makeError(
-              'INVALID_CONFIG_BINDINGS',
-              { kind: 'config_bindings_invalid', issues: sharedReadiness.issues },
+              unconfiguredOnly
+                ? SOURCE_ERROR_CODES.schemaNotInitialized
+                : 'INVALID_CONFIG_BINDINGS',
+              unconfiguredOnly
+                ? { kind: 'schema_not_initialized' }
+                : { kind: 'config_bindings_invalid', issues: sharedReadiness.issues },
               true,
               nowMs,
               secrets,
@@ -2972,6 +3088,7 @@ export function makeGraphSession(
             yield* degradeSharedSchema(configPageUuid, sharedError, baseLocal, {
               mode: 'job',
               schemaCatalog: freshCatalog,
+              ...(unconfiguredOnly ? { unconfiguredOnly: true } : {}),
               notifyIfPanelClosed: false,
             });
             return {
@@ -2982,17 +3099,45 @@ export function makeGraphSession(
             };
           }
 
+          if (hasUnconfiguredSourceSlots(persistedConfig, sourceId)) {
+            const nowMs = yield* Clock.currentTimeMillis;
+            const sourceError = store.makeError(
+              SOURCE_ERROR_CODES.sourceSchemaInvalid,
+              { kind: 'source_schema_not_initialized', sourceId },
+              true,
+              nowMs,
+              secrets,
+            );
+            yield* degradeSourceSchema(sourceId, configPageUuid, null, baseLocal, {
+              schemaCatalog: freshCatalog,
+              notify: false,
+            });
+            return {
+              ok: false as const,
+              sourceId,
+              error: sourceError,
+              issues: [],
+            };
+          }
+
           const draftConfig = mergeSourceDraftIntoConfig(persistedConfig, sourceId, input);
           const allowedPendingDefaultPropSlots = computeAllowedPendingDefaultPropSlots(
             persistedConfig,
             draftConfig,
             sourceId,
           );
+          const allowedPendingDefaultTagSlots = computeAllowedPendingDefaultTagSlots(
+            persistedConfig,
+            draftConfig,
+            sourceId,
+          );
           const preflightValidation = validateAndResolveConfig(draftConfig, freshCatalog, {
             scope: { kind: 'source_only', sourceId },
-            allowPendingDefaults: allowedPendingDefaultPropSlots.size > 0,
+            allowPendingDefaults:
+              allowedPendingDefaultPropSlots.size > 0 || allowedPendingDefaultTagSlots.size > 0,
             allowMultiClassFallback: false,
             allowedPendingDefaultPropSlots,
+            allowedPendingDefaultTagSlots,
           });
           if (!preflightValidation.ok) {
             const nowMs = yield* Clock.currentTimeMillis;
@@ -3056,7 +3201,7 @@ export function makeGraphSession(
           }
           const verified = verifyOutcome.verified;
 
-          const needsSchemaWriteLane = hasSourcePropBindingChanges(
+          const needsSchemaWriteLane = hasSourceSchemaBindingChanges(
             persistedConfig,
             draftConfig,
             sourceId,
@@ -3107,7 +3252,12 @@ export function makeGraphSession(
                         sourceId,
                         input,
                       );
-                      const lockedAllowedPending = computeAllowedPendingDefaultPropSlots(
+                      const lockedAllowedPendingProps = computeAllowedPendingDefaultPropSlots(
+                        lockedPersisted,
+                        lockedDraft,
+                        sourceId,
+                      );
+                      const lockedAllowedPendingTags = computeAllowedPendingDefaultTagSlots(
                         lockedPersisted,
                         lockedDraft,
                         sourceId,
@@ -3119,8 +3269,11 @@ export function makeGraphSession(
                           draftConfig: lockedDraft,
                           existingConfigPageUuid: lockedSnap.configPageUuid,
                           locale: lockedSnap.locale,
-                          allowPendingDefaults: lockedAllowedPending.size > 0,
-                          allowedPendingDefaultPropSlots: lockedAllowedPending,
+                          allowPendingDefaults:
+                            lockedAllowedPendingProps.size > 0 ||
+                            lockedAllowedPendingTags.size > 0,
+                          allowedPendingDefaultPropSlots: lockedAllowedPendingProps,
+                          allowedPendingDefaultTagSlots: lockedAllowedPendingTags,
                           onSchemaCatalogLoaded: (catalog) => {
                             store.patch({ schemaCatalog: catalog });
                           },
@@ -3129,6 +3282,7 @@ export function makeGraphSession(
                       );
                       if (!pipelineResult.ok) {
                         if (pipelineResult.stage === 'shared_validation') {
+                          const unconfiguredOnly = (pipelineResult.issues?.length ?? 0) === 0;
                           yield* degradeSharedSchema(
                             lockedSnap.configPageUuid,
                             pipelineResult.error,
@@ -3138,6 +3292,7 @@ export function makeGraphSession(
                               ...(pipelineResult.schemaCatalog !== undefined
                                 ? { schemaCatalog: pipelineResult.schemaCatalog }
                                 : {}),
+                              ...(unconfiguredOnly ? { unconfiguredOnly: true } : {}),
                               notifyIfPanelClosed: false,
                             },
                           );

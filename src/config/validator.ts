@@ -8,7 +8,9 @@ import {
   PUBLIC_TAG_SLOTS,
   SHARED_NODE_PROP_SLOTS,
   SHARED_PROP_SLOTS,
+  SOURCE_TAG_SPECS,
   TAG_SPECS,
+  type TagSpec,
   getSourceNodePropSlots,
   getSourcePropSlots,
 } from '../domain/schema-specs';
@@ -31,7 +33,15 @@ import type {
   ValidationIssueCode,
   ValidationWarning,
 } from '../i18n/descriptors';
-import { isValidTitleReplacement, type GraphSharedConfigV3 } from './graph-config';
+import {
+  hasUnconfiguredSharedSlots,
+  hasUnconfiguredSourceSlots,
+  isPropSlotUnconfigured,
+  isSharedTagSlotUnconfigured,
+  isSourceTagSlotUnconfigured,
+  isValidTitleReplacement,
+  type GraphSharedConfigV3,
+} from './graph-config';
 
 export type { ValidationIssue, ValidationIssueCode, ValidationWarning };
 
@@ -54,17 +64,24 @@ export interface ValidateConfigOptions {
   readonly allowPendingDefaults: boolean;
   readonly allowMultiClassFallback?: boolean;
   readonly allowedPendingDefaultPropSlots?: ReadonlySet<PublicPropSlot>;
+  readonly allowedPendingDefaultTagSlots?: ReadonlySet<PublicTagSlot>;
+  readonly ignoreUnconfiguredSlots?: boolean;
 }
 
 export interface SharedSchemaReadiness {
   readonly ready: boolean;
+  readonly hasUnconfigured: boolean;
   readonly issues: readonly ValidationIssue[];
 }
 
 export type SourceSchemaReadiness =
   | { readonly status: 'unknown' }
   | { readonly status: 'ready'; readonly warnings: readonly ValidationWarning[] }
-  | { readonly status: 'unready'; readonly issues: readonly ValidationIssue[] };
+  | {
+      readonly status: 'unready';
+      readonly hasUnconfigured: boolean;
+      readonly issues: readonly ValidationIssue[];
+    };
 
 export type SourceSchemaReadinessMap = Readonly<Record<SourceId, SourceSchemaReadiness>>;
 
@@ -90,17 +107,43 @@ const INTERNAL_PROP_IDENT_SET = new Set<string>(
 
 const BUILTIN_CLASS_IDENT_SET = new Set<string>(Object.values(BUILTIN_CLASS_IDENTS));
 
-export function findPendingDefaultTagConflict(
+export function resolveSharedTagTargetIdent(
   slot: PublicTagSlot,
   config: GraphSharedConfigV3,
-  catalog: GraphSchemaCatalog,
-): DefaultTagNameConflictIssue | null {
-  const slotCfg = config.bindings.tags[slot];
-  if (!slotCfg.enabled || slotCfg.target.mode !== 'default') {
+): string {
+  const target = config.bindings.tags[slot].target;
+  return target.mode === 'existing'
+    ? target.ident
+    : (target.resolvedIdent ?? TAG_SPECS[slot].defaultIdent);
+}
+
+export function resolveEffectiveSourceTagIdent(
+  config: GraphSharedConfigV3,
+  sourceId: SourceId,
+  slot: PublicTagSlot,
+): string | null {
+  const slotCfg = config.bindings.sourceTags[sourceId][slot];
+  if (!slotCfg.enabled) {
     return null;
   }
-  const spec = TAG_SPECS[slot];
-  const targetIdent = slotCfg.target.resolvedIdent ?? spec.defaultIdent;
+  if (slotCfg.target.mode === 'shared') {
+    if (!config.bindings.tags[slot].enabled) {
+      return null;
+    }
+    return resolveSharedTagTargetIdent(slot, config);
+  }
+  if (slotCfg.target.mode === 'default') {
+    return slotCfg.target.resolvedIdent ?? SOURCE_TAG_SPECS[sourceId][slot].defaultIdent;
+  }
+  return slotCfg.target.ident;
+}
+
+function findPendingDefaultTagConflictForSpec(
+  slot: PublicTagSlot,
+  spec: TagSpec,
+  targetIdent: string,
+  catalog: GraphSchemaCatalog,
+): DefaultTagNameConflictIssue | null {
   if (catalog.tagsByIdent.has(targetIdent) || catalog.tagsByIdent.has(spec.defaultIdent)) {
     return null;
   }
@@ -132,6 +175,35 @@ export function findPendingDefaultTagConflict(
     conflictingIdent: matched.ident,
     conflictingTitle: matched.title,
   };
+}
+
+export function findPendingDefaultTagConflict(
+  slot: PublicTagSlot,
+  config: GraphSharedConfigV3,
+  catalog: GraphSchemaCatalog,
+): DefaultTagNameConflictIssue | null {
+  const slotCfg = config.bindings.tags[slot];
+  if (!slotCfg.enabled || slotCfg.target.mode !== 'default') {
+    return null;
+  }
+  const spec = TAG_SPECS[slot];
+  const targetIdent = slotCfg.target.resolvedIdent ?? spec.defaultIdent;
+  return findPendingDefaultTagConflictForSpec(slot, spec, targetIdent, catalog);
+}
+
+export function findPendingDefaultSourceTagConflict(
+  sourceId: SourceId,
+  slot: PublicTagSlot,
+  config: GraphSharedConfigV3,
+  catalog: GraphSchemaCatalog,
+): DefaultTagNameConflictIssue | null {
+  const slotCfg = config.bindings.sourceTags[sourceId][slot];
+  if (!slotCfg.enabled || slotCfg.target.mode !== 'default') {
+    return null;
+  }
+  const spec = SOURCE_TAG_SPECS[sourceId][slot];
+  const targetIdent = slotCfg.target.resolvedIdent ?? spec.defaultIdent;
+  return findPendingDefaultTagConflictForSpec(slot, spec, targetIdent, catalog);
 }
 
 export function resolveDefaultPropTargetIdent(
@@ -356,61 +428,146 @@ export function validateAndResolveConfig(
 
   const resolvedTags = {} as Record<PublicTagSlot, ResolvedTagBinding>;
 
-  for (const slot of PUBLIC_TAG_SLOTS) {
-    if (!includeShared) {
-      resolvedTags[slot] = {
-        slot,
-        enabled: false,
-      };
-      continue;
-    }
-
-    const slotCfg = config.bindings.tags[slot];
-    if (!slotCfg.enabled) {
-      resolvedTags[slot] = {
-        slot,
-        enabled: false,
-      };
-      continue;
-    }
-
-    const spec = TAG_SPECS[slot];
-    const target = slotCfg.target;
-    const targetIdent =
-      target.mode === 'existing' ? target.ident : (target.resolvedIdent ?? spec.defaultIdent);
-
-    const existingTag = catalog.tagsByIdent.get(targetIdent);
+  const resolveTagInCatalog = (params: {
+    readonly slot: PublicTagSlot;
+    readonly ident: string;
+    readonly mode: 'shared' | 'default' | 'existing';
+    readonly allowPending?: {
+      readonly defaultName: string;
+      readonly findConflict: () => DefaultTagNameConflictIssue | null;
+    };
+  }): void => {
+    const existingTag = catalog.tagsByIdent.get(params.ident);
     if (existingTag) {
-      resolvedTags[slot] = {
-        slot,
+      resolvedTags[params.slot] = {
+        slot: params.slot,
         enabled: true,
         ident: existingTag.ident,
-        mode: target.mode,
+        mode: params.mode,
         existsInGraph: true,
         entityId: existingTag.entityId,
         uuid: existingTag.uuid,
         displayName: existingTag.title,
       };
-    } else if (target.mode === 'default' && opts.allowPendingDefaults) {
-      const tagConflict = findPendingDefaultTagConflict(slot, config, catalog);
-      if (tagConflict !== null) {
-        issues.push(tagConflict);
+      return;
+    }
+    if (params.allowPending) {
+      const conflict = params.allowPending.findConflict();
+      if (conflict !== null) {
+        issues.push(conflict);
       }
-      resolvedTags[slot] = {
-        slot,
+      resolvedTags[params.slot] = {
+        slot: params.slot,
         enabled: true,
-        ident: targetIdent,
-        mode: 'default',
+        ident: params.ident,
+        mode: params.mode,
         existsInGraph: false,
         entityId: null,
         uuid: null,
-        displayName: spec.defaultName,
+        displayName: params.allowPending.defaultName,
       };
-    } else {
-      issues.push({
-        code: 'MISSING_TAG',
+      return;
+    }
+    issues.push({
+      code: 'MISSING_TAG',
+      slot: params.slot,
+      ident: params.ident,
+    });
+  };
+
+  if (scope.kind === 'source_only' || scope.kind === 'source_effective') {
+    const sourceTagBindings = config.bindings.sourceTags[scope.sourceId];
+    for (const slot of PUBLIC_TAG_SLOTS) {
+      if (
+        opts.ignoreUnconfiguredSlots &&
+        isSourceTagSlotUnconfigured(config, scope.sourceId, slot)
+      ) {
+        resolvedTags[slot] = {
+          slot,
+          enabled: false,
+        };
+        continue;
+      }
+      const slotCfg = sourceTagBindings[slot];
+      if (!slotCfg.enabled) {
+        resolvedTags[slot] = {
+          slot,
+          enabled: false,
+        };
+        continue;
+      }
+
+      const target = slotCfg.target;
+      if (target.mode === 'shared') {
+        const sharedSlotCfg = config.bindings.tags[slot];
+        const sharedIdent = resolveSharedTagTargetIdent(slot, config);
+        if (!sharedSlotCfg.enabled) {
+          issues.push({
+            code: 'SHARED_TAG_DISABLED',
+            slot,
+            ident: sharedIdent,
+          });
+          continue;
+        }
+        resolveTagInCatalog({ slot, ident: sharedIdent, mode: 'shared' });
+      } else if (target.mode === 'default') {
+        const spec = SOURCE_TAG_SPECS[scope.sourceId][slot];
+        const targetIdent = target.resolvedIdent ?? spec.defaultIdent;
+        const allowPendingTag =
+          opts.allowPendingDefaults &&
+          (opts.allowedPendingDefaultTagSlots === undefined ||
+            opts.allowedPendingDefaultTagSlots.has(slot));
+        resolveTagInCatalog({
+          slot,
+          ident: targetIdent,
+          mode: 'default',
+          ...(allowPendingTag
+            ? {
+                allowPending: {
+                  defaultName: spec.defaultName,
+                  findConflict: () =>
+                    findPendingDefaultSourceTagConflict(scope.sourceId, slot, config, catalog),
+                },
+              }
+            : {}),
+        });
+      } else {
+        resolveTagInCatalog({ slot, ident: target.ident, mode: 'existing' });
+      }
+    }
+  } else {
+    for (const slot of PUBLIC_TAG_SLOTS) {
+      if (opts.ignoreUnconfiguredSlots && isSharedTagSlotUnconfigured(config, slot)) {
+        resolvedTags[slot] = {
+          slot,
+          enabled: false,
+        };
+        continue;
+      }
+      const slotCfg = config.bindings.tags[slot];
+      if (!slotCfg.enabled) {
+        resolvedTags[slot] = {
+          slot,
+          enabled: false,
+        };
+        continue;
+      }
+
+      const spec = TAG_SPECS[slot];
+      const target = slotCfg.target;
+      const targetIdent = resolveSharedTagTargetIdent(slot, config);
+      resolveTagInCatalog({
         slot,
         ident: targetIdent,
+        mode: target.mode,
+        ...(target.mode === 'default' && opts.allowPendingDefaults
+          ? {
+              allowPending: {
+                defaultName: spec.defaultName,
+                findConflict: () => findPendingDefaultTagConflict(slot, config, catalog),
+              },
+            }
+          : {}),
       });
     }
   }
@@ -418,7 +575,10 @@ export function validateAndResolveConfig(
   const resolvedProps = {} as Record<PublicPropSlot, ResolvedPropBinding>;
 
   for (const slot of PUBLIC_PROP_SLOTS) {
-    if (!activePropSlots.has(slot)) {
+    if (
+      !activePropSlots.has(slot) ||
+      (opts.ignoreUnconfiguredSlots && isPropSlotUnconfigured(config, slot))
+    ) {
       resolvedProps[slot] = {
         slot,
         enabled: false,
@@ -660,15 +820,19 @@ export function evaluateSharedSchemaReadiness(
   config: GraphSharedConfigV3,
   catalog: GraphSchemaCatalog,
 ): SharedSchemaReadiness {
+  const hasUnconfigured = hasUnconfiguredSharedSlots(config);
   const result = validateAndResolveConfig(config, catalog, {
     scope: { kind: 'shared' },
     allowPendingDefaults: false,
     allowMultiClassFallback: true,
+    ignoreUnconfiguredSlots: true,
   });
-  if (result.ok) {
-    return { ready: true, issues: [] };
-  }
-  return { ready: false, issues: result.issues };
+  const issues = result.ok ? [] : result.issues;
+  return {
+    ready: !hasUnconfigured && issues.length === 0,
+    hasUnconfigured,
+    issues,
+  };
 }
 
 export function evaluateSourceSchemaReadiness(
@@ -679,15 +843,18 @@ export function evaluateSourceSchemaReadiness(
   if (config === null || catalog === null) {
     return { status: 'unknown' };
   }
+  const hasUnconfigured = hasUnconfiguredSourceSlots(config, sourceId);
   const result = validateAndResolveConfig(config, catalog, {
     scope: { kind: 'source_only', sourceId },
     allowPendingDefaults: false,
     allowMultiClassFallback: true,
+    ignoreUnconfiguredSlots: true,
   });
-  if (result.ok) {
+  const issues = result.ok ? [] : result.issues;
+  if (!hasUnconfigured && result.ok) {
     return { status: 'ready', warnings: result.warnings };
   }
-  return { status: 'unready', issues: result.issues };
+  return { status: 'unready', hasUnconfigured, issues };
 }
 
 export function deriveSourceStage(

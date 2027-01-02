@@ -3,6 +3,7 @@ import type { CatalogSnapshotView } from '../catalog/types';
 import type {
   GraphSharedConfigV3,
   PropBindingTarget,
+  SourceTagBindingTarget,
   ZoteroAdmissionRules,
 } from '../config/graph-config';
 import { MIN_POLL_INTERVAL_MINUTES, type ZoteroLocalState } from '../config/local-config';
@@ -13,6 +14,7 @@ import type {
   NodePropSlot,
   PropSlotOptions,
   PublicPropSlot,
+  PublicTagSlot,
   SourceLifecycleState,
   SourceStage,
   UserFacingError,
@@ -23,7 +25,7 @@ import type { SourceCollectionOption, VerifyCredentialsResult } from '../sources
 import { AlertNotice } from './AlertNotice';
 import { CollectionPicker } from './CollectionPicker';
 import { useI18n } from './i18n';
-import { SchemaPropMappingList } from './SchemaFieldList';
+import { SchemaPropMappingList, SchemaSourceTagMappingList } from './SchemaFieldList';
 import { FlatSwitch, formatCacheTime, summarizeCatalogFreshness } from './source-controls';
 import { getProgressResumeAtMs, useCountdownNow } from './useCountdownNow';
 import {
@@ -52,6 +54,11 @@ export interface ZoteroTabProps {
   readonly onPollIntervalChange: (next: number) => void;
   readonly onTestCredentials: (apiKey: string) => Promise<SourceCredentialTestResult>;
   readonly onAdmissionChange: (next: ZoteroAdmissionRules) => void;
+  readonly onSourceTagEnabledChange: (slot: PublicTagSlot, enabled: boolean) => void;
+  readonly onSourceTagBindingChange: (
+    slot: PublicTagSlot,
+    target: SourceTagBindingTarget,
+  ) => void;
   readonly onPropEnabledChange: (slot: PublicPropSlot, enabled: boolean) => void;
   readonly onPropBindingChange: (slot: PublicPropSlot, target: PropBindingTarget) => void;
   readonly onMultiClassDefaultChange: (slot: NodePropSlot, tagIdent: string | null) => void;
@@ -89,6 +96,8 @@ export function ZoteroTab(props: ZoteroTabProps) {
     onPollIntervalChange,
     onTestCredentials,
     onAdmissionChange,
+    onSourceTagEnabledChange,
+    onSourceTagBindingChange,
     onPropEnabledChange,
     onPropBindingChange,
     onMultiClassDefaultChange,
@@ -466,12 +475,23 @@ export function ZoteroTab(props: ZoteroTabProps) {
         <div class="folio-group-head">
           <span class="folio-group-title">{t.schema.sourceSectionTitle}</span>
         </div>
+        <SchemaSourceTagMappingList
+          sourceId="zotero"
+          draftConfig={schemaDraftConfig}
+          persistedConfig={persistedConfig}
+          schemaCatalog={schemaCatalog}
+          graphUninitialized={graphStatus === 'uninitialized' && persistedConfig === null}
+          disabled={disabled}
+          onSourceTagEnabledChange={onSourceTagEnabledChange}
+          onSourceTagBindingChange={onSourceTagBindingChange}
+        />
+        <div class="folio-schema-subgap" aria-hidden="true" />
         <SchemaPropMappingList
           slots={SOURCE_PROP_SLOTS.zotero}
           draftConfig={schemaDraftConfig}
           persistedConfig={persistedConfig}
           schemaCatalog={schemaCatalog}
-          graphUninitialized={graphStatus === 'uninitialized'}
+          graphUninitialized={graphStatus === 'uninitialized' && persistedConfig === null}
           disabled={disabled}
           onPropEnabledChange={onPropEnabledChange}
           onPropBindingChange={onPropBindingChange}

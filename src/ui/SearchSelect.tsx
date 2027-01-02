@@ -23,6 +23,13 @@ export interface SearchSelectSharedDefaultOption {
   readonly metaText?: string;
 }
 
+export interface SearchSelectFollowSharedOption {
+  readonly available: boolean;
+  readonly sharedLabel: string;
+  readonly sharedIdent: string;
+  readonly unavailableWarning: string;
+}
+
 export type SearchSelectValue =
   | {
       readonly mode: 'default';
@@ -30,6 +37,8 @@ export type SearchSelectValue =
       readonly resolvedIdent?: string;
     }
   | { readonly mode: 'existing'; readonly ident: string };
+
+export type SearchSelectFollowSharedValue = SearchSelectValue | { readonly mode: 'shared' };
 
 export interface SearchSelectOption {
   readonly ident: string;
@@ -40,17 +49,29 @@ export interface SearchSelectOption {
   readonly searchText: string;
 }
 
-export interface SearchSelectProps {
+interface SearchSelectBaseProps {
   readonly id?: string;
   readonly ariaLabel: string;
   readonly defaultOption: SearchSelectDefaultOption;
   readonly sharedDefaultOptions?: readonly SearchSelectSharedDefaultOption[];
   readonly defaultTriggerLabel?: string;
+  readonly defaultIsCustom?: boolean;
+  readonly existingLabelPrefix?: string;
   readonly options: readonly SearchSelectOption[];
-  readonly value: SearchSelectValue;
   readonly disabled?: boolean;
-  readonly onChange: (next: SearchSelectValue) => void;
 }
+
+export type SearchSelectProps =
+  | (SearchSelectBaseProps & {
+      readonly followSharedOption?: undefined;
+      readonly value: SearchSelectValue;
+      readonly onChange: (next: SearchSelectValue) => void;
+    })
+  | (SearchSelectBaseProps & {
+      readonly followSharedOption: SearchSelectFollowSharedOption;
+      readonly value: SearchSelectFollowSharedValue;
+      readonly onChange: (next: SearchSelectFollowSharedValue) => void;
+    });
 
 export interface TagPickerOption {
   readonly ident: string;
@@ -70,9 +91,12 @@ export function SearchSelect(props: SearchSelectProps) {
   const {
     id,
     ariaLabel,
+    followSharedOption,
     defaultOption,
     sharedDefaultOptions = [],
     defaultTriggerLabel,
+    defaultIsCustom,
+    existingLabelPrefix = '',
     options,
     value,
     disabled = false,
@@ -99,6 +123,21 @@ export function SearchSelect(props: SearchSelectProps) {
   );
 
   const selectedSummary = useMemo(() => {
+    if (value.mode === 'shared') {
+      if (followSharedOption?.available === false) {
+        return {
+          label: t.schema.followShared,
+          isCustom: false,
+          warningText: followSharedOption.unavailableWarning,
+        };
+      }
+      return {
+        label: t.schema.followShared,
+        isCustom: false,
+        warningText: null as string | null,
+      };
+    }
+
     if (value.mode === 'default') {
       const isDifferentDefaultKey =
         value.defaultKey !== undefined &&
@@ -106,7 +145,7 @@ export function SearchSelect(props: SearchSelectProps) {
         value.defaultKey !== defaultOption.defaultKey;
       return {
         label: defaultTriggerLabel ?? t.searchSelect.defaultLabel,
-        isCustom: isDifferentDefaultKey,
+        isCustom: Boolean(defaultIsCustom) || isDifferentDefaultKey,
         warningText: null as string | null,
       };
     }
@@ -121,18 +160,62 @@ export function SearchSelect(props: SearchSelectProps) {
     }
 
     return {
-      label: `→ ${matched.title}`,
+      label: `→ ${existingLabelPrefix}${matched.title}`,
       isCustom: true,
       warningText: matched.compatible
         ? null
         : (matched.incompatibilityReason ?? t.searchSelect.incompatibleFallback),
     };
-  }, [value, defaultOption.defaultKey, defaultTriggerLabel, options, t.searchSelect]);
+  }, [
+    value,
+    followSharedOption,
+    defaultOption.defaultKey,
+    defaultTriggerLabel,
+    defaultIsCustom,
+    existingLabelPrefix,
+    options,
+    t.schema.followShared,
+    t.searchSelect,
+  ]);
 
   const buildRows = useCallback(
     (query: string): PopoverRowBuildResult => {
       const trimmedQuery = query.trim().toLowerCase();
       const rows: PopoverRow[] = [];
+
+      if (followSharedOption?.available === true) {
+        const showFollowSharedOption =
+          trimmedQuery.length === 0 ||
+          `${t.schema.followShared} 跟随共享 follow shared ${followSharedOption.sharedLabel} ${followSharedOption.sharedIdent}`
+            .toLowerCase()
+            .includes(trimmedQuery);
+        if (showFollowSharedOption) {
+          const isFollowSharedSelected = value.mode === 'shared';
+          const followSharedTitle = t.searchSelect.followSharedOptionTitle(
+            followSharedOption.sharedLabel,
+          );
+          rows.push({
+            id: 'shared',
+            selected: isFollowSharedSelected,
+            onSelect: () => (onChange as (next: SearchSelectFollowSharedValue) => void)({ mode: 'shared' }),
+            renderContent: () => (
+              <>
+                <span class="folio-ss-opt-left">
+                  <span class="folio-ss-check" aria-hidden="true">
+                    {isFollowSharedSelected ? '✓' : ''}
+                  </span>
+                  <span class="folio-ss-opt-title" title={followSharedTitle}>
+                    {followSharedTitle}
+                  </span>
+                </span>
+                <span class="folio-ss-opt-right">
+                  <span class="folio-mono">{followSharedOption.sharedIdent}</span>
+                </span>
+              </>
+            ),
+          });
+        }
+      }
 
       const showDefaultOption =
         !isDefaultCoveredByShared &&
@@ -279,9 +362,11 @@ export function SearchSelect(props: SearchSelectProps) {
     [
       dedupedSharedDefaults,
       defaultOption,
+      followSharedOption,
       isDefaultCoveredByShared,
       onChange,
       options,
+      t.schema.followShared,
       t.searchSelect,
       value,
     ],

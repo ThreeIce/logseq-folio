@@ -1,11 +1,14 @@
 import type { GraphSharedConfigV3 } from '../config/graph-config';
 import {
+  resolveEffectiveSourceTagIdent,
+  resolveSharedTagTargetIdent,
+} from '../config/validator';
+import {
   DEFAULT_PROP_TARGETS,
   PUBLIC_PROP_SLOTS,
   PUBLIC_TAG_SLOTS,
-  TAG_SPECS,
 } from '../domain/schema-specs';
-import type { PublicPropSlot, PublicTagSlot } from '../domain/types';
+import { SOURCE_IDS, type PublicPropSlot, type PublicTagSlot } from '../domain/types';
 
 export const LEGACY_ZOTERO_PROP_PREFIX = ':plugin.property.logseq-zoterolocal-plugin/' as const;
 export const LEGACY_ZOTERO_TAG_PREFIX = ':plugin.class.logseq-zoterolocal-plugin/' as const;
@@ -81,26 +84,36 @@ export function collectProtectedLegacySchema(
   const propSlotsByIdent = new Map<string, PublicPropSlot[]>();
   const tagSlotsByIdent = new Map<string, PublicTagSlot[]>();
 
-  for (const slot of PUBLIC_TAG_SLOTS) {
-    const slotCfg = config.bindings.tags[slot];
-    if (!slotCfg.enabled) {
-      continue;
-    }
-    const rawIdent =
-      slotCfg.target.mode === 'existing'
-        ? slotCfg.target.ident
-        : (slotCfg.target.resolvedIdent ?? TAG_SPECS[slot].defaultIdent);
+  const addProtectedTag = (rawIdent: string, slot: PublicTagSlot): void => {
     const ident = normalizeLegacySchemaIdent(rawIdent);
     if (!ident.startsWith(LEGACY_ZOTERO_TAG_PREFIX)) {
-      continue;
+      return;
     }
     tagIdents.add(ident);
     allIdents.add(ident);
     const existing = tagSlotsByIdent.get(ident);
     if (existing) {
-      existing.push(slot);
+      if (!existing.includes(slot)) {
+        existing.push(slot);
+      }
     } else {
       tagSlotsByIdent.set(ident, [slot]);
+    }
+  };
+
+  for (const slot of PUBLIC_TAG_SLOTS) {
+    if (!config.bindings.tags[slot].enabled) {
+      continue;
+    }
+    addProtectedTag(resolveSharedTagTargetIdent(slot, config), slot);
+  }
+
+  for (const sourceId of SOURCE_IDS) {
+    for (const slot of PUBLIC_TAG_SLOTS) {
+      const effectiveIdent = resolveEffectiveSourceTagIdent(config, sourceId, slot);
+      if (effectiveIdent !== null) {
+        addProtectedTag(effectiveIdent, slot);
+      }
     }
   }
 

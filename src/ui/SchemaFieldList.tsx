@@ -2,18 +2,23 @@ import { useMemo } from 'preact/hooks';
 import type {
   GraphSharedConfigV3,
   PropBindingTarget,
+  SourceTagBindingTarget,
   TagBindingTarget,
 } from '../config/graph-config';
 import {
   findPendingDefaultPropertyConflict,
+  findPendingDefaultSourceTagConflict,
   findPendingDefaultTagConflict,
   resolveDefaultPropTargetIdent,
+  resolveSharedTagTargetIdent,
 } from '../config/validator';
 import {
   BUILTIN_CLASS_IDENTS,
   DEFAULT_PROP_TARGETS,
   INTERNAL_PROPS,
   PROP_SPECS,
+  PUBLIC_TAG_SLOTS,
+  SOURCE_TAG_SPECS,
   TAG_SPECS,
   type PropSpec,
 } from '../domain/schema-specs';
@@ -28,13 +33,15 @@ import type {
   PublicTagSlot,
   SnapshotPropertySchema,
   SnapshotTagSchema,
+  SourceId,
 } from '../domain/types';
 import type { I18nDictionary } from '../i18n/dictionary';
 import { useI18n } from './i18n';
-import { isPropSlotMarked, isTagSlotMarked } from './schema-markers';
+import { isPropSlotMarked, isSourceTagSlotMarked, isTagSlotMarked } from './schema-markers';
 import {
   SearchSelect,
   TagPicker,
+  type SearchSelectFollowSharedValue,
   type SearchSelectOption,
   type SearchSelectSharedDefaultOption,
   type SearchSelectValue,
@@ -125,6 +132,18 @@ function getDefaultTriggerLabel(
 }
 
 function toTagBindingTarget(value: SearchSelectValue): TagBindingTarget {
+  if (value.mode === 'existing') {
+    return { mode: 'existing', ident: value.ident };
+  }
+  return value.resolvedIdent !== undefined
+    ? { mode: 'default', resolvedIdent: value.resolvedIdent }
+    : { mode: 'default' };
+}
+
+function toSourceTagBindingTarget(value: SearchSelectFollowSharedValue): SourceTagBindingTarget {
+  if (value.mode === 'shared') {
+    return { mode: 'shared' };
+  }
   if (value.mode === 'existing') {
     return { mode: 'existing', ident: value.ident };
   }
@@ -294,6 +313,156 @@ export function SchemaTagMappingList(props: SchemaTagMappingListProps) {
                   disabled={disabled}
                   onClick={() =>
                     onTagBindingChange(slot, {
+                      mode: 'existing',
+                      ident: tagConflict.conflictingIdent,
+                    })
+                  }
+                >
+                  {t.schema.conflictBindExisting}
+                </button>
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
+export interface SchemaSourceTagMappingListProps {
+  readonly sourceId: SourceId;
+  readonly draftConfig: GraphSharedConfigV3;
+  readonly persistedConfig: GraphSharedConfigV3 | null;
+  readonly schemaCatalog: GraphSchemaCatalog | null;
+  readonly graphUninitialized: boolean;
+  readonly disabled?: boolean;
+  readonly onSourceTagEnabledChange: (slot: PublicTagSlot, enabled: boolean) => void;
+  readonly onSourceTagBindingChange: (
+    slot: PublicTagSlot,
+    target: SourceTagBindingTarget,
+  ) => void;
+}
+
+export function SchemaSourceTagMappingList(props: SchemaSourceTagMappingListProps) {
+  const {
+    sourceId,
+    draftConfig,
+    persistedConfig,
+    schemaCatalog,
+    graphUninitialized,
+    disabled = false,
+    onSourceTagEnabledChange,
+    onSourceTagBindingChange,
+  } = props;
+  const { t } = useI18n();
+
+  const tagOptions = useMemo(() => {
+    if (!schemaCatalog) {
+      return [];
+    }
+    return buildTagOptions(schemaCatalog.tagsByIdent);
+  }, [schemaCatalog]);
+
+  return (
+    <>
+      {PUBLIC_TAG_SLOTS.map((slot) => {
+        const spec = SOURCE_TAG_SPECS[sourceId][slot];
+        const slotCfg = draftConfig.bindings.sourceTags[sourceId][slot];
+        const binding = slotCfg.target;
+        const sharedSlotCfg = draftConfig.bindings.tags[slot];
+        const sharedIdent = resolveSharedTagTargetIdent(slot, draftConfig);
+        const liveSharedTag = schemaCatalog?.tagsByIdent.get(sharedIdent);
+        const sharedLabel = liveSharedTag?.title || TAG_SPECS[slot].defaultName;
+        const defaultIdent =
+          binding.mode === 'default'
+            ? (binding.resolvedIdent ?? spec.defaultIdent)
+            : spec.defaultIdent;
+        const liveDefaultTag = schemaCatalog?.tagsByIdent.get(defaultIdent);
+        const defaultTagName = liveDefaultTag?.title || spec.defaultName;
+        const tagConflict = schemaCatalog
+          ? findPendingDefaultSourceTagConflict(sourceId, slot, draftConfig, schemaCatalog)
+          : null;
+        const marked = isSourceTagSlotMarked({
+          sourceId,
+          slot,
+          draftConfig,
+          persistedConfig,
+          schemaCatalog,
+          graphUninitialized,
+        });
+        const slotLabel = t.schema.sourceTagLabels[slot];
+
+        return (
+          <div
+            key={slot}
+            class={`folio-flat-row ${slotCfg.enabled ? '' : 'folio-flat-row--off'}`}
+            data-slot-kind="source-tag"
+            data-source={sourceId}
+            data-slot={slot}
+            data-marked={marked ? 'true' : 'false'}
+          >
+            <div class="folio-flat-line">
+              <div class="folio-flat-left">
+                <FlatCheckbox
+                  checked={slotCfg.enabled}
+                  ariaLabel={t.schema.enableSourceTagAriaLabel(slotLabel)}
+                  disabled={disabled}
+                  onToggle={() => onSourceTagEnabledChange(slot, !slotCfg.enabled)}
+                />
+                <span class="folio-flat-name">
+                  {slotLabel}
+                  {marked && (
+                    <span class="folio-schema-mark" aria-hidden="true">
+                      *
+                    </span>
+                  )}
+                </span>
+              </div>
+
+              <div class="folio-flat-right">
+                {slotCfg.enabled && (
+                  <SearchSelect
+                    id={`folio-source-tag-select-${sourceId}-${slot}`}
+                    ariaLabel={t.schema.sourceTagSlotAriaLabel(slotLabel)}
+                    followSharedOption={{
+                      available: sharedSlotCfg.enabled,
+                      sharedLabel,
+                      sharedIdent,
+                      unavailableWarning: t.schema.followSharedDisabledWarning,
+                    }}
+                    defaultOption={{
+                      label: `#${defaultTagName}`,
+                      ident: defaultIdent,
+                      existsInGraph: Boolean(liveDefaultTag),
+                    }}
+                    defaultTriggerLabel={t.schema.sourceDefaultTagTrigger(defaultTagName)}
+                    defaultIsCustom
+                    existingLabelPrefix="#"
+                    options={tagOptions}
+                    value={binding}
+                    disabled={disabled}
+                    onChange={(next: SearchSelectFollowSharedValue) =>
+                      onSourceTagBindingChange(slot, toSourceTagBindingTarget(next))
+                    }
+                  />
+                )}
+              </div>
+            </div>
+
+            {tagConflict !== null && (
+              <div class="folio-sub-row folio-sub-row--warn" role="alert">
+                <span class="folio-sub-label folio-sub-label--warn">
+                  <span class="folio-sub-branch" aria-hidden="true">
+                    └
+                  </span>
+                  {t.schema.conflictTagCompatible(tagConflict.conflictingTitle)}
+                </span>
+                <button
+                  type="button"
+                  class="folio-conflict-bind-btn"
+                  disabled={disabled}
+                  onClick={() =>
+                    onSourceTagBindingChange(slot, {
                       mode: 'existing',
                       ident: tagConflict.conflictingIdent,
                     })

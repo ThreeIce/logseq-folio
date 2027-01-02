@@ -212,6 +212,7 @@ describe('per-property enablement rules and bitmask', () => {
       summary: false,
       publishedDate: false,
       savedAt: false,
+      folioSources: false,
       readwiseTags: false,
       readerUrl: false,
     };
@@ -304,5 +305,41 @@ describe('per-property enablement rules and bitmask', () => {
     expect(parsedWith.version).toBe('v2');
     expect((parsedWith.nonEmptyMask & (1 << PROP_SPECS.zoteroUrl.bitIndex)) !== 0).toBe(true);
     expect(parsedWithout.nonEmptyMask).toBe(0);
+  });
+
+  it('serializes folioSources as default·many array with stable bitIndex 15 and omits it from document note and highlight fingerprints', () => {
+    expect(PROP_SPECS.folioSources.bitIndex).toBe(15);
+    const enabled = createAllEnabledPropsMap();
+    const disabled = { ...enabled, folioSources: false };
+
+    const rwDoc = makeDoc({ sourceId: 'readwise-reader' });
+    const zoteroDoc = makeDoc({ sourceId: 'zotero' });
+
+    const rwFpOn = computeDocFingerprint(rwDoc, enabled);
+    const rwFpOff = computeDocFingerprint(rwDoc, disabled);
+    expect(rwFpOn).not.toBe(rwFpOff);
+
+    const parsedOn = parseSingleFingerprint(rwFpOn)!;
+    const parsedOff = parseSingleFingerprint(rwFpOff)!;
+    expect((parsedOn.nonEmptyMask & (1 << 15)) !== 0).toBe(true);
+    expect((parsedOff.nonEmptyMask & (1 << 15)) === 0).toBe(true);
+
+    const zoteroFpOn = computeDocFingerprint(zoteroDoc, enabled);
+    expect((parseSingleFingerprint(zoteroFpOn)!.nonEmptyMask & (1 << 15)) !== 0).toBe(true);
+    expect(zoteroFpOn).not.toBe(rwFpOn);
+
+    const hl = makeHighlight();
+    expect(computeHighlightFingerprint(hl, enabled)).toBe(computeHighlightFingerprint(hl, disabled));
+
+    const note: RemoteDocumentNote = {
+      sourceId: 'zotero',
+      remoteNoteId: 'NOTE-FS',
+      text: 'Note text',
+      sourceItemUrl: null,
+      updatedAt: '2027-01-02T00:00:00Z',
+    };
+    expect(computeDocumentNoteFingerprint(note, enabled)).toBe(
+      computeDocumentNoteFingerprint(note, disabled),
+    );
   });
 });

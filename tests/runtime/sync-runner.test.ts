@@ -946,6 +946,7 @@ describe('runtime/sync-runner', () => {
             sources: {
               'readwise-reader': {
                 [DEFAULT_PROP_TARGETS.author.ident]: ['author-jane-uuid'],
+                [DEFAULT_PROP_TARGETS['folio-sources'].ident]: ['Readwise'],
               },
             },
           }),
@@ -955,6 +956,7 @@ describe('runtime/sync-runner', () => {
           [DEFAULT_PROP_TARGETS.publication.ident]: docMeta.publication,
           [DEFAULT_PROP_TARGETS.summary.ident]: docMeta.summary,
           [DEFAULT_PROP_TARGETS['saved-at'].ident]: Date.parse(docMeta.savedAt!),
+          [DEFAULT_PROP_TARGETS['folio-sources'].ident]: ['Readwise'],
           [DEFAULT_PROP_TARGETS['reader-url'].ident]: docMeta.sourceItemUrl,
         },
         {
@@ -1376,6 +1378,14 @@ describe('runtime/sync-runner', () => {
           ...base.bindings.tags,
           reference: { enabled: false, target: { mode: 'default' } },
           highlight: { enabled: false, target: { mode: 'default' } },
+        },
+        sourceTags: {
+          ...base.bindings.sourceTags,
+          'readwise-reader': {
+            ...base.bindings.sourceTags['readwise-reader'],
+            reference: { enabled: false, target: { mode: 'shared' } },
+            highlight: { enabled: false, target: { mode: 'shared' } },
+          },
         },
         props: {
           ...base.bindings.props,

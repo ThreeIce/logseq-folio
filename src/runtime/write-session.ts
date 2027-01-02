@@ -1,7 +1,11 @@
 import * as Clock from 'effect/Clock';
 import * as Effect from 'effect/Effect';
 import type { GraphSharedConfigV3 } from '../config/graph-config';
-import { validateAndResolveConfig } from '../config/validator';
+import {
+  evaluateSharedSchemaReadiness,
+  evaluateSourceSchemaReadiness,
+  validateAndResolveConfig,
+} from '../config/validator';
 import { redactText } from '../dev/redact';
 import { parseAnchorKey } from '../domain/anchors';
 import {
@@ -51,6 +55,8 @@ export type GraphJobTerminalFailure =
       readonly configPageUuid: string;
       readonly error: UserFacingError;
       readonly schemaCatalog?: GraphSchemaCatalog;
+      readonly graphConfig?: GraphSharedConfigV3;
+      readonly unconfiguredOnly?: boolean;
     }
   | {
       readonly kind: 'source_schema_invalid';
@@ -58,6 +64,8 @@ export type GraphJobTerminalFailure =
       readonly configPageUuid: string;
       readonly error: UserFacingError;
       readonly schemaCatalog?: GraphSchemaCatalog;
+      readonly graphConfig?: GraphSharedConfigV3;
+      readonly unconfiguredOnly?: boolean;
     }
   | {
       readonly kind: 'unsupported_graph';
@@ -327,22 +335,60 @@ export function prepareGraphWriteSession(
     const activeBoundPropIdents = collectActiveBoundPropIdents(sharedConfig, params.sourceId);
     const snapshot = yield* loadGraphSnapshot(activeBoundPropIdents);
 
-    const sharedValidation = validateAndResolveConfig(sharedConfig, snapshot.schema, {
-      scope: { kind: 'shared' },
-      allowPendingDefaults: false,
-      allowMultiClassFallback: true,
-    });
-    if (!sharedValidation.ok) {
+    const sharedReadiness = evaluateSharedSchemaReadiness(sharedConfig, snapshot.schema);
+    if (!sharedReadiness.ready) {
       const nowMs = yield* Clock.currentTimeMillis;
+      const unconfiguredOnly = sharedReadiness.issues.length === 0;
       return {
         ok: false as const,
         failure: {
           kind: 'invalid_config' as const,
           configPageUuid: loadedConfig.pageUuid,
           schemaCatalog: snapshot.schema,
+          graphConfig: sharedConfig,
+          ...(unconfiguredOnly ? { unconfiguredOnly: true } : {}),
           error: createRedactedUserError(
-            'INVALID_CONFIG_BINDINGS',
-            { kind: 'config_bindings_invalid', issues: sharedValidation.issues },
+            unconfiguredOnly
+              ? SOURCE_ERROR_CODES.schemaNotInitialized
+              : 'INVALID_CONFIG_BINDINGS',
+            unconfiguredOnly
+              ? { kind: 'schema_not_initialized' }
+              : { kind: 'config_bindings_invalid', issues: sharedReadiness.issues },
+            true,
+            nowMs,
+            secrets,
+          ),
+        },
+      };
+    }
+
+    const sourceReadiness = evaluateSourceSchemaReadiness(
+      params.sourceId,
+      sharedConfig,
+      snapshot.schema,
+    );
+    if (sourceReadiness.status !== 'ready') {
+      const nowMs = yield* Clock.currentTimeMillis;
+      const issues = sourceReadiness.status === 'unready' ? sourceReadiness.issues : [];
+      const unconfiguredOnly = issues.length === 0;
+      return {
+        ok: false as const,
+        failure: {
+          kind: 'source_schema_invalid' as const,
+          sourceId: params.sourceId,
+          configPageUuid: loadedConfig.pageUuid,
+          schemaCatalog: snapshot.schema,
+          graphConfig: sharedConfig,
+          ...(unconfiguredOnly ? { unconfiguredOnly: true } : {}),
+          error: createRedactedUserError(
+            SOURCE_ERROR_CODES.sourceSchemaInvalid,
+            unconfiguredOnly
+              ? { kind: 'source_schema_not_initialized', sourceId: params.sourceId }
+              : {
+                  kind: 'source_schema_invalid',
+                  sourceId: params.sourceId,
+                  issues,
+                },
             true,
             nowMs,
             secrets,

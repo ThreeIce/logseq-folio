@@ -12,6 +12,8 @@ import {
   PROP_SPECS,
   PUBLIC_PROP_SLOTS,
   PUBLIC_TAG_SLOTS,
+  SOURCE_DISPLAY_NAMES,
+  SOURCE_TAG_SPECS,
   TAG_SPECS,
   createAllEnabledPropsMap,
 } from '../../src/domain/schema-specs';
@@ -302,6 +304,9 @@ function makeSyncedPage(
       [identOfProp(bindings.props.summary), doc.summary],
       [identOfProp(bindings.props.publishedDate), doc.publishedDate],
       [identOfProp(bindings.props.savedAt), doc.savedAt ? Date.parse(doc.savedAt) : null],
+      ...(bindings.props.folioSources.enabled
+        ? [[identOfProp(bindings.props.folioSources), [SOURCE_DISPLAY_NAMES[doc.sourceId]]] as const]
+        : []),
       [identOfProp(bindings.props.readerUrl), doc.sourceItemUrl],
     ]);
 
@@ -320,18 +325,25 @@ function makeSyncedPage(
   let defaultSyncBaseline: SyncBaselineV1 | null = null;
   if (opts.syncBaseline !== undefined) {
     defaultSyncBaseline = opts.syncBaseline;
-  } else if (bindings.props.author.enabled && doc.authors.length > 0) {
-    const authorIds = opts.authorIds ?? [501];
-    defaultSyncBaseline = {
-      v: 1,
-      sources: {
-        [doc.sourceId]: {
-          [identOfProp(bindings.props.author)]: authorIds.map((id) =>
-            id === 501 ? 'author-501' : `eid:${id}`,
-          ),
+  } else {
+    const sourceEntries: Record<string, readonly string[]> = {};
+    if (bindings.props.author.enabled && doc.authors.length > 0) {
+      const authorIds = opts.authorIds ?? [501];
+      sourceEntries[identOfProp(bindings.props.author)] = authorIds.map((id) =>
+        id === 501 ? 'author-501' : `eid:${id}`,
+      );
+    }
+    if (bindings.props.folioSources.enabled) {
+      sourceEntries[identOfProp(bindings.props.folioSources)] = [SOURCE_DISPLAY_NAMES[doc.sourceId]];
+    }
+    if (Object.keys(sourceEntries).length > 0) {
+      defaultSyncBaseline = {
+        v: 1,
+        sources: {
+          [doc.sourceId]: sourceEntries,
         },
-      },
-    };
+      };
+    }
   }
 
   return {
@@ -1277,6 +1289,7 @@ describe('reconcileDocument — Rebind-on-touch, zero-churn toggle, and bitmask 
         [identOfProp(bindings.props.summary), prevDoc.summary],
         [identOfProp(bindings.props.publishedDate), 20261201],
         [identOfProp(bindings.props.savedAt), Date.parse(prevDoc.savedAt!)],
+        [identOfProp(bindings.props.folioSources), ['Readwise']],
         [identOfProp(bindings.props.readerUrl), prevDoc.sourceItemUrl],
       ]),
     });
@@ -1949,6 +1962,7 @@ describe('reconcileDocument — independent Tag and Property enablement', () => 
         [defaultIdentOf('summary'), 'Historical local summary'],
         [defaultIdentOf('publishedDate'), doc.publishedDate],
         [defaultIdentOf('savedAt'), Date.parse(doc.savedAt!)],
+        [defaultIdentOf('folioSources'), ['Readwise']],
         [defaultIdentOf('readerUrl'), doc.sourceItemUrl],
       ]),
     });
@@ -2033,6 +2047,7 @@ describe('reconcileDocument — independent Tag and Property enablement', () => 
         [defaultIdentOf('publication'), doc.publication],
         [defaultIdentOf('publishedDate'), doc.publishedDate],
         [defaultIdentOf('savedAt'), Date.parse(doc.savedAt!)],
+        [defaultIdentOf('folioSources'), ['Readwise']],
         [defaultIdentOf('readerUrl'), doc.sourceItemUrl],
       ]),
     });
@@ -2151,6 +2166,7 @@ describe('reconcileDocument — independent Tag and Property enablement', () => 
       doi: false,
       isbn: false,
       citationKey: false,
+      folioSources: false,
       readwiseTags: false,
       readerUrl: false,
       zoteroTags: false,
@@ -2289,6 +2305,7 @@ describe('reconcileDocument — U3 multi-slot union, default tag merge, and #Doc
         sources: {
           zotero: {
             [sharedTagsIdent]: ['page-a', 'page-ai'],
+            [defaultIdentOf('folioSources')]: ['Zotero'],
           },
         },
       },
@@ -2298,6 +2315,7 @@ describe('reconcileDocument — U3 multi-slot union, default tag merge, and #Doc
         [defaultIdentOf('publication'), docInitial.publication],
         [defaultIdentOf('summary'), docInitial.summary],
         [defaultIdentOf('publishedDate'), docInitial.publishedDate],
+        [defaultIdentOf('folioSources'), ['Zotero']],
         [defaultIdentOf('savedAt'), Date.parse(docInitial.savedAt!)],
         [defaultIdentOf('zoteroUrl'), docInitial.sourceItemUrl],
         [sharedTagsIdent, [801, 802]],
@@ -3145,6 +3163,7 @@ describe('reconcileDocument — multi-value three-way merged incremental sync & 
         [defaultIdentOf('summary'), prevDoc.summary],
         [defaultIdentOf('publishedDate'), prevDoc.publishedDate],
         [defaultIdentOf('savedAt'), Date.parse(prevDoc.savedAt!)],
+        [defaultIdentOf('folioSources'), ['Readwise']],
         [defaultIdentOf('readerUrl'), prevDoc.sourceItemUrl],
         [':user.property/topic', [{ entityId: 901, uuid: 'topic-manual' }]],
       ]),
@@ -3221,6 +3240,7 @@ describe('reconcileDocument — multi-value three-way merged incremental sync & 
         sources: {
           'readwise-reader': {
             [defaultIdentOf('readwiseTags')]: ['topic-a'],
+            [defaultIdentOf('folioSources')]: ['Readwise'],
           },
         },
       },
@@ -3231,6 +3251,7 @@ describe('reconcileDocument — multi-value three-way merged incremental sync & 
         [defaultIdentOf('summary'), doc.summary],
         [defaultIdentOf('publishedDate'), doc.publishedDate],
         [defaultIdentOf('savedAt'), Date.parse(doc.savedAt!)],
+        [defaultIdentOf('folioSources'), ['Readwise']],
         [defaultIdentOf('readerUrl'), doc.sourceItemUrl],
         [defaultIdentOf('readwiseTags'), [{ entityId: 902, uuid: 'topic-a' }]],
         [':user.property/topic', [{ entityId: 901, uuid: 'topic-manual' }]],
@@ -3308,8 +3329,14 @@ describe('reconcileDocument — multi-value three-way merged incremental sync & 
       syncBaseline: {
         v: 1,
         sources: {
-          'readwise-reader': { ':user.property/topic': ['topic-rw', 'topic-shared'] },
-          zotero: { ':user.property/topic': ['topic-shared'] },
+          'readwise-reader': {
+            ':user.property/topic': ['topic-rw', 'topic-shared'],
+            [defaultIdentOf('folioSources')]: ['Readwise'],
+          },
+          zotero: {
+            ':user.property/topic': ['topic-shared'],
+            [defaultIdentOf('folioSources')]: ['Zotero'],
+          },
         },
       },
       overridePublicProps: new Map<string, unknown>([
@@ -3319,6 +3346,7 @@ describe('reconcileDocument — multi-value three-way merged incremental sync & 
         [defaultIdentOf('summary'), prevDoc.summary],
         [defaultIdentOf('publishedDate'), prevDoc.publishedDate],
         [defaultIdentOf('savedAt'), Date.parse(prevDoc.savedAt!)],
+        [defaultIdentOf('folioSources'), ['Readwise']],
         [defaultIdentOf('readerUrl'), prevDoc.sourceItemUrl],
         [
           ':user.property/topic',
@@ -3384,7 +3412,10 @@ describe('reconcileDocument — multi-value three-way merged incremental sync & 
       syncBaseline: {
         v: 1,
         sources: {
-          'readwise-reader': { ':user.property/topic': ['topic-a'] },
+          'readwise-reader': {
+            ':user.property/topic': ['topic-a'],
+            [defaultIdentOf('folioSources')]: ['Readwise'],
+          },
         },
       },
       overridePublicProps: new Map<string, unknown>([
@@ -3394,6 +3425,7 @@ describe('reconcileDocument — multi-value three-way merged incremental sync & 
         [defaultIdentOf('summary'), doc.summary],
         [defaultIdentOf('publishedDate'), doc.publishedDate],
         [defaultIdentOf('savedAt'), Date.parse(doc.savedAt!)],
+        [defaultIdentOf('folioSources'), ['Readwise']],
         [defaultIdentOf('readerUrl'), doc.sourceItemUrl],
         [':user.property/topic', [{ entityId: 901, uuid: 'topic-manual' }]],
       ]),
@@ -3464,7 +3496,10 @@ describe('reconcileDocument — multi-value three-way merged incremental sync & 
       syncBaseline: {
         v: 1,
         sources: {
-          'readwise-reader': { ':user.property/scalar-pubs': ['OldPub'] },
+          'readwise-reader': {
+            ':user.property/scalar-pubs': ['OldPub'],
+            [defaultIdentOf('folioSources')]: ['Readwise'],
+          },
         },
       },
       overridePublicProps: new Map<string, unknown>([
@@ -3474,6 +3509,7 @@ describe('reconcileDocument — multi-value three-way merged incremental sync & 
         [defaultIdentOf('summary'), prevDoc.summary],
         [defaultIdentOf('publishedDate'), prevDoc.publishedDate],
         [defaultIdentOf('savedAt'), Date.parse(prevDoc.savedAt!)],
+        [defaultIdentOf('folioSources'), ['Readwise']],
         [defaultIdentOf('readerUrl'), prevDoc.sourceItemUrl],
       ]),
     });
@@ -3507,7 +3543,10 @@ describe('reconcileDocument — multi-value three-way merged incremental sync & 
       syncBaseline: {
         v: 1,
         sources: {
-          'readwise-reader': { ':user.property/scalar-pubs': ['OldPub'] },
+          'readwise-reader': {
+            ':user.property/scalar-pubs': ['OldPub'],
+            [defaultIdentOf('folioSources')]: ['Readwise'],
+          },
         },
       },
       overridePublicProps: new Map<string, unknown>([
@@ -3517,6 +3556,7 @@ describe('reconcileDocument — multi-value three-way merged incremental sync & 
         [defaultIdentOf('summary'), prevDoc.summary],
         [defaultIdentOf('publishedDate'), prevDoc.publishedDate],
         [defaultIdentOf('savedAt'), Date.parse(prevDoc.savedAt!)],
+        [defaultIdentOf('folioSources'), ['Readwise']],
         [defaultIdentOf('readerUrl'), prevDoc.sourceItemUrl],
       ]),
     });
@@ -3554,5 +3594,243 @@ describe('reconcileDocument — multi-value three-way merged incremental sync & 
 
     expect(plan.ops).toHaveLength(1);
     expect(plan.ops[0]?.kind).toBe('commit-sync-baseline');
+  });
+
+  it('writes folioSources on new Reference pages, never writes it to Document Note or Highlight blocks, and merges multi-source values via syncBaseline', async () => {
+    const bindings = makeDefaultBindings({ enabledProps: { readwiseTags: false } });
+    const rwDoc = makeDocMeta({ sourceId: 'readwise-reader', authors: [] });
+    const rwHl = makeHighlight({ sourceId: 'readwise-reader' });
+
+    const rwCreatePlan = await reconcileDocument(
+      {
+        doc: rwDoc,
+        documentNotes: [
+          {
+            sourceId: 'readwise-reader',
+            remoteNoteId: rwDoc.remoteDocId,
+            text: 'RW doc note',
+            updatedAt: '2027-01-02T00:00:00Z',
+          },
+        ],
+        highlights: [rwHl],
+        isCompleteChildrenSnapshot: true,
+      },
+      { snapshot: makeEmptySnapshot(), bindings },
+    );
+
+    const createRefOp = rwCreatePlan.ops.find((op) => op.kind === 'create-reference-page');
+    expect(createRefOp?.kind).toBe('create-reference-page');
+    if (createRefOp?.kind === 'create-reference-page') {
+      expect(createRefOp.propertyWrites).toContainEqual({
+        propIdent: defaultIdentOf('folioSources'),
+        value: ['Readwise'],
+        mode: 'scalar',
+        reset: true,
+      });
+      expect(createRefOp.syncBaseline?.entriesByPropIdent.get(defaultIdentOf('folioSources'))).toEqual([
+        { kind: 'literal', value: 'Readwise' },
+      ]);
+    }
+
+    const insertOps = rwCreatePlan.ops.filter((op) => op.kind === 'insert-block-tree');
+    for (const op of insertOps) {
+      for (const container of op.nodes) {
+        for (const child of container.children) {
+          expect(
+            child.propertyWrites.some((w) => w.propIdent === defaultIdentOf('folioSources')),
+          ).toBe(false);
+        }
+      }
+    }
+
+    const zoteroDoc = makeDocMeta({
+      sourceId: 'zotero',
+      remoteDocId: 'ZOT-MULTI',
+      authors: [],
+      sourceItemUrl: 'zotero://select/library/items/ZOT-MULTI',
+    });
+    const zoteroCreatePlan = await reconcileDocument(
+      { doc: zoteroDoc, documentNotes: [], highlights: [], isCompleteChildrenSnapshot: true },
+      { snapshot: makeEmptySnapshot(), bindings },
+    );
+    const zCreateRefOp = zoteroCreatePlan.ops.find((op) => op.kind === 'create-reference-page');
+    expect(zCreateRefOp?.kind).toBe('create-reference-page');
+    if (zCreateRefOp?.kind === 'create-reference-page') {
+      expect(zCreateRefOp.propertyWrites).toContainEqual({
+        propIdent: defaultIdentOf('folioSources'),
+        value: ['Zotero'],
+        mode: 'scalar',
+        reset: true,
+      });
+    }
+
+    const zoteroAnchor = makeAnchorKey('zotero', 'doc', 'ZOT-MULTI');
+    const rwAnchor = makeAnchorKey('readwise-reader', 'doc', rwDoc.remoteDocId);
+    const sharedMultiSourcePage: SnapshotAnchoredPage = {
+      entityId: 100,
+      uuid: 'page-multi-100',
+      title: zoteroDoc.title,
+      sourceAnchors: [rwAnchor, zoteroAnchor],
+      tagIdents: [TAG_SPECS.reference.defaultIdent],
+      syncFingerprint: formatPageFingerprints(
+        new Map([['readwise-reader', computeDocFingerprint(rwDoc, propEnablementFromBindings(bindings))]]),
+      ),
+      syncBaseline: {
+        v: 1,
+        sources: {
+          'readwise-reader': {
+            [defaultIdentOf('folioSources')]: ['Readwise'],
+          },
+        },
+      },
+      publicProps: new Map<string, unknown>([
+        [defaultIdentOf('title'), zoteroDoc.title],
+        [defaultIdentOf('sourceUrl'), zoteroDoc.sourceUrl],
+        [defaultIdentOf('publication'), zoteroDoc.publication],
+        [defaultIdentOf('summary'), zoteroDoc.summary],
+        [defaultIdentOf('publishedDate'), zoteroDoc.publishedDate],
+        [defaultIdentOf('savedAt'), Date.parse(zoteroDoc.savedAt!)],
+        [defaultIdentOf('folioSources'), ['Readwise']],
+        [defaultIdentOf('zoteroUrl'), zoteroDoc.sourceItemUrl],
+      ]),
+    };
+
+    const mergePlan = await reconcileDocument(
+      { doc: zoteroDoc, documentNotes: [], highlights: [], isCompleteChildrenSnapshot: true },
+      {
+        snapshot: makeEmptySnapshot({
+          pagesBySourceAnchor: new Map([
+            [rwAnchor, sharedMultiSourcePage],
+            [zoteroAnchor, sharedMultiSourcePage],
+          ]),
+        }),
+        bindings,
+      },
+    );
+
+    const mergeUpsert = mergePlan.ops.find((op) => op.kind === 'upsert-properties');
+    expect(mergeUpsert?.kind).toBe('upsert-properties');
+    if (mergeUpsert?.kind === 'upsert-properties') {
+      expect(mergeUpsert.writes).toContainEqual({
+        propIdent: defaultIdentOf('folioSources'),
+        value: ['Readwise', 'Zotero'],
+        mode: 'scalar',
+        reset: true,
+      });
+    }
+    const mergeBaseline = mergePlan.ops.find((op) => op.kind === 'commit-sync-baseline');
+    expect(mergeBaseline?.kind).toBe('commit-sync-baseline');
+    if (mergeBaseline?.kind === 'commit-sync-baseline') {
+      expect(mergeBaseline.update.sourceId).toBe('zotero');
+      expect(
+        mergeBaseline.update.entriesByPropIdent.get(defaultIdentOf('folioSources')),
+      ).toEqual([{ kind: 'literal', value: 'Zotero' }]);
+    }
+  });
+
+  it('applies per-source overridden and disabled Tags on create/update and preserves other source tags on multi-source pages', async () => {
+    const customZoteroBindings = makeDefaultBindings({
+      tags: {
+        reference: ':user.class/Paper',
+        documentNote: SOURCE_TAG_SPECS.zotero.documentNote.defaultIdent,
+      },
+      enabledTags: {
+        highlight: false,
+      },
+    });
+    const zDoc = makeDocMeta({
+      sourceId: 'zotero',
+      remoteDocId: 'Z-TAG-1',
+      authors: [],
+      sourceItemUrl: 'zotero://select/library/items/Z-TAG-1',
+    });
+    const zHl = makeHighlight({
+      sourceId: 'zotero',
+      remoteHighlightId: 'Z-HL-1',
+      sourceItemUrl: 'zotero://select/library/items/Z-HL-1',
+    });
+
+    const createPlan = await reconcileDocument(
+      {
+        doc: zDoc,
+        documentNotes: [
+          {
+            sourceId: 'zotero',
+            remoteNoteId: 'Z-NOTE-1',
+            text: 'Zotero note',
+            sourceItemUrl: 'zotero://select/library/items/Z-NOTE-1',
+            updatedAt: '2027-01-02T00:00:00Z',
+          },
+        ],
+        highlights: [zHl],
+        isCompleteChildrenSnapshot: true,
+      },
+      { snapshot: makeEmptySnapshot(), bindings: customZoteroBindings },
+    );
+
+    const createRefOp = createPlan.ops.find((op) => op.kind === 'create-reference-page');
+    expect(createRefOp?.kind === 'create-reference-page' && createRefOp.tagIdents).toEqual([
+      ':user.class/Paper',
+    ]);
+    const insertOps = createPlan.ops.filter((op) => op.kind === 'insert-block-tree');
+    expect(insertOps[0]?.nodes[0]?.children[0]?.tagIdents).toEqual([
+      SOURCE_TAG_SPECS.zotero.documentNote.defaultIdent,
+    ]);
+    expect(insertOps[1]?.nodes[0]?.children[0]?.tagIdents).toEqual([]);
+
+    const rwAnchor = makeAnchorKey('readwise-reader', 'doc', 'RW-SHARED-1');
+    const zAnchor = makeAnchorKey('zotero', 'doc', zDoc.remoteDocId);
+    const existingMultiSourcePage: SnapshotAnchoredPage = {
+      entityId: 200,
+      uuid: 'page-shared-200',
+      title: zDoc.title,
+      sourceAnchors: [rwAnchor, zAnchor],
+      tagIdents: [
+        SOURCE_TAG_SPECS['readwise-reader'].reference.defaultIdent,
+        ':user.class/UserManualTag',
+      ],
+      syncFingerprint: formatPageFingerprints(
+        new Map([['zotero', computeDocFingerprint(zDoc, propEnablementFromBindings(customZoteroBindings))]]),
+      ),
+      syncBaseline: {
+        v: 1,
+        sources: {
+          zotero: {
+            [defaultIdentOf('folioSources')]: ['Zotero'],
+          },
+        },
+      },
+      publicProps: new Map<string, unknown>([
+        [defaultIdentOf('title'), zDoc.title],
+        [defaultIdentOf('sourceUrl'), zDoc.sourceUrl],
+        [defaultIdentOf('publication'), zDoc.publication],
+        [defaultIdentOf('summary'), zDoc.summary],
+        [defaultIdentOf('publishedDate'), zDoc.publishedDate],
+        [defaultIdentOf('savedAt'), Date.parse(zDoc.savedAt!)],
+        [defaultIdentOf('folioSources'), ['Readwise', 'Zotero']],
+        [defaultIdentOf('zoteroUrl'), zDoc.sourceItemUrl],
+      ]),
+    };
+
+    const updatePlan = await reconcileDocument(
+      { doc: zDoc, documentNotes: [], highlights: [], isCompleteChildrenSnapshot: true },
+      {
+        snapshot: makeEmptySnapshot({
+          pagesBySourceAnchor: new Map([
+            [rwAnchor, existingMultiSourcePage],
+            [zAnchor, existingMultiSourcePage],
+          ]),
+        }),
+        bindings: customZoteroBindings,
+      },
+    );
+
+    expect(updatePlan.ops).toEqual([
+      {
+        kind: 'add-tags',
+        target: { kind: 'existing', entityId: 200, uuid: 'page-shared-200' },
+        tagIdents: [':user.class/Paper'],
+      },
+    ]);
   });
 });

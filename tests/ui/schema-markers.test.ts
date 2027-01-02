@@ -8,6 +8,7 @@ import {
   DEFAULT_PROP_TARGETS,
   SHARED_NODE_PROP_SLOTS,
   SOURCE_NODE_PROP_SLOTS,
+  SOURCE_TAG_SPECS,
   TAG_SPECS,
 } from '../../src/domain/schema-specs';
 import type {
@@ -16,9 +17,11 @@ import type {
   SnapshotTagSchema,
 } from '../../src/domain/types';
 import {
+  canonicalSourceTagKey,
   countPendingMultiClassSlots,
   hasScopedBindingChanges,
   isPropSlotMarked,
+  isSourceTagSlotMarked,
   isTagSlotMarked,
   isTitleSanitizationFieldMarked,
 } from '../../src/ui/schema-markers';
@@ -198,6 +201,270 @@ describe('schema-markers', () => {
           draftConfig: reboundDraft,
           persistedConfig: persisted,
           schemaCatalog: reboundCatalog,
+          graphUninitialized: false,
+        }),
+      ).toBe(true);
+    });
+  });
+
+  describe('isSourceTagSlotMarked & canonicalSourceTagKey', () => {
+    it('builds canonical keys for shared, default, and existing source tag targets', () => {
+      const defaultIdent = SOURCE_TAG_SPECS['readwise-reader'].reference.defaultIdent;
+      expect(canonicalSourceTagKey({ mode: 'shared' }, defaultIdent)).toBe('shared');
+      expect(canonicalSourceTagKey({ mode: 'default' }, defaultIdent)).toBe(
+        `default:${defaultIdent}`,
+      );
+      expect(
+        canonicalSourceTagKey(
+          { mode: 'default', resolvedIdent: ':plugin.class.logseq-folio/ReadwiseReference-2' },
+          defaultIdent,
+        ),
+      ).toBe('default::plugin.class.logseq-folio/ReadwiseReference-2');
+      expect(canonicalSourceTagKey({ mode: 'existing', ident: ':user.class/Paper' }, defaultIdent)).toBe(
+        'existing::user.class/Paper',
+      );
+    });
+
+    it('marks enabled source tags on graphUninitialized and leaves disabled ones unmarked', () => {
+      const base = createDefaultGraphConfig('2026-12-01T00:00:00.000Z');
+      const draft: GraphSharedConfigV3 = {
+        ...base,
+        bindings: {
+          ...base.bindings,
+          sourceTags: {
+            ...base.bindings.sourceTags,
+            'readwise-reader': {
+              ...base.bindings.sourceTags['readwise-reader'],
+              highlight: { enabled: false, target: { mode: 'shared' } },
+            },
+          },
+        },
+      };
+
+      expect(
+        isSourceTagSlotMarked({
+          sourceId: 'readwise-reader',
+          slot: 'reference',
+          draftConfig: draft,
+          persistedConfig: null,
+          schemaCatalog: makeCatalog(),
+          graphUninitialized: true,
+        }),
+      ).toBe(true);
+      expect(
+        isSourceTagSlotMarked({
+          sourceId: 'readwise-reader',
+          slot: 'highlight',
+          draftConfig: draft,
+          persistedConfig: null,
+          schemaCatalog: makeCatalog(),
+          graphUninitialized: true,
+        }),
+      ).toBe(false);
+    });
+
+    it('handles follow-shared healthy, shared disabled invalidation, missing shared tag, pending default, conflict, existing missing, and unsaved diffs', () => {
+      const persisted = createDefaultGraphConfig('2026-12-01T00:00:00.000Z');
+      const readyCatalog = makeDefaultReadyCatalog();
+
+      expect(
+        isSourceTagSlotMarked({
+          sourceId: 'readwise-reader',
+          slot: 'reference',
+          draftConfig: persisted,
+          persistedConfig: persisted,
+          schemaCatalog: readyCatalog,
+          graphUninitialized: false,
+        }),
+      ).toBe(false);
+
+      const sharedDisabledConfig: GraphSharedConfigV3 = {
+        ...persisted,
+        bindings: {
+          ...persisted.bindings,
+          tags: {
+            ...persisted.bindings.tags,
+            reference: { ...persisted.bindings.tags.reference, enabled: false },
+          },
+        },
+      };
+      expect(
+        isSourceTagSlotMarked({
+          sourceId: 'readwise-reader',
+          slot: 'reference',
+          draftConfig: sharedDisabledConfig,
+          persistedConfig: sharedDisabledConfig,
+          schemaCatalog: readyCatalog,
+          graphUninitialized: false,
+        }),
+      ).toBe(true);
+
+      const missingSharedCatalog = makeCatalog({
+        tags: [...readyCatalog.tagsByIdent.values()].filter(
+          (tag) => tag.ident !== TAG_SPECS.reference.defaultIdent,
+        ),
+      });
+      expect(
+        isSourceTagSlotMarked({
+          sourceId: 'readwise-reader',
+          slot: 'reference',
+          draftConfig: persisted,
+          persistedConfig: persisted,
+          schemaCatalog: missingSharedCatalog,
+          graphUninitialized: false,
+        }),
+      ).toBe(true);
+
+      const defaultSourceDraft: GraphSharedConfigV3 = {
+        ...persisted,
+        bindings: {
+          ...persisted.bindings,
+          sourceTags: {
+            ...persisted.bindings.sourceTags,
+            'readwise-reader': {
+              ...persisted.bindings.sourceTags['readwise-reader'],
+              reference: { enabled: true, target: { mode: 'default' } },
+            },
+          },
+        },
+      };
+      expect(
+        isSourceTagSlotMarked({
+          sourceId: 'readwise-reader',
+          slot: 'reference',
+          draftConfig: defaultSourceDraft,
+          persistedConfig: defaultSourceDraft,
+          schemaCatalog: readyCatalog,
+          graphUninitialized: false,
+        }),
+      ).toBe(true);
+
+      const catalogWithSourceDefault = makeCatalog({
+        tags: [
+          ...readyCatalog.tagsByIdent.values(),
+          {
+            entityId: 50,
+            uuid: 'u-rw-ref',
+            ident: SOURCE_TAG_SPECS['readwise-reader'].reference.defaultIdent,
+            title: SOURCE_TAG_SPECS['readwise-reader'].reference.defaultName,
+            extendsIdents: [],
+            propertyIdents: [],
+          },
+        ],
+      });
+      expect(
+        isSourceTagSlotMarked({
+          sourceId: 'readwise-reader',
+          slot: 'reference',
+          draftConfig: defaultSourceDraft,
+          persistedConfig: defaultSourceDraft,
+          schemaCatalog: catalogWithSourceDefault,
+          graphUninitialized: false,
+        }),
+      ).toBe(false);
+
+      const conflictSourceCatalog = makeCatalog({
+        tags: [
+          ...readyCatalog.tagsByIdent.values(),
+          {
+            entityId: 51,
+            uuid: 'u-rw-conflict',
+            ident: ':user.class/ReadwiseReference',
+            title: 'ReadwiseReference',
+            extendsIdents: [],
+            propertyIdents: [],
+          },
+        ],
+      });
+      expect(
+        isSourceTagSlotMarked({
+          sourceId: 'readwise-reader',
+          slot: 'reference',
+          draftConfig: defaultSourceDraft,
+          persistedConfig: defaultSourceDraft,
+          schemaCatalog: conflictSourceCatalog,
+          graphUninitialized: false,
+        }),
+      ).toBe(true);
+
+      const existingSourceDraft: GraphSharedConfigV3 = {
+        ...persisted,
+        bindings: {
+          ...persisted.bindings,
+          sourceTags: {
+            ...persisted.bindings.sourceTags,
+            zotero: {
+              ...persisted.bindings.sourceTags.zotero,
+              reference: { enabled: true, target: { mode: 'existing', ident: ':user.class/Paper' } },
+            },
+          },
+        },
+      };
+      expect(
+        isSourceTagSlotMarked({
+          sourceId: 'zotero',
+          slot: 'reference',
+          draftConfig: existingSourceDraft,
+          persistedConfig: existingSourceDraft,
+          schemaCatalog: readyCatalog,
+          graphUninitialized: false,
+        }),
+      ).toBe(true);
+
+      const catalogWithPaper = makeCatalog({
+        tags: [
+          ...readyCatalog.tagsByIdent.values(),
+          {
+            entityId: 60,
+            uuid: 'u-paper',
+            ident: ':user.class/Paper',
+            title: 'Paper',
+            extendsIdents: [],
+            propertyIdents: [],
+          },
+        ],
+      });
+      expect(
+        isSourceTagSlotMarked({
+          sourceId: 'zotero',
+          slot: 'reference',
+          draftConfig: existingSourceDraft,
+          persistedConfig: existingSourceDraft,
+          schemaCatalog: catalogWithPaper,
+          graphUninitialized: false,
+        }),
+      ).toBe(false);
+      expect(
+        isSourceTagSlotMarked({
+          sourceId: 'zotero',
+          slot: 'reference',
+          draftConfig: existingSourceDraft,
+          persistedConfig: persisted,
+          schemaCatalog: catalogWithPaper,
+          graphUninitialized: false,
+        }),
+      ).toBe(true);
+
+      const disabledSourceDraft: GraphSharedConfigV3 = {
+        ...persisted,
+        bindings: {
+          ...persisted.bindings,
+          sourceTags: {
+            ...persisted.bindings.sourceTags,
+            zotero: {
+              ...persisted.bindings.sourceTags.zotero,
+              reference: { enabled: false, target: { mode: 'shared' } },
+            },
+          },
+        },
+      };
+      expect(
+        isSourceTagSlotMarked({
+          sourceId: 'zotero',
+          slot: 'reference',
+          draftConfig: disabledSourceDraft,
+          persistedConfig: persisted,
+          schemaCatalog: readyCatalog,
           graphUninitialized: false,
         }),
       ).toBe(true);
@@ -593,6 +860,59 @@ describe('schema-markers', () => {
       expect(hasScopedBindingChanges(base, sharedTagChanged, { kind: 'shared' })).toBe(true);
       expect(
         hasScopedBindingChanges(base, sharedTagChanged, {
+          kind: 'source',
+          sourceId: 'readwise-reader',
+        }),
+      ).toBe(false);
+
+      const rwSourceTagChanged: GraphSharedConfigV3 = {
+        ...base,
+        bindings: {
+          ...base.bindings,
+          sourceTags: {
+            ...base.bindings.sourceTags,
+            'readwise-reader': {
+              ...base.bindings.sourceTags['readwise-reader'],
+              reference: { enabled: true, target: { mode: 'default' } },
+            },
+          },
+        },
+      };
+      expect(hasScopedBindingChanges(base, rwSourceTagChanged, { kind: 'shared' })).toBe(false);
+      expect(
+        hasScopedBindingChanges(base, rwSourceTagChanged, {
+          kind: 'source',
+          sourceId: 'readwise-reader',
+        }),
+      ).toBe(true);
+      expect(
+        hasScopedBindingChanges(base, rwSourceTagChanged, {
+          kind: 'source',
+          sourceId: 'zotero',
+        }),
+      ).toBe(false);
+
+      const zoteroSourceTagDisabled: GraphSharedConfigV3 = {
+        ...base,
+        bindings: {
+          ...base.bindings,
+          sourceTags: {
+            ...base.bindings.sourceTags,
+            zotero: {
+              ...base.bindings.sourceTags.zotero,
+              highlight: { enabled: false, target: { mode: 'shared' } },
+            },
+          },
+        },
+      };
+      expect(
+        hasScopedBindingChanges(base, zoteroSourceTagDisabled, {
+          kind: 'source',
+          sourceId: 'zotero',
+        }),
+      ).toBe(true);
+      expect(
+        hasScopedBindingChanges(base, zoteroSourceTagDisabled, {
           kind: 'source',
           sourceId: 'readwise-reader',
         }),

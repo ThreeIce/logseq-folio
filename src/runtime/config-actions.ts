@@ -2,12 +2,15 @@ import * as Cause from 'effect/Cause';
 import * as Clock from 'effect/Clock';
 import * as Effect from 'effect/Effect';
 import * as Exit from 'effect/Exit';
-import type {
-  GraphSharedConfigV3,
-  PropSlotBindingConfig,
-  ReadwiseAdmissionRules,
-  ReadwiseImportRules,
-  ZoteroAdmissionRules,
+import {
+  markSharedScopeConfigured,
+  markSourceScopeConfigured,
+  type GraphSharedConfigV3,
+  type PropSlotBindingConfig,
+  type ReadwiseAdmissionRules,
+  type ReadwiseImportRules,
+  type SourceTagSlotBindingConfig,
+  type ZoteroAdmissionRules,
 } from '../config/graph-config';
 import {
   DEFAULT_STARTUP_DELAY_SECONDS,
@@ -15,11 +18,13 @@ import {
   type PerGraphLocalState,
 } from '../config/local-config';
 import {
+  evaluateSharedSchemaReadiness,
   validateAndResolveConfig,
   type ValidationIssue,
 } from '../config/validator';
 import { redactError } from '../dev/redact';
 import {
+  PUBLIC_TAG_SLOTS,
   SHARED_NODE_PROP_SLOTS,
   SHARED_PROP_SLOTS,
   getSourceNodePropSlots,
@@ -29,6 +34,7 @@ import type {
   GraphSchemaCatalog,
   NodePropSlot,
   PublicPropSlot,
+  PublicTagSlot,
   SourceId,
   UserFacingError,
 } from '../domain/types';
@@ -47,6 +53,7 @@ import {
 import { buildTokenSecrets, mapSourceAuthDescriptor } from './write-session';
 
 export interface SourceSchemaBindingsInput {
+  readonly tags?: Partial<Record<PublicTagSlot, SourceTagSlotBindingConfig>>;
   readonly props?: Partial<Record<PublicPropSlot, PropSlotBindingConfig>>;
   readonly multiClassDefaultTagIdents?: Partial<Record<NodePropSlot, string | undefined>>;
   readonly propOptions?: {
@@ -211,6 +218,7 @@ export function mergeSharedSchemaIntoConfig(
     titleSanitization: nextShared.titleSanitization,
     bindings: {
       tags: nextShared.bindings.tags,
+      sourceTags: base.bindings.sourceTags,
       props,
       multiClassDefaultTagIdents,
       propOptions: {
@@ -226,6 +234,40 @@ export function mergeSourceDraftIntoConfig(
   sourceId: SourceId,
   input: SaveSourceSettingsInput,
 ): GraphSharedConfigV3 {
+  let sourceTags = base.bindings.sourceTags;
+  if (input.schema?.tags !== undefined) {
+    const nextSourceSlots: Record<PublicTagSlot, SourceTagSlotBindingConfig> = {
+      ...base.bindings.sourceTags[sourceId],
+    };
+    for (const slot of PUBLIC_TAG_SLOTS) {
+      const nextSlot = input.schema.tags[slot];
+      if (nextSlot === undefined) {
+        continue;
+      }
+      const prevSlot = base.bindings.sourceTags[sourceId][slot];
+      if (
+        prevSlot.target.mode === 'default' &&
+        nextSlot.target.mode === 'default' &&
+        nextSlot.target.resolvedIdent === undefined &&
+        prevSlot.target.resolvedIdent !== undefined
+      ) {
+        nextSourceSlots[slot] = {
+          ...nextSlot,
+          target: {
+            mode: 'default',
+            resolvedIdent: prevSlot.target.resolvedIdent,
+          },
+        };
+      } else {
+        nextSourceSlots[slot] = nextSlot;
+      }
+    }
+    sourceTags = {
+      ...base.bindings.sourceTags,
+      [sourceId]: nextSourceSlots,
+    };
+  }
+
   const props: Record<PublicPropSlot, PropSlotBindingConfig> = {
     ...base.bindings.props,
   };
@@ -311,6 +353,7 @@ export function mergeSourceDraftIntoConfig(
     sources,
     bindings: {
       ...base.bindings,
+      sourceTags,
       props,
       multiClassDefaultTagIdents,
       propOptions,
@@ -363,6 +406,68 @@ export function computeAllowedPendingDefaultPropSlots(
   return allowed;
 }
 
+function isSameSourceTagSlotBinding(
+  a: SourceTagSlotBindingConfig,
+  b: SourceTagSlotBindingConfig,
+): boolean {
+  if (a.enabled !== b.enabled || a.target.mode !== b.target.mode) {
+    return false;
+  }
+  if (a.target.mode === 'shared' && b.target.mode === 'shared') {
+    return true;
+  }
+  if (a.target.mode === 'existing' && b.target.mode === 'existing') {
+    return a.target.ident === b.target.ident;
+  }
+  if (a.target.mode === 'default' && b.target.mode === 'default') {
+    return a.target.resolvedIdent === b.target.resolvedIdent;
+  }
+  return false;
+}
+
+export function computeAllowedPendingDefaultTagSlots(
+  persisted: GraphSharedConfigV3,
+  draft: GraphSharedConfigV3,
+  sourceId: SourceId,
+): ReadonlySet<PublicTagSlot> {
+  const allowed = new Set<PublicTagSlot>();
+  for (const slot of PUBLIC_TAG_SLOTS) {
+    const prev = persisted.bindings.sourceTags[sourceId][slot];
+    const next = draft.bindings.sourceTags[sourceId][slot];
+    if (!next.enabled || next.target.mode !== 'default') {
+      continue;
+    }
+    const newlyEnabled = !prev.enabled;
+    const reboundTarget =
+      prev.target.mode !== 'default' ||
+      (prev.target.resolvedIdent !== undefined &&
+        next.target.resolvedIdent !== undefined &&
+        prev.target.resolvedIdent !== next.target.resolvedIdent);
+    if (newlyEnabled || reboundTarget) {
+      allowed.add(slot);
+    }
+  }
+  return allowed;
+}
+
+export function hasSourceTagBindingChanges(
+  persisted: GraphSharedConfigV3,
+  draft: GraphSharedConfigV3,
+  sourceId: SourceId,
+): boolean {
+  for (const slot of PUBLIC_TAG_SLOTS) {
+    if (
+      !isSameSourceTagSlotBinding(
+        persisted.bindings.sourceTags[sourceId][slot],
+        draft.bindings.sourceTags[sourceId][slot],
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function hasSourcePropBindingChanges(
   persisted: GraphSharedConfigV3,
   draft: GraphSharedConfigV3,
@@ -376,12 +481,23 @@ export function hasSourcePropBindingChanges(
   return false;
 }
 
+export function hasSourceSchemaBindingChanges(
+  persisted: GraphSharedConfigV3,
+  draft: GraphSharedConfigV3,
+  sourceId: SourceId,
+): boolean {
+  return (
+    hasSourcePropBindingChanges(persisted, draft, sourceId) ||
+    hasSourceTagBindingChanges(persisted, draft, sourceId)
+  );
+}
+
 export function hasSourceSharedConfigChanges(
   persisted: GraphSharedConfigV3,
   draft: GraphSharedConfigV3,
   sourceId: SourceId,
 ): boolean {
-  if (hasSourcePropBindingChanges(persisted, draft, sourceId)) {
+  if (hasSourceSchemaBindingChanges(persisted, draft, sourceId)) {
     return true;
   }
   for (const slot of getSourceNodePropSlots(sourceId)) {
@@ -483,10 +599,10 @@ export function executeSharedSchemaSavePipeline(
           kind: 'shared',
         });
         const nowMs = yield* Clock.currentTimeMillis;
-        const configToSave: GraphSharedConfigV3 = {
+        const configToSave: GraphSharedConfigV3 = markSharedScopeConfigured({
           ...provisioned.updatedConfig,
           updatedAt: new Date(nowMs).toISOString(),
-        };
+        });
         const saved = yield* saveSharedConfig(
           configToSave,
           params.existingConfigPageUuid ?? undefined,
@@ -524,6 +640,7 @@ export interface SourceSchemaSavePipelineParams {
   readonly catalog?: GraphSchemaCatalog;
   readonly allowPendingDefaults: boolean;
   readonly allowedPendingDefaultPropSlots?: ReadonlySet<PublicPropSlot>;
+  readonly allowedPendingDefaultTagSlots?: ReadonlySet<PublicTagSlot>;
   readonly onSchemaCatalogLoaded: (catalog: GraphSchemaCatalog) => void;
   readonly makeError: MakeUserErrorFn;
 }
@@ -577,24 +694,24 @@ export function executeSourceSchemaSavePipeline(
       params.onSchemaCatalogLoaded(catalog);
     }
 
-    const sharedValidation = validateAndResolveConfig(params.draftConfig, catalog, {
-      scope: { kind: 'shared' },
-      allowPendingDefaults: false,
-      allowMultiClassFallback: true,
-    });
-    if (!sharedValidation.ok) {
+    const sharedReadiness = evaluateSharedSchemaReadiness(params.draftConfig, catalog);
+    if (!sharedReadiness.ready) {
       const nowMs = yield* Clock.currentTimeMillis;
       return {
         ok: false as const,
         stage: 'shared_validation' as const,
         schemaCatalog: catalog,
         error: params.makeError(
-          'INVALID_CONFIG_BINDINGS',
-          { kind: 'config_bindings_invalid', issues: sharedValidation.issues },
+          sharedReadiness.issues.length > 0
+            ? 'INVALID_CONFIG_BINDINGS'
+            : SOURCE_ERROR_CODES.schemaNotInitialized,
+          sharedReadiness.issues.length > 0
+            ? { kind: 'config_bindings_invalid', issues: sharedReadiness.issues }
+            : { kind: 'schema_not_initialized' },
           true,
           nowMs,
         ),
-        issues: sharedValidation.issues,
+        issues: sharedReadiness.issues,
       };
     }
 
@@ -604,6 +721,9 @@ export function executeSourceSchemaSavePipeline(
       allowMultiClassFallback: false,
       ...(params.allowedPendingDefaultPropSlots !== undefined
         ? { allowedPendingDefaultPropSlots: params.allowedPendingDefaultPropSlots }
+        : {}),
+      ...(params.allowedPendingDefaultTagSlots !== undefined
+        ? { allowedPendingDefaultTagSlots: params.allowedPendingDefaultTagSlots }
         : {}),
     });
     if (!sourceValidation.ok) {
@@ -634,10 +754,13 @@ export function executeSourceSchemaSavePipeline(
           sourceId: params.sourceId,
         });
         const nowMs = yield* Clock.currentTimeMillis;
-        const configToSave: GraphSharedConfigV3 = {
-          ...provisioned.updatedConfig,
-          updatedAt: new Date(nowMs).toISOString(),
-        };
+        const configToSave: GraphSharedConfigV3 = markSourceScopeConfigured(
+          {
+            ...provisioned.updatedConfig,
+            updatedAt: new Date(nowMs).toISOString(),
+          },
+          params.sourceId,
+        );
         const saved = yield* saveSharedConfig(configToSave, params.existingConfigPageUuid, {
           locale: params.locale,
         });

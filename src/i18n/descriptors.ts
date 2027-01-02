@@ -132,6 +132,7 @@ export type ProgressDescriptor =
 
 export type ValidationIssueCode =
   | 'MISSING_TAG'
+  | 'SHARED_TAG_DISABLED'
   | 'MISSING_PROPERTY'
   | 'INCOMPATIBLE_PROPERTY_TYPE'
   | 'INCOMPATIBLE_PROPERTY_CARDINALITY'
@@ -149,6 +150,11 @@ export type ValidationIssue =
     }
   | {
       readonly code: 'MISSING_TAG';
+      readonly slot: PublicTagSlot;
+      readonly ident: string;
+    }
+  | {
+      readonly code: 'SHARED_TAG_DISABLED';
       readonly slot: PublicTagSlot;
       readonly ident: string;
     }
@@ -333,6 +339,7 @@ function redactValidationIssue(
     case 'INVALID_TITLE_SANITIZATION':
       return issue;
     case 'MISSING_TAG':
+    case 'SHARED_TAG_DISABLED':
     case 'MISSING_PROPERTY':
     case 'INCOMPATIBLE_PROPERTY_TYPE':
     case 'INCOMPATIBLE_PROPERTY_CARDINALITY':

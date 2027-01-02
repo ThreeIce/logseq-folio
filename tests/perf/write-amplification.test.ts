@@ -964,6 +964,7 @@ function buildScaleFixture(docCount: number, highlightsPerDoc: number): {
       [DEFAULT_PROP_TARGETS.summary.ident, docMeta.summary],
       [DEFAULT_PROP_TARGETS['published-date'].ident, docMeta.publishedDate],
       [DEFAULT_PROP_TARGETS['saved-at'].ident, Date.parse(savedAt)],
+      [DEFAULT_PROP_TARGETS['folio-sources'].ident, ['Readwise']],
       [DEFAULT_PROP_TARGETS['reader-url'].ident, docMeta.sourceItemUrl],
     ]);
 
@@ -979,6 +980,7 @@ function buildScaleFixture(docCount: number, highlightsPerDoc: number): {
         sources: {
           'readwise-reader': {
             [DEFAULT_PROP_TARGETS.author.ident]: ['author-shared-uuid'],
+            [DEFAULT_PROP_TARGETS['folio-sources'].ident]: ['Readwise'],
           },
         },
       },

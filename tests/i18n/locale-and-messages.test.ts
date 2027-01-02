@@ -161,6 +161,11 @@ describe('i18n dictionaries and formatters', () => {
       ident: 'titleSanitization',
     },
     { code: 'MISSING_TAG', slot: 'reference', ident: ':plugin.class.logseq-folio/Reference' },
+    {
+      code: 'SHARED_TAG_DISABLED',
+      slot: 'reference',
+      ident: ':plugin.class.logseq-folio/Reference',
+    },
     { code: 'MISSING_PROPERTY', slot: 'author', ident: ':plugin.property.logseq-folio/author' },
     {
       code: 'INCOMPATIBLE_PROPERTY_TYPE',
@@ -494,7 +499,35 @@ describe('i18n dictionaries and formatters', () => {
     expect(en.schema.sections.common).toBe('Common properties');
     expect(zh.schema.sections.readwise).toBe('Readwise');
     expect(zh.schema.sections.zotero).toBe('Zotero');
-    expect(Object.keys(zh.schema.props)).toHaveLength(15);
+    expect(zh.schema.sourceTagLabels).toEqual({
+      reference: '文献页面 Tag',
+      documentNote: '文档笔记块 Tag',
+      highlight: '高亮摘录块 Tag',
+    });
+    expect(en.schema.sourceTagLabels).toEqual({
+      reference: 'Reference Page Tag',
+      documentNote: 'Document Note Block Tag',
+      highlight: 'Highlight Block Tag',
+    });
+    expect(zh.schema.followShared).toBe('跟随共享');
+    expect(en.schema.followShared).toBe('Follow Shared');
+    expect(zh.schema.followSharedDisabledWarning).toBe('共享 Tag 已禁用，请取消勾选或改选具体 Tag');
+    expect(en.schema.followSharedDisabledWarning).toBe(
+      'Shared tag is disabled; uncheck this slot or select a specific tag',
+    );
+    expect(zh.schema.sourceDefaultTagTrigger('ZoteroReference')).toBe('默认 · #ZoteroReference');
+    expect(en.schema.sourceDefaultTagTrigger('ZoteroReference')).toBe('Default · #ZoteroReference');
+    expect(zh.schema.enableSourceTagAriaLabel('文献页面 Tag')).toBe('启用 文献页面 Tag');
+    expect(en.schema.enableSourceTagAriaLabel('Reference Page Tag')).toBe(
+      'Enable Reference Page Tag',
+    );
+    expect(zh.schema.sourceTagSlotAriaLabel('文献页面 Tag')).toBe('Tag 槽位 文献页面 Tag');
+    expect(en.schema.sourceTagSlotAriaLabel('Reference Page Tag')).toBe(
+      'Tag slot Reference Page Tag',
+    );
+    expect(zh.searchSelect.followSharedOptionTitle('Reference')).toBe('跟随共享 · #Reference');
+    expect(en.searchSelect.followSharedOptionTitle('Reference')).toBe('Follow Shared · #Reference');
+    expect(Object.keys(zh.schema.props)).toHaveLength(16);
     expect(zh.schema.props).toEqual({
       title: 'Title',
       author: 'Author',
@@ -506,6 +539,7 @@ describe('i18n dictionaries and formatters', () => {
       doi: 'DOI',
       isbn: 'ISBN',
       citationKey: 'Citation Key',
+      folioSources: 'Folio Sources',
       readwiseTags: 'Readwise Tags',
       readerUrl: 'Reader URL',
       zoteroTags: 'Zotero Tags',
@@ -528,10 +562,8 @@ describe('i18n dictionaries and formatters', () => {
     );
     expect(zh.zotero.connection.connectedAs('alice', '12345')).toContain('alice');
     expect(zh.zotero.connection.connectedAs(null, '12345')).toContain('12345');
-    expect(zh.zotero.syncSettings.syncTags).toBe('同步标签（仅填写后生效，字面匹配）');
-    expect(zh.zotero.syncSettings.syncCollections).toBe(
-      '同步 Collection（仅选择后生效，含子目录）',
-    );
+    expect(zh.zotero.syncSettings.syncTags).toBe('同步标签');
+    expect(zh.zotero.syncSettings.syncCollections).toBe('同步 Collection');
     expect(zh.zotero.importSettings.rebuildCache).toBe('重建本地缓存');
 
     expect(zh.syncStatus.queued).toBe('排队中');
@@ -987,6 +1019,11 @@ describe('redactDescriptor and redactWarning', () => {
           ident: `prop-${secretToken}`,
         },
         {
+          code: 'SHARED_TAG_DISABLED',
+          slot: 'reference',
+          ident: `shared-tag-${secretToken}`,
+        },
+        {
           code: 'DEFAULT_PROPERTY_NAME_CONFLICT',
           slot: 'zoteroTags',
           ident: `prop-${secretToken}`,
@@ -1010,7 +1047,13 @@ describe('redactDescriptor and redactWarning', () => {
         expect(missingIssue.ident).not.toContain(secretToken);
         expect(missingIssue.ident).toContain('[REDACTED]');
       }
-      const conflictIssue = redactedSourceSchemaInvalid.issues[1];
+      const sharedDisabledIssue = redactedSourceSchemaInvalid.issues[1];
+      expect(sharedDisabledIssue?.code).toBe('SHARED_TAG_DISABLED');
+      if (sharedDisabledIssue?.code === 'SHARED_TAG_DISABLED') {
+        expect(sharedDisabledIssue.ident).not.toContain(secretToken);
+        expect(sharedDisabledIssue.ident).toContain('[REDACTED]');
+      }
+      const conflictIssue = redactedSourceSchemaInvalid.issues[2];
       expect(conflictIssue?.code).toBe('DEFAULT_PROPERTY_NAME_CONFLICT');
       if (conflictIssue?.code === 'DEFAULT_PROPERTY_NAME_CONFLICT') {
         expect(conflictIssue.ident).not.toContain(secretToken);

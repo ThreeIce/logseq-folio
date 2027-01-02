@@ -25,6 +25,7 @@ export type GraphLifecycleEvent =
   | {
       readonly type: 'BOOT_UNINITIALIZED';
       readonly graphKey: string;
+      readonly configPageUuid?: string | null;
       readonly error?: UserFacingError | null;
     }
   | {
@@ -44,6 +45,7 @@ export type GraphLifecycleEvent =
       readonly graphKey: string;
       readonly error: UserFacingError;
       readonly configPageUuid?: string | null;
+      readonly returnToInvalidConfig?: boolean;
     }
   | {
       readonly type: 'INIT_SUCCEEDED';
@@ -51,6 +53,11 @@ export type GraphLifecycleEvent =
       readonly configPageUuid: string;
     }
   | { readonly type: 'JOB_CONFIG_MISSING'; readonly error?: UserFacingError | null }
+  | {
+      readonly type: 'JOB_UNINITIALIZED';
+      readonly configPageUuid: string;
+      readonly error?: UserFacingError | null;
+    }
   | {
       readonly type: 'JOB_INVALID_CONFIG';
       readonly configPageUuid: string;
@@ -191,6 +198,7 @@ export function reduceGraphLifecycle(
       return {
         status: 'uninitialized',
         graphKey: event.graphKey,
+        ...(event.configPageUuid !== undefined ? { configPageUuid: event.configPageUuid } : {}),
         lastError: event.error ?? null,
       };
 
@@ -224,11 +232,13 @@ export function reduceGraphLifecycle(
         graphKey: event.graphKey,
       };
 
-    case 'INIT_FAILED':
+    case 'INIT_FAILED': {
       if (state.status !== 'initializing') {
         return state;
       }
-      if (event.configPageUuid) {
+      const shouldReturnInvalid =
+        event.returnToInvalidConfig ?? Boolean(event.configPageUuid);
+      if (shouldReturnInvalid && event.configPageUuid) {
         return {
           status: 'invalid_config',
           graphKey: event.graphKey,
@@ -239,8 +249,10 @@ export function reduceGraphLifecycle(
       return {
         status: 'uninitialized',
         graphKey: event.graphKey,
+        ...(event.configPageUuid !== undefined ? { configPageUuid: event.configPageUuid } : {}),
         lastError: event.error,
       };
+    }
 
     case 'INIT_SUCCEEDED':
       if (state.status !== 'initializing') {
@@ -259,6 +271,17 @@ export function reduceGraphLifecycle(
       return {
         status: 'uninitialized',
         graphKey: state.graphKey,
+        lastError: event.error ?? null,
+      };
+
+    case 'JOB_UNINITIALIZED':
+      if (state.status !== 'ready') {
+        return state;
+      }
+      return {
+        status: 'uninitialized',
+        graphKey: state.graphKey,
+        configPageUuid: event.configPageUuid,
         lastError: event.error ?? null,
       };
 

@@ -857,6 +857,7 @@ describe('runtime/import-runner', () => {
             sources: {
               'readwise-reader': {
                 [DEFAULT_PROP_TARGETS.author.ident]: ['author-ada-uuid'],
+                [DEFAULT_PROP_TARGETS['folio-sources'].ident]: ['Readwise'],
               },
             },
           }),
@@ -866,6 +867,7 @@ describe('runtime/import-runner', () => {
           [DEFAULT_PROP_TARGETS.publication.ident]: docMeta.publication,
           [DEFAULT_PROP_TARGETS.summary.ident]: docMeta.summary,
           [DEFAULT_PROP_TARGETS['saved-at'].ident]: Date.parse(docMeta.savedAt!),
+          [DEFAULT_PROP_TARGETS['folio-sources'].ident]: ['Readwise'],
           [DEFAULT_PROP_TARGETS['reader-url'].ident]: docMeta.sourceItemUrl,
         },
       ],
@@ -995,6 +997,7 @@ describe('runtime/import-runner', () => {
             sources: {
               'readwise-reader': {
                 [DEFAULT_PROP_TARGETS.author.ident]: ['author-ada-uuid'],
+                [DEFAULT_PROP_TARGETS['folio-sources'].ident]: ['Readwise'],
               },
             },
           }),
@@ -1004,6 +1007,7 @@ describe('runtime/import-runner', () => {
           [DEFAULT_PROP_TARGETS.publication.ident]: docMeta.publication,
           [DEFAULT_PROP_TARGETS.summary.ident]: docMeta.summary,
           [DEFAULT_PROP_TARGETS['saved-at'].ident]: Date.parse(docMeta.savedAt!),
+          [DEFAULT_PROP_TARGETS['folio-sources'].ident]: ['Readwise'],
           [DEFAULT_PROP_TARGETS['reader-url'].ident]: docMeta.sourceItemUrl,
         },
         {
@@ -1389,6 +1393,14 @@ describe('runtime/import-runner', () => {
           ...base.bindings.tags,
           reference: { enabled: false, target: { mode: 'default' } },
           documentNote: { enabled: false, target: { mode: 'default' } },
+        },
+        sourceTags: {
+          ...base.bindings.sourceTags,
+          'readwise-reader': {
+            ...base.bindings.sourceTags['readwise-reader'],
+            reference: { enabled: false, target: { mode: 'shared' } },
+            documentNote: { enabled: false, target: { mode: 'shared' } },
+          },
         },
         props: {
           ...base.bindings.props,

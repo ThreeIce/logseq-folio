@@ -1,13 +1,19 @@
-import type {
-  GraphSharedConfigV3,
-  PropBindingTarget,
-  TagBindingTarget,
-  TitleSanitizationConfig,
+import {
+  isPropSlotUnconfigured,
+  isSharedTagSlotUnconfigured,
+  isSourceTagSlotUnconfigured,
+  type GraphSharedConfigV3,
+  type PropBindingTarget,
+  type SourceTagBindingTarget,
+  type TagBindingTarget,
+  type TitleSanitizationConfig,
 } from '../config/graph-config';
 import {
   findPendingDefaultPropertyConflict,
+  findPendingDefaultSourceTagConflict,
   findPendingDefaultTagConflict,
   resolveDefaultPropTargetIdent,
+  resolveSharedTagTargetIdent,
 } from '../config/validator';
 import {
   BUILTIN_CLASS_IDENTS,
@@ -15,6 +21,7 @@ import {
   PROP_SPECS,
   PUBLIC_TAG_SLOTS,
   SHARED_PROP_SLOTS,
+  SOURCE_TAG_SPECS,
   TAG_SPECS,
   getSourcePropSlots,
 } from '../domain/schema-specs';
@@ -43,6 +50,15 @@ export interface TagSlotMarkerParams {
   readonly graphUninitialized: boolean;
 }
 
+export interface SourceTagSlotMarkerParams {
+  readonly sourceId: SourceId;
+  readonly slot: PublicTagSlot;
+  readonly draftConfig: GraphSharedConfigV3;
+  readonly persistedConfig: GraphSharedConfigV3 | null;
+  readonly schemaCatalog: GraphSchemaCatalog | null;
+  readonly graphUninitialized: boolean;
+}
+
 export interface PropSlotMarkerParams {
   readonly slot: PublicPropSlot;
   readonly draftConfig: GraphSharedConfigV3;
@@ -59,6 +75,19 @@ export interface TitleSanitizationMarkerParams {
 }
 
 export function canonicalTagKey(target: TagBindingTarget, defaultIdent: string): string {
+  if (target.mode === 'existing') {
+    return `existing:${target.ident}`;
+  }
+  return `default:${target.resolvedIdent ?? defaultIdent}`;
+}
+
+export function canonicalSourceTagKey(
+  target: SourceTagBindingTarget,
+  defaultIdent: string,
+): string {
+  if (target.mode === 'shared') {
+    return 'shared';
+  }
   if (target.mode === 'existing') {
     return `existing:${target.ident}`;
   }
@@ -90,6 +119,10 @@ export function isTagSlotMarked(params: TagSlotMarkerParams): boolean {
   const { slot, draftConfig, persistedConfig, schemaCatalog, graphUninitialized } = params;
   const spec = TAG_SPECS[slot];
   const draftSlot = draftConfig.bindings.tags[slot];
+
+  if (isSharedTagSlotUnconfigured(persistedConfig, slot)) {
+    return true;
+  }
 
   if (draftSlot.enabled) {
     if (graphUninitialized) {
@@ -125,10 +158,68 @@ export function isTagSlotMarked(params: TagSlotMarkerParams): boolean {
   return false;
 }
 
+export function isSourceTagSlotMarked(params: SourceTagSlotMarkerParams): boolean {
+  const { sourceId, slot, draftConfig, persistedConfig, schemaCatalog, graphUninitialized } = params;
+  const spec = SOURCE_TAG_SPECS[sourceId][slot];
+  const draftSlot = draftConfig.bindings.sourceTags[sourceId][slot];
+
+  if (isSourceTagSlotUnconfigured(persistedConfig, sourceId, slot)) {
+    return true;
+  }
+
+  if (draftSlot.enabled) {
+    if (graphUninitialized) {
+      return true;
+    }
+    if (draftSlot.target.mode === 'shared') {
+      if (!draftConfig.bindings.tags[slot].enabled) {
+        return true;
+      }
+      if (schemaCatalog !== null) {
+        const sharedIdent = resolveSharedTagTargetIdent(slot, draftConfig);
+        if (!schemaCatalog.tagsByIdent.has(sharedIdent)) {
+          return true;
+        }
+      }
+    } else if (draftSlot.target.mode === 'default') {
+      if (schemaCatalog !== null) {
+        const targetIdent = draftSlot.target.resolvedIdent ?? spec.defaultIdent;
+        if (!schemaCatalog.tagsByIdent.has(targetIdent)) {
+          return true;
+        }
+        if (findPendingDefaultSourceTagConflict(sourceId, slot, draftConfig, schemaCatalog) !== null) {
+          return true;
+        }
+      }
+    } else if (schemaCatalog !== null && !schemaCatalog.tagsByIdent.has(draftSlot.target.ident)) {
+      return true;
+    }
+  }
+
+  if (persistedConfig !== null) {
+    const persistedSlot = persistedConfig.bindings.sourceTags[sourceId][slot];
+    if (draftSlot.enabled !== persistedSlot.enabled) {
+      return true;
+    }
+    if (
+      canonicalSourceTagKey(draftSlot.target, spec.defaultIdent) !==
+      canonicalSourceTagKey(persistedSlot.target, spec.defaultIdent)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export function isPropSlotMarked(params: PropSlotMarkerParams): boolean {
   const { slot, draftConfig, persistedConfig, schemaCatalog, graphUninitialized } = params;
   const spec = PROP_SPECS[slot];
   const draftSlot = draftConfig.bindings.props[slot];
+
+  if (isPropSlotUnconfigured(persistedConfig, slot)) {
+    return true;
+  }
 
   if (draftSlot.enabled) {
     if (graphUninitialized) {
@@ -246,6 +337,19 @@ export function hasScopedBindingChanges(
       }
     }
     return false;
+  }
+
+  for (const slot of PUBLIC_TAG_SLOTS) {
+    const baseSlot = baseline.bindings.sourceTags[scope.sourceId][slot];
+    const draftSlot = draft.bindings.sourceTags[scope.sourceId][slot];
+    const defaultIdent = SOURCE_TAG_SPECS[scope.sourceId][slot].defaultIdent;
+    if (
+      baseSlot.enabled !== draftSlot.enabled ||
+      canonicalSourceTagKey(baseSlot.target, defaultIdent) !==
+        canonicalSourceTagKey(draftSlot.target, defaultIdent)
+    ) {
+      return true;
+    }
   }
 
   for (const slot of getSourcePropSlots(scope.sourceId)) {

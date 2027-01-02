@@ -62,6 +62,7 @@ export interface I18nDictionary {
     readonly cleaningLegacySchema: string;
     readonly booting: string;
     readonly uninitialized: string;
+    readonly pendingSchemaInit: string;
     readonly invalidConfig: string;
     readonly disabledError: string;
     readonly disabledIdle: string;
@@ -152,6 +153,7 @@ export interface I18nDictionary {
       readonly saving: string;
     };
     readonly settingsSaved: string;
+    readonly schemaInitialized: string;
     readonly sourceSchemaInitialized: string;
     readonly sourceEnabled: string;
     readonly sourceDisabled: string;
@@ -178,6 +180,8 @@ export interface I18nDictionary {
     readonly initializingSchemaDesc: string;
     readonly uninitializedTitle: string;
     readonly uninitializedDesc: string;
+    readonly pendingSchemaInitTitle: string;
+    readonly pendingSchemaInitDesc: string;
     readonly invalidConfigTitle: string;
     readonly invalidConfigDesc: string;
     readonly goToSchema: string;
@@ -186,6 +190,11 @@ export interface I18nDictionary {
     readonly queuedDesc: string;
     readonly disconnected: string;
     readonly disconnectedNotConfiguredDesc: (sourceLabel: string) => string;
+    readonly disconnectedDisabledDesc: (sourceLabel: string) => string;
+    readonly disconnectedSchemaUninitializedDesc: (sourceLabel: string) => string;
+    readonly disconnectedSchemaPendingDesc: (sourceLabel: string) => string;
+    readonly disconnectedSchemaInvalidDesc: (sourceLabel: string) => string;
+    readonly disconnectedSharedSchemaPausedDesc: (sourceLabel: string) => string;
     readonly disconnectedTokenInvalidatedDesc: (sourceLabel: string) => string;
     readonly configureSource: string;
     readonly autoSync: string;
@@ -477,6 +486,12 @@ export interface I18nDictionary {
     readonly preserveTaxonomyHierarchyDesc: string;
     readonly publicTagsTitle: string;
     readonly tags: Readonly<Record<PublicTagSlot, string>>;
+    readonly sourceTagLabels: Readonly<Record<PublicTagSlot, string>>;
+    readonly followShared: string;
+    readonly followSharedDisabledWarning: string;
+    readonly sourceDefaultTagTrigger: (tagName: string) => string;
+    readonly enableSourceTagAriaLabel: (label: string) => string;
+    readonly sourceTagSlotAriaLabel: (label: string) => string;
     readonly sections: {
       readonly common: string;
       readonly readwise: string;
@@ -516,6 +531,7 @@ export interface I18nDictionary {
     readonly searchAriaLabel: (ariaLabel: string) => string;
     readonly searchPlaceholder: string;
     readonly defaultOptionTitle: (label: string) => string;
+    readonly followSharedOptionTitle: (sharedLabel: string) => string;
     readonly noMatchingItems: string;
     readonly truncatedNotice: (matched: number, max: number) => string;
     readonly tagPickerNotAllowed: string;
@@ -641,6 +657,7 @@ export interface I18nDictionary {
     readonly validationIssues: {
       readonly invalidTitleSanitization: string;
       readonly missingTag: (ident: string, slot: string) => string;
+      readonly sharedTagDisabled: (ident: string, slot: string) => string;
       readonly missingProperty: (ident: string, slot: string) => string;
       readonly incompatiblePropertyType: (
         ident: string,
@@ -896,6 +913,8 @@ export function formatValidationIssue(locale: SupportedLocale, issue: Validation
       return issues.invalidTitleSanitization;
     case 'MISSING_TAG':
       return issues.missingTag(issue.ident, issue.slot);
+    case 'SHARED_TAG_DISABLED':
+      return issues.sharedTagDisabled(issue.ident, issue.slot);
     case 'MISSING_PROPERTY':
       return issues.missingProperty(issue.ident, issue.slot);
     case 'INCOMPATIBLE_PROPERTY_TYPE':

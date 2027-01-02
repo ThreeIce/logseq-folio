@@ -4,6 +4,7 @@ import type {
   GraphSharedConfigV3,
   PropBindingTarget,
   ReadwiseSourceConfig,
+  SourceTagBindingTarget,
 } from '../config/graph-config';
 import { MIN_POLL_INTERVAL_MINUTES } from '../config/local-config';
 import { SOURCE_PROP_SLOTS } from '../domain/schema-specs';
@@ -12,13 +13,14 @@ import type {
   GraphSchemaCatalog,
   NodePropSlot,
   PublicPropSlot,
+  PublicTagSlot,
   SourceLifecycleState,
 } from '../domain/types';
 import { formatUserError } from '../i18n/dictionary';
 import type { SourceCredentialTestResult } from '../runtime/folio-controller';
 import { AlertNotice } from './AlertNotice';
 import { useI18n } from './i18n';
-import { SchemaPropMappingList } from './SchemaFieldList';
+import { SchemaPropMappingList, SchemaSourceTagMappingList } from './SchemaFieldList';
 import { FlatSwitch, formatCacheTime, summarizeCatalogFreshness } from './source-controls';
 import { getProgressResumeAtMs, useCountdownNow } from './useCountdownNow';
 
@@ -43,6 +45,11 @@ export interface ReadwiseTabProps {
   readonly onTestToken: (token: string) => Promise<SourceCredentialTestResult>;
   readonly onAdmissionChange: (next: ReadwiseSourceConfig['admission']) => void;
   readonly onImportRulesChange: (next: ReadwiseSourceConfig['importRules']) => void;
+  readonly onSourceTagEnabledChange: (slot: PublicTagSlot, enabled: boolean) => void;
+  readonly onSourceTagBindingChange: (
+    slot: PublicTagSlot,
+    target: SourceTagBindingTarget,
+  ) => void;
   readonly onPropEnabledChange: (slot: PublicPropSlot, enabled: boolean) => void;
   readonly onPropBindingChange: (slot: PublicPropSlot, target: PropBindingTarget) => void;
   readonly onMultiClassDefaultChange: (slot: NodePropSlot, tagIdent: string | null) => void;
@@ -71,6 +78,8 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
     onTestToken,
     onAdmissionChange,
     onImportRulesChange,
+    onSourceTagEnabledChange,
+    onSourceTagBindingChange,
     onPropEnabledChange,
     onPropBindingChange,
     onMultiClassDefaultChange,
@@ -302,12 +311,23 @@ export function ReadwiseTab(props: ReadwiseTabProps) {
         <div class="folio-group-head">
           <span class="folio-group-title">{t.schema.sourceSectionTitle}</span>
         </div>
+        <SchemaSourceTagMappingList
+          sourceId="readwise-reader"
+          draftConfig={schemaDraftConfig}
+          persistedConfig={persistedConfig}
+          schemaCatalog={schemaCatalog}
+          graphUninitialized={graphStatus === 'uninitialized' && persistedConfig === null}
+          disabled={disabled}
+          onSourceTagEnabledChange={onSourceTagEnabledChange}
+          onSourceTagBindingChange={onSourceTagBindingChange}
+        />
+        <div class="folio-schema-subgap" aria-hidden="true" />
         <SchemaPropMappingList
           slots={SOURCE_PROP_SLOTS['readwise-reader']}
           draftConfig={schemaDraftConfig}
           persistedConfig={persistedConfig}
           schemaCatalog={schemaCatalog}
-          graphUninitialized={graphStatus === 'uninitialized'}
+          graphUninitialized={graphStatus === 'uninitialized' && persistedConfig === null}
           disabled={disabled}
           onPropEnabledChange={onPropEnabledChange}
           onPropBindingChange={onPropBindingChange}

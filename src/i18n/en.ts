@@ -38,6 +38,7 @@ export const enMessages = {
     cleaningLegacySchema: 'Logseq Folio: Cleaning up legacy schema...',
     booting: 'Logseq Folio: Loading...',
     uninitialized: 'Logseq Folio: Graph not initialized (click to open settings)',
+    pendingSchemaInit: 'Logseq Folio: Graph schema has pending items (click to open settings)',
     invalidConfig: 'Logseq Folio: Invalid graph config (click to open settings)',
     disabledError: 'Logseq Folio: Sync paused; check configuration or token',
     disabledIdle: 'Logseq Folio: Not enabled (click to open settings)',
@@ -146,6 +147,7 @@ export const enMessages = {
       saving: 'Saving...',
     },
     settingsSaved: 'Settings saved.',
+    schemaInitialized: 'Graph schema initialized',
     sourceSchemaInitialized: 'Source schema initialized',
     sourceEnabled: 'Source enabled',
     sourceDisabled: 'Source disabled',
@@ -178,10 +180,13 @@ export const enMessages = {
       'Creating default tags/properties if needed and writing the graph config page.',
     uninitializedTitle: 'Graph schema not initialized',
     uninitializedDesc:
-      'No writes have been made to this graph yet. Initialize the schema in the Schema tab before connecting sources.',
+      'Initialize the schema in the Schema tab before connecting sources.',
+    pendingSchemaInitTitle: 'Graph schema has pending items',
+    pendingSchemaInitDesc:
+      'Unconfigured schema items detected. Sync is paused. Review and initialize them in the Schema tab.',
     invalidConfigTitle: 'Invalid shared graph configuration',
     invalidConfigDesc:
-      'Shared configuration failed validation or could not be parsed. Review Schema mappings and rules, then save again.',
+      'Shared configuration failed validation or could not be parsed. Review Schema mappings and rules, then re-initialize.',
     goToSchema: 'Go to Schema',
     sources: {
       'readwise-reader': 'Readwise',
@@ -193,8 +198,18 @@ export const enMessages = {
     disconnected: 'Disconnected',
     disconnectedNotConfiguredDesc: (sourceLabel) =>
       `${sourceLabel} credentials are not configured. Configure them in the source tab.`,
+    disconnectedDisabledDesc: (sourceLabel) =>
+      `${sourceLabel} sync is disabled. Re-enable it in the source tab.`,
+    disconnectedSchemaUninitializedDesc: (sourceLabel) =>
+      `${sourceLabel} is not configured yet. Configure credentials and initialize schema in the source tab.`,
+    disconnectedSchemaPendingDesc: (sourceLabel) =>
+      `${sourceLabel} schema has pending items. Review and initialize it in the source tab.`,
+    disconnectedSchemaInvalidDesc: (sourceLabel) =>
+      `${sourceLabel} schema validation failed. Review and re-initialize it in the source tab.`,
+    disconnectedSharedSchemaPausedDesc: (sourceLabel) =>
+      `${sourceLabel} sync is paused until the shared graph schema is ready.`,
     disconnectedTokenInvalidatedDesc: (sourceLabel) =>
-      `${sourceLabel} credentials are invalid and background polling has stopped. Update your credentials in the source tab.`,
+      `${sourceLabel} credentials are invalid and auto-sync is paused. Update your credentials in the source tab.`,
     configureSource: 'Configure',
     autoSync: 'Auto sync',
     cancelSync: 'Cancel',
@@ -232,8 +247,7 @@ export const enMessages = {
     disabledReasons: {
       fresh_install: {
         title: 'Not initialized',
-        detail:
-          'No writes have been made to this graph yet. Configure Readwise and Schema settings first, then initialize.',
+        detail: 'Configure Readwise and Schema settings first, then initialize.',
       },
       device_join: {
         title: 'Shared graph config detected',
@@ -326,14 +340,14 @@ export const enMessages = {
     connection: {
       sectionTitle: 'Connection',
       tokenLabel: 'Readwise Access Token',
-      tokenDesc: 'Stored locally per graph only; never written to graph pages or logs.',
+      tokenDesc: 'Stored locally per graph only.',
       getTokenLink: 'Get token ↗',
       tokenPlaceholder: 'Paste Readwise Access Token',
       show: 'Show',
       hide: 'Hide',
       testing: 'Testing...',
       testConnection: 'Test Connection',
-      testOk: 'Connection verified (Readwise token is valid)',
+      testOk: 'Connection verified',
       testError: (message) => `Connection failed: ${message}`,
     },
     syncSettings: {
@@ -385,14 +399,14 @@ export const enMessages = {
     connection: {
       sectionTitle: 'Connection',
       apiKeyLabel: 'API Key',
-      apiKeyDesc: 'Stored locally per graph only; never written to graph pages or logs.',
+      apiKeyDesc: 'Stored locally per graph only.',
       apiKeyPlaceholder: 'Paste Zotero read-only API Key',
       createKeyLink: 'Create Zotero API Key',
       show: 'Show',
       hide: 'Hide',
       testing: 'Testing...',
       testConnection: 'Test connection',
-      testOk: 'Connection verified (Zotero API Key is valid)',
+      testOk: 'Connection verified',
       testError: (message) => `Connection failed: ${message}`,
       connectedAs: (username, userId) =>
         username ? `Connected as ${username} (userID: ${userId})` : `Connected (userID: ${userId})`,
@@ -410,13 +424,13 @@ export const enMessages = {
       includeWithDocumentNote: 'Items with non-empty document notes',
       includeWithDocumentNoteDesc:
         'Sync items with at least one non-empty HTML child note, sticky note, or free-text annotation.',
-      syncTags: 'Sync tags (applied only when set, exact match)',
+      syncTags: 'Sync tags',
       syncTagsDesc:
         'Also sync items carrying any of these Zotero tags (case-sensitive; includes both manual and automatic tags).',
       syncTagsPlaceholder: 'Enter a tag name, e.g. to-read',
       addButton: 'Add',
       removeTagAriaLabel: (tag) => `Remove sync tag ${tag}`,
-      syncCollections: 'Sync collections (applied only when selected, includes subcollections)',
+      syncCollections: 'Sync collections',
       syncCollectionsDesc:
         'Also sync items in any selected collection or its subcollections.',
       syncCollectionsPlaceholder: 'Select collections to sync...',
@@ -479,7 +493,7 @@ export const enMessages = {
       subtitleAuthAborted:
         'Migration aborted due to invalid Zotero credentials or insufficient permission. Update your API Key and rerun.',
       subtitleRateLimitAborted:
-        'Migration aborted due to Zotero rate limiting (items were not marked missing). Please rerun later.',
+        'Migration aborted due to Zotero rate limiting. Please rerun later.',
       subtitleAccountMismatch:
         'An unusually high share of items were not found remotely. Please verify the connected Zotero account.',
       subtitleAccountMismatchWithFailures:
@@ -514,10 +528,10 @@ export const enMessages = {
             return 'Invalid locator format; cannot resolve a personal library item';
           case 'not_found_remote':
             if (subReason === 'trashed') {
-              return 'Item is in the Zotero Trash; original page left unchanged';
+              return 'Item is in the Zotero Trash';
             }
             if (subReason === 'unsupported_item_type') {
-              return 'Unsupported Zotero item type; original page left unchanged';
+              return 'Unsupported Zotero item type';
             }
             return 'Item not found in the connected Zotero personal library; check the item or account';
           case 'resumed_duplicate_conflict':
@@ -531,7 +545,7 @@ export const enMessages = {
       countsLine: (deleted, skippedInUse, preservedProtected) =>
         `Deleted ${deleted} · Skipped in-use ${skippedInUse} · Preserved protected ${preservedProtected}`,
       subtitlePartial:
-        'Some items failed to delete (not counted as succeeded). Expand to inspect reasons and rerun if needed.',
+        'Some items failed to delete. Expand to inspect reasons and rerun if needed.',
       subtitleFailed: 'Legacy schema cleanup failed. Expand to view failure details.',
       kindLabels: {
         tag: 'Tag',
@@ -605,6 +619,16 @@ export const enMessages = {
       documentNote: '#DocumentNote',
       highlight: '#Highlight',
     },
+    sourceTagLabels: {
+      reference: 'Reference Page Tag',
+      documentNote: 'Document Note Block Tag',
+      highlight: 'Highlight Block Tag',
+    },
+    followShared: 'Follow Shared',
+    followSharedDisabledWarning: 'Shared tag is disabled; uncheck this slot or select a specific tag',
+    sourceDefaultTagTrigger: (tagName) => `Default · #${tagName}`,
+    enableSourceTagAriaLabel: (label) => `Enable ${label}`,
+    sourceTagSlotAriaLabel: (label) => `Tag slot ${label}`,
     sections: {
       common: 'Common properties',
       readwise: 'Readwise',
@@ -623,6 +647,7 @@ export const enMessages = {
       doi: 'DOI',
       isbn: 'ISBN',
       citationKey: 'Citation Key',
+      folioSources: 'Folio Sources',
       readwiseTags: 'Readwise Tags',
       readerUrl: 'Reader URL',
       zoteroTags: 'Zotero Tags',
@@ -659,6 +684,7 @@ export const enMessages = {
     searchAriaLabel: (ariaLabel) => `Search ${ariaLabel}`,
     searchPlaceholder: 'Search name or ident...',
     defaultOptionTitle: (label) => `Default · ${label}`,
+    followSharedOptionTitle: (sharedLabel) => `Follow Shared · #${sharedLabel}`,
     noMatchingItems: 'No matching items',
     truncatedNotice: (matched, max) =>
       `Matched ${matched} items; showing first ${max}. Type more to narrow results.`,
@@ -804,14 +830,15 @@ export const enMessages = {
       catalogRebuildingAll: 'Rebuilding local catalog cache...',
       catalogRebuildingLibrary: 'Rebuilding Library cache...',
       catalogRebuildingAnnotations: 'Rebuilding highlight and note index...',
-      reconcilingDocs: (admittedDocCount) =>
-        `Planning minimal diff for ${admittedDocCount} admitted documents...`,
+      reconcilingDocs: (admittedDocCount) => `Comparing ${admittedDocCount} documents...`,
       applyingMutations: (totalPlans) => `Writing ${totalPlans} documents...`,
     },
     validationIssues: {
       invalidTitleSanitization:
         'Title replacement characters cannot contain /, #, [, ], or newlines',
       missingTag: (ident, slot) => `Bound tag "${ident}" for slot "${slot}" does not exist in graph`,
+      sharedTagDisabled: (ident, slot) =>
+        `Shared tag "${ident}" referenced by slot "${slot}" is disabled; uncheck this slot or select a specific tag`,
       missingProperty: (ident, slot) =>
         `Bound property "${ident}" for slot "${slot}" does not exist in graph`,
       incompatiblePropertyType: (ident, slot, actualType, expectedType) =>

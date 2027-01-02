@@ -400,4 +400,62 @@ describe('legacy-schema-audit', () => {
       { id: 102, refCount: 1 },
     ]);
   });
+
+  it('protects legacy tags bound only by an enabled per-source tag slot and deduplicates shared/source slots', () => {
+    const sourceOnlyTag = makeTag(201, 'ZoteroPaper', 'ZoteroPaper');
+    const disabledSourceTag = makeTag(202, 'UnusedSourceTag', 'UnusedSourceTag');
+    const sharedAndSourceTag = makeTag(203, 'SharedLegacy', 'SharedLegacy');
+
+    const schema = makeSchema([], [sourceOnlyTag, disabledSourceTag, sharedAndSourceTag]);
+    const base = createDefaultGraphConfig();
+    const config: GraphSharedConfigV3 = {
+      ...base,
+      bindings: {
+        ...base.bindings,
+        tags: {
+          ...base.bindings.tags,
+          highlight: {
+            enabled: true,
+            target: { mode: 'existing', ident: sharedAndSourceTag.ident },
+          },
+        },
+        sourceTags: {
+          ...base.bindings.sourceTags,
+          zotero: {
+            ...base.bindings.sourceTags.zotero,
+            reference: {
+              enabled: true,
+              target: { mode: 'existing', ident: sourceOnlyTag.ident },
+            },
+            documentNote: {
+              enabled: false,
+              target: { mode: 'existing', ident: disabledSourceTag.ident },
+            },
+            highlight: {
+              enabled: true,
+              target: { mode: 'shared' },
+            },
+          },
+        },
+      },
+    };
+
+    const result = auditLegacySchemaReferences({
+      schema,
+      config,
+      rawEdges: [],
+      scannedAt: '2027-01-02T00:00:00.000Z',
+    });
+
+    expect(
+      result.protectedItems.map((item) => ({
+        id: item.entityId,
+        boundSlots: item.boundSlots,
+      })),
+    ).toEqual([
+      { id: 203, boundSlots: ['highlight'] },
+      { id: 201, boundSlots: ['reference'] },
+    ]);
+    expect(result.safeToDelete.map((item) => item.entityId)).toEqual([202]);
+  });
 });
