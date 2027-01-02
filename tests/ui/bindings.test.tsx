@@ -3281,7 +3281,10 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     render(h(App, { controller: freshFake.controller, initialTab: 'sync' }), freshSyncContainer);
     await flushUi();
     expect(freshSyncContainer.textContent).toContain('图谱 Schema 尚未初始化');
-    expect(freshSyncContainer.textContent).toContain('当前对图谱零写入');
+    expect(freshSyncContainer.textContent).toContain(
+      '请先前往 Schema 页签完成初始化，再连接各同步来源。',
+    );
+    expect(freshSyncContainer.textContent).not.toContain('零写入');
 
     const pendingSyncContainer = createContainer();
     const pendingFake = createFakeController({
@@ -3299,7 +3302,9 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     render(h(App, { controller: pendingFake.controller, initialTab: 'sync' }), pendingSyncContainer);
     await flushUi();
     expect(pendingSyncContainer.textContent).toContain('图谱 Schema 有待初始化项');
-    expect(pendingSyncContainer.textContent).not.toContain('当前对图谱零写入');
+    expect(pendingSyncContainer.textContent).toContain(
+      '检测到未配置的 Schema 项，同步已暂停。请前往 Schema 页签确认并初始化。',
+    );
 
     const rwTabContainer = createContainer();
     render(h(App, { controller: pendingFake.controller, initialTab: 'readwise' }), rwTabContainer);

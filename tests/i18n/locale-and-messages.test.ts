@@ -562,10 +562,8 @@ describe('i18n dictionaries and formatters', () => {
     );
     expect(zh.zotero.connection.connectedAs('alice', '12345')).toContain('alice');
     expect(zh.zotero.connection.connectedAs(null, '12345')).toContain('12345');
-    expect(zh.zotero.syncSettings.syncTags).toBe('同步标签（仅填写后生效，字面匹配）');
-    expect(zh.zotero.syncSettings.syncCollections).toBe(
-      '同步 Collection（仅选择后生效，含子目录）',
-    );
+    expect(zh.zotero.syncSettings.syncTags).toBe('同步标签');
+    expect(zh.zotero.syncSettings.syncCollections).toBe('同步 Collection');
     expect(zh.zotero.importSettings.rebuildCache).toBe('重建本地缓存');
 
     expect(zh.syncStatus.queued).toBe('排队中');

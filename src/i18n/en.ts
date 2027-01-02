@@ -180,10 +180,10 @@ export const enMessages = {
       'Creating default tags/properties if needed and writing the graph config page.',
     uninitializedTitle: 'Graph schema not initialized',
     uninitializedDesc:
-      'No writes have been made to this graph yet. Initialize the schema in the Schema tab before connecting sources.',
+      'Initialize the schema in the Schema tab before connecting sources.',
     pendingSchemaInitTitle: 'Graph schema has pending items',
     pendingSchemaInitDesc:
-      'Unconfigured schema items detected. Sync is paused with no writes made yet. Review and initialize them in the Schema tab.',
+      'Unconfigured schema items detected. Sync is paused. Review and initialize them in the Schema tab.',
     invalidConfigTitle: 'Invalid shared graph configuration',
     invalidConfigDesc:
       'Shared configuration failed validation or could not be parsed. Review Schema mappings and rules, then re-initialize.',
@@ -209,7 +209,7 @@ export const enMessages = {
     disconnectedSharedSchemaPausedDesc: (sourceLabel) =>
       `${sourceLabel} sync is paused until the shared graph schema is ready.`,
     disconnectedTokenInvalidatedDesc: (sourceLabel) =>
-      `${sourceLabel} credentials are invalid and background polling has stopped. Update your credentials in the source tab.`,
+      `${sourceLabel} credentials are invalid and auto-sync is paused. Update your credentials in the source tab.`,
     configureSource: 'Configure',
     autoSync: 'Auto sync',
     cancelSync: 'Cancel',
@@ -247,8 +247,7 @@ export const enMessages = {
     disabledReasons: {
       fresh_install: {
         title: 'Not initialized',
-        detail:
-          'No writes have been made to this graph yet. Configure Readwise and Schema settings first, then initialize.',
+        detail: 'Configure Readwise and Schema settings first, then initialize.',
       },
       device_join: {
         title: 'Shared graph config detected',
@@ -341,14 +340,14 @@ export const enMessages = {
     connection: {
       sectionTitle: 'Connection',
       tokenLabel: 'Readwise Access Token',
-      tokenDesc: 'Stored locally per graph only; never written to graph pages or logs.',
+      tokenDesc: 'Stored locally per graph only.',
       getTokenLink: 'Get token ↗',
       tokenPlaceholder: 'Paste Readwise Access Token',
       show: 'Show',
       hide: 'Hide',
       testing: 'Testing...',
       testConnection: 'Test Connection',
-      testOk: 'Connection verified (Readwise token is valid)',
+      testOk: 'Connection verified',
       testError: (message) => `Connection failed: ${message}`,
     },
     syncSettings: {
@@ -400,14 +399,14 @@ export const enMessages = {
     connection: {
       sectionTitle: 'Connection',
       apiKeyLabel: 'API Key',
-      apiKeyDesc: 'Stored locally per graph only; never written to graph pages or logs.',
+      apiKeyDesc: 'Stored locally per graph only.',
       apiKeyPlaceholder: 'Paste Zotero read-only API Key',
       createKeyLink: 'Create Zotero API Key',
       show: 'Show',
       hide: 'Hide',
       testing: 'Testing...',
       testConnection: 'Test connection',
-      testOk: 'Connection verified (Zotero API Key is valid)',
+      testOk: 'Connection verified',
       testError: (message) => `Connection failed: ${message}`,
       connectedAs: (username, userId) =>
         username ? `Connected as ${username} (userID: ${userId})` : `Connected (userID: ${userId})`,
@@ -425,13 +424,13 @@ export const enMessages = {
       includeWithDocumentNote: 'Items with non-empty document notes',
       includeWithDocumentNoteDesc:
         'Sync items with at least one non-empty HTML child note, sticky note, or free-text annotation.',
-      syncTags: 'Sync tags (applied only when set, exact match)',
+      syncTags: 'Sync tags',
       syncTagsDesc:
         'Also sync items carrying any of these Zotero tags (case-sensitive; includes both manual and automatic tags).',
       syncTagsPlaceholder: 'Enter a tag name, e.g. to-read',
       addButton: 'Add',
       removeTagAriaLabel: (tag) => `Remove sync tag ${tag}`,
-      syncCollections: 'Sync collections (applied only when selected, includes subcollections)',
+      syncCollections: 'Sync collections',
       syncCollectionsDesc:
         'Also sync items in any selected collection or its subcollections.',
       syncCollectionsPlaceholder: 'Select collections to sync...',
@@ -494,7 +493,7 @@ export const enMessages = {
       subtitleAuthAborted:
         'Migration aborted due to invalid Zotero credentials or insufficient permission. Update your API Key and rerun.',
       subtitleRateLimitAborted:
-        'Migration aborted due to Zotero rate limiting (items were not marked missing). Please rerun later.',
+        'Migration aborted due to Zotero rate limiting. Please rerun later.',
       subtitleAccountMismatch:
         'An unusually high share of items were not found remotely. Please verify the connected Zotero account.',
       subtitleAccountMismatchWithFailures:
@@ -529,10 +528,10 @@ export const enMessages = {
             return 'Invalid locator format; cannot resolve a personal library item';
           case 'not_found_remote':
             if (subReason === 'trashed') {
-              return 'Item is in the Zotero Trash; original page left unchanged';
+              return 'Item is in the Zotero Trash';
             }
             if (subReason === 'unsupported_item_type') {
-              return 'Unsupported Zotero item type; original page left unchanged';
+              return 'Unsupported Zotero item type';
             }
             return 'Item not found in the connected Zotero personal library; check the item or account';
           case 'resumed_duplicate_conflict':
@@ -546,7 +545,7 @@ export const enMessages = {
       countsLine: (deleted, skippedInUse, preservedProtected) =>
         `Deleted ${deleted} · Skipped in-use ${skippedInUse} · Preserved protected ${preservedProtected}`,
       subtitlePartial:
-        'Some items failed to delete (not counted as succeeded). Expand to inspect reasons and rerun if needed.',
+        'Some items failed to delete. Expand to inspect reasons and rerun if needed.',
       subtitleFailed: 'Legacy schema cleanup failed. Expand to view failure details.',
       kindLabels: {
         tag: 'Tag',
@@ -831,8 +830,7 @@ export const enMessages = {
       catalogRebuildingAll: 'Rebuilding local catalog cache...',
       catalogRebuildingLibrary: 'Rebuilding Library cache...',
       catalogRebuildingAnnotations: 'Rebuilding highlight and note index...',
-      reconcilingDocs: (admittedDocCount) =>
-        `Planning minimal diff for ${admittedDocCount} admitted documents...`,
+      reconcilingDocs: (admittedDocCount) => `Comparing ${admittedDocCount} documents...`,
       applyingMutations: (totalPlans) => `Writing ${totalPlans} documents...`,
     },
     validationIssues: {

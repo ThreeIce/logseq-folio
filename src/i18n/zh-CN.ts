@@ -176,9 +176,9 @@ export const zhCNMessages = {
     initializingDesc: '正在验证 Token、按需创建默认 Tag/属性并写入图谱专属配置页。',
     initializingSchemaDesc: '正在按需创建默认 Tag/属性并写入图谱专属配置页。',
     uninitializedTitle: '图谱 Schema 尚未初始化',
-    uninitializedDesc: '当前对图谱零写入。请先前往 Schema 页签完成初始化，再连接各同步来源。',
+    uninitializedDesc: '请先前往 Schema 页签完成初始化，再连接各同步来源。',
     pendingSchemaInitTitle: '图谱 Schema 有待初始化项',
-    pendingSchemaInitDesc: '检测到未配置的 Schema 项，同步已暂停且尚未写入变更。请前往 Schema 页签确认并初始化。',
+    pendingSchemaInitDesc: '检测到未配置的 Schema 项，同步已暂停。请前往 Schema 页签确认并初始化。',
     invalidConfigTitle: '图谱共享配置异常',
     invalidConfigDesc: '共享配置校验未通过或格式损坏。请前往 Schema 页签核对映射与规则后重新初始化。',
     goToSchema: '前往 Schema',
@@ -202,7 +202,7 @@ export const zhCNMessages = {
     disconnectedSharedSchemaPausedDesc: (sourceLabel) =>
       `因图谱共享 Schema 未就绪，${sourceLabel} 同步已暂停。`,
     disconnectedTokenInvalidatedDesc: (sourceLabel) =>
-      `${sourceLabel} 凭证已失效，后台轮询已停止。请前往对应页签更新凭证。`,
+      `${sourceLabel} 凭证已失效，自动同步已暂停。请前往对应页签更新凭证。`,
     configureSource: '前往配置',
     autoSync: '自动同步',
     cancelSync: '取消',
@@ -214,7 +214,7 @@ export const zhCNMessages = {
     syncingProgressWithCount: (phaseLabel, processedDocs, totalDocs) =>
       `${phaseLabel}（${processedDocs} / ${totalDocs}）`,
     importingTitle: '正在导入单篇文档',
-    importingBadge: '单篇导入占用写通道',
+    importingBadge: '导入中',
     importingDetail: (title, phaseLabel) => `《${title}》 · ${phaseLabel}`,
     autoSyncActiveTitle: '自动同步运行中',
     autoSyncActiveDesc: (minutes) => `每 ${minutes} 分钟自动增量同步`,
@@ -239,7 +239,7 @@ export const zhCNMessages = {
     disabledReasons: {
       fresh_install: {
         title: '尚未初始化',
-        detail: '当前对图谱零写入。请先在 Readwise 与 Schema 页完成配置，再执行初始化。',
+        detail: '请先在 Readwise 与 Schema 页完成配置，再执行初始化。',
       },
       device_join: {
         title: '检测到图谱共享配置',
@@ -327,14 +327,14 @@ export const zhCNMessages = {
     connection: {
       sectionTitle: '连接',
       tokenLabel: 'Readwise Access Token',
-      tokenDesc: '仅保存在本机，按图谱独立，绝不写入图谱页面或日志。',
+      tokenDesc: '仅保存在本机，按图谱独立。',
       getTokenLink: '获取 Token ↗',
       tokenPlaceholder: '粘贴 Readwise Access Token',
       show: '显示',
       hide: '隐藏',
       testing: '测试中...',
       testConnection: '测试连接',
-      testOk: '连接验证通过（Readwise Token 有效）',
+      testOk: '连接验证通过',
       testError: (message) => `连接验证失败：${message}`,
     },
     syncSettings: {
@@ -385,14 +385,14 @@ export const zhCNMessages = {
     connection: {
       sectionTitle: '连接',
       apiKeyLabel: 'API Key',
-      apiKeyDesc: '仅保存在本机，按图谱独立，绝不写入图谱页面或日志。',
+      apiKeyDesc: '仅保存在本机，按图谱独立。',
       apiKeyPlaceholder: '粘贴 Zotero 只读 API Key',
       createKeyLink: '前往 Zotero 生成 API Key',
       show: '显示',
       hide: '隐藏',
       testing: '测试中...',
       testConnection: '测试连接',
-      testOk: '连接验证通过（Zotero API Key 有效）',
+      testOk: '连接验证通过',
       testError: (message) => `连接验证失败：${message}`,
       connectedAs: (username, userId) =>
         username ? `已连接：${username} (userID: ${userId})` : `已连接（userID: ${userId}）`,
@@ -409,12 +409,12 @@ export const zhCNMessages = {
       includeWithDocumentNote: '包含非空文档笔记的文献',
       includeWithDocumentNoteDesc:
         '文献包含至少一条非空 HTML 子笔记、独立便签或自由文字批注时自动同步。',
-      syncTags: '同步标签（仅填写后生效，字面匹配）',
+      syncTags: '同步标签',
       syncTagsDesc: '带有以下任意 Zotero 标签的文献也会同步（区分大小写，不区分手动与自动标签）。',
       syncTagsPlaceholder: '输入标签名，例如 to-read',
       addButton: '添加',
       removeTagAriaLabel: (tag) => `移除同步标签 ${tag}`,
-      syncCollections: '同步 Collection（仅选择后生效，含子目录）',
+      syncCollections: '同步 Collection',
       syncCollectionsDesc: '属于以下任意 Collection 及其子目录的文献也会同步。',
       syncCollectionsPlaceholder: '选择要同步的 Collection...',
       searchCollectionsPlaceholder: '搜索 Collection...',
@@ -473,7 +473,7 @@ export const zhCNMessages = {
       subtitleWithFailures: '失败页面已保留原样，处理后可重跑迁移。',
       subtitleCancelled: '迁移已在页面边界取消，未处理页面保持原样；重跑可继续。',
       subtitleAuthAborted: 'Zotero 凭证失效或权限不足，迁移已中止。请更新 API Key 后重跑。',
-      subtitleRateLimitAborted: '触发 Zotero 限流，迁移已中止（未误判为未找到）。请稍后重跑。',
+      subtitleRateLimitAborted: '触发 Zotero 限流，迁移已中止。请稍后重跑。',
       subtitleAccountMismatch: '远端未找到比例异常偏高，请核对当前连接的 Zotero 账户是否正确。',
       subtitleAccountMismatchWithFailures: '远端未找到比例异常偏高，请核对当前连接的 Zotero 账户。',
       untitledPage: '未命名页面',
@@ -506,10 +506,10 @@ export const zhCNMessages = {
             return '定位标识格式无效，无法解析为个人库条目';
           case 'not_found_remote':
             if (subReason === 'trashed') {
-              return '该条目位于 Zotero 回收站，原页面已保持不变';
+              return '该条目位于 Zotero 回收站';
             }
             if (subReason === 'unsupported_item_type') {
-              return '该 Zotero 条目类型暂不支持迁移，原页面已保持不变';
+              return '该 Zotero 条目类型暂不支持迁移';
             }
             return '当前 Zotero 个人库中未找到该条目，请核对条目或账户';
           case 'resumed_duplicate_conflict':
@@ -522,7 +522,7 @@ export const zhCNMessages = {
     cleanupReport: {
       countsLine: (deleted, skippedInUse, preservedProtected) =>
         `已删除 ${deleted} 项 · 跳过在用 ${skippedInUse} 项 · 保留受保护 ${preservedProtected} 项`,
-      subtitlePartial: '部分项清理失败（未计入成功），请展开查看原因；排除问题后可重跑。',
+      subtitlePartial: '部分项清理失败，请展开查看原因；排除问题后可重跑。',
       subtitleFailed: '旧 Schema 清理未能完成，请展开查看失败详情。',
       kindLabels: {
         tag: '标签',
@@ -804,8 +804,7 @@ export const zhCNMessages = {
       catalogRebuildingAll: '正在重建本地目录缓存...',
       catalogRebuildingLibrary: '正在重建 Library 缓存...',
       catalogRebuildingAnnotations: '正在重建高亮与批注索引...',
-      reconcilingDocs: (admittedDocCount) =>
-        `正在计算 ${admittedDocCount} 篇准入文档的最小差异计划...`,
+      reconcilingDocs: (admittedDocCount) => `正在对比 ${admittedDocCount} 篇文档...`,
       applyingMutations: (totalPlans) => `正在写入 ${totalPlans} 篇文档...`,
     },
     validationIssues: {
