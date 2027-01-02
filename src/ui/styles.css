@@ -1614,12 +1614,7 @@ input[type='checkbox'] {
   transition: background 0.12s;
 }
 
-.folio-picker-row:hover:not(:disabled) {
-  background: var(--folio-picker-hover);
-}
-
-.folio-picker-row--active,
-.folio-picker-row--active:hover:not(:disabled) {
+.folio-picker-row--active {
   background: var(--folio-picker-active);
 }
 
