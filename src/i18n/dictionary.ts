@@ -477,6 +477,12 @@ export interface I18nDictionary {
     readonly preserveTaxonomyHierarchyDesc: string;
     readonly publicTagsTitle: string;
     readonly tags: Readonly<Record<PublicTagSlot, string>>;
+    readonly sourceTagLabels: Readonly<Record<PublicTagSlot, string>>;
+    readonly followShared: string;
+    readonly followSharedDisabledWarning: string;
+    readonly sourceDefaultTagTrigger: (tagName: string) => string;
+    readonly enableSourceTagAriaLabel: (label: string) => string;
+    readonly sourceTagSlotAriaLabel: (label: string) => string;
     readonly sections: {
       readonly common: string;
       readonly readwise: string;
@@ -516,6 +522,7 @@ export interface I18nDictionary {
     readonly searchAriaLabel: (ariaLabel: string) => string;
     readonly searchPlaceholder: string;
     readonly defaultOptionTitle: (label: string) => string;
+    readonly followSharedOptionTitle: (sharedLabel: string) => string;
     readonly noMatchingItems: string;
     readonly truncatedNotice: (matched: number, max: number) => string;
     readonly tagPickerNotAllowed: string;
@@ -641,6 +648,7 @@ export interface I18nDictionary {
     readonly validationIssues: {
       readonly invalidTitleSanitization: string;
       readonly missingTag: (ident: string, slot: string) => string;
+      readonly sharedTagDisabled: (ident: string, slot: string) => string;
       readonly missingProperty: (ident: string, slot: string) => string;
       readonly incompatiblePropertyType: (
         ident: string,
@@ -896,6 +904,8 @@ export function formatValidationIssue(locale: SupportedLocale, issue: Validation
       return issues.invalidTitleSanitization;
     case 'MISSING_TAG':
       return issues.missingTag(issue.ident, issue.slot);
+    case 'SHARED_TAG_DISABLED':
+      return issues.sharedTagDisabled(issue.ident, issue.slot);
     case 'MISSING_PROPERTY':
       return issues.missingProperty(issue.ident, issue.slot);
     case 'INCOMPATIBLE_PROPERTY_TYPE':

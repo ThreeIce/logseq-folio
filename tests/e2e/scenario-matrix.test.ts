@@ -2472,6 +2472,14 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
           reference: { enabled: false, target: { mode: 'default' } },
           highlight: { enabled: false, target: { mode: 'default' } },
         },
+        sourceTags: {
+          ...base.bindings.sourceTags,
+          'readwise-reader': {
+            ...base.bindings.sourceTags['readwise-reader'],
+            reference: { enabled: false, target: { mode: 'shared' } },
+            highlight: { enabled: false, target: { mode: 'shared' } },
+          },
+        },
         props: {
           ...base.bindings.props,
           summary: { enabled: false, target: { mode: 'default', defaultKey: 'summary' } },
@@ -2540,6 +2548,10 @@ describe('v2 manual import, Sync Scope isolation, preemption, and slash command 
     expect(reenabledRes.ok).toBe(true);
     const reenabledSourceRes = await harness.controller.saveSourceSettings('readwise-reader', {
       schema: {
+        tags: {
+          reference: { enabled: true, target: { mode: 'shared' } },
+          highlight: { enabled: true, target: { mode: 'shared' } },
+        },
         props: {
           readerUrl: { enabled: true, target: { mode: 'default', defaultKey: 'reader-url' } },
         },

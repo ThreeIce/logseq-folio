@@ -100,6 +100,50 @@ export const TAG_SPECS: Readonly<Record<PublicTagSlot, TagSpec>> = {
   },
 };
 
+export const SOURCE_DISPLAY_NAMES: Readonly<Record<SourceId, string>> = {
+  'readwise-reader': 'Readwise',
+  zotero: 'Zotero',
+};
+
+export const SOURCE_TAG_SPECS: Readonly<
+  Record<SourceId, Readonly<Record<PublicTagSlot, TagSpec>>>
+> = {
+  'readwise-reader': {
+    reference: {
+      slot: 'reference',
+      defaultName: 'ReadwiseReference',
+      defaultIdent: `:plugin.class.${PLUGIN_ID}/ReadwiseReference`,
+    },
+    documentNote: {
+      slot: 'documentNote',
+      defaultName: 'ReadwiseDocumentNote',
+      defaultIdent: `:plugin.class.${PLUGIN_ID}/ReadwiseDocumentNote`,
+    },
+    highlight: {
+      slot: 'highlight',
+      defaultName: 'ReadwiseHighlight',
+      defaultIdent: `:plugin.class.${PLUGIN_ID}/ReadwiseHighlight`,
+    },
+  },
+  zotero: {
+    reference: {
+      slot: 'reference',
+      defaultName: 'ZoteroReference',
+      defaultIdent: `:plugin.class.${PLUGIN_ID}/ZoteroReference`,
+    },
+    documentNote: {
+      slot: 'documentNote',
+      defaultName: 'ZoteroDocumentNote',
+      defaultIdent: `:plugin.class.${PLUGIN_ID}/ZoteroDocumentNote`,
+    },
+    highlight: {
+      slot: 'highlight',
+      defaultName: 'ZoteroHighlight',
+      defaultIdent: `:plugin.class.${PLUGIN_ID}/ZoteroHighlight`,
+    },
+  },
+};
+
 export const PUBLIC_TAG_SLOTS: readonly PublicTagSlot[] = [
   'reference',
   'documentNote',
@@ -117,6 +161,7 @@ export const DEFAULT_PROP_KEYS = [
   'doi',
   'isbn',
   'citation-key',
+  'folio-sources',
   'tags',
   'reader-url',
   'collections',
@@ -202,6 +247,13 @@ export const DEFAULT_PROP_TARGETS: Readonly<Record<DefaultPropKey, DefaultPropTa
     displayName: 'Citation Key',
     type: 'default',
     cardinality: 'one',
+  },
+  'folio-sources': {
+    key: 'folio-sources',
+    ident: `:plugin.property.${PLUGIN_ID}/folio-sources`,
+    displayName: 'Folio Sources',
+    type: 'default',
+    cardinality: 'many',
   },
   tags: {
     key: 'tags',
@@ -424,6 +476,19 @@ export const PROP_SPECS: Readonly<Record<PublicPropSlot, PropSpec>> = {
     bitIndex: 9,
     extractFromDoc: (doc) => doc.citationKey ?? null,
   },
+  folioSources: {
+    slot: 'folioSources',
+    label: 'Folio Sources',
+    section: 'common',
+    ownerSource: null,
+    defaultKey: 'folio-sources',
+    type: 'default',
+    cardinality: 'many',
+    isTaxonomy: false,
+    mountOn: ['reference'],
+    bitIndex: 15,
+    extractFromDoc: (doc) => [SOURCE_DISPLAY_NAMES[doc.sourceId]],
+  },
   readwiseTags: {
     slot: 'readwiseTags',
     label: 'Readwise Tags',
@@ -510,6 +575,7 @@ export const PUBLIC_PROP_SLOTS: readonly PublicPropSlot[] = [
   'doi',
   'isbn',
   'citationKey',
+  'folioSources',
   'readwiseTags',
   'readerUrl',
   'zoteroTags',
@@ -565,6 +631,7 @@ export const SCHEMA_SPECS = {
   builtinClassIdents: BUILTIN_CLASS_IDENTS,
   internalProps: INTERNAL_PROPS,
   tags: TAG_SPECS,
+  sourceTags: SOURCE_TAG_SPECS,
   defaultPropTargets: DEFAULT_PROP_TARGETS,
   props: PROP_SPECS,
 } as const;
@@ -589,6 +656,7 @@ export function createAllEnabledPropsMap(): PropEnablementMap {
     doi: true,
     isbn: true,
     citationKey: true,
+    folioSources: true,
     readwiseTags: true,
     readerUrl: true,
     zoteroTags: true,

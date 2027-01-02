@@ -28,6 +28,7 @@ import {
   PUBLIC_PROP_SLOTS,
   PUBLIC_TAG_SLOTS,
 } from '../../src/domain/schema-specs';
+import { SOURCE_IDS } from '../../src/domain/types';
 import {
   DEFAULT_POLL_INTERVAL_MINUTES,
   DEFAULT_STARTUP_DELAY_SECONDS,
@@ -95,6 +96,21 @@ describe('GraphSharedConfigV3 Schema codec', () => {
           reference: { enabled: true, target: { mode: 'default', resolvedIdent: ':tag/Ref' } },
           highlight: { enabled: false, target: { mode: 'existing', ident: ':tag/CustomHl' } },
         },
+        sourceTags: {
+          'readwise-reader': {
+            reference: {
+              enabled: true,
+              target: { mode: 'default', resolvedIdent: ':tag/RwRef' },
+            },
+            documentNote: { enabled: false, target: { mode: 'shared' } },
+            highlight: { enabled: true, target: { mode: 'existing', ident: ':tag/RwHl' } },
+          },
+          zotero: {
+            reference: { enabled: true, target: { mode: 'existing', ident: ':tag/Paper' } },
+            documentNote: { enabled: true, target: { mode: 'default' } },
+            highlight: { enabled: true, target: { mode: 'shared' } },
+          },
+        },
         props: {
           ...base.bindings.props,
           zoteroCollections: {
@@ -128,6 +144,21 @@ describe('GraphSharedConfigV3 Schema codec', () => {
       expect(parsed.value.bindings.tags.highlight.target).toEqual({
         mode: 'existing',
         ident: ':tag/CustomHl',
+      });
+      expect(parsed.value.bindings.sourceTags).toEqual({
+        'readwise-reader': {
+          reference: {
+            enabled: true,
+            target: { mode: 'default', resolvedIdent: ':tag/RwRef' },
+          },
+          documentNote: { enabled: false, target: { mode: 'shared' } },
+          highlight: { enabled: true, target: { mode: 'existing', ident: ':tag/RwHl' } },
+        },
+        zotero: {
+          reference: { enabled: true, target: { mode: 'existing', ident: ':tag/Paper' } },
+          documentNote: { enabled: true, target: { mode: 'default' } },
+          highlight: { enabled: true, target: { mode: 'shared' } },
+        },
       });
       expect(parsed.value.bindings.props.zoteroCollections.target).toEqual({
         mode: 'default',
@@ -239,6 +270,54 @@ describe('GraphSharedConfigV3 Schema codec', () => {
         false,
       );
     }
+
+    expect(
+      parseGraphSharedConfig({
+        ...base,
+        bindings: {
+          ...base.bindings,
+          sourceTags: {
+            ...base.bindings.sourceTags,
+            zotero: {
+              ...base.bindings.sourceTags.zotero,
+              reference: { enabled: true, target: { mode: 'bogus' } },
+            },
+          },
+        },
+      }).ok,
+    ).toBe(false);
+
+    expect(
+      parseGraphSharedConfig({
+        ...base,
+        bindings: {
+          ...base.bindings,
+          sourceTags: {
+            ...base.bindings.sourceTags,
+            zotero: {
+              ...base.bindings.sourceTags.zotero,
+              reference: { enabled: true, target: { mode: 'default', resolvedIdent: '   ' } },
+            },
+          },
+        },
+      }).ok,
+    ).toBe(false);
+
+    expect(
+      parseGraphSharedConfig({
+        ...base,
+        bindings: {
+          ...base.bindings,
+          sourceTags: {
+            ...base.bindings.sourceTags,
+            'readwise-reader': {
+              ...base.bindings.sourceTags['readwise-reader'],
+              highlight: { enabled: true, target: { mode: 'existing', ident: '' } },
+            },
+          },
+        },
+      }).ok,
+    ).toBe(false);
   });
 
   it('decodes old v3 payloads missing tag slots, prop slots, source entries, or inner propOptions keys with defaults', () => {
@@ -285,6 +364,18 @@ describe('GraphSharedConfigV3 Schema codec', () => {
           });
         }
       }
+      for (const sourceId of SOURCE_IDS) {
+        for (const slot of PUBLIC_TAG_SLOTS) {
+          expect(parsed.value.bindings.sourceTags[sourceId][slot]).toEqual({
+            enabled: true,
+            target: { mode: 'shared' },
+          });
+        }
+      }
+      expect(parsed.value.bindings.props.folioSources).toEqual({
+        enabled: true,
+        target: { mode: 'default', defaultKey: 'folio-sources' },
+      });
       expect(parsed.value.bindings.props.title).toEqual({
         enabled: false,
         target: { mode: 'existing', ident: ':user.property/title' },
@@ -316,6 +407,31 @@ describe('GraphSharedConfigV3 Schema codec', () => {
     expect(partialInnerOpts.ok).toBe(true);
     if (partialInnerOpts.ok) {
       expect(partialInnerOpts.value.bindings.propOptions).toEqual(DEFAULT_PROP_SLOT_OPTIONS);
+    }
+
+    const partialSourceTags = parseGraphSharedConfig({
+      ...partialPayload,
+      bindings: {
+        ...partialPayload.bindings,
+        sourceTags: {
+          zotero: {
+            reference: { enabled: true, target: { mode: 'existing', ident: ':user.class/Paper' } },
+          },
+        },
+      },
+    });
+    expect(partialSourceTags.ok).toBe(true);
+    if (partialSourceTags.ok) {
+      expect(partialSourceTags.value.bindings.sourceTags.zotero).toEqual({
+        reference: { enabled: true, target: { mode: 'existing', ident: ':user.class/Paper' } },
+        documentNote: { enabled: true, target: { mode: 'shared' } },
+        highlight: { enabled: true, target: { mode: 'shared' } },
+      });
+      expect(partialSourceTags.value.bindings.sourceTags['readwise-reader']).toEqual({
+        reference: { enabled: true, target: { mode: 'shared' } },
+        documentNote: { enabled: true, target: { mode: 'shared' } },
+        highlight: { enabled: true, target: { mode: 'shared' } },
+      });
     }
 
     const invalidInnerOpts = parseGraphSharedConfig({

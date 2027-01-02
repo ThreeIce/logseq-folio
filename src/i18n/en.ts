@@ -605,6 +605,16 @@ export const enMessages = {
       documentNote: '#DocumentNote',
       highlight: '#Highlight',
     },
+    sourceTagLabels: {
+      reference: 'Reference Page Tag',
+      documentNote: 'Document Note Block Tag',
+      highlight: 'Highlight Block Tag',
+    },
+    followShared: 'Follow Shared',
+    followSharedDisabledWarning: 'Shared tag is disabled; uncheck this slot or select a specific tag',
+    sourceDefaultTagTrigger: (tagName) => `Default · #${tagName}`,
+    enableSourceTagAriaLabel: (label) => `Enable ${label}`,
+    sourceTagSlotAriaLabel: (label) => `Tag slot ${label}`,
     sections: {
       common: 'Common properties',
       readwise: 'Readwise',
@@ -623,6 +633,7 @@ export const enMessages = {
       doi: 'DOI',
       isbn: 'ISBN',
       citationKey: 'Citation Key',
+      folioSources: 'Folio Sources',
       readwiseTags: 'Readwise Tags',
       readerUrl: 'Reader URL',
       zoteroTags: 'Zotero Tags',
@@ -659,6 +670,7 @@ export const enMessages = {
     searchAriaLabel: (ariaLabel) => `Search ${ariaLabel}`,
     searchPlaceholder: 'Search name or ident...',
     defaultOptionTitle: (label) => `Default · ${label}`,
+    followSharedOptionTitle: (sharedLabel) => `Follow Shared · #${sharedLabel}`,
     noMatchingItems: 'No matching items',
     truncatedNotice: (matched, max) =>
       `Matched ${matched} items; showing first ${max}. Type more to narrow results.`,
@@ -812,6 +824,8 @@ export const enMessages = {
       invalidTitleSanitization:
         'Title replacement characters cannot contain /, #, [, ], or newlines',
       missingTag: (ident, slot) => `Bound tag "${ident}" for slot "${slot}" does not exist in graph`,
+      sharedTagDisabled: (ident, slot) =>
+        `Shared tag "${ident}" referenced by slot "${slot}" is disabled; uncheck this slot or select a specific tag`,
       missingProperty: (ident, slot) =>
         `Bound property "${ident}" for slot "${slot}" does not exist in graph`,
       incompatiblePropertyType: (ident, slot, actualType, expectedType) =>

@@ -25,7 +25,9 @@ import {
   evaluateSourceSchemaReadiness,
   expandTagSubclasses,
   findPendingDefaultPropertyConflict,
+  findPendingDefaultSourceTagConflict,
   resolveDefaultPropTargetIdent,
+  resolveSharedTagTargetIdent,
   validateAndResolveConfig,
   type SourceSchemaReadinessMap,
 } from '../../src/config/validator';
@@ -38,18 +40,28 @@ import {
   PUBLIC_TAG_SLOTS,
   SHARED_PROP_SLOTS,
   SOURCE_PROP_SLOTS,
+  SOURCE_TAG_SPECS,
   TAG_SPECS,
   createAllEnabledPropsMap,
   createAllEnabledTagsMap,
   getUniqueDefaultPropTargets,
 } from '../../src/domain/schema-specs';
-import type {
-  GraphLifecycleState,
-  GraphSchemaCatalog,
-  SnapshotPropertySchema,
-  SnapshotTagSchema,
-  SourceLifecycleState,
+import {
+  SOURCE_IDS,
+  type GraphLifecycleState,
+  type GraphSchemaCatalog,
+  type SnapshotPropertySchema,
+  type SnapshotTagSchema,
+  type SourceLifecycleState,
 } from '../../src/domain/types';
+import {
+  computeAllowedPendingDefaultTagSlots,
+  hasSourceSchemaBindingChanges,
+  hasSourceSharedConfigChanges,
+  hasSourceTagBindingChanges,
+  mergeSharedSchemaIntoConfig,
+  mergeSourceDraftIntoConfig,
+} from '../../src/runtime/config-actions';
 
 function createDefaultCatalog(overrides?: {
   tags?: SnapshotTagSchema[];
@@ -98,7 +110,7 @@ function createDefaultCatalog(overrides?: {
 }
 
 describe('graph-config serialization, parsing, and admissionRuleHash', () => {
-  it('defaults all 3 tags and 15 props to enabled with defaultKey targets and v3 defaults', () => {
+  it('defaults all 3 tags, per-source tags, and 16 props to enabled with defaultKey targets and v3 defaults', () => {
     const cfg = createDefaultGraphConfig('2026-12-05T12:00:00.000Z');
     expect(cfg.schemaVersion).toBe(3);
     expect('features' in cfg).toBe(false);
@@ -130,6 +142,14 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
 
     for (const slot of PUBLIC_TAG_SLOTS) {
       expect(cfg.bindings.tags[slot]).toEqual({ enabled: true, target: { mode: 'default' } });
+    }
+    for (const sourceId of SOURCE_IDS) {
+      for (const slot of PUBLIC_TAG_SLOTS) {
+        expect(cfg.bindings.sourceTags[sourceId][slot]).toEqual({
+          enabled: true,
+          target: { mode: 'shared' },
+        });
+      }
     }
     for (const slot of PUBLIC_PROP_SLOTS) {
       expect(cfg.bindings.props[slot]).toEqual({
@@ -249,6 +269,16 @@ describe('graph-config serialization, parsing, and admissionRuleHash', () => {
           reference: {
             enabled: false,
             target: { mode: 'default', secretKey: 'rw_super_secret_token_999' },
+          },
+        },
+        sourceTags: {
+          ...base.bindings.sourceTags,
+          zotero: {
+            ...base.bindings.sourceTags.zotero,
+            reference: {
+              enabled: true,
+              target: { mode: 'shared', secretKey: 'z_super_secret_key_999' },
+            },
           },
         },
       },
@@ -1186,7 +1216,7 @@ describe('validateAndResolveConfig', () => {
     }
 
     const zoteroOnlyCatalog: GraphSchemaCatalog = {
-      tagsByIdent: new Map(),
+      tagsByIdent: new Map(fullCatalog.tagsByIdent),
       propertiesByIdent: new Map<string, SnapshotPropertySchema>(
         getUniqueDefaultPropTargets(SOURCE_PROP_SLOTS.zotero.map((slot) => PROP_SPECS[slot])).map(
           (target, idx) => [
@@ -1220,7 +1250,13 @@ describe('validateAndResolveConfig', () => {
     expect(zoteroOnlyRes.ok).toBe(true);
     if (zoteroOnlyRes.ok) {
       for (const slot of PUBLIC_TAG_SLOTS) {
-        expect(zoteroOnlyRes.resolved.tags[slot]).toEqual({ slot, enabled: false });
+        expect(zoteroOnlyRes.resolved.tags[slot]).toMatchObject({
+          slot,
+          enabled: true,
+          mode: 'shared',
+          existsInGraph: true,
+          ident: TAG_SPECS[slot].defaultIdent,
+        });
       }
       for (const slot of [...SHARED_PROP_SLOTS, ...SOURCE_PROP_SLOTS['readwise-reader']]) {
         expect(zoteroOnlyRes.resolved.props[slot]).toEqual({ slot, enabled: false });
@@ -1279,7 +1315,7 @@ describe('validateAndResolveConfig', () => {
   it('enforces allowedPendingDefaultPropSlots to prevent silent recreation of deleted properties', () => {
     const base = createDefaultGraphConfig('2027-01-01T00:00:00.000Z');
     const catalogWithOnlyCollections: GraphSchemaCatalog = {
-      tagsByIdent: new Map(),
+      tagsByIdent: new Map(createDefaultCatalog().tagsByIdent),
       propertiesByIdent: new Map<string, SnapshotPropertySchema>([
         [
           DEFAULT_PROP_TARGETS.collections.ident,
@@ -1352,7 +1388,7 @@ describe('validateAndResolveConfig', () => {
     const base = createDefaultGraphConfig('2027-01-01T00:00:00.000Z');
     const customTagsIdent = ':plugin.property.logseq-folio/custom-shared-tags';
     const catalog: GraphSchemaCatalog = {
-      tagsByIdent: new Map(),
+      tagsByIdent: new Map(createDefaultCatalog().tagsByIdent),
       propertiesByIdent: new Map<string, SnapshotPropertySchema>([
         [
           customTagsIdent,
@@ -1629,5 +1665,444 @@ describe('validateAndResolveConfig', () => {
         'readwise-reader',
       ),
     ).toBe('disabled');
+  });
+
+  it('validates per-source tag overrides, shared-tag disabling, pending defaults, and conflicts', () => {
+    const base = createDefaultGraphConfig('2027-01-02T00:00:00.000Z');
+    const paperTag: SnapshotTagSchema = {
+      entityId: 601,
+      uuid: 't-paper',
+      ident: ':user.class/Paper',
+      title: 'Paper',
+      extendsIdents: [],
+      propertyIdents: [],
+    };
+    const zoteroRefConflictTag: SnapshotTagSchema = {
+      entityId: 602,
+      uuid: 't-zot-ref-conflict',
+      ident: ':user.class/zotero-reference',
+      title: 'ZoteroReference',
+      extendsIdents: [],
+      propertyIdents: [],
+    };
+    const rwRefTag: SnapshotTagSchema = {
+      entityId: 603,
+      uuid: 't-rw-ref',
+      ident: SOURCE_TAG_SPECS['readwise-reader'].reference.defaultIdent,
+      title: 'ReadwiseReference',
+      extendsIdents: [],
+      propertyIdents: [],
+    };
+
+    const fullCatalog = createDefaultCatalog({
+      tags: [paperTag, zoteroRefConflictTag, rwRefTag],
+    });
+
+    expect(resolveSharedTagTargetIdent('reference', base)).toBe(TAG_SPECS.reference.defaultIdent);
+    expect(
+      resolveSharedTagTargetIdent('reference', {
+        ...base,
+        bindings: {
+          ...base.bindings,
+          tags: {
+            ...base.bindings.tags,
+            reference: {
+              enabled: true,
+              target: { mode: 'default', resolvedIdent: ':plugin.class.logseq-folio/RefCustom' },
+            },
+          },
+        },
+      }),
+    ).toBe(':plugin.class.logseq-folio/RefCustom');
+    expect(
+      resolveSharedTagTargetIdent('reference', {
+        ...base,
+        bindings: {
+          ...base.bindings,
+          tags: {
+            ...base.bindings.tags,
+            reference: {
+              enabled: true,
+              target: { mode: 'existing', ident: ':user.class/Paper' },
+            },
+          },
+        },
+      }),
+    ).toBe(':user.class/Paper');
+
+    const sharedDisabledCfg: GraphSharedConfigV3 = {
+      ...base,
+      bindings: {
+        ...base.bindings,
+        tags: {
+          ...base.bindings.tags,
+          reference: { enabled: false, target: { mode: 'default' } },
+        },
+      },
+    };
+    const blockedBySharedDisabled = validateAndResolveConfig(sharedDisabledCfg, fullCatalog, {
+      scope: { kind: 'source_only', sourceId: 'zotero' },
+      allowPendingDefaults: true,
+    });
+    expect(blockedBySharedDisabled.ok).toBe(false);
+    if (!blockedBySharedDisabled.ok) {
+      expect(blockedBySharedDisabled.issues).toEqual([
+        {
+          code: 'SHARED_TAG_DISABLED',
+          slot: 'reference',
+          ident: TAG_SPECS.reference.defaultIdent,
+        },
+      ]);
+    }
+    const readinessSharedDisabled = evaluateSourceSchemaReadiness(
+      'zotero',
+      sharedDisabledCfg,
+      fullCatalog,
+    );
+    expect(readinessSharedDisabled).toEqual({
+      status: 'unready',
+      issues: [
+        {
+          code: 'SHARED_TAG_DISABLED',
+          slot: 'reference',
+          ident: TAG_SPECS.reference.defaultIdent,
+        },
+      ],
+    });
+
+    const sourceDisabledWhenSharedDisabled: GraphSharedConfigV3 = {
+      ...sharedDisabledCfg,
+      bindings: {
+        ...sharedDisabledCfg.bindings,
+        sourceTags: {
+          ...sharedDisabledCfg.bindings.sourceTags,
+          zotero: {
+            ...sharedDisabledCfg.bindings.sourceTags.zotero,
+            reference: { enabled: false, target: { mode: 'shared' } },
+          },
+        },
+      },
+    };
+    const disabledSlotRes = validateAndResolveConfig(
+      sourceDisabledWhenSharedDisabled,
+      fullCatalog,
+      {
+        scope: { kind: 'source_only', sourceId: 'zotero' },
+        allowPendingDefaults: false,
+      },
+    );
+    expect(disabledSlotRes.ok).toBe(true);
+    if (disabledSlotRes.ok) {
+      expect(disabledSlotRes.resolved.tags.reference).toEqual({
+        slot: 'reference',
+        enabled: false,
+      });
+    }
+    expect(
+      evaluateSourceSchemaReadiness('zotero', sourceDisabledWhenSharedDisabled, fullCatalog),
+    ).toEqual({ status: 'ready', warnings: [] });
+
+    const overriddenWhenSharedDisabled: GraphSharedConfigV3 = {
+      ...sharedDisabledCfg,
+      bindings: {
+        ...sharedDisabledCfg.bindings,
+        sourceTags: {
+          ...sharedDisabledCfg.bindings.sourceTags,
+          zotero: {
+            ...sharedDisabledCfg.bindings.sourceTags.zotero,
+            reference: { enabled: true, target: { mode: 'existing', ident: ':user.class/Paper' } },
+          },
+        },
+      },
+    };
+    const overriddenRes = validateAndResolveConfig(overriddenWhenSharedDisabled, fullCatalog, {
+      scope: { kind: 'source_effective', sourceId: 'zotero' },
+      allowPendingDefaults: false,
+    });
+    expect(overriddenRes.ok).toBe(true);
+    if (overriddenRes.ok) {
+      expect(overriddenRes.resolved.tags.reference).toEqual({
+        slot: 'reference',
+        enabled: true,
+        ident: ':user.class/Paper',
+        mode: 'existing',
+        existsInGraph: true,
+        entityId: 601,
+        uuid: 't-paper',
+        displayName: 'Paper',
+      });
+      expect(overriddenRes.resolved.tags.highlight).toMatchObject({
+        slot: 'highlight',
+        enabled: true,
+        mode: 'shared',
+        existsInGraph: true,
+        ident: TAG_SPECS.highlight.defaultIdent,
+      });
+    }
+
+    const zoteroDefaultCfg: GraphSharedConfigV3 = {
+      ...base,
+      bindings: {
+        ...base.bindings,
+        sourceTags: {
+          ...base.bindings.sourceTags,
+          zotero: {
+            reference: { enabled: true, target: { mode: 'default' } },
+            documentNote: { enabled: true, target: { mode: 'default' } },
+            highlight: { enabled: true, target: { mode: 'shared' } },
+          },
+        },
+      },
+    };
+    expect(
+      findPendingDefaultSourceTagConflict('zotero', 'reference', zoteroDefaultCfg, fullCatalog),
+    ).toEqual({
+      code: 'DEFAULT_TAG_NAME_CONFLICT',
+      slot: 'reference',
+      ident: SOURCE_TAG_SPECS.zotero.reference.defaultIdent,
+      displayName: 'ZoteroReference',
+      conflictingIdent: ':user.class/zotero-reference',
+      conflictingTitle: 'ZoteroReference',
+    });
+    expect(
+      findPendingDefaultSourceTagConflict('zotero', 'documentNote', zoteroDefaultCfg, fullCatalog),
+    ).toBeNull();
+
+    const conflictBlocked = validateAndResolveConfig(zoteroDefaultCfg, fullCatalog, {
+      scope: { kind: 'source_only', sourceId: 'zotero' },
+      allowPendingDefaults: true,
+    });
+    expect(conflictBlocked.ok).toBe(false);
+    if (!conflictBlocked.ok) {
+      expect(conflictBlocked.issues).toEqual([
+        {
+          code: 'DEFAULT_TAG_NAME_CONFLICT',
+          slot: 'reference',
+          ident: SOURCE_TAG_SPECS.zotero.reference.defaultIdent,
+          displayName: 'ZoteroReference',
+          conflictingIdent: ':user.class/zotero-reference',
+          conflictingTitle: 'ZoteroReference',
+        },
+      ]);
+    }
+
+    const restrictedPending = validateAndResolveConfig(
+      {
+        ...zoteroDefaultCfg,
+        bindings: {
+          ...zoteroDefaultCfg.bindings,
+          sourceTags: {
+            ...zoteroDefaultCfg.bindings.sourceTags,
+            zotero: {
+              ...zoteroDefaultCfg.bindings.sourceTags.zotero,
+              reference: { enabled: true, target: { mode: 'existing', ident: ':user.class/Paper' } },
+            },
+          },
+        },
+      },
+      fullCatalog,
+      {
+        scope: { kind: 'source_only', sourceId: 'zotero' },
+        allowPendingDefaults: true,
+        allowedPendingDefaultTagSlots: new Set(),
+      },
+    );
+    expect(restrictedPending.ok).toBe(false);
+    if (!restrictedPending.ok) {
+      expect(restrictedPending.issues).toEqual([
+        {
+          code: 'MISSING_TAG',
+          slot: 'documentNote',
+          ident: SOURCE_TAG_SPECS.zotero.documentNote.defaultIdent,
+        },
+      ]);
+    }
+
+    const allowedPending = validateAndResolveConfig(
+      {
+        ...zoteroDefaultCfg,
+        bindings: {
+          ...zoteroDefaultCfg.bindings,
+          sourceTags: {
+            ...zoteroDefaultCfg.bindings.sourceTags,
+            zotero: {
+              ...zoteroDefaultCfg.bindings.sourceTags.zotero,
+              reference: { enabled: true, target: { mode: 'existing', ident: ':user.class/Paper' } },
+            },
+          },
+        },
+      },
+      fullCatalog,
+      {
+        scope: { kind: 'source_only', sourceId: 'zotero' },
+        allowPendingDefaults: true,
+        allowedPendingDefaultTagSlots: new Set(['documentNote']),
+      },
+    );
+    expect(allowedPending.ok).toBe(true);
+    if (allowedPending.ok) {
+      expect(allowedPending.resolved.tags.documentNote).toEqual({
+        slot: 'documentNote',
+        enabled: true,
+        ident: SOURCE_TAG_SPECS.zotero.documentNote.defaultIdent,
+        mode: 'default',
+        existsInGraph: false,
+        entityId: null,
+        uuid: null,
+        displayName: 'ZoteroDocumentNote',
+      });
+    }
+
+    const missingSharedCatalog: GraphSchemaCatalog = {
+      propertiesByIdent: new Map(fullCatalog.propertiesByIdent),
+      tagsByIdent: new Map(),
+    };
+    const sourceOnlyMissingShared = validateAndResolveConfig(base, missingSharedCatalog, {
+      scope: { kind: 'source_only', sourceId: 'readwise-reader' },
+      allowPendingDefaults: true,
+    });
+    expect(sourceOnlyMissingShared.ok).toBe(false);
+    if (!sourceOnlyMissingShared.ok) {
+      expect(sourceOnlyMissingShared.issues.map((i) => i.code)).toEqual([
+        'MISSING_TAG',
+        'MISSING_TAG',
+        'MISSING_TAG',
+      ]);
+    }
+
+    const sourceEffectiveMissingShared = validateAndResolveConfig(base, missingSharedCatalog, {
+      scope: { kind: 'source_effective', sourceId: 'readwise-reader' },
+      allowPendingDefaults: true,
+    });
+    expect(sourceEffectiveMissingShared.ok).toBe(false);
+    if (!sourceEffectiveMissingShared.ok) {
+      expect(sourceEffectiveMissingShared.issues.map((i) => i.code)).toEqual([
+        'MISSING_TAG',
+        'MISSING_TAG',
+        'MISSING_TAG',
+      ]);
+    }
+
+    const rwDefaultResolved = validateAndResolveConfig(
+      {
+        ...base,
+        bindings: {
+          ...base.bindings,
+          sourceTags: {
+            ...base.bindings.sourceTags,
+            'readwise-reader': {
+              ...base.bindings.sourceTags['readwise-reader'],
+              reference: { enabled: true, target: { mode: 'default' } },
+            },
+          },
+        },
+      },
+      fullCatalog,
+      {
+        scope: { kind: 'source_only', sourceId: 'readwise-reader' },
+        allowPendingDefaults: false,
+      },
+    );
+    expect(rwDefaultResolved.ok).toBe(true);
+    if (rwDefaultResolved.ok) {
+      expect(rwDefaultResolved.resolved.tags.reference).toEqual({
+        slot: 'reference',
+        enabled: true,
+        ident: SOURCE_TAG_SPECS['readwise-reader'].reference.defaultIdent,
+        mode: 'default',
+        existsInGraph: true,
+        entityId: 603,
+        uuid: 't-rw-ref',
+        displayName: 'ReadwiseReference',
+      });
+    }
+  });
+
+  it('merges source tag drafts, preserves resolvedIdent, and computes pending/change helpers in config-actions', () => {
+    const persisted = createDefaultGraphConfig('2027-01-02T00:00:00.000Z');
+    const withResolvedSourceDefault: GraphSharedConfigV3 = {
+      ...persisted,
+      bindings: {
+        ...persisted.bindings,
+        sourceTags: {
+          ...persisted.bindings.sourceTags,
+          zotero: {
+            ...persisted.bindings.sourceTags.zotero,
+            reference: {
+              enabled: true,
+              target: { mode: 'default', resolvedIdent: ':plugin.class.logseq-folio/ZotRefCustom' },
+            },
+            highlight: {
+              enabled: false,
+              target: { mode: 'default' },
+            },
+          },
+        },
+      },
+    };
+
+    const nextSharedDraft: GraphSharedConfigV3 = {
+      ...persisted,
+      bindings: {
+        ...persisted.bindings,
+        tags: {
+          ...persisted.bindings.tags,
+          reference: { enabled: false, target: { mode: 'default' } },
+        },
+      },
+    };
+    const mergedShared = mergeSharedSchemaIntoConfig(withResolvedSourceDefault, nextSharedDraft);
+    expect(mergedShared.bindings.tags.reference.enabled).toBe(false);
+    expect(mergedShared.bindings.sourceTags).toEqual(withResolvedSourceDefault.bindings.sourceTags);
+
+    const mergedSource = mergeSourceDraftIntoConfig(withResolvedSourceDefault, 'zotero', {
+      schema: {
+        tags: {
+          reference: { enabled: true, target: { mode: 'default' } },
+          documentNote: { enabled: true, target: { mode: 'default' } },
+          highlight: { enabled: true, target: { mode: 'default' } },
+        },
+      },
+    });
+    expect(mergedSource.bindings.sourceTags.zotero.reference).toEqual({
+      enabled: true,
+      target: { mode: 'default', resolvedIdent: ':plugin.class.logseq-folio/ZotRefCustom' },
+    });
+    expect(mergedSource.bindings.sourceTags['readwise-reader']).toEqual(
+      withResolvedSourceDefault.bindings.sourceTags['readwise-reader'],
+    );
+
+    const allowedPending = computeAllowedPendingDefaultTagSlots(
+      withResolvedSourceDefault,
+      mergedSource,
+      'zotero',
+    );
+    expect(Array.from(allowedPending).sort()).toEqual(['documentNote', 'highlight']);
+
+    expect(hasSourceTagBindingChanges(withResolvedSourceDefault, mergedSource, 'zotero')).toBe(true);
+    expect(
+      hasSourceTagBindingChanges(withResolvedSourceDefault, mergedSource, 'readwise-reader'),
+    ).toBe(false);
+    expect(hasSourceSchemaBindingChanges(withResolvedSourceDefault, mergedSource, 'zotero')).toBe(
+      true,
+    );
+    expect(hasSourceSharedConfigChanges(withResolvedSourceDefault, mergedSource, 'zotero')).toBe(
+      true,
+    );
+
+    const unchanged = mergeSourceDraftIntoConfig(withResolvedSourceDefault, 'zotero', {
+      schema: {
+        tags: {
+          reference: { enabled: true, target: { mode: 'default' } },
+        },
+      },
+    });
+    expect(hasSourceTagBindingChanges(withResolvedSourceDefault, unchanged, 'zotero')).toBe(false);
+    expect(hasSourceSchemaBindingChanges(withResolvedSourceDefault, unchanged, 'zotero')).toBe(
+      false,
+    );
+    expect(hasSourceSharedConfigChanges(withResolvedSourceDefault, unchanged, 'zotero')).toBe(
+      false,
+    );
   });
 });

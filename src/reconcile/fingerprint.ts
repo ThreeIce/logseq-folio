@@ -256,7 +256,7 @@ export function upsertPageFingerprintSegment(
 
 function serializePropValue(spec: PropSpec, extracted: ExtractedPropValue): unknown {
   if (extracted === null) {
-    return spec.type === 'node' ? [] : null;
+    return spec.type === 'node' || spec.cardinality === 'many' ? [] : null;
   }
   if (spec.isTaxonomy) {
     const terms = extracted as readonly TaxonomyTerm[];
@@ -267,6 +267,9 @@ function serializePropValue(spec: PropSpec, extracted: ExtractedPropValue): unkn
   }
   if (spec.type === 'node') {
     return extracted as readonly string[];
+  }
+  if (spec.cardinality === 'many') {
+    return (extracted as readonly string[]).filter((s) => s.length > 0);
   }
   const str = extracted as string;
   if (spec.type === 'datetime') {
@@ -286,7 +289,7 @@ function collectFingerprintProps(
   let mask = 0;
   for (const spec of specs) {
     if (!enabledProps[spec.slot]) {
-      values.push(spec.type === 'node' ? [] : null);
+      values.push(spec.type === 'node' || spec.cardinality === 'many' ? [] : null);
       continue;
     }
     const extracted = extract(spec);

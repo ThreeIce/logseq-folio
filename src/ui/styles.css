@@ -1784,6 +1784,10 @@ input[type='checkbox'] {
   margin-bottom: 12px;
 }
 
+.folio-schema-subgap {
+  height: 8px;
+}
+
 .folio-source-head {
   display: flex;
   align-items: center;

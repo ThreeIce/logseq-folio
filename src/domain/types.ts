@@ -54,6 +54,7 @@ export type PublicPropSlot =
   | 'doi'
   | 'isbn'
   | 'citationKey'
+  | 'folioSources'
   | 'readwiseTags'
   | 'readerUrl'
   | 'zoteroTags'
@@ -75,6 +76,7 @@ export type DefaultPropKey =
   | 'doi'
   | 'isbn'
   | 'citation-key'
+  | 'folio-sources'
   | 'tags'
   | 'reader-url'
   | 'collections'
@@ -290,7 +292,7 @@ export type ResolvedTagBinding =
       readonly slot: PublicTagSlot;
       readonly enabled: true;
       readonly ident: string;
-      readonly mode: 'default' | 'existing';
+      readonly mode: 'shared' | 'default' | 'existing';
       readonly existsInGraph: boolean;
       readonly entityId: number | null;
       readonly uuid: string | null;

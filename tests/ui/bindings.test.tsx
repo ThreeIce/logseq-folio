@@ -23,6 +23,7 @@ import {
   DEFAULT_PROP_TARGETS,
   PUBLIC_TAG_SLOTS,
   SHARED_PROP_SLOTS,
+  SOURCE_TAG_SPECS,
   TAG_SPECS,
 } from '../../src/domain/schema-specs';
 import type {
@@ -56,6 +57,17 @@ import { openLogseqNodeRef } from '../../src/ui/node-navigation';
 
 function flushUi(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function makeSharedTags(): SnapshotTagSchema[] {
+  return Object.values(TAG_SPECS).map((spec, idx) => ({
+    entityId: 10 + idx,
+    uuid: `t-${spec.slot}`,
+    ident: spec.defaultIdent,
+    title: spec.defaultName,
+    extendsIdents: [],
+    propertyIdents: [],
+  }));
 }
 
 function makeCatalog(options?: {
@@ -254,6 +266,13 @@ function createFakeController(
           ...prevConfig,
           bindings: {
             ...prevConfig.bindings,
+            sourceTags: {
+              ...prevConfig.bindings.sourceTags,
+              [sourceId]: {
+                ...prevConfig.bindings.sourceTags[sourceId],
+                ...(input.schema?.tags ?? {}),
+              },
+            },
             props: {
               ...prevConfig.bindings.props,
               ...(input.schema?.props ?? {}),
@@ -544,7 +563,7 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
       ),
     ).toEqual(['标题字符转义', '公开 Tag', '通用属性']);
     expect(container.querySelectorAll('[data-slot-kind="tag"]').length).toBe(3);
-    expect(container.querySelectorAll('[data-slot-kind="prop"]').length).toBe(10);
+    expect(container.querySelectorAll('[data-slot-kind="prop"]').length).toBe(11);
     expect(container.querySelector('[data-slot="readwiseTags"]')).toBeNull();
     expect(container.querySelector('[data-slot="readerUrl"]')).toBeNull();
     expect(container.querySelector('[data-slot="zoteroTags"]')).toBeNull();
@@ -571,7 +590,7 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     expect(container.querySelector('.folio-footer .folio-btn--primary')?.textContent).toBe(
       '初始化 Schema',
     );
-    expect(container.querySelectorAll('[data-slot-kind="prop"]').length).toBe(10);
+    expect(container.querySelectorAll('[data-slot-kind="prop"]').length).toBe(11);
 
     render(h(App, { controller, initialTab: 'readwise' }), container);
     await flushUi();
@@ -624,7 +643,7 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
       graphConfig: createDefaultGraphConfig('2026-12-06T00:00:00.000Z'),
       configPageUuid: 'cfg-1',
       localState: makeReadyLocalState(),
-      schemaCatalog: makeCatalog(),
+      schemaCatalog: makeCatalog({ tags: makeSharedTags() }),
       sourceSchemaReadiness: {
         'readwise-reader': { status: 'ready', warnings: [] },
         zotero: {
@@ -693,6 +712,7 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     const container = createContainer();
     const savedConfig = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
     const catalog = makeCatalog({
+      tags: makeSharedTags(),
       props: [
         {
           entityId: 201,
@@ -873,7 +893,7 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
           zoteroUsername: 'bob',
           zoteroNotesRead: false,
         }),
-        schemaCatalog: makeCatalog(),
+        schemaCatalog: makeCatalog({ tags: makeSharedTags() }),
       },
       { collections },
     );
@@ -1201,7 +1221,7 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     expect(container.querySelector('.folio-footer-meta')?.textContent).toBe('');
   });
 
-  it('allows saving when all 3 Tags and all 10 shared Properties are disabled', async () => {
+  it('allows saving when all 3 Tags and all 11 shared Properties are disabled', async () => {
     const container = createContainer();
     const savedConfig = createDefaultGraphConfig('2026-12-05T00:00:00.000Z');
     const { controller, spies } = createFakeController({
@@ -1219,7 +1239,7 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     const checkboxes = Array.from(
       container.querySelectorAll('.folio-cb[role="checkbox"]'),
     ) as HTMLButtonElement[];
-    expect(checkboxes.length).toBe(13);
+    expect(checkboxes.length).toBe(14);
     for (const cb of checkboxes) {
       clickElement(cb);
     }
@@ -2742,5 +2762,363 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     expect((container.querySelector('#folio-zotero-api-key') as HTMLInputElement).value).toBe(
       'zt_unsaved_edit',
     );
+  });
+
+  it('shows Folio Sources (default · 多值 / default · many) in shared Schema tab', async () => {
+    const zhContainer = createContainer();
+    const { controller: zhController } = createFakeController({
+      graph: { status: 'ready', graphKey: 'folio-src-db', configPageUuid: 'cfg-1' },
+      locale: 'zh-CN',
+      graphConfig: createDefaultGraphConfig('2026-12-07T00:00:00.000Z'),
+      configPageUuid: 'cfg-1',
+      localState: makeReadyLocalState(),
+      schemaCatalog: makeCatalog({ tags: makeSharedTags() }),
+    });
+
+    render(h(App, { controller: zhController, initialTab: 'schema' }), zhContainer);
+    await flushUi();
+
+    const zhRow = zhContainer.querySelector('[data-slot-kind="prop"][data-slot="folioSources"]')!;
+    expect(zhRow).not.toBeNull();
+    expect(zhRow.querySelector('.folio-flat-name')?.textContent).toContain('Folio Sources');
+    expect(zhRow.querySelector('.folio-flat-meta')?.textContent).toBe('default · 多值');
+
+    const enContainer = createContainer();
+    const { controller: enController } = createFakeController({
+      graph: { status: 'ready', graphKey: 'folio-src-db', configPageUuid: 'cfg-1' },
+      locale: 'en',
+      graphConfig: createDefaultGraphConfig('2026-12-07T00:00:00.000Z'),
+      configPageUuid: 'cfg-1',
+      localState: makeReadyLocalState(),
+      schemaCatalog: makeCatalog({ tags: makeSharedTags() }),
+    });
+
+    render(h(App, { controller: enController, initialTab: 'schema' }), enContainer);
+    await flushUi();
+
+    const enRow = enContainer.querySelector('[data-slot-kind="prop"][data-slot="folioSources"]')!;
+    expect(enRow).not.toBeNull();
+    expect(enRow.querySelector('.folio-flat-name')?.textContent).toContain('Folio Sources');
+    expect(enRow.querySelector('.folio-flat-meta')?.textContent).toBe('default · many');
+  });
+
+  it('renders 3 flat source Tag rows above properties in Readwise and Zotero Schema sections, supports preset/existing override, conflict bind, and unchecking', async () => {
+    const container = createContainer();
+    const savedConfig = createDefaultGraphConfig('2026-12-07T00:00:00.000Z');
+    const catalog = makeCatalog({
+      tags: [
+        ...makeSharedTags(),
+        {
+          entityId: 50,
+          uuid: 't-paper',
+          ident: ':user.class/Paper',
+          title: 'Paper',
+          extendsIdents: [],
+          propertyIdents: [],
+        },
+        {
+          entityId: 51,
+          uuid: 't-zot-conflict',
+          ident: ':user.class/ZoteroReference',
+          title: 'ZoteroReference',
+          extendsIdents: [],
+          propertyIdents: [],
+        },
+      ],
+      props: Object.values(DEFAULT_PROP_TARGETS).map((target, idx) => ({
+        entityId: 100 + idx,
+        uuid: `p-${target.key}`,
+        ident: target.ident,
+        title: target.displayName,
+        type: target.type,
+        cardinality: target.cardinality,
+        classes: [],
+      })),
+    });
+
+    const { controller, spies } = createFakeController({
+      graph: { status: 'ready', graphKey: 'src-tags-db', configPageUuid: 'cfg-1' },
+      sources: makeDefaultSources({
+        'readwise-reader': { status: 'idle', nextPollAt: null, lastReport: null },
+        zotero: { status: 'idle', nextPollAt: null, lastReport: null },
+      }),
+      graphConfig: savedConfig,
+      configPageUuid: 'cfg-1',
+      localState: makeReadyLocalState({ zoteroKey: 'zt_tok', zoteroConnected: true }),
+      schemaCatalog: catalog,
+    });
+
+    render(h(App, { controller, initialTab: 'readwise' }), container);
+    await flushUi();
+
+    const rwSchemaSection = container.querySelector('section[aria-label="Schema"]')!;
+    const rwChildren = Array.from(rwSchemaSection.children);
+    const firstSourceTagIdx = rwChildren.findIndex(
+      (el) => el.getAttribute('data-slot-kind') === 'source-tag',
+    );
+    const subgapIdx = rwChildren.findIndex((el) => el.classList.contains('folio-schema-subgap'));
+    const firstPropIdx = rwChildren.findIndex((el) => el.getAttribute('data-slot-kind') === 'prop');
+    expect(firstSourceTagIdx).toBeGreaterThan(0);
+    expect(subgapIdx).toBeGreaterThan(firstSourceTagIdx);
+    expect(firstPropIdx).toBeGreaterThan(subgapIdx);
+
+    const rwTagRows = Array.from(
+      rwSchemaSection.querySelectorAll('[data-slot-kind="source-tag"]'),
+    );
+    expect(rwTagRows.map((row) => row.getAttribute('data-slot'))).toEqual([
+      'reference',
+      'documentNote',
+      'highlight',
+    ]);
+    expect(
+      rwTagRows.map((row) => row.querySelector('.folio-flat-name')?.textContent?.trim()),
+    ).toEqual(['文献页面 Tag', '文档笔记块 Tag', '高亮摘录块 Tag']);
+
+    const rwRefTrigger = container.querySelector(
+      '#folio-source-tag-select-readwise-reader-reference',
+    ) as HTMLButtonElement;
+    expect(rwRefTrigger.textContent).toContain('跟随共享');
+    expect(rwRefTrigger.classList.contains('folio-map-btn--custom')).toBe(false);
+
+    clickElement(rwRefTrigger);
+    await flushUi();
+
+    const rwOptions = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="option"]'));
+    expect(rwOptions[0]?.textContent).toContain('跟随共享 · #Reference');
+    expect(rwOptions[0]?.textContent).toContain(TAG_SPECS.reference.defaultIdent);
+    expect(rwOptions[1]?.textContent).toContain('默认 · #ReadwiseReference');
+    expect(rwOptions[1]?.textContent).toContain(
+      SOURCE_TAG_SPECS['readwise-reader'].reference.defaultIdent,
+    );
+    expect(rwOptions.some((opt) => opt.textContent?.includes(':user.class/Paper'))).toBe(true);
+
+    clickElement(rwOptions[1]!);
+    await flushUi();
+
+    expect(rwRefTrigger.textContent).toContain('默认 · #ReadwiseReference');
+    expect(rwRefTrigger.classList.contains('folio-map-btn--custom')).toBe(true);
+    expect(
+      container
+        .querySelector('[data-slot-kind="source-tag"][data-slot="reference"]')
+        ?.getAttribute('data-marked'),
+    ).toBe('true');
+
+    const rwHighlightRow = container.querySelector(
+      '[data-slot-kind="source-tag"][data-slot="highlight"]',
+    )!;
+    const rwHighlightCb = rwHighlightRow.querySelector('.folio-cb') as HTMLButtonElement;
+    clickElement(rwHighlightCb);
+    await flushUi();
+    expect(rwHighlightRow.querySelector('.folio-flat-right button')).toBeNull();
+    expect(rwHighlightRow.querySelector('.folio-flat-right')?.textContent?.trim()).toBe('');
+
+    const rwSaveBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('.folio-footer button'),
+    ).find((b) => b.textContent?.trim() === '保存设置')!;
+    clickElement(rwSaveBtn);
+    await flushUi();
+    expect(container.querySelector('[role="alertdialog"]')).not.toBeNull();
+    expect(spies.saveSourceSettings).not.toHaveBeenCalled();
+
+    const confirmBtn = Array.from(container.querySelectorAll('[role="alertdialog"] button')).find(
+      (b) => b.textContent === '确认保存',
+    ) as HTMLButtonElement;
+    clickElement(confirmBtn);
+    await flushUi();
+
+    expect(spies.saveSourceSettings).toHaveBeenCalledWith(
+      'readwise-reader',
+      expect.objectContaining({
+        schema: expect.objectContaining({
+          tags: {
+            reference: { enabled: true, target: { mode: 'default' } },
+            documentNote: { enabled: true, target: { mode: 'shared' } },
+            highlight: { enabled: false, target: { mode: 'shared' } },
+          },
+        }),
+      }),
+    );
+
+    const zoteroNav = Array.from(container.querySelectorAll('.folio-nav-item')).find(
+      (b) => b.textContent?.trim() === 'Zotero',
+    ) as HTMLButtonElement;
+    clickElement(zoteroNav);
+    await flushUi();
+
+    const ztRefTrigger = container.querySelector(
+      '#folio-source-tag-select-zotero-reference',
+    ) as HTMLButtonElement;
+    expect(ztRefTrigger.textContent).toContain('跟随共享');
+    clickElement(ztRefTrigger);
+    await flushUi();
+
+    const ztOptions = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="option"]'));
+    expect(ztOptions[0]?.textContent).toContain('跟随共享 · #Reference');
+    expect(ztOptions[1]?.textContent).toContain('默认 · #ZoteroReference');
+    clickElement(ztOptions[1]!);
+    await flushUi();
+
+    const ztRefRow = container.querySelector(
+      '[data-slot-kind="source-tag"][data-source="zotero"][data-slot="reference"]',
+    )!;
+    expect(ztRefRow.querySelector('.folio-sub-row--warn')?.textContent).toContain(
+      '#ZoteroReference',
+    );
+    const bindExistingBtn = ztRefRow.querySelector('.folio-conflict-bind-btn') as HTMLButtonElement;
+    expect(bindExistingBtn).not.toBeNull();
+    clickElement(bindExistingBtn);
+    await flushUi();
+
+    expect(ztRefRow.querySelector('.folio-sub-row--warn')).toBeNull();
+    expect(ztRefTrigger.textContent).toContain('→ #ZoteroReference');
+  });
+
+  it('invalidates follow-shared source tags when shared #Reference is disabled, removes Follow Shared from dropdown, blocks submit, and recovers via uncheck or concrete tag', async () => {
+    const base = createDefaultGraphConfig('2026-12-07T00:00:00.000Z');
+    const sharedDisabledConfig: GraphSharedConfigV3 = {
+      ...base,
+      bindings: {
+        ...base.bindings,
+        tags: {
+          ...base.bindings.tags,
+          reference: { enabled: false, target: { mode: 'default' } },
+        },
+      },
+    };
+    const catalog = makeCatalog({
+      tags: [
+        ...makeSharedTags(),
+        {
+          entityId: 70,
+          uuid: 't-paper',
+          ident: ':user.class/Paper',
+          title: 'Paper',
+          extendsIdents: [],
+          propertyIdents: [],
+        },
+      ],
+      props: Object.values(DEFAULT_PROP_TARGETS).map((target, idx) => ({
+        entityId: 100 + idx,
+        uuid: `p-${target.key}`,
+        ident: target.ident,
+        title: target.displayName,
+        type: target.type,
+        cardinality: target.cardinality,
+        classes: [],
+      })),
+    });
+
+    const container = createContainer();
+    const { controller } = createFakeController({
+      graph: { status: 'ready', graphKey: 'shared-off-db', configPageUuid: 'cfg-1' },
+      sources: makeDefaultSources({
+        'readwise-reader': {
+          status: 'disconnected',
+          reason: 'schema_uninitialized',
+          lastError: null,
+        },
+      }),
+      graphConfig: sharedDisabledConfig,
+      configPageUuid: 'cfg-1',
+      localState: makeReadyLocalState({ readwiseConnected: false }),
+      schemaCatalog: catalog,
+      sourceSchemaReadiness: {
+        'readwise-reader': {
+          status: 'unready',
+          issues: [
+            {
+              code: 'SHARED_TAG_DISABLED',
+              slot: 'reference',
+              ident: TAG_SPECS.reference.defaultIdent,
+            },
+          ],
+        },
+        zotero: { status: 'ready', warnings: [] },
+      },
+    });
+
+    render(h(App, { controller, initialTab: 'readwise' }), container);
+    await flushUi();
+
+    const refRow = container.querySelector(
+      '[data-slot-kind="source-tag"][data-source="readwise-reader"][data-slot="reference"]',
+    )!;
+    expect(refRow.getAttribute('data-marked')).toBe('true');
+    expect(refRow.querySelector('.folio-flat-name .folio-schema-mark')?.textContent).toBe('*');
+
+    const refTrigger = container.querySelector(
+      '#folio-source-tag-select-readwise-reader-reference',
+    ) as HTMLButtonElement;
+    expect(refTrigger.textContent).toContain('跟随共享');
+    expect(refTrigger.classList.contains('folio-map-btn--warn')).toBe(true);
+
+    const submitBtn = () =>
+      container.querySelector('.folio-footer .folio-btn--primary') as HTMLButtonElement;
+    expect(submitBtn().disabled).toBe(true);
+    expect(container.querySelector('.folio-alerts .folio-alert')?.textContent).toContain(
+      '配置校验未通过',
+    );
+
+    clickElement(refTrigger);
+    await flushUi();
+    const dropdownOptions = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('[role="option"]'),
+    );
+    expect(dropdownOptions.some((opt) => opt.textContent?.includes('跟随共享'))).toBe(false);
+    expect(dropdownOptions[0]?.textContent).toContain('默认 · #ReadwiseReference');
+
+    const paperOpt = dropdownOptions.find((opt) => opt.textContent?.includes(':user.class/Paper'))!;
+    clickElement(paperOpt);
+    await flushUi();
+    expect(refTrigger.textContent).toContain('→ #Paper');
+    expect(refTrigger.classList.contains('folio-map-btn--warn')).toBe(false);
+    expect(submitBtn().disabled).toBe(false);
+    expect(container.querySelector('.folio-alerts')).toBeNull();
+
+    const container2 = createContainer();
+    const fake2 = createFakeController({
+      graph: { status: 'ready', graphKey: 'shared-off-db-2', configPageUuid: 'cfg-1' },
+      sources: makeDefaultSources({
+        'readwise-reader': {
+          status: 'disconnected',
+          reason: 'schema_uninitialized',
+          lastError: null,
+        },
+      }),
+      graphConfig: sharedDisabledConfig,
+      configPageUuid: 'cfg-1',
+      localState: makeReadyLocalState({ readwiseConnected: false }),
+      schemaCatalog: catalog,
+      sourceSchemaReadiness: {
+        'readwise-reader': {
+          status: 'unready',
+          issues: [
+            {
+              code: 'SHARED_TAG_DISABLED',
+              slot: 'reference',
+              ident: TAG_SPECS.reference.defaultIdent,
+            },
+          ],
+        },
+        zotero: { status: 'ready', warnings: [] },
+      },
+    });
+
+    render(h(App, { controller: fake2.controller, initialTab: 'readwise' }), container2);
+    await flushUi();
+
+    const submitBtn2 = container2.querySelector(
+      '.folio-footer .folio-btn--primary',
+    ) as HTMLButtonElement;
+    expect(submitBtn2.disabled).toBe(true);
+
+    const refCb2 = container2.querySelector(
+      '[data-slot-kind="source-tag"][data-slot="reference"] .folio-cb',
+    ) as HTMLButtonElement;
+    clickElement(refCb2);
+    await flushUi();
+
+    expect(submitBtn2.disabled).toBe(false);
+    expect(container2.querySelector('.folio-alerts')).toBeNull();
   });
 });

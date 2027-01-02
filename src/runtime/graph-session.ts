@@ -84,9 +84,10 @@ import {
   clampPollIntervalMinutes,
   clampStartupDelaySeconds,
   computeAllowedPendingDefaultPropSlots,
+  computeAllowedPendingDefaultTagSlots,
   executeSharedSchemaSavePipeline,
   executeSourceSchemaSavePipeline,
-  hasSourcePropBindingChanges,
+  hasSourceSchemaBindingChanges,
   hasSourceSharedConfigChanges,
   mergeSharedSchemaIntoConfig,
   mergeSourceDraftIntoConfig,
@@ -2364,11 +2365,18 @@ export function makeGraphSession(
             draftConfig,
             sourceId,
           );
+          const allowedPendingDefaultTagSlots = computeAllowedPendingDefaultTagSlots(
+            persistedConfig,
+            draftConfig,
+            sourceId,
+          );
           const preflightValidation = validateAndResolveConfig(draftConfig, freshCatalog, {
             scope: { kind: 'source_only', sourceId },
-            allowPendingDefaults: allowedPendingDefaultPropSlots.size > 0,
+            allowPendingDefaults:
+              allowedPendingDefaultPropSlots.size > 0 || allowedPendingDefaultTagSlots.size > 0,
             allowMultiClassFallback: false,
             allowedPendingDefaultPropSlots,
+            allowedPendingDefaultTagSlots,
           });
           if (!preflightValidation.ok) {
             const nowMs = yield* Clock.currentTimeMillis;
@@ -2417,7 +2425,7 @@ export function makeGraphSession(
             };
           }
 
-          const needsSchemaWriteLane = hasSourcePropBindingChanges(
+          const needsSchemaWriteLane = hasSourceSchemaBindingChanges(
             persistedConfig,
             draftConfig,
             sourceId,
@@ -2468,7 +2476,12 @@ export function makeGraphSession(
                         sourceId,
                         input,
                       );
-                      const lockedAllowedPending = computeAllowedPendingDefaultPropSlots(
+                      const lockedAllowedPendingProps = computeAllowedPendingDefaultPropSlots(
+                        lockedPersisted,
+                        lockedDraft,
+                        sourceId,
+                      );
+                      const lockedAllowedPendingTags = computeAllowedPendingDefaultTagSlots(
                         lockedPersisted,
                         lockedDraft,
                         sourceId,
@@ -2480,8 +2493,11 @@ export function makeGraphSession(
                           draftConfig: lockedDraft,
                           existingConfigPageUuid: lockedSnap.configPageUuid,
                           locale: lockedSnap.locale,
-                          allowPendingDefaults: lockedAllowedPending.size > 0,
-                          allowedPendingDefaultPropSlots: lockedAllowedPending,
+                          allowPendingDefaults:
+                            lockedAllowedPendingProps.size > 0 ||
+                            lockedAllowedPendingTags.size > 0,
+                          allowedPendingDefaultPropSlots: lockedAllowedPendingProps,
+                          allowedPendingDefaultTagSlots: lockedAllowedPendingTags,
                           onSchemaCatalogLoaded: (catalog) => {
                             store.patch({ schemaCatalog: catalog });
                           },
@@ -2988,11 +3004,18 @@ export function makeGraphSession(
             draftConfig,
             sourceId,
           );
+          const allowedPendingDefaultTagSlots = computeAllowedPendingDefaultTagSlots(
+            persistedConfig,
+            draftConfig,
+            sourceId,
+          );
           const preflightValidation = validateAndResolveConfig(draftConfig, freshCatalog, {
             scope: { kind: 'source_only', sourceId },
-            allowPendingDefaults: allowedPendingDefaultPropSlots.size > 0,
+            allowPendingDefaults:
+              allowedPendingDefaultPropSlots.size > 0 || allowedPendingDefaultTagSlots.size > 0,
             allowMultiClassFallback: false,
             allowedPendingDefaultPropSlots,
+            allowedPendingDefaultTagSlots,
           });
           if (!preflightValidation.ok) {
             const nowMs = yield* Clock.currentTimeMillis;
@@ -3056,7 +3079,7 @@ export function makeGraphSession(
           }
           const verified = verifyOutcome.verified;
 
-          const needsSchemaWriteLane = hasSourcePropBindingChanges(
+          const needsSchemaWriteLane = hasSourceSchemaBindingChanges(
             persistedConfig,
             draftConfig,
             sourceId,
@@ -3107,7 +3130,12 @@ export function makeGraphSession(
                         sourceId,
                         input,
                       );
-                      const lockedAllowedPending = computeAllowedPendingDefaultPropSlots(
+                      const lockedAllowedPendingProps = computeAllowedPendingDefaultPropSlots(
+                        lockedPersisted,
+                        lockedDraft,
+                        sourceId,
+                      );
+                      const lockedAllowedPendingTags = computeAllowedPendingDefaultTagSlots(
                         lockedPersisted,
                         lockedDraft,
                         sourceId,
@@ -3119,8 +3147,11 @@ export function makeGraphSession(
                           draftConfig: lockedDraft,
                           existingConfigPageUuid: lockedSnap.configPageUuid,
                           locale: lockedSnap.locale,
-                          allowPendingDefaults: lockedAllowedPending.size > 0,
-                          allowedPendingDefaultPropSlots: lockedAllowedPending,
+                          allowPendingDefaults:
+                            lockedAllowedPendingProps.size > 0 ||
+                            lockedAllowedPendingTags.size > 0,
+                          allowedPendingDefaultPropSlots: lockedAllowedPendingProps,
+                          allowedPendingDefaultTagSlots: lockedAllowedPendingTags,
                           onSchemaCatalogLoaded: (catalog) => {
                             store.patch({ schemaCatalog: catalog });
                           },

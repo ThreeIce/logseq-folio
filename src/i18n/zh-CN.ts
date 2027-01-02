@@ -582,6 +582,16 @@ export const zhCNMessages = {
       documentNote: '#DocumentNote',
       highlight: '#Highlight',
     },
+    sourceTagLabels: {
+      reference: '文献页面 Tag',
+      documentNote: '文档笔记块 Tag',
+      highlight: '高亮摘录块 Tag',
+    },
+    followShared: '跟随共享',
+    followSharedDisabledWarning: '共享 Tag 已禁用，请取消勾选或改选具体 Tag',
+    sourceDefaultTagTrigger: (tagName) => `默认 · #${tagName}`,
+    enableSourceTagAriaLabel: (label) => `启用 ${label}`,
+    sourceTagSlotAriaLabel: (label) => `Tag 槽位 ${label}`,
     sections: {
       common: '通用属性',
       readwise: 'Readwise',
@@ -600,6 +610,7 @@ export const zhCNMessages = {
       doi: 'DOI',
       isbn: 'ISBN',
       citationKey: 'Citation Key',
+      folioSources: 'Folio Sources',
       readwiseTags: 'Readwise Tags',
       readerUrl: 'Reader URL',
       zoteroTags: 'Zotero Tags',
@@ -634,6 +645,7 @@ export const zhCNMessages = {
     searchAriaLabel: (ariaLabel) => `搜索 ${ariaLabel}`,
     searchPlaceholder: '搜索显示名或 ident...',
     defaultOptionTitle: (label) => `默认 · ${label}`,
+    followSharedOptionTitle: (sharedLabel) => `跟随共享 · #${sharedLabel}`,
     noMatchingItems: '未找到匹配项',
     truncatedNotice: (matched, max) =>
       `已匹配 ${matched} 项，仅显示前 ${max} 项，请继续输入关键词缩小范围。`,
@@ -785,6 +797,8 @@ export const zhCNMessages = {
     validationIssues: {
       invalidTitleSanitization: '页面标题替代符不能包含 /、#、[、] 或换行符',
       missingTag: (ident, slot) => `槽位「${slot}」绑定的 Tag「${ident}」在当前图谱中不存在`,
+      sharedTagDisabled: (ident, slot) =>
+        `槽位「${slot}」跟随的共享 Tag「${ident}」已禁用，请取消勾选或改选具体 Tag`,
       missingProperty: (ident, slot) => `槽位「${slot}」绑定的属性「${ident}」在当前图谱中不存在`,
       incompatiblePropertyType: (ident, slot, actualType, expectedType) =>
         `槽位「${slot}」的属性「${ident}」类型为「${actualType}」，需要「${expectedType}」`,

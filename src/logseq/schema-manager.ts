@@ -4,21 +4,26 @@ import {
   extractPropEnablement,
   type GraphSharedConfigV3,
   type PropSlotBindingConfig,
+  type SourceTagSlotBindingConfig,
   type TagSlotBindingConfig,
 } from '../config/graph-config';
 import {
   evaluateSourceSchemaReadiness,
   resolveDefaultPropTargetIdent,
+  resolveEffectiveSourceTagIdent,
+  resolveSharedTagTargetIdent,
 } from '../config/validator';
 import {
   DEFAULT_PROP_TARGETS,
   INTERNAL_PROPS,
+  PROP_SPECS,
   PUBLIC_TAG_SLOTS,
   SHARED_PROP_SLOTS,
+  SOURCE_TAG_SPECS,
   TAG_SPECS,
-  getMountedPropSlotsForTag,
   getSourcePropSlots,
   type InternalPropSpec,
+  type TagSpec,
 } from '../domain/schema-specs';
 import {
   SOURCE_IDS,
@@ -67,6 +72,8 @@ interface MutableTagEntry {
   readonly uuid: string;
   readonly ident: string;
   readonly title: string;
+  readonly builtIn?: boolean;
+  readonly extendsIdents: readonly string[];
   readonly propertyIdents: string[];
 }
 
@@ -186,28 +193,6 @@ function getPropSlotsForScope(scope: SchemaProvisionScope): readonly PublicPropS
   }
 }
 
-function getMountablePropSlotsForScope(
-  scope: SchemaProvisionScope,
-  config: GraphSharedConfigV3,
-  catalog: GraphSchemaCatalog,
-): ReadonlySet<PublicPropSlot> {
-  switch (scope.kind) {
-    case 'shared': {
-      const slots = new Set<PublicPropSlot>(SHARED_PROP_SLOTS);
-      for (const sourceId of SOURCE_IDS) {
-        if (evaluateSourceSchemaReadiness(sourceId, config, catalog).status === 'ready') {
-          for (const slot of getSourcePropSlots(sourceId)) {
-            slots.add(slot);
-          }
-        }
-      }
-      return slots;
-    }
-    case 'source':
-      return new Set(getSourcePropSlots(scope.sourceId));
-  }
-}
-
 export function provisionSchemaAndMounts(
   config: GraphSharedConfigV3,
   catalog: GraphSchemaCatalog,
@@ -220,7 +205,6 @@ export function provisionSchemaAndMounts(
 
     const includeShared = scope.kind !== 'source';
     const propSlotsToProvision = getPropSlotsForScope(scope);
-    const mountablePropSlots = getMountablePropSlotsForScope(scope, config, catalog);
 
     const propsByIdent = new Map<string, SnapshotPropertySchema>(catalog.propertiesByIdent);
     const tagsByIdent = new Map<string, MutableTagEntry>();
@@ -230,6 +214,8 @@ export function provisionSchemaAndMounts(
         uuid: tag.uuid,
         ident: tag.ident,
         title: tag.title,
+        ...(tag.builtIn !== undefined ? { builtIn: tag.builtIn } : {}),
+        extendsIdents: [...tag.extendsIdents],
         propertyIdents: [...tag.propertyIdents],
       });
     }
@@ -370,26 +356,15 @@ export function provisionSchemaAndMounts(
       }
     }
 
-    const nextTagBindings: Record<PublicTagSlot, TagSlotBindingConfig> = {
-      ...config.bindings.tags,
-    };
-
-    if (includeShared) {
-      for (const slot of PUBLIC_TAG_SLOTS) {
-        const spec = TAG_SPECS[slot];
-        const slotCfg = config.bindings.tags[slot];
-        if (!slotCfg.enabled || slotCfg.target.mode !== 'default') {
-          continue;
-        }
-
-        const candidateIdent = slotCfg.target.resolvedIdent ?? spec.defaultIdent;
+    const ensureDefaultTag = (
+      spec: TagSpec,
+      candidateIdent: string,
+      errorContext: string,
+    ): Effect.Effect<string, LogseqSdkError | SchemaManagerError, LogseqSdk> =>
+      Effect.gen(function* () {
         const existingTag = tagsByIdent.get(candidateIdent) ?? tagsByIdent.get(spec.defaultIdent);
         if (existingTag) {
-          nextTagBindings[slot] = {
-            ...slotCfg,
-            target: { mode: 'default', resolvedIdent: existingTag.ident },
-          };
-          continue;
+          return existingTag.ident;
         }
 
         const fetchedTag = yield* getActiveTag(candidateIdent);
@@ -400,13 +375,10 @@ export function provisionSchemaAndMounts(
             uuid: fetchedTag.uuid,
             ident: resolvedIdent,
             title: fetchedTag.title ?? fetchedTag.name ?? spec.defaultName,
+            extendsIdents: [],
             propertyIdents: [],
           });
-          nextTagBindings[slot] = {
-            ...slotCfg,
-            target: { mode: 'default', resolvedIdent },
-          };
-          continue;
+          return resolvedIdent;
         }
 
         const createdTag = yield* trySdkPromise('Editor.createTag', () =>
@@ -416,7 +388,7 @@ export function provisionSchemaAndMounts(
           return yield* Effect.fail(
             new SchemaManagerError({
               operation: 'Editor.createTag',
-              message: `Failed to create default tag "${spec.defaultName}" for slot "${slot}"`,
+              message: `Failed to create default tag "${spec.defaultName}" for ${errorContext}`,
             }),
           );
         }
@@ -429,9 +401,57 @@ export function provisionSchemaAndMounts(
           uuid: createdTag.uuid,
           ident: resolvedIdent,
           title: createdTag.title ?? createdTag.name ?? spec.defaultName,
+          extendsIdents: [],
           propertyIdents: [],
         });
+        return resolvedIdent;
+      });
+
+    const nextTagBindings: Record<PublicTagSlot, TagSlotBindingConfig> = {
+      ...config.bindings.tags,
+    };
+
+    if (includeShared) {
+      for (const slot of PUBLIC_TAG_SLOTS) {
+        const spec = TAG_SPECS[slot];
+        const slotCfg = config.bindings.tags[slot];
+        if (!slotCfg.enabled || slotCfg.target.mode !== 'default') {
+          continue;
+        }
+        const resolvedIdent = yield* ensureDefaultTag(
+          spec,
+          slotCfg.target.resolvedIdent ?? spec.defaultIdent,
+          `slot "${slot}"`,
+        );
         nextTagBindings[slot] = {
+          ...slotCfg,
+          target: { mode: 'default', resolvedIdent },
+        };
+      }
+    }
+
+    const nextSourceTagBindings = {} as Record<
+      SourceId,
+      Record<PublicTagSlot, SourceTagSlotBindingConfig>
+    >;
+    for (const sourceId of SOURCE_IDS) {
+      nextSourceTagBindings[sourceId] = { ...config.bindings.sourceTags[sourceId] };
+    }
+
+    if (scope.kind === 'source') {
+      const sourceSlots = nextSourceTagBindings[scope.sourceId];
+      for (const slot of PUBLIC_TAG_SLOTS) {
+        const spec = SOURCE_TAG_SPECS[scope.sourceId][slot];
+        const slotCfg = config.bindings.sourceTags[scope.sourceId][slot];
+        if (!slotCfg.enabled || slotCfg.target.mode !== 'default') {
+          continue;
+        }
+        const resolvedIdent = yield* ensureDefaultTag(
+          spec,
+          slotCfg.target.resolvedIdent ?? spec.defaultIdent,
+          `source "${scope.sourceId}" slot "${slot}"`,
+        );
+        sourceSlots[slot] = {
           ...slotCfg,
           target: { mode: 'default', resolvedIdent },
         };
@@ -443,40 +463,108 @@ export function provisionSchemaAndMounts(
       bindings: {
         ...config.bindings,
         tags: nextTagBindings,
+        sourceTags: nextSourceTagBindings,
         props: nextPropBindings,
       },
     };
 
-    const resolveTagIdentForSlot = (slot: PublicTagSlot): string => {
-      const target = nextTagBindings[slot].target;
-      return target.mode === 'existing'
-        ? target.ident
-        : (target.resolvedIdent ?? TAG_SPECS[slot].defaultIdent);
-    };
-
     const postProvisionCatalog: GraphSchemaCatalog = {
       propertiesByIdent: propsByIdent,
-      tagsByIdent: catalog.tagsByIdent,
+      tagsByIdent,
     };
 
     const resolvePropIdentForSlot = (slot: PublicPropSlot): string =>
       resolveDefaultPropTargetIdent(slot, updatedConfig, postProvisionCatalog);
 
-    for (const tagSlot of PUBLIC_TAG_SLOTS) {
-      if (!nextTagBindings[tagSlot].enabled) {
-        continue;
+    const desiredMountsByTagIdent = new Map<string, Set<PublicPropSlot>>();
+    const addDesiredMount = (tagIdent: string, propSlot: PublicPropSlot): void => {
+      let slots = desiredMountsByTagIdent.get(tagIdent);
+      if (!slots) {
+        slots = new Set<PublicPropSlot>();
+        desiredMountsByTagIdent.set(tagIdent, slots);
       }
-      const tag = tagsByIdent.get(resolveTagIdentForSlot(tagSlot));
+      slots.add(propSlot);
+    };
+
+    if (scope.kind === 'shared') {
+      const readySources = SOURCE_IDS.filter(
+        (sourceId) =>
+          evaluateSourceSchemaReadiness(sourceId, updatedConfig, postProvisionCatalog).status ===
+          'ready',
+      );
+
+      for (const propSlot of SHARED_PROP_SLOTS) {
+        if (!enabledProps[propSlot]) {
+          continue;
+        }
+        for (const tagSlot of PROP_SPECS[propSlot].mountOn) {
+          if (nextTagBindings[tagSlot].enabled) {
+            addDesiredMount(resolveSharedTagTargetIdent(tagSlot, updatedConfig), propSlot);
+          }
+          for (const sourceId of readySources) {
+            const effectiveTagIdent = resolveEffectiveSourceTagIdent(
+              updatedConfig,
+              sourceId,
+              tagSlot,
+            );
+            if (effectiveTagIdent !== null) {
+              addDesiredMount(effectiveTagIdent, propSlot);
+            }
+          }
+        }
+      }
+
+      for (const sourceId of readySources) {
+        for (const propSlot of getSourcePropSlots(sourceId)) {
+          if (!enabledProps[propSlot]) {
+            continue;
+          }
+          for (const tagSlot of PROP_SPECS[propSlot].mountOn) {
+            if (updatedConfig.bindings.sourceTags[sourceId][tagSlot].target.mode !== 'shared') {
+              continue;
+            }
+            const effectiveTagIdent = resolveEffectiveSourceTagIdent(
+              updatedConfig,
+              sourceId,
+              tagSlot,
+            );
+            if (effectiveTagIdent !== null) {
+              addDesiredMount(effectiveTagIdent, propSlot);
+            }
+          }
+        }
+      }
+    } else {
+      for (const tagSlot of PUBLIC_TAG_SLOTS) {
+        const effectiveTagIdent = resolveEffectiveSourceTagIdent(
+          updatedConfig,
+          scope.sourceId,
+          tagSlot,
+        );
+        if (effectiveTagIdent === null) {
+          continue;
+        }
+        for (const propSlot of SHARED_PROP_SLOTS) {
+          if (enabledProps[propSlot] && PROP_SPECS[propSlot].mountOn.includes(tagSlot)) {
+            addDesiredMount(effectiveTagIdent, propSlot);
+          }
+        }
+        for (const propSlot of getSourcePropSlots(scope.sourceId)) {
+          if (enabledProps[propSlot] && PROP_SPECS[propSlot].mountOn.includes(tagSlot)) {
+            addDesiredMount(effectiveTagIdent, propSlot);
+          }
+        }
+      }
+    }
+
+    for (const [tagIdent, desiredPropSlots] of desiredMountsByTagIdent) {
+      const tag = tagsByIdent.get(tagIdent);
       if (!tag) {
         continue;
       }
-      const mountedPropSlots = getMountedPropSlotsForTag(tagSlot, enabledProps);
       const missingProps: PropAttachTarget[] = [];
       const seenMissingIdents = new Set<string>();
-      for (const propSlot of mountedPropSlots) {
-        if (!mountablePropSlots.has(propSlot)) {
-          continue;
-        }
+      for (const propSlot of desiredPropSlots) {
         const propIdent = resolvePropIdentForSlot(propSlot);
         const prop = propsByIdent.get(propIdent);
         if (

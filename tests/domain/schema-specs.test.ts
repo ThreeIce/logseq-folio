@@ -13,8 +13,10 @@ import {
   SCHEMA_SPECS,
   SHARED_NODE_PROP_SLOTS,
   SHARED_PROP_SLOTS,
+  SOURCE_DISPLAY_NAMES,
   SOURCE_NODE_PROP_SLOTS,
   SOURCE_PROP_SLOTS,
+  SOURCE_TAG_SPECS,
   TAG_SPECS,
   TAXONOMY_PROP_SLOTS,
   createAllEnabledPropsMap,
@@ -78,10 +80,55 @@ describe('SCHEMA_SPECS registry', () => {
         `:plugin.class.${PLUGIN_ID}/${TAG_SPECS[slot].defaultName}`,
       );
     }
+
+    expect(SOURCE_DISPLAY_NAMES).toEqual({
+      'readwise-reader': 'Readwise',
+      zotero: 'Zotero',
+    });
+    expect(SCHEMA_SPECS.sourceTags).toBe(SOURCE_TAG_SPECS);
+    expect(SOURCE_TAG_SPECS['readwise-reader']).toEqual({
+      reference: {
+        slot: 'reference',
+        defaultName: 'ReadwiseReference',
+        defaultIdent: `:plugin.class.${PLUGIN_ID}/ReadwiseReference`,
+      },
+      documentNote: {
+        slot: 'documentNote',
+        defaultName: 'ReadwiseDocumentNote',
+        defaultIdent: `:plugin.class.${PLUGIN_ID}/ReadwiseDocumentNote`,
+      },
+      highlight: {
+        slot: 'highlight',
+        defaultName: 'ReadwiseHighlight',
+        defaultIdent: `:plugin.class.${PLUGIN_ID}/ReadwiseHighlight`,
+      },
+    });
+    expect(SOURCE_TAG_SPECS.zotero).toEqual({
+      reference: {
+        slot: 'reference',
+        defaultName: 'ZoteroReference',
+        defaultIdent: `:plugin.class.${PLUGIN_ID}/ZoteroReference`,
+      },
+      documentNote: {
+        slot: 'documentNote',
+        defaultName: 'ZoteroDocumentNote',
+        defaultIdent: `:plugin.class.${PLUGIN_ID}/ZoteroDocumentNote`,
+      },
+      highlight: {
+        slot: 'highlight',
+        defaultName: 'ZoteroHighlight',
+        defaultIdent: `:plugin.class.${PLUGIN_ID}/ZoteroHighlight`,
+      },
+    });
+    for (const sourceSpecs of Object.values(SOURCE_TAG_SPECS)) {
+      for (const slot of PUBLIC_TAG_SLOTS) {
+        expect('extendsSlot' in sourceSpecs[slot]).toBe(false);
+      }
+    }
   });
 
-  it('defines 14 physical default prop targets and marks tags/collections shareable', () => {
-    expect(DEFAULT_PROP_KEYS).toHaveLength(14);
+  it('defines 15 physical default prop targets and marks tags/collections shareable', () => {
+    expect(DEFAULT_PROP_KEYS).toHaveLength(15);
     expect(Object.keys(DEFAULT_PROP_TARGETS)).toEqual(DEFAULT_PROP_KEYS);
     expect(SCHEMA_SPECS.defaultPropTargets).toBe(DEFAULT_PROP_TARGETS);
 
@@ -92,10 +139,18 @@ describe('SCHEMA_SPECS registry', () => {
       const expectedShareable = key === 'tags' || key === 'collections';
       expect(Boolean(target.shareableInTaxonomyPicker)).toBe(expectedShareable);
     }
+
+    expect(DEFAULT_PROP_TARGETS['folio-sources']).toEqual({
+      key: 'folio-sources',
+      ident: `:plugin.property.${PLUGIN_ID}/folio-sources`,
+      displayName: 'Folio Sources',
+      type: 'default',
+      cardinality: 'many',
+    });
   });
 
-  it('defines all 15 public prop slots with unique global bitIndex 0..14', () => {
-    expect(PUBLIC_PROP_SLOTS).toHaveLength(15);
+  it('defines all 16 public prop slots with unique global bitIndex 0..15 preserving existing indices', () => {
+    expect(PUBLIC_PROP_SLOTS).toHaveLength(16);
     expect(Object.keys(PROP_SPECS)).toEqual(PUBLIC_PROP_SLOTS);
     expect(TAXONOMY_PROP_SLOTS).toEqual(['readwiseTags', 'zoteroTags', 'zoteroCollections']);
     expect(NODE_PROP_SLOTS).toEqual([
@@ -109,12 +164,31 @@ describe('SCHEMA_SPECS registry', () => {
       zoteroTags: { excludeAutoTags: true },
     });
 
+    const expectedBitIndices: Readonly<Record<(typeof PUBLIC_PROP_SLOTS)[number], number>> = {
+      title: 0,
+      author: 1,
+      sourceUrl: 2,
+      publication: 3,
+      summary: 4,
+      publishedDate: 5,
+      savedAt: 6,
+      doi: 7,
+      isbn: 8,
+      citationKey: 9,
+      readwiseTags: 10,
+      readerUrl: 11,
+      zoteroTags: 12,
+      zoteroCollections: 13,
+      zoteroUrl: 14,
+      folioSources: 15,
+    };
+
     const bits = new Set<number>();
-    PUBLIC_PROP_SLOTS.forEach((slot, index) => {
+    PUBLIC_PROP_SLOTS.forEach((slot) => {
       const spec = PROP_SPECS[slot];
       const defaultTarget = DEFAULT_PROP_TARGETS[spec.defaultKey];
       expect(spec.slot).toBe(slot);
-      expect(spec.bitIndex).toBe(index);
+      expect(spec.bitIndex).toBe(expectedBitIndices[slot]);
       expect(bits.has(spec.bitIndex)).toBe(false);
       bits.add(spec.bitIndex);
       expect(spec.type).toBe(defaultTarget.type);
@@ -122,7 +196,10 @@ describe('SCHEMA_SPECS registry', () => {
       expect(spec.isTaxonomy).toBe(TAXONOMY_PROP_SLOTS.includes(slot as (typeof TAXONOMY_PROP_SLOTS)[number]));
     });
 
-    expect(bits.size).toBe(15);
+    expect(bits.size).toBe(16);
+    expect(PROP_SPECS.folioSources.section).toBe('common');
+    expect(PROP_SPECS.folioSources.ownerSource).toBeNull();
+    expect(PROP_SPECS.folioSources.mountOn).toEqual(['reference']);
     expect(PROP_SPECS.readwiseTags.defaultKey).toBe('tags');
     expect(PROP_SPECS.zoteroTags.defaultKey).toBe('tags');
     expect(PROP_SPECS.zoteroCollections.defaultKey).toBe('collections');
@@ -132,7 +209,7 @@ describe('SCHEMA_SPECS registry', () => {
 
   it('filters applicable prop specs by sourceId, nodeKind, and enablement, and deduplicates default targets', () => {
     const allEnabled = createAllEnabledPropsMap();
-    expect(Object.keys(allEnabled)).toHaveLength(15);
+    expect(Object.keys(allEnabled)).toHaveLength(16);
 
     const rwRef = getApplicablePropSpecs('readwise-reader', 'reference', allEnabled);
     expect(rwRef.map((s) => s.slot)).toEqual([
@@ -146,6 +223,7 @@ describe('SCHEMA_SPECS registry', () => {
       'doi',
       'isbn',
       'citationKey',
+      'folioSources',
       'readwiseTags',
       'readerUrl',
     ]);
@@ -166,6 +244,7 @@ describe('SCHEMA_SPECS registry', () => {
       'doi',
       'isbn',
       'citationKey',
+      'folioSources',
       'zoteroTags',
       'zoteroCollections',
       'zoteroUrl',
@@ -187,14 +266,14 @@ describe('SCHEMA_SPECS registry', () => {
     const enabledSpecs = PUBLIC_PROP_SLOTS.filter((s) => partialDisabled[s]).map(
       (s) => PROP_SPECS[s],
     );
-    expect(enabledSpecs).toHaveLength(12);
+    expect(enabledSpecs).toHaveLength(13);
 
     const allUniqueTargets = getUniqueDefaultPropTargets(PUBLIC_PROP_SLOTS.map((s) => PROP_SPECS[s]));
-    expect(allUniqueTargets).toHaveLength(14);
+    expect(allUniqueTargets).toHaveLength(15);
     expect(allUniqueTargets.filter((t) => t.key === 'tags')).toHaveLength(1);
 
     const partialUniqueTargets = getUniqueDefaultPropTargets(enabledSpecs);
-    expect(partialUniqueTargets).toHaveLength(12);
+    expect(partialUniqueTargets).toHaveLength(13);
     expect(partialUniqueTargets.some((t) => t.key === 'tags')).toBe(false);
   });
 
@@ -296,6 +375,10 @@ describe('SCHEMA_SPECS registry', () => {
     expect(PROP_SPECS.doi.extractFromDoc?.(doc, defaultOpts)).toBe('10.1000/xyz');
     expect(PROP_SPECS.isbn.extractFromDoc?.(doc, defaultOpts)).toBe('978-0-123456-47-2');
     expect(PROP_SPECS.citationKey.extractFromDoc?.(doc, defaultOpts)).toBe('ousterhout2026');
+    expect(PROP_SPECS.folioSources.extractFromDoc?.(doc, defaultOpts)).toEqual(['Zotero']);
+    expect(
+      PROP_SPECS.folioSources.extractFromDoc?.({ ...doc, sourceId: 'readwise-reader' }, defaultOpts),
+    ).toEqual(['Readwise']);
 
     expect(PROP_SPECS.zoteroTags.extractFromDoc?.(doc, defaultOpts)).toEqual([
       { segments: ['architecture', 'design'] },
@@ -340,6 +423,7 @@ describe('SCHEMA_SPECS registry', () => {
       'doi',
       'isbn',
       'citationKey',
+      'folioSources',
     ]);
     expect(SHARED_NODE_PROP_SLOTS).toEqual(['author']);
     expect(SOURCE_PROP_SLOTS['readwise-reader']).toEqual(['readwiseTags', 'readerUrl']);

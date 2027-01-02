@@ -87,6 +87,7 @@ function makeCatalog(options?: {
       'doi',
       'isbn',
       'citation-key',
+      'folio-sources',
     ] as const) {
       const target = DEFAULT_PROP_TARGETS[key];
       addProp(target.ident, target.displayName, target.type, target.cardinality);

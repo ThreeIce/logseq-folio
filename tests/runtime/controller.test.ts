@@ -31,6 +31,7 @@ import {
   PROP_SPECS,
   PUBLIC_PROP_SLOTS,
   PUBLIC_TAG_SLOTS,
+  SOURCE_TAG_SPECS,
   TAG_SPECS,
 } from '../../src/domain/schema-specs';
 import type { DuplicateAnchorConflict } from '../../src/domain/types';
@@ -3430,6 +3431,181 @@ describe('runtime/controller', () => {
       fixture.props.set(DEFAULT_PROP_TARGETS.title.ident, savedTitleProp);
       await controller.refreshSchemaCatalog();
       expect(controller.getSnapshot().graph.status).toBe('invalid_config');
+      await controller.dispose();
+    });
+
+    it('disabling shared Reference degrades active follow-shared source, leaves overridden/disabled source healthy, and re-enabling does not mutate overridden/disabled source', async () => {
+      const { fixture, config } = createProvisionedGraphFixture('graph-shared-tag-invalidation');
+      fixture.tags.set(':user.class/Paper', {
+        id: 700,
+        uuid: 'tag-uuid-paper',
+        ident: ':user.class/Paper',
+        title: 'Paper',
+        extendsIdents: [],
+        propertyIdents: [],
+      });
+      const initialConfig: GraphSharedConfigV3 = {
+        ...config,
+        bindings: {
+          ...config.bindings,
+          sourceTags: {
+            'readwise-reader': {
+              reference: { enabled: true, target: { mode: 'shared' } },
+              documentNote: { enabled: true, target: { mode: 'shared' } },
+              highlight: { enabled: true, target: { mode: 'shared' } },
+            },
+            zotero: {
+              reference: { enabled: true, target: { mode: 'existing', ident: ':user.class/Paper' } },
+              documentNote: { enabled: false, target: { mode: 'shared' } },
+              highlight: { enabled: true, target: { mode: 'shared' } },
+            },
+          },
+        },
+      };
+      fixture.configPage!.rawConfig = serializeGraphSharedConfig(initialConfig);
+
+      const cfgUuid = fixture.configPage!.uuid;
+      const local = makeLocalGraphState({
+        readwise: { accessToken: 'rw_tag_tok', enabled: true },
+        zotero: { apiKey: 'zt_tag_key', enabled: true },
+      });
+      const env = createMockControllerEnv(fixture, makeSettingsV2({ [cfgUuid]: local }));
+      const controller = createTestController({
+        sdk: env.sdk,
+        settingsAdapter: env.settingsAdapter,
+        extraAdapters: [makeMockZoteroAdapter()],
+      });
+
+      await controller.boot();
+      expect(controller.getSnapshot().sources['readwise-reader'].status).toBe('idle');
+      expect(controller.getSnapshot().sources.zotero.status).toBe('idle');
+
+      const disableSharedRefRes = await controller.saveSchemaConfig({
+        ...controller.getSnapshot().graphConfig!,
+        bindings: {
+          ...controller.getSnapshot().graphConfig!.bindings,
+          tags: {
+            ...controller.getSnapshot().graphConfig!.bindings.tags,
+            reference: { enabled: false, target: { mode: 'default' } },
+            documentNote: { enabled: false, target: { mode: 'default' } },
+          },
+        },
+      });
+      expect(disableSharedRefRes.ok).toBe(true);
+
+      const snapAfterDisable = controller.getSnapshot();
+      expect(snapAfterDisable.graph.status).toBe('ready');
+      expect(snapAfterDisable.sources['readwise-reader']).toMatchObject({
+        status: 'disconnected',
+        reason: 'schema_uninitialized',
+      });
+      expect(snapAfterDisable.localState?.sources['readwise-reader'].enabled).toBe(false);
+      expect(snapAfterDisable.sourceSchemaReadiness['readwise-reader'].status).toBe('unready');
+      expect(snapAfterDisable.sources.zotero.status).toBe('idle');
+      expect(snapAfterDisable.localState?.sources.zotero.enabled).toBe(true);
+      expect(snapAfterDisable.sourceSchemaReadiness.zotero.status).toBe('ready');
+
+      const reenableSharedRefRes = await controller.saveSchemaConfig({
+        ...controller.getSnapshot().graphConfig!,
+        bindings: {
+          ...controller.getSnapshot().graphConfig!.bindings,
+          tags: {
+            ...controller.getSnapshot().graphConfig!.bindings.tags,
+            reference: { enabled: true, target: { mode: 'default' } },
+            documentNote: { enabled: true, target: { mode: 'default' } },
+          },
+        },
+      });
+      expect(reenableSharedRefRes.ok).toBe(true);
+      const snapAfterReenable = controller.getSnapshot();
+      expect(snapAfterReenable.graphConfig?.bindings.sourceTags.zotero.reference).toEqual({
+        enabled: true,
+        target: { mode: 'existing', ident: ':user.class/Paper' },
+      });
+      expect(snapAfterReenable.graphConfig?.bindings.sourceTags.zotero.documentNote).toEqual({
+        enabled: false,
+        target: { mode: 'shared' },
+      });
+      expect(snapAfterReenable.sources.zotero.status).toBe('idle');
+      expect(snapAfterReenable.sources['readwise-reader']).toEqual({
+        status: 'disconnected',
+        reason: 'disabled',
+        lastError: null,
+      });
+      await controller.dispose();
+    });
+
+    it('saveSourceSettings provisions preset ReadwiseReference flat tag on demand when switching a source tag slot to default', async () => {
+      const { fixture } = createProvisionedGraphFixture('graph-source-default-tag-save');
+      const cfgUuid = fixture.configPage!.uuid;
+      const local = makeLocalGraphState({
+        readwise: { accessToken: 'rw_preset_tok', enabled: true },
+      });
+      const env = createMockControllerEnv(fixture, makeSettingsV2({ [cfgUuid]: local }));
+      const controller = createTestController({
+        sdk: env.sdk,
+        settingsAdapter: env.settingsAdapter,
+      });
+
+      await controller.boot();
+      expect(
+        fixture.tags.has(SOURCE_TAG_SPECS['readwise-reader'].reference.defaultIdent),
+      ).toBe(false);
+
+      const saveRes = await controller.saveSourceSettings('readwise-reader', {
+        schema: {
+          tags: {
+            reference: { enabled: true, target: { mode: 'default' } },
+          },
+        },
+      });
+      expect(saveRes.ok).toBe(true);
+      expect(
+        fixture.tags.has(SOURCE_TAG_SPECS['readwise-reader'].reference.defaultIdent),
+      ).toBe(true);
+      if (saveRes.ok) {
+        expect(saveRes.config.bindings.sourceTags['readwise-reader'].reference).toEqual({
+          enabled: true,
+          target: {
+            mode: 'default',
+            resolvedIdent: SOURCE_TAG_SPECS['readwise-reader'].reference.defaultIdent,
+          },
+        });
+      }
+      expect(controller.getSnapshot().sources['readwise-reader'].status).toBe('idle');
+      expect(controller.getSnapshot().sourceSchemaReadiness['readwise-reader'].status).toBe(
+        'ready',
+      );
+      await controller.dispose();
+    });
+
+    it('marks shared schema unready on boot when upgrade-added folioSources is missing and resumes active sources once confirmed', async () => {
+      const { fixture, config } = createProvisionedGraphFixture('graph-upgrade-folio-sources');
+      fixture.props.delete(DEFAULT_PROP_TARGETS['folio-sources'].ident);
+      const cfgUuid = fixture.configPage!.uuid;
+      const local = makeLocalGraphState({
+        readwise: { accessToken: 'rw_upgrade_tok', enabled: true },
+      });
+      const env = createMockControllerEnv(fixture, makeSettingsV2({ [cfgUuid]: local }));
+      const controller = createTestController({
+        sdk: env.sdk,
+        settingsAdapter: env.settingsAdapter,
+      });
+
+      const bootSnap = await controller.boot();
+      expect(bootSnap.graph.status).toBe('invalid_config');
+      expect(bootSnap.sources['readwise-reader']).toEqual({
+        status: 'disconnected',
+        reason: 'shared_schema_paused',
+        lastError: null,
+      });
+      expect(bootSnap.localState?.sources['readwise-reader'].enabled).toBe(true);
+
+      const confirmRes = await controller.saveSchemaConfig(config);
+      expect(confirmRes.ok).toBe(true);
+      expect(fixture.props.has(DEFAULT_PROP_TARGETS['folio-sources'].ident)).toBe(true);
+      expect(controller.getSnapshot().graph.status).toBe('ready');
+      expect(controller.getSnapshot().sources['readwise-reader'].status).toBe('idle');
       await controller.dispose();
     });
   });

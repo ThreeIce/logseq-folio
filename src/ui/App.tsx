@@ -7,6 +7,8 @@ import {
   type PropSlotBindingConfig,
   type ReadwiseAdmissionRules,
   type ReadwiseImportRules,
+  type SourceTagBindingTarget,
+  type SourceTagSlotBindingConfig,
   type TagBindingTarget,
   type TagSlotBindingConfig,
   type TitleSanitizationConfig,
@@ -94,6 +96,7 @@ interface ReadwiseDraft {
   readonly pollIntervalMinutes: number;
   readonly admission: ReadwiseAdmissionRules;
   readonly importRules: ReadwiseImportRules;
+  readonly tags: Readonly<Record<PublicTagSlot, SourceTagSlotBindingConfig>>;
   readonly props: Readonly<Partial<Record<PublicPropSlot, PropSlotBindingConfig>>>;
   readonly multiClassDefaultTagIdents: Readonly<Partial<Record<NodePropSlot, string>>>;
 }
@@ -102,6 +105,7 @@ interface ZoteroDraft {
   readonly apiKey: string;
   readonly pollIntervalMinutes: number;
   readonly admission: ZoteroAdmissionRules;
+  readonly tags: Readonly<Record<PublicTagSlot, SourceTagSlotBindingConfig>>;
   readonly props: Readonly<Partial<Record<PublicPropSlot, PropSlotBindingConfig>>>;
   readonly multiClassDefaultTagIdents: Readonly<Partial<Record<NodePropSlot, string>>>;
   readonly zoteroTagsOptions: PropSlotOptions['zoteroTags'];
@@ -191,6 +195,16 @@ function clampPollMinutes(value: number): number {
   return Math.max(MIN_POLL_INTERVAL_MINUTES, Math.floor(value || MIN_POLL_INTERVAL_MINUTES));
 }
 
+function pickSourceTagSlots(
+  sourceTags: Readonly<Record<PublicTagSlot, SourceTagSlotBindingConfig>>,
+): Readonly<Record<PublicTagSlot, SourceTagSlotBindingConfig>> {
+  const picked = {} as Record<PublicTagSlot, SourceTagSlotBindingConfig>;
+  for (const slot of PUBLIC_TAG_SLOTS) {
+    picked[slot] = sourceTags[slot];
+  }
+  return picked;
+}
+
 function pickPropSlots(
   sourceProps: Readonly<Record<PublicPropSlot, PropSlotBindingConfig>>,
   slots: readonly PublicPropSlot[],
@@ -251,6 +265,7 @@ function extractReadwiseDraft(
     pollIntervalMinutes: rwLocal.pollIntervalMinutes,
     admission: rwCfg.admission,
     importRules: rwCfg.importRules,
+    tags: pickSourceTagSlots(baseConfig.bindings.sourceTags['readwise-reader']),
     props: pickPropSlots(baseConfig.bindings.props, SOURCE_PROP_SLOTS['readwise-reader']),
     multiClassDefaultTagIdents: pickMultiClassSlots(
       baseConfig.bindings.multiClassDefaultTagIdents,
@@ -272,6 +287,7 @@ function extractZoteroDraft(
     apiKey: zLocal.apiKey,
     pollIntervalMinutes: zLocal.pollIntervalMinutes,
     admission: zCfg.admission,
+    tags: pickSourceTagSlots(baseConfig.bindings.sourceTags.zotero),
     props: pickPropSlots(baseConfig.bindings.props, SOURCE_PROP_SLOTS.zotero),
     multiClassDefaultTagIdents: pickMultiClassSlots(
       baseConfig.bindings.multiClassDefaultTagIdents,
@@ -308,6 +324,7 @@ function composeSharedSchemaConfig(
     titleSanitization: draft.titleSanitization,
     bindings: {
       tags: draft.tags,
+      sourceTags: base.bindings.sourceTags,
       props,
       multiClassDefaultTagIdents,
       propOptions: {
@@ -321,10 +338,18 @@ function composeSharedSchemaConfig(
 function composeSourceSchemaConfig(
   base: GraphSharedConfigV3,
   sourceId: SourceId,
+  draftTags: Readonly<Record<PublicTagSlot, SourceTagSlotBindingConfig>>,
   draftProps: Readonly<Partial<Record<PublicPropSlot, PropSlotBindingConfig>>>,
   draftMultiClass: Readonly<Partial<Record<NodePropSlot, string>>>,
   zoteroTagsOptions?: PropSlotOptions['zoteroTags'],
 ): GraphSharedConfigV3 {
+  const sourceTags: Record<
+    SourceId,
+    Readonly<Record<PublicTagSlot, SourceTagSlotBindingConfig>>
+  > = {
+    ...base.bindings.sourceTags,
+    [sourceId]: pickSourceTagSlots(draftTags),
+  };
   const props: Record<PublicPropSlot, PropSlotBindingConfig> = { ...base.bindings.props };
   for (const slot of getSourcePropSlots(sourceId)) {
     const nextSlot = draftProps[slot];
@@ -347,6 +372,7 @@ function composeSourceSchemaConfig(
     ...base,
     bindings: {
       ...base.bindings,
+      sourceTags,
       props,
       multiClassDefaultTagIdents,
       propOptions:
@@ -362,10 +388,15 @@ function composeSourceSchemaConfig(
 
 function buildSourceSchemaInput(
   sourceId: SourceId,
+  draftTags: Readonly<Record<PublicTagSlot, SourceTagSlotBindingConfig>>,
   draftProps: Readonly<Partial<Record<PublicPropSlot, PropSlotBindingConfig>>>,
   draftMultiClass: Readonly<Partial<Record<NodePropSlot, string>>>,
   zoteroTagsOptions?: PropSlotOptions['zoteroTags'],
 ): SourceSchemaBindingsInput {
+  const tags: Partial<Record<PublicTagSlot, SourceTagSlotBindingConfig>> = {};
+  for (const slot of PUBLIC_TAG_SLOTS) {
+    tags[slot] = draftTags[slot];
+  }
   const props: Partial<Record<PublicPropSlot, PropSlotBindingConfig>> = {};
   for (const slot of getSourcePropSlots(sourceId)) {
     const nextSlot = draftProps[slot];
@@ -378,6 +409,7 @@ function buildSourceSchemaInput(
     multiClassDefaultTagIdents[slot] = draftMultiClass[slot];
   }
   return {
+    tags,
     props,
     multiClassDefaultTagIdents,
     ...(zoteroTagsOptions !== undefined ? { propOptions: { zoteroTags: zoteroTagsOptions } } : {}),
@@ -754,10 +786,11 @@ function AppContent(props: {
       composeSourceSchemaConfig(
         baseConfig,
         'readwise-reader',
+        readwiseDraft.tags,
         readwiseDraft.props,
         readwiseDraft.multiClassDefaultTagIdents,
       ),
-    [baseConfig, readwiseDraft.props, readwiseDraft.multiClassDefaultTagIdents],
+    [baseConfig, readwiseDraft.tags, readwiseDraft.props, readwiseDraft.multiClassDefaultTagIdents],
   );
 
   const zoteroSchemaConfig = useMemo<GraphSharedConfigV3>(
@@ -765,11 +798,18 @@ function AppContent(props: {
       composeSourceSchemaConfig(
         baseConfig,
         'zotero',
+        zoteroDraft.tags,
         zoteroDraft.props,
         zoteroDraft.multiClassDefaultTagIdents,
         zoteroDraft.zoteroTagsOptions,
       ),
-    [baseConfig, zoteroDraft.props, zoteroDraft.multiClassDefaultTagIdents, zoteroDraft.zoteroTagsOptions],
+    [
+      baseConfig,
+      zoteroDraft.tags,
+      zoteroDraft.props,
+      zoteroDraft.multiClassDefaultTagIdents,
+      zoteroDraft.zoteroTagsOptions,
+    ],
   );
 
   const sharedValidation = useMemo(() => {
@@ -991,6 +1031,31 @@ function AppContent(props: {
     }));
   };
 
+  const handleReadwiseSourceTagEnabledChange = (slot: PublicTagSlot, enabled: boolean) => {
+    setIsReadwiseEdited(true);
+    setReadwiseDraft((prev) => ({
+      ...prev,
+      tags: {
+        ...prev.tags,
+        [slot]: { ...prev.tags[slot], enabled },
+      },
+    }));
+  };
+
+  const handleReadwiseSourceTagBindingChange = (
+    slot: PublicTagSlot,
+    target: SourceTagBindingTarget,
+  ) => {
+    setIsReadwiseEdited(true);
+    setReadwiseDraft((prev) => ({
+      ...prev,
+      tags: {
+        ...prev.tags,
+        [slot]: { ...prev.tags[slot], target },
+      },
+    }));
+  };
+
   const handleReadwisePropEnabledChange = (slot: PublicPropSlot, enabled: boolean) => {
     setIsReadwiseEdited(true);
     setReadwiseDraft((prev) => {
@@ -1039,6 +1104,31 @@ function AppContent(props: {
         multiClassDefaultTagIdents: next,
       };
     });
+  };
+
+  const handleZoteroSourceTagEnabledChange = (slot: PublicTagSlot, enabled: boolean) => {
+    setIsZoteroEdited(true);
+    setZoteroDraft((prev) => ({
+      ...prev,
+      tags: {
+        ...prev.tags,
+        [slot]: { ...prev.tags[slot], enabled },
+      },
+    }));
+  };
+
+  const handleZoteroSourceTagBindingChange = (
+    slot: PublicTagSlot,
+    target: SourceTagBindingTarget,
+  ) => {
+    setIsZoteroEdited(true);
+    setZoteroDraft((prev) => ({
+      ...prev,
+      tags: {
+        ...prev.tags,
+        [slot]: { ...prev.tags[slot], target },
+      },
+    }));
   };
 
   const handleZoteroPropEnabledChange = (slot: PublicPropSlot, enabled: boolean) => {
@@ -1108,6 +1198,7 @@ function AppContent(props: {
         importRules: readwiseDraft.importRules,
         schema: buildSourceSchemaInput(
           'readwise-reader',
+          readwiseDraft.tags,
           readwiseDraft.props,
           readwiseDraft.multiClassDefaultTagIdents,
         ),
@@ -1119,6 +1210,7 @@ function AppContent(props: {
       admission: zoteroDraft.admission,
       schema: buildSourceSchemaInput(
         'zotero',
+        zoteroDraft.tags,
         zoteroDraft.props,
         zoteroDraft.multiClassDefaultTagIdents,
         zoteroDraft.zoteroTagsOptions,
@@ -1773,6 +1865,8 @@ function AppContent(props: {
                   setIsReadwiseEdited(true);
                   setReadwiseDraft((prev) => ({ ...prev, importRules }));
                 }}
+                onSourceTagEnabledChange={handleReadwiseSourceTagEnabledChange}
+                onSourceTagBindingChange={handleReadwiseSourceTagBindingChange}
                 onPropEnabledChange={handleReadwisePropEnabledChange}
                 onPropBindingChange={handleReadwisePropBindingChange}
                 onMultiClassDefaultChange={handleReadwiseMultiClassDefaultChange}
@@ -1811,6 +1905,8 @@ function AppContent(props: {
                   setIsZoteroEdited(true);
                   setZoteroDraft((prev) => ({ ...prev, admission }));
                 }}
+                onSourceTagEnabledChange={handleZoteroSourceTagEnabledChange}
+                onSourceTagBindingChange={handleZoteroSourceTagBindingChange}
                 onPropEnabledChange={handleZoteroPropEnabledChange}
                 onPropBindingChange={handleZoteroPropBindingChange}
                 onMultiClassDefaultChange={handleZoteroMultiClassDefaultChange}

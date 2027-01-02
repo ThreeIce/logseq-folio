@@ -12,12 +12,14 @@ import {
   PUBLIC_TAG_SLOTS,
   SHARED_PROP_SLOTS,
   SOURCE_PROP_SLOTS,
+  SOURCE_TAG_SPECS,
   TAG_SPECS,
 } from '../../src/domain/schema-specs';
-import type {
-  GraphSchemaCatalog,
-  SnapshotPropertySchema,
-  SnapshotTagSchema,
+import {
+  SOURCE_IDS,
+  type GraphSchemaCatalog,
+  type SnapshotPropertySchema,
+  type SnapshotTagSchema,
 } from '../../src/domain/types';
 import { LogseqSdk } from '../../src/logseq/logseq-sdk';
 import {
@@ -136,13 +138,14 @@ describe('schema-manager', () => {
     expect(upsertedKeys.filter((k) => k === 'collections')).toHaveLength(1);
     expect(upsertedKeys.filter((k) => k === 'reader-url')).toHaveLength(1);
     expect(upsertedKeys.filter((k) => k === 'zotero-url')).toHaveLength(1);
-    expect(upsertedKeys).toHaveLength(5 + 14);
+    expect(upsertedKeys.filter((k) => k === 'folio-sources')).toHaveLength(1);
+    expect(upsertedKeys).toHaveLength(5 + 15);
 
-    expect(updateBlock).toHaveBeenCalledTimes(14);
+    expect(updateBlock).toHaveBeenCalledTimes(15);
     const hideEmptyCalls = upsertBlockProperty.mock.calls.filter(
       (c) => c[1] === ':logseq.property/hide-empty-value',
     );
-    expect(hideEmptyCalls).toHaveLength(14);
+    expect(hideEmptyCalls).toHaveLength(15);
     for (const call of hideEmptyCalls) {
       expect(call[2]).toBe(true);
     }
@@ -183,7 +186,7 @@ describe('schema-manager', () => {
         resolvedIdent: DEFAULT_PROP_TARGETS.tags.ident,
       },
     });
-    expect(sharedResult.createdCount + rwResult.createdCount + result.createdCount).toBe(5 + 14 + 3);
+    expect(sharedResult.createdCount + rwResult.createdCount + result.createdCount).toBe(5 + 15 + 3);
   });
 
   it('deduplicates by target.defaultKey so unused collections is not created when zoteroCollections targets tags', async () => {
@@ -383,6 +386,7 @@ describe('schema-manager', () => {
             DEFAULT_PROP_TARGETS.doi.ident,
             DEFAULT_PROP_TARGETS.isbn.ident,
             DEFAULT_PROP_TARGETS['citation-key'].ident,
+            DEFAULT_PROP_TARGETS['folio-sources'].ident,
             DEFAULT_PROP_TARGETS.tags.ident,
             DEFAULT_PROP_TARGETS.collections.ident,
             DEFAULT_PROP_TARGETS['zotero-url'].ident,
@@ -617,6 +621,15 @@ describe('schema-manager', () => {
     for (const slot of PUBLIC_TAG_SLOTS) {
       zeroEnabledTags[slot] = { enabled: false, target: { mode: 'default' } };
     }
+    const zeroEnabledSourceTags = {
+      'readwise-reader': { ...base.bindings.sourceTags['readwise-reader'] },
+      zotero: { ...base.bindings.sourceTags.zotero },
+    };
+    for (const sourceId of SOURCE_IDS) {
+      for (const slot of PUBLIC_TAG_SLOTS) {
+        zeroEnabledSourceTags[sourceId][slot] = { enabled: false, target: { mode: 'shared' } };
+      }
+    }
     const zeroEnabledProps = { ...base.bindings.props };
     for (const slot of PUBLIC_PROP_SLOTS) {
       zeroEnabledProps[slot] = {
@@ -627,7 +640,12 @@ describe('schema-manager', () => {
 
     const zeroConfig: GraphSharedConfigV3 = {
       ...base,
-      bindings: { ...base.bindings, tags: zeroEnabledTags, props: zeroEnabledProps },
+      bindings: {
+        ...base.bindings,
+        tags: zeroEnabledTags,
+        sourceTags: zeroEnabledSourceTags,
+        props: zeroEnabledProps,
+      },
     };
 
     const zeroResult = await runEffect(
@@ -660,6 +678,13 @@ describe('schema-manager', () => {
         tags: {
           ...zeroConfig.bindings.tags,
           highlight: { enabled: true, target: { mode: 'default' } },
+        },
+        sourceTags: {
+          ...zeroConfig.bindings.sourceTags,
+          'readwise-reader': {
+            ...zeroConfig.bindings.sourceTags['readwise-reader'],
+            highlight: { enabled: true, target: { mode: 'shared' } },
+          },
         },
         props: {
           ...zeroConfig.bindings.props,
@@ -744,6 +769,17 @@ describe('schema-manager', () => {
         tags: {
           ...partialResult.updatedConfig.bindings.tags,
           reference: { enabled: true, target: { mode: 'default' } },
+        },
+        sourceTags: {
+          ...partialResult.updatedConfig.bindings.sourceTags,
+          'readwise-reader': {
+            ...partialResult.updatedConfig.bindings.sourceTags['readwise-reader'],
+            reference: { enabled: true, target: { mode: 'shared' } },
+          },
+          zotero: {
+            ...partialResult.updatedConfig.bindings.sourceTags.zotero,
+            reference: { enabled: true, target: { mode: 'shared' } },
+          },
         },
         props: {
           ...partialResult.updatedConfig.bindings.props,
@@ -1659,6 +1695,196 @@ describe('schema-manager', () => {
         },
       });
       expect(retryFromSdk.createdCount).toBe(1);
+    });
+
+    it('provisions source default flat tags without extends, isolates source prop mounts, and mounts common props on both shared and overridden ready tags', async () => {
+      const harness = createInMemorySchemaHarness();
+      const addTagExtends = vi.fn(async () => undefined);
+      (harness.sdk.Editor as unknown as Record<string, unknown>).addTagExtends = addTagExtends;
+
+      const base = createDefaultGraphConfig('2027-01-02T00:00:00.000Z');
+      const sharedRes = await runEffect(
+        provisionSchemaAndMounts(base, emptyCatalog(), { kind: 'shared' }),
+        LogseqSdk.layer(harness.sdk),
+      );
+
+      harness.seedTag({
+        entityId: 8001,
+        uuid: 'tag-paper',
+        ident: ':user.class/Paper',
+        title: 'Paper',
+        extendsIdents: [],
+        propertyIdents: [],
+      });
+
+      const rwWithDefaultTagsConfig: GraphSharedConfigV3 = {
+        ...sharedRes.updatedConfig,
+        bindings: {
+          ...sharedRes.updatedConfig.bindings,
+          sourceTags: {
+            ...sharedRes.updatedConfig.bindings.sourceTags,
+            'readwise-reader': {
+              reference: { enabled: true, target: { mode: 'default' } },
+              documentNote: { enabled: true, target: { mode: 'default' } },
+              highlight: { enabled: true, target: { mode: 'default' } },
+            },
+            zotero: {
+              reference: { enabled: true, target: { mode: 'existing', ident: ':user.class/Paper' } },
+              documentNote: { enabled: false, target: { mode: 'shared' } },
+              highlight: { enabled: true, target: { mode: 'shared' } },
+            },
+          },
+        },
+      };
+
+      harness.clearMocks();
+      const rwRes = await runEffect(
+        provisionSchemaAndMounts(rwWithDefaultTagsConfig, harness.snapshotCatalog(), {
+          kind: 'source',
+          sourceId: 'readwise-reader',
+        }),
+        LogseqSdk.layer(harness.sdk),
+      );
+
+      expect(harness.spies.createTag.mock.calls.map((c) => c[0])).toEqual([
+        'ReadwiseReference',
+        'ReadwiseDocumentNote',
+        'ReadwiseHighlight',
+      ]);
+      expect(addTagExtends).not.toHaveBeenCalled();
+      expect(rwRes.updatedConfig.bindings.sourceTags['readwise-reader']).toEqual({
+        reference: {
+          enabled: true,
+          target: {
+            mode: 'default',
+            resolvedIdent: SOURCE_TAG_SPECS['readwise-reader'].reference.defaultIdent,
+          },
+        },
+        documentNote: {
+          enabled: true,
+          target: {
+            mode: 'default',
+            resolvedIdent: SOURCE_TAG_SPECS['readwise-reader'].documentNote.defaultIdent,
+          },
+        },
+        highlight: {
+          enabled: true,
+          target: {
+            mode: 'default',
+            resolvedIdent: SOURCE_TAG_SPECS['readwise-reader'].highlight.defaultIdent,
+          },
+        },
+      });
+
+      const rwRefTag = harness.tagsByIdent.get(
+        SOURCE_TAG_SPECS['readwise-reader'].reference.defaultIdent,
+      )!;
+      expect(rwRefTag.extendsIdents).toEqual([]);
+      expect(rwRefTag.propertyIdents).toEqual([
+        ...SHARED_PROP_SLOTS.map((slot) => DEFAULT_PROP_TARGETS[PROP_SPECS[slot].defaultKey].ident),
+        DEFAULT_PROP_TARGETS.tags.ident,
+        DEFAULT_PROP_TARGETS['reader-url'].ident,
+      ]);
+      const rwHlTag = harness.tagsByIdent.get(
+        SOURCE_TAG_SPECS['readwise-reader'].highlight.defaultIdent,
+      )!;
+      expect(rwHlTag.propertyIdents).toEqual([
+        DEFAULT_PROP_TARGETS.tags.ident,
+        DEFAULT_PROP_TARGETS['reader-url'].ident,
+      ]);
+      const sharedRefTag = harness.tagsByIdent.get(TAG_SPECS.reference.defaultIdent)!;
+      expect(sharedRefTag.propertyIdents).not.toContain(DEFAULT_PROP_TARGETS['reader-url'].ident);
+      expect(sharedRefTag.propertyIdents).not.toContain(DEFAULT_PROP_TARGETS.tags.ident);
+      expect(harness.tagsByIdent.get(':user.class/Paper')!.propertyIdents).toEqual([]);
+
+      harness.clearMocks();
+      const zoteroRes = await runEffect(
+        provisionSchemaAndMounts(rwRes.updatedConfig, harness.snapshotCatalog(), {
+          kind: 'source',
+          sourceId: 'zotero',
+        }),
+        LogseqSdk.layer(harness.sdk),
+      );
+      expect(harness.spies.createTag).not.toHaveBeenCalled();
+
+      const paperTag = harness.tagsByIdent.get(':user.class/Paper')!;
+      expect(paperTag.propertyIdents).toEqual([
+        ...SHARED_PROP_SLOTS.map((slot) => DEFAULT_PROP_TARGETS[PROP_SPECS[slot].defaultKey].ident),
+        DEFAULT_PROP_TARGETS.tags.ident,
+        DEFAULT_PROP_TARGETS.collections.ident,
+        DEFAULT_PROP_TARGETS['zotero-url'].ident,
+      ]);
+      expect(paperTag.propertyIdents).not.toContain(DEFAULT_PROP_TARGETS['reader-url'].ident);
+      expect(harness.tagsByIdent.get(TAG_SPECS.documentNote.defaultIdent)!.propertyIdents).toEqual(
+        [],
+      );
+      expect(harness.tagsByIdent.get(TAG_SPECS.highlight.defaultIdent)!.propertyIdents).toEqual([
+        DEFAULT_PROP_TARGETS.tags.ident,
+        DEFAULT_PROP_TARGETS['zotero-url'].ident,
+      ]);
+      expect(sharedRefTag.propertyIdents).not.toContain(DEFAULT_PROP_TARGETS.collections.ident);
+      expect(sharedRefTag.propertyIdents).not.toContain(DEFAULT_PROP_TARGETS['zotero-url'].ident);
+
+      harness.seedTag({
+        entityId: 8002,
+        uuid: 'tag-shared-article',
+        ident: ':user.class/Article',
+        title: 'Article',
+        extendsIdents: [],
+        propertyIdents: [],
+      });
+      harness.seedProp({
+        entityId: 8003,
+        uuid: 'prop-custom-folio-sources',
+        ident: ':user.property/custom-sources',
+        title: 'Custom Sources',
+        type: 'default',
+        cardinality: 'many',
+        hide: false,
+        classes: [],
+      });
+
+      const sharedRebindConfig: GraphSharedConfigV3 = {
+        ...zoteroRes.updatedConfig,
+        bindings: {
+          ...zoteroRes.updatedConfig.bindings,
+          tags: {
+            ...zoteroRes.updatedConfig.bindings.tags,
+            reference: { enabled: true, target: { mode: 'existing', ident: ':user.class/Article' } },
+          },
+          sourceTags: {
+            ...zoteroRes.updatedConfig.bindings.sourceTags,
+            'readwise-reader': {
+              ...zoteroRes.updatedConfig.bindings.sourceTags['readwise-reader'],
+              reference: { enabled: true, target: { mode: 'shared' } },
+            },
+          },
+          props: {
+            ...zoteroRes.updatedConfig.bindings.props,
+            folioSources: {
+              enabled: true,
+              target: { mode: 'existing', ident: ':user.property/custom-sources' },
+            },
+          },
+        },
+      };
+
+      harness.clearMocks();
+      await runEffect(
+        provisionSchemaAndMounts(sharedRebindConfig, harness.snapshotCatalog(), { kind: 'shared' }),
+        LogseqSdk.layer(harness.sdk),
+      );
+
+      const articleTag = harness.tagsByIdent.get(':user.class/Article')!;
+      expect(articleTag.propertyIdents).toContain(':user.property/custom-sources');
+      expect(articleTag.propertyIdents).toContain(DEFAULT_PROP_TARGETS['reader-url'].ident);
+      expect(articleTag.propertyIdents).toContain(DEFAULT_PROP_TARGETS.tags.ident);
+      expect(articleTag.propertyIdents).not.toContain(DEFAULT_PROP_TARGETS.collections.ident);
+      expect(articleTag.propertyIdents).not.toContain(DEFAULT_PROP_TARGETS['zotero-url'].ident);
+
+      const updatedPaperTag = harness.tagsByIdent.get(':user.class/Paper')!;
+      expect(updatedPaperTag.propertyIdents).toContain(':user.property/custom-sources');
+      expect(updatedPaperTag.propertyIdents).not.toContain(DEFAULT_PROP_TARGETS['reader-url'].ident);
     });
   });
 });

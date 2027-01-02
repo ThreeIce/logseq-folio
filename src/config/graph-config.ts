@@ -11,15 +11,16 @@ import {
   PUBLIC_PROP_SLOTS,
   PUBLIC_TAG_SLOTS,
 } from '../domain/schema-specs';
-import type {
-  DefaultPropKey,
-  NodePropSlot,
-  PropEnablementMap,
-  PropSlotOptions,
-  PublicPropSlot,
-  PublicTagSlot,
-  SourceId,
-  TagEnablementMap,
+import {
+  SOURCE_IDS,
+  type DefaultPropKey,
+  type NodePropSlot,
+  type PropEnablementMap,
+  type PropSlotOptions,
+  type PublicPropSlot,
+  type PublicTagSlot,
+  type SourceId,
+  type TagEnablementMap,
 } from '../domain/types';
 
 const NonEmptyTrimmedString = Schema.String.check(
@@ -61,6 +62,10 @@ const DefaultPropBindingTargetSchema = Schema.Struct({
   }),
 );
 
+const SharedTagBindingTargetSchema = Schema.Struct({
+  mode: Schema.Literal('shared'),
+});
+
 const ExistingBindingTargetSchema = Schema.Struct({
   mode: Schema.Literal('existing'),
   ident: NonEmptyTrimmedString,
@@ -72,6 +77,17 @@ export const TagBindingTargetSchema = Schema.Union([
 ]);
 
 export type TagBindingTarget =
+  | { readonly mode: 'default'; readonly resolvedIdent?: string }
+  | { readonly mode: 'existing'; readonly ident: string };
+
+export const SourceTagBindingTargetSchema = Schema.Union([
+  SharedTagBindingTargetSchema,
+  DefaultTagBindingTargetSchema,
+  ExistingBindingTargetSchema,
+]);
+
+export type SourceTagBindingTarget =
+  | { readonly mode: 'shared' }
   | { readonly mode: 'default'; readonly resolvedIdent?: string }
   | { readonly mode: 'existing'; readonly ident: string };
 
@@ -96,6 +112,16 @@ export const TagSlotBindingConfigSchema = Schema.Struct({
 export interface TagSlotBindingConfig {
   readonly enabled: boolean;
   readonly target: TagBindingTarget;
+}
+
+export const SourceTagSlotBindingConfigSchema = Schema.Struct({
+  enabled: Schema.Boolean,
+  target: SourceTagBindingTargetSchema,
+});
+
+export interface SourceTagSlotBindingConfig {
+  readonly enabled: boolean;
+  readonly target: SourceTagBindingTarget;
 }
 
 export const PropSlotBindingConfigSchema = Schema.Struct({
@@ -291,6 +317,75 @@ function buildPropBindingsFields(): Record<
   return fields;
 }
 
+function createDefaultSourceTagSlotBinding(): SourceTagSlotBindingConfig {
+  return {
+    enabled: true,
+    target: { mode: 'shared' },
+  };
+}
+
+function createDefaultSourceTagBindingsForSource(): Record<
+  PublicTagSlot,
+  SourceTagSlotBindingConfig
+> {
+  const slots = {} as Record<PublicTagSlot, SourceTagSlotBindingConfig>;
+  for (const slot of PUBLIC_TAG_SLOTS) {
+    slots[slot] = createDefaultSourceTagSlotBinding();
+  }
+  return slots;
+}
+
+function createDefaultSourceTagBindings(): Record<
+  SourceId,
+  Record<PublicTagSlot, SourceTagSlotBindingConfig>
+> {
+  const bySource = {} as Record<SourceId, Record<PublicTagSlot, SourceTagSlotBindingConfig>>;
+  for (const sourceId of SOURCE_IDS) {
+    bySource[sourceId] = createDefaultSourceTagBindingsForSource();
+  }
+  return bySource;
+}
+
+function withDefaultSourceTagSlotBinding() {
+  return SourceTagSlotBindingConfigSchema.pipe(
+    Schema.withDecodingDefault(Effect.sync(() => createDefaultSourceTagSlotBinding())),
+  );
+}
+
+function buildSourceTagSlotsFields(): Record<
+  PublicTagSlot,
+  ReturnType<typeof withDefaultSourceTagSlotBinding>
+> {
+  const fields = {} as Record<PublicTagSlot, ReturnType<typeof withDefaultSourceTagSlotBinding>>;
+  for (const slot of PUBLIC_TAG_SLOTS) {
+    fields[slot] = withDefaultSourceTagSlotBinding();
+  }
+  return fields;
+}
+
+const SourceTagSlotsSchema = Schema.Struct(buildSourceTagSlotsFields());
+
+function withDefaultSourceTagSlots() {
+  return SourceTagSlotsSchema.pipe(
+    Schema.withDecodingDefault(Effect.sync(() => createDefaultSourceTagBindingsForSource())),
+  );
+}
+
+function buildSourceTagBindingsBySourceFields(): Record<
+  SourceId,
+  ReturnType<typeof withDefaultSourceTagSlots>
+> {
+  const fields = {} as Record<SourceId, ReturnType<typeof withDefaultSourceTagSlots>>;
+  for (const sourceId of SOURCE_IDS) {
+    fields[sourceId] = withDefaultSourceTagSlots();
+  }
+  return fields;
+}
+
+export const SourceTagBindingsBySourceSchema = Schema.Struct(
+  buildSourceTagBindingsBySourceFields(),
+);
+
 const TagBindingsSchema = Schema.Struct(buildTagBindingsFields());
 const PropBindingsSchema = Schema.Struct(buildPropBindingsFields());
 
@@ -348,6 +443,9 @@ export const GraphSharedConfigV3Schema = Schema.Struct({
   }),
   bindings: Schema.Struct({
     tags: TagBindingsSchema,
+    sourceTags: SourceTagBindingsBySourceSchema.pipe(
+      Schema.withDecodingDefault(Effect.sync(() => createDefaultSourceTagBindings())),
+    ),
     props: PropBindingsSchema,
     multiClassDefaultTagIdents: MultiClassDefaultTagIdentsSchema.pipe(
       Schema.withDecodingDefault(Effect.succeed({})),
@@ -373,6 +471,9 @@ export interface GraphSharedConfigV3 {
   };
   readonly bindings: {
     readonly tags: Readonly<Record<PublicTagSlot, TagSlotBindingConfig>>;
+    readonly sourceTags: Readonly<
+      Record<SourceId, Readonly<Record<PublicTagSlot, SourceTagSlotBindingConfig>>>
+    >;
     readonly props: Readonly<Record<PublicPropSlot, PropSlotBindingConfig>>;
     readonly multiClassDefaultTagIdents: Readonly<Partial<Record<NodePropSlot, string>>>;
     readonly propOptions: PropSlotOptions;
@@ -392,6 +493,13 @@ function sanitizeTagBindingTarget(target: TagBindingTarget): TagBindingTarget {
       : { mode: 'default' };
   }
   return { mode: 'existing', ident: target.ident };
+}
+
+function sanitizeSourceTagBindingTarget(target: SourceTagBindingTarget): SourceTagBindingTarget {
+  if (target.mode === 'shared') {
+    return { mode: 'shared' };
+  }
+  return sanitizeTagBindingTarget(target);
 }
 
 function sanitizePropBindingTarget(target: PropBindingTarget): PropBindingTarget {
@@ -446,6 +554,7 @@ export function createDefaultGraphConfig(
     },
     bindings: {
       tags,
+      sourceTags: createDefaultSourceTagBindings(),
       props,
       multiClassDefaultTagIdents: {},
       propOptions: {
@@ -507,6 +616,20 @@ export function serializeGraphSharedConfig(config: GraphSharedConfigV3): string 
     };
   }
 
+  const sourceTags = {} as Record<SourceId, Record<PublicTagSlot, SourceTagSlotBindingConfig>>;
+  for (const sourceId of SOURCE_IDS) {
+    const sourceCfg = config.bindings.sourceTags[sourceId];
+    const slots = {} as Record<PublicTagSlot, SourceTagSlotBindingConfig>;
+    for (const slot of PUBLIC_TAG_SLOTS) {
+      const slotCfg = sourceCfg[slot];
+      slots[slot] = {
+        enabled: Boolean(slotCfg.enabled),
+        target: sanitizeSourceTagBindingTarget(slotCfg.target),
+      };
+    }
+    sourceTags[sourceId] = slots;
+  }
+
   const props = {} as Record<PublicPropSlot, PropSlotBindingConfig>;
   for (const slot of PUBLIC_PROP_SLOTS) {
     const slotCfg = config.bindings.props[slot];
@@ -558,6 +681,7 @@ export function serializeGraphSharedConfig(config: GraphSharedConfigV3): string 
     },
     bindings: {
       tags,
+      sourceTags,
       props,
       multiClassDefaultTagIdents,
       propOptions: {
