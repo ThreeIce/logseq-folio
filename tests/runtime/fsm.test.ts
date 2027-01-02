@@ -218,6 +218,52 @@ describe('runtime/fsm', () => {
         }),
       ).toBe(uninit);
     });
+
+    it('preserves configPageUuid across uninitialized upgrade boot and INIT_FAILED rollback', () => {
+      let state: GraphLifecycleState = { status: 'booting', graphKey: 'graph-up' };
+      state = reduceGraphLifecycle(state, {
+        type: 'BOOT_UNINITIALIZED',
+        graphKey: 'graph-up',
+        configPageUuid: 'cfg-existing',
+      });
+      expect(state).toEqual({
+        status: 'uninitialized',
+        graphKey: 'graph-up',
+        configPageUuid: 'cfg-existing',
+        lastError: null,
+      });
+
+      state = reduceGraphLifecycle(state, { type: 'INIT_START', graphKey: 'graph-up' });
+      expect(state).toEqual({ status: 'initializing', graphKey: 'graph-up' });
+
+      const returnedUninit = reduceGraphLifecycle(state, {
+        type: 'INIT_FAILED',
+        graphKey: 'graph-up',
+        configPageUuid: 'cfg-existing',
+        returnToInvalidConfig: false,
+        error: SAMPLE_ERROR,
+      });
+      expect(returnedUninit).toEqual({
+        status: 'uninitialized',
+        graphKey: 'graph-up',
+        configPageUuid: 'cfg-existing',
+        lastError: SAMPLE_ERROR,
+      });
+
+      const returnedInvalid = reduceGraphLifecycle(state, {
+        type: 'INIT_FAILED',
+        graphKey: 'graph-up',
+        configPageUuid: 'cfg-existing',
+        returnToInvalidConfig: true,
+        error: SAMPLE_ERROR,
+      });
+      expect(returnedInvalid).toEqual({
+        status: 'invalid_config',
+        graphKey: 'graph-up',
+        configPageUuid: 'cfg-existing',
+        error: SAMPLE_ERROR,
+      });
+    });
   });
 
   describe('reduceSourceLifecycle', () => {

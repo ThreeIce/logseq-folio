@@ -62,6 +62,7 @@ export interface I18nDictionary {
     readonly cleaningLegacySchema: string;
     readonly booting: string;
     readonly uninitialized: string;
+    readonly pendingSchemaInit: string;
     readonly invalidConfig: string;
     readonly disabledError: string;
     readonly disabledIdle: string;
@@ -152,6 +153,7 @@ export interface I18nDictionary {
       readonly saving: string;
     };
     readonly settingsSaved: string;
+    readonly schemaInitialized: string;
     readonly sourceSchemaInitialized: string;
     readonly sourceEnabled: string;
     readonly sourceDisabled: string;
@@ -178,6 +180,8 @@ export interface I18nDictionary {
     readonly initializingSchemaDesc: string;
     readonly uninitializedTitle: string;
     readonly uninitializedDesc: string;
+    readonly pendingSchemaInitTitle: string;
+    readonly pendingSchemaInitDesc: string;
     readonly invalidConfigTitle: string;
     readonly invalidConfigDesc: string;
     readonly goToSchema: string;
@@ -186,6 +190,11 @@ export interface I18nDictionary {
     readonly queuedDesc: string;
     readonly disconnected: string;
     readonly disconnectedNotConfiguredDesc: (sourceLabel: string) => string;
+    readonly disconnectedDisabledDesc: (sourceLabel: string) => string;
+    readonly disconnectedSchemaUninitializedDesc: (sourceLabel: string) => string;
+    readonly disconnectedSchemaPendingDesc: (sourceLabel: string) => string;
+    readonly disconnectedSchemaInvalidDesc: (sourceLabel: string) => string;
+    readonly disconnectedSharedSchemaPausedDesc: (sourceLabel: string) => string;
     readonly disconnectedTokenInvalidatedDesc: (sourceLabel: string) => string;
     readonly configureSource: string;
     readonly autoSync: string;

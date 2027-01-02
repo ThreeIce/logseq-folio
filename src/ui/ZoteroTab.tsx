@@ -480,7 +480,7 @@ export function ZoteroTab(props: ZoteroTabProps) {
           draftConfig={schemaDraftConfig}
           persistedConfig={persistedConfig}
           schemaCatalog={schemaCatalog}
-          graphUninitialized={graphStatus === 'uninitialized'}
+          graphUninitialized={graphStatus === 'uninitialized' && persistedConfig === null}
           disabled={disabled}
           onSourceTagEnabledChange={onSourceTagEnabledChange}
           onSourceTagBindingChange={onSourceTagBindingChange}
@@ -491,7 +491,7 @@ export function ZoteroTab(props: ZoteroTabProps) {
           draftConfig={schemaDraftConfig}
           persistedConfig={persistedConfig}
           schemaCatalog={schemaCatalog}
-          graphUninitialized={graphStatus === 'uninitialized'}
+          graphUninitialized={graphStatus === 'uninitialized' && persistedConfig === null}
           disabled={disabled}
           onPropEnabledChange={onPropEnabledChange}
           onPropBindingChange={onPropBindingChange}

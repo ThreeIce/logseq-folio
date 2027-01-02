@@ -3662,6 +3662,16 @@ describe('runtime/controller', () => {
       });
       expect(afterSharedSnap.localState?.sources['readwise-reader'].enabled).toBe(false);
 
+      const blockedEnableRes = await controller.enableSource('readwise-reader', {});
+      expect(blockedEnableRes.ok).toBe(false);
+      const blockedSaveRes = await controller.saveSourceSettings('readwise-reader', {});
+      expect(blockedSaveRes.ok).toBe(false);
+      expect(controller.getSnapshot().sources['readwise-reader']).toEqual({
+        status: 'disconnected',
+        reason: 'schema_uninitialized',
+        lastError: null,
+      });
+
       const initRwRes = await controller.initializeSourceSchema('readwise-reader', {});
       expect(initRwRes.ok).toBe(true);
       const savedAfterRw = JSON.parse(String(fixture.configPage!.rawConfig)) as {

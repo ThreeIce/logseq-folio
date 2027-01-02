@@ -1,6 +1,6 @@
 import * as Clock from 'effect/Clock';
 import * as Effect from 'effect/Effect';
-import { validateAndResolveConfig } from '../config/validator';
+import { evaluateSharedSchemaReadiness } from '../config/validator';
 import { redactError } from '../dev/redact';
 import type { GraphSchemaCatalog, UserFacingError } from '../domain/types';
 import { SOURCE_ERROR_CODES } from '../i18n/descriptors';
@@ -129,22 +129,25 @@ function loadAndAuditLiveGraph(
         const sharedConfig = loadedConfig.config;
         const schema = yield* loadSchemaCatalog();
 
-        const validation = validateAndResolveConfig(sharedConfig, schema, {
-          scope: { kind: 'shared' },
-          allowPendingDefaults: false,
-          allowMultiClassFallback: true,
-        });
-        if (!validation.ok) {
+        const sharedReadiness = evaluateSharedSchemaReadiness(sharedConfig, schema);
+        if (!sharedReadiness.ready) {
           const nowMs = yield* Clock.currentTimeMillis;
+          const unconfiguredOnly = sharedReadiness.issues.length === 0;
           return {
             ok: false as const,
             failure: {
               kind: 'invalid_config' as const,
               configPageUuid: loadedConfig.pageUuid,
               schemaCatalog: schema,
+              graphConfig: sharedConfig,
+              ...(unconfiguredOnly ? { unconfiguredOnly: true } : {}),
               error: createRedactedUserError(
-                'INVALID_CONFIG_BINDINGS',
-                { kind: 'config_bindings_invalid', issues: validation.issues },
+                unconfiguredOnly
+                  ? SOURCE_ERROR_CODES.schemaNotInitialized
+                  : 'INVALID_CONFIG_BINDINGS',
+                unconfiguredOnly
+                  ? { kind: 'schema_not_initialized' }
+                  : { kind: 'config_bindings_invalid', issues: sharedReadiness.issues },
                 true,
                 nowMs,
                 secrets,

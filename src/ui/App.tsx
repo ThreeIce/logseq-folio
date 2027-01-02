@@ -128,6 +128,7 @@ type SubmittingAction =
 
 type ActionFeedback =
   | { readonly tone: 'success'; readonly kind: 'settings_saved' }
+  | { readonly tone: 'success'; readonly kind: 'schema_initialized' }
   | { readonly tone: 'success'; readonly kind: 'source_schema_initialized' }
   | { readonly tone: 'success'; readonly kind: 'source_enabled' }
   | { readonly tone: 'success'; readonly kind: 'source_disabled' }
@@ -150,6 +151,8 @@ function formatActionFeedback(locale: SupportedLocale, feedback: ActionFeedback)
     switch (feedback.kind) {
       case 'settings_saved':
         return appCopy.settingsSaved;
+      case 'schema_initialized':
+        return appCopy.schemaInitialized;
       case 'source_schema_initialized':
         return appCopy.sourceSchemaInitialized;
       case 'source_enabled':
@@ -1250,7 +1253,7 @@ function AppContent(props: {
       if (result.ok) {
         setSharedSchemaDraft(extractSharedSchemaDraft(result.config, fallbackConfig));
         setIsSharedSchemaEdited(false);
-        setFeedback({ tone: 'success', kind: 'settings_saved' });
+        setFeedback({ tone: 'success', kind: 'schema_initialized' });
       } else {
         setFeedback({ tone: 'error', error: result.error });
       }
@@ -1260,7 +1263,7 @@ function AppContent(props: {
   };
 
   const executeSaveSchema = async () => {
-    if (!canSubmitSchema || (graph.status !== 'ready' && graph.status !== 'invalid_config')) {
+    if (!canSubmitSchema || graph.status !== 'ready') {
       return;
     }
     const submittedGraphKey = currentGraphKeyRef.current;
@@ -1820,6 +1823,7 @@ function AppContent(props: {
               <SyncStatusTab
                 graph={graph}
                 sources={sources}
+                sourceSchemaReadiness={snapshot.sourceSchemaReadiness}
                 localState={snapshot.localState}
                 isBusy={isSubmitting || isGraphBusy}
                 onGoToSource={(sourceId) =>
@@ -1927,7 +1931,9 @@ function AppContent(props: {
                 draftConfig={schemaTabConfig}
                 persistedConfig={snapshot.graphConfig}
                 schemaCatalog={snapshot.schemaCatalog}
-                graphUninitialized={snapshot.graphConfig === null}
+                graphUninitialized={
+                  graph.status === 'uninitialized' && snapshot.graphConfig === null
+                }
                 disabled={isUnsupported || isSubmitting || isGraphBusy || anySourceBusy}
                 onTitleSanitizationChange={handleTitleSanitizationChange}
                 onTagEnabledChange={handleTagEnabledChange}

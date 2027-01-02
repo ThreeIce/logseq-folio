@@ -2,6 +2,7 @@ import {
   DEFAULT_POLL_INTERVAL_MINUTES,
   type PerGraphLocalState,
 } from '../config/local-config';
+import type { SourceSchemaReadiness, SourceSchemaReadinessMap } from '../config/validator';
 import {
   SOURCE_IDS,
   type GraphLifecycleState,
@@ -32,6 +33,7 @@ import { getProgressResumeAtMs, useCountdownNow } from './useCountdownNow';
 export interface SyncStatusTabProps {
   readonly graph: GraphLifecycleState;
   readonly sources: Readonly<Record<SourceId, SourceLifecycleState>>;
+  readonly sourceSchemaReadiness?: SourceSchemaReadinessMap;
   readonly localState: PerGraphLocalState | null;
   readonly isBusy: boolean;
   readonly onGoToSource: (sourceId: SourceId) => void;
@@ -87,6 +89,7 @@ function formatReportSummary(
 function SourceStatusSection(props: {
   readonly sourceId: SourceId;
   readonly source: SourceLifecycleState;
+  readonly readiness?: SourceSchemaReadiness;
   readonly localState: PerGraphLocalState | null;
   readonly isBusy: boolean;
   readonly onGoToSource: (sourceId: SourceId) => void;
@@ -99,6 +102,7 @@ function SourceStatusSection(props: {
   const {
     sourceId,
     source,
+    readiness,
     localState,
     isBusy,
     onGoToSource,
@@ -118,9 +122,36 @@ function SourceStatusSection(props: {
   if (source.status === 'disconnected') {
     const isTokenInvalidated = source.reason === 'token_invalidated';
     const hasError = isTokenInvalidated || source.lastError !== null;
-    const desc = isTokenInvalidated
-      ? t.syncStatus.disconnectedTokenInvalidatedDesc(sourceLabel)
-      : t.syncStatus.disconnectedNotConfiguredDesc(sourceLabel);
+    const hasCredentials =
+      localState !== null &&
+      (sourceId === 'zotero'
+        ? localState.sources.zotero.apiKey.trim().length > 0
+        : localState.sources['readwise-reader'].accessToken.trim().length > 0);
+    let desc: string;
+    switch (source.reason) {
+      case 'token_invalidated':
+        desc = t.syncStatus.disconnectedTokenInvalidatedDesc(sourceLabel);
+        break;
+      case 'schema_uninitialized': {
+        const hasSchemaIssues =
+          source.lastError !== null ||
+          (readiness?.status === 'unready' && readiness.issues.length > 0);
+        desc = hasSchemaIssues
+          ? t.syncStatus.disconnectedSchemaInvalidDesc(sourceLabel)
+          : hasCredentials
+            ? t.syncStatus.disconnectedSchemaPendingDesc(sourceLabel)
+            : t.syncStatus.disconnectedSchemaUninitializedDesc(sourceLabel);
+        break;
+      }
+      case 'disabled':
+        desc = hasCredentials
+          ? t.syncStatus.disconnectedDisabledDesc(sourceLabel)
+          : t.syncStatus.disconnectedNotConfiguredDesc(sourceLabel);
+        break;
+      case 'shared_schema_paused':
+        desc = t.syncStatus.disconnectedSharedSchemaPausedDesc(sourceLabel);
+        break;
+    }
 
     return (
       <section class="folio-group" data-source-id={sourceId} aria-label={sourceLabel}>
@@ -423,6 +454,7 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
   const {
     graph,
     sources,
+    sourceSchemaReadiness,
     localState,
     isBusy,
     onGoToSource,
@@ -474,14 +506,23 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
   }
 
   if (graph.status === 'uninitialized') {
+    const hasExistingConfig = Boolean(graph.configPageUuid);
     return (
       <div class="folio-item">
         <div class="folio-row-text">
           <div class="folio-row-title">
             <span class="folio-dot folio-dot--idle" />
-            <span>{t.syncStatus.uninitializedTitle}</span>
+            <span>
+              {hasExistingConfig
+                ? t.syncStatus.pendingSchemaInitTitle
+                : t.syncStatus.uninitializedTitle}
+            </span>
           </div>
-          <div class="folio-row-desc">{t.syncStatus.uninitializedDesc}</div>
+          <div class="folio-row-desc">
+            {hasExistingConfig
+              ? t.syncStatus.pendingSchemaInitDesc
+              : t.syncStatus.uninitializedDesc}
+          </div>
           {graph.lastError && (
             <div class="folio-row-desc">
               {graph.lastError.code}
@@ -540,6 +581,9 @@ export function SyncStatusTab(props: SyncStatusTabProps) {
           key={sourceId}
           sourceId={sourceId}
           source={sources[sourceId]}
+          {...(sourceSchemaReadiness !== undefined
+            ? { readiness: sourceSchemaReadiness[sourceId] }
+            : {})}
           localState={localState}
           isBusy={isBusy}
           onGoToSource={onGoToSource}

@@ -526,6 +526,7 @@ export type GraphLifecycleState =
   | {
       readonly status: 'uninitialized';
       readonly graphKey: string;
+      readonly configPageUuid?: string | null;
       readonly lastError: UserFacingError | null;
     }
   | { readonly status: 'initializing'; readonly graphKey: string }

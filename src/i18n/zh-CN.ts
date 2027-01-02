@@ -38,6 +38,7 @@ export const zhCNMessages = {
     cleaningLegacySchema: 'Logseq Folio: 正在清理旧 Schema...',
     booting: 'Logseq Folio: 正在加载...',
     uninitialized: 'Logseq Folio: 图谱尚未初始化（点击打开设置面板）',
+    pendingSchemaInit: 'Logseq Folio: 图谱 Schema 有待初始化项（点击打开设置面板）',
     invalidConfig: 'Logseq Folio: 图谱共享配置无效（点击打开设置面板）',
     disabledError: 'Logseq Folio: 同步已暂停，请检查配置或 Token',
     disabledIdle: 'Logseq Folio: 未启用（点击打开设置面板）',
@@ -146,6 +147,7 @@ export const zhCNMessages = {
       saving: '保存中...',
     },
     settingsSaved: '设置已保存。',
+    schemaInitialized: '图谱 Schema 已初始化',
     sourceSchemaInitialized: '来源 Schema 已初始化',
     sourceEnabled: '来源已启用',
     sourceDisabled: '来源已禁用',
@@ -175,8 +177,10 @@ export const zhCNMessages = {
     initializingSchemaDesc: '正在按需创建默认 Tag/属性并写入图谱专属配置页。',
     uninitializedTitle: '图谱 Schema 尚未初始化',
     uninitializedDesc: '当前对图谱零写入。请先前往 Schema 页签完成初始化，再连接各同步来源。',
+    pendingSchemaInitTitle: '图谱 Schema 有待初始化项',
+    pendingSchemaInitDesc: '检测到未配置的 Schema 项，同步已暂停且尚未写入变更。请前往 Schema 页签确认并初始化。',
     invalidConfigTitle: '图谱共享配置异常',
-    invalidConfigDesc: '共享配置校验未通过或格式损坏。请前往 Schema 页签核对映射与规则后重新保存。',
+    invalidConfigDesc: '共享配置校验未通过或格式损坏。请前往 Schema 页签核对映射与规则后重新初始化。',
     goToSchema: '前往 Schema',
     sources: {
       'readwise-reader': 'Readwise',
@@ -187,6 +191,16 @@ export const zhCNMessages = {
     disconnected: '未连接',
     disconnectedNotConfiguredDesc: (sourceLabel) =>
       `尚未配置 ${sourceLabel} 连接凭证。请前往对应页签完成配置。`,
+    disconnectedDisabledDesc: (sourceLabel) =>
+      `${sourceLabel} 同步已停用。请前往对应页签重新启用。`,
+    disconnectedSchemaUninitializedDesc: (sourceLabel) =>
+      `${sourceLabel} 尚未配置。请前往对应页签完成凭证与 Schema 初始化。`,
+    disconnectedSchemaPendingDesc: (sourceLabel) =>
+      `${sourceLabel} Schema 有待初始化项。请前往对应页签确认并初始化。`,
+    disconnectedSchemaInvalidDesc: (sourceLabel) =>
+      `${sourceLabel} Schema 校验未通过。请前往对应页签修正后重新初始化。`,
+    disconnectedSharedSchemaPausedDesc: (sourceLabel) =>
+      `因图谱共享 Schema 未就绪，${sourceLabel} 同步已暂停。`,
     disconnectedTokenInvalidatedDesc: (sourceLabel) =>
       `${sourceLabel} 凭证已失效，后台轮询已停止。请前往对应页签更新凭证。`,
     configureSource: '前往配置',

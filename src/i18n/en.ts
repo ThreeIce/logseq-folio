@@ -38,6 +38,7 @@ export const enMessages = {
     cleaningLegacySchema: 'Logseq Folio: Cleaning up legacy schema...',
     booting: 'Logseq Folio: Loading...',
     uninitialized: 'Logseq Folio: Graph not initialized (click to open settings)',
+    pendingSchemaInit: 'Logseq Folio: Graph schema has pending items (click to open settings)',
     invalidConfig: 'Logseq Folio: Invalid graph config (click to open settings)',
     disabledError: 'Logseq Folio: Sync paused; check configuration or token',
     disabledIdle: 'Logseq Folio: Not enabled (click to open settings)',
@@ -146,6 +147,7 @@ export const enMessages = {
       saving: 'Saving...',
     },
     settingsSaved: 'Settings saved.',
+    schemaInitialized: 'Graph schema initialized',
     sourceSchemaInitialized: 'Source schema initialized',
     sourceEnabled: 'Source enabled',
     sourceDisabled: 'Source disabled',
@@ -179,9 +181,12 @@ export const enMessages = {
     uninitializedTitle: 'Graph schema not initialized',
     uninitializedDesc:
       'No writes have been made to this graph yet. Initialize the schema in the Schema tab before connecting sources.',
+    pendingSchemaInitTitle: 'Graph schema has pending items',
+    pendingSchemaInitDesc:
+      'Unconfigured schema items detected. Sync is paused with no writes made yet. Review and initialize them in the Schema tab.',
     invalidConfigTitle: 'Invalid shared graph configuration',
     invalidConfigDesc:
-      'Shared configuration failed validation or could not be parsed. Review Schema mappings and rules, then save again.',
+      'Shared configuration failed validation or could not be parsed. Review Schema mappings and rules, then re-initialize.',
     goToSchema: 'Go to Schema',
     sources: {
       'readwise-reader': 'Readwise',
@@ -193,6 +198,16 @@ export const enMessages = {
     disconnected: 'Disconnected',
     disconnectedNotConfiguredDesc: (sourceLabel) =>
       `${sourceLabel} credentials are not configured. Configure them in the source tab.`,
+    disconnectedDisabledDesc: (sourceLabel) =>
+      `${sourceLabel} sync is disabled. Re-enable it in the source tab.`,
+    disconnectedSchemaUninitializedDesc: (sourceLabel) =>
+      `${sourceLabel} is not configured yet. Configure credentials and initialize schema in the source tab.`,
+    disconnectedSchemaPendingDesc: (sourceLabel) =>
+      `${sourceLabel} schema has pending items. Review and initialize it in the source tab.`,
+    disconnectedSchemaInvalidDesc: (sourceLabel) =>
+      `${sourceLabel} schema validation failed. Review and re-initialize it in the source tab.`,
+    disconnectedSharedSchemaPausedDesc: (sourceLabel) =>
+      `${sourceLabel} sync is paused until the shared graph schema is ready.`,
     disconnectedTokenInvalidatedDesc: (sourceLabel) =>
       `${sourceLabel} credentials are invalid and background polling has stopped. Update your credentials in the source tab.`,
     configureSource: 'Configure',

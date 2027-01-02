@@ -3242,4 +3242,147 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
     expect(fake2.spies.saveSchemaConfig).not.toHaveBeenCalled();
     expect(spies.saveSchemaConfig).not.toHaveBeenCalled();
   });
+
+  it('distinguishes fresh vs existing-config SyncStatus copy, source disconnected reasons, and keeps healthy source props unmarked on upgraded uninitialized graph', async () => {
+    const baseConfig = createDefaultGraphConfig('2027-01-02T00:00:00.000Z');
+    const upgradedConfig: GraphSharedConfigV3 = {
+      ...baseConfig,
+      unconfiguredSlots: {
+        tags: [],
+        props: ['folioSources'],
+        sourceTags: {
+          'readwise-reader': ['reference', 'documentNote', 'highlight'],
+          zotero: ['reference', 'documentNote', 'highlight'],
+        },
+      },
+    };
+    const rwProps: SnapshotPropertySchema[] = ['readwiseTags', 'readerUrl'].map((slot, idx) => {
+      const target = DEFAULT_PROP_TARGETS[PROP_SPECS[slot as 'readwiseTags' | 'readerUrl'].defaultKey];
+      return {
+        entityId: 200 + idx,
+        uuid: `p-${slot}`,
+        ident: target.ident,
+        title: target.displayName,
+        type: target.type,
+        cardinality: target.cardinality,
+        classes: [],
+      };
+    });
+    const catalog = makeCatalog({ tags: makeSharedTags(), props: rwProps });
+
+    const freshSyncContainer = createContainer();
+    const freshFake = createFakeController({
+      graph: { status: 'uninitialized', graphKey: 'fresh-db', configPageUuid: null, lastError: null },
+      graphConfig: null,
+      configPageUuid: null,
+      localState: null,
+      schemaCatalog: makeCatalog(),
+    });
+    render(h(App, { controller: freshFake.controller, initialTab: 'sync' }), freshSyncContainer);
+    await flushUi();
+    expect(freshSyncContainer.textContent).toContain('图谱 Schema 尚未初始化');
+    expect(freshSyncContainer.textContent).toContain('当前对图谱零写入');
+
+    const pendingSyncContainer = createContainer();
+    const pendingFake = createFakeController({
+      graph: {
+        status: 'uninitialized',
+        graphKey: 'upgrade-db',
+        configPageUuid: 'cfg-existing',
+        lastError: null,
+      },
+      graphConfig: upgradedConfig,
+      configPageUuid: 'cfg-existing',
+      localState: makeReadyLocalState(),
+      schemaCatalog: catalog,
+    });
+    render(h(App, { controller: pendingFake.controller, initialTab: 'sync' }), pendingSyncContainer);
+    await flushUi();
+    expect(pendingSyncContainer.textContent).toContain('图谱 Schema 有待初始化项');
+    expect(pendingSyncContainer.textContent).not.toContain('当前对图谱零写入');
+
+    const rwTabContainer = createContainer();
+    render(h(App, { controller: pendingFake.controller, initialTab: 'readwise' }), rwTabContainer);
+    await flushUi();
+    expect(
+      rwTabContainer
+        .querySelector('[data-slot-kind="source-tag"][data-slot="reference"]')
+        ?.getAttribute('data-marked'),
+    ).toBe('true');
+    expect(rwTabContainer.querySelector('[data-slot="readerUrl"]')?.getAttribute('data-marked')).toBe(
+      'false',
+    );
+    expect(
+      rwTabContainer.querySelector('[data-slot="readwiseTags"]')?.getAttribute('data-marked'),
+    ).toBe('false');
+
+    const readyDisconnectedContainer = createContainer();
+    const readyDisconnectedFake = createFakeController({
+      graph: { status: 'ready', graphKey: 'ready-db', configPageUuid: 'cfg-ready' },
+      graphConfig: upgradedConfig,
+      configPageUuid: 'cfg-ready',
+      localState: makeReadyLocalState({ readwiseConnected: true, zoteroConnected: false }),
+      schemaCatalog: catalog,
+      sources: makeDefaultSources({
+        'readwise-reader': {
+          status: 'disconnected',
+          reason: 'schema_uninitialized',
+          lastError: null,
+        },
+        zotero: {
+          status: 'disconnected',
+          reason: 'schema_uninitialized',
+          lastError: null,
+        },
+      }),
+    });
+    render(
+      h(App, { controller: readyDisconnectedFake.controller, initialTab: 'sync' }),
+      readyDisconnectedContainer,
+    );
+    await flushUi();
+    const rwSection = readyDisconnectedContainer.querySelector('[data-source-id="readwise-reader"]')!;
+    const zoteroSection = readyDisconnectedContainer.querySelector('[data-source-id="zotero"]')!;
+    expect(rwSection.textContent).toContain('Readwise Schema 有待初始化项');
+    expect(rwSection.textContent).not.toContain('尚未配置 Readwise 连接凭证');
+    expect(zoteroSection.textContent).toContain('Zotero 尚未配置');
+
+    const disabledBrokenContainer = createContainer();
+    const disabledBrokenFake = createFakeController({
+      graph: { status: 'ready', graphKey: 'broken-disabled-db', configPageUuid: 'cfg-bd' },
+      graphConfig: baseConfig,
+      configPageUuid: 'cfg-bd',
+      localState: makeReadyLocalState({ readwiseConnected: true, zoteroConnected: false }),
+      schemaCatalog: makeCatalog({ tags: makeSharedTags(), props: [] }),
+      sources: makeDefaultSources({
+        'readwise-reader': {
+          status: 'disconnected',
+          reason: 'schema_uninitialized',
+          lastError: null,
+        },
+      }),
+      sourceSchemaReadiness: {
+        'readwise-reader': {
+          status: 'unready',
+          hasUnconfigured: false,
+          issues: [
+            {
+              code: 'MISSING_PROPERTY',
+              slot: 'readerUrl',
+              ident: DEFAULT_PROP_TARGETS['reader-url'].ident,
+            },
+          ],
+        },
+        zotero: { status: 'ready', warnings: [] },
+      },
+    });
+    render(
+      h(App, { controller: disabledBrokenFake.controller, initialTab: 'sync' }),
+      disabledBrokenContainer,
+    );
+    await flushUi();
+    expect(
+      disabledBrokenContainer.querySelector('[data-source-id="readwise-reader"]')?.textContent,
+    ).toContain('Readwise Schema 校验未通过');
+  });
 });

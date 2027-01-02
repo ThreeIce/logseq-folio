@@ -278,7 +278,7 @@ export function getToolbarBadgeState(
   if (graph.status === 'uninitialized') {
     return {
       status: 'disabled',
-      tooltip: toolbar.uninitialized,
+      tooltip: graph.configPageUuid ? toolbar.pendingSchemaInit : toolbar.uninitialized,
     };
   }
 
