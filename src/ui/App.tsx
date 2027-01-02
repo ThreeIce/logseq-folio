@@ -1233,7 +1233,10 @@ function AppContent(props: {
   };
 
   const executeInitializeSchema = async () => {
-    if (!canSubmitSchema || graph.status !== 'uninitialized') {
+    if (
+      !canSubmitSchema ||
+      (graph.status !== 'uninitialized' && graph.status !== 'invalid_config')
+    ) {
       return;
     }
     const submittedGraphKey = currentGraphKeyRef.current;
@@ -1400,7 +1403,7 @@ function AppContent(props: {
     if (!canSubmitSchema) {
       return;
     }
-    if (graph.status === 'uninitialized') {
+    if (graph.status === 'uninitialized' || graph.status === 'invalid_config') {
       await executeInitializeSchema();
       return;
     }
@@ -1617,7 +1620,7 @@ function AppContent(props: {
     if (anySourceImporting) {
       return t.app.actions.importing;
     }
-    return graph.status === 'uninitialized'
+    return graph.status === 'uninitialized' || graph.status === 'invalid_config'
       ? t.app.actions.initSchema
       : t.app.actions.saveSchema;
   };
@@ -1924,7 +1927,7 @@ function AppContent(props: {
                 draftConfig={schemaTabConfig}
                 persistedConfig={snapshot.graphConfig}
                 schemaCatalog={snapshot.schemaCatalog}
-                graphUninitialized={graph.status === 'uninitialized'}
+                graphUninitialized={snapshot.graphConfig === null}
                 disabled={isUnsupported || isSubmitting || isGraphBusy || anySourceBusy}
                 onTitleSanitizationChange={handleTitleSanitizationChange}
                 onTagEnabledChange={handleTagEnabledChange}

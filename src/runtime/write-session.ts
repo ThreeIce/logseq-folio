@@ -1,7 +1,11 @@
 import * as Clock from 'effect/Clock';
 import * as Effect from 'effect/Effect';
 import type { GraphSharedConfigV3 } from '../config/graph-config';
-import { validateAndResolveConfig } from '../config/validator';
+import {
+  evaluateSharedSchemaReadiness,
+  evaluateSourceSchemaReadiness,
+  validateAndResolveConfig,
+} from '../config/validator';
 import { redactText } from '../dev/redact';
 import { parseAnchorKey } from '../domain/anchors';
 import {
@@ -327,12 +331,8 @@ export function prepareGraphWriteSession(
     const activeBoundPropIdents = collectActiveBoundPropIdents(sharedConfig, params.sourceId);
     const snapshot = yield* loadGraphSnapshot(activeBoundPropIdents);
 
-    const sharedValidation = validateAndResolveConfig(sharedConfig, snapshot.schema, {
-      scope: { kind: 'shared' },
-      allowPendingDefaults: false,
-      allowMultiClassFallback: true,
-    });
-    if (!sharedValidation.ok) {
+    const sharedReadiness = evaluateSharedSchemaReadiness(sharedConfig, snapshot.schema);
+    if (!sharedReadiness.ready) {
       const nowMs = yield* Clock.currentTimeMillis;
       return {
         ok: false as const,
@@ -341,8 +341,44 @@ export function prepareGraphWriteSession(
           configPageUuid: loadedConfig.pageUuid,
           schemaCatalog: snapshot.schema,
           error: createRedactedUserError(
-            'INVALID_CONFIG_BINDINGS',
-            { kind: 'config_bindings_invalid', issues: sharedValidation.issues },
+            sharedReadiness.issues.length > 0
+              ? 'INVALID_CONFIG_BINDINGS'
+              : SOURCE_ERROR_CODES.schemaNotInitialized,
+            sharedReadiness.issues.length > 0
+              ? { kind: 'config_bindings_invalid', issues: sharedReadiness.issues }
+              : { kind: 'schema_not_initialized' },
+            true,
+            nowMs,
+            secrets,
+          ),
+        },
+      };
+    }
+
+    const sourceReadiness = evaluateSourceSchemaReadiness(
+      params.sourceId,
+      sharedConfig,
+      snapshot.schema,
+    );
+    if (sourceReadiness.status !== 'ready') {
+      const nowMs = yield* Clock.currentTimeMillis;
+      const issues = sourceReadiness.status === 'unready' ? sourceReadiness.issues : [];
+      return {
+        ok: false as const,
+        failure: {
+          kind: 'source_schema_invalid' as const,
+          sourceId: params.sourceId,
+          configPageUuid: loadedConfig.pageUuid,
+          schemaCatalog: snapshot.schema,
+          error: createRedactedUserError(
+            SOURCE_ERROR_CODES.sourceSchemaInvalid,
+            issues.length > 0
+              ? {
+                  kind: 'source_schema_invalid',
+                  sourceId: params.sourceId,
+                  issues,
+                }
+              : { kind: 'source_schema_not_initialized', sourceId: params.sourceId },
             true,
             nowMs,
             secrets,

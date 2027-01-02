@@ -3601,12 +3601,124 @@ describe('runtime/controller', () => {
       });
       expect(bootSnap.localState?.sources['readwise-reader'].enabled).toBe(true);
 
-      const confirmRes = await controller.saveSchemaConfig(config);
+      const confirmRes = await controller.initializeSchema(config);
       expect(confirmRes.ok).toBe(true);
       expect(fixture.props.has(DEFAULT_PROP_TARGETS['folio-sources'].ident)).toBe(true);
       expect(controller.getSnapshot().graph.status).toBe('ready');
       expect(controller.getSnapshot().sources['readwise-reader'].status).toBe('idle');
       await controller.dispose();
+    });
+
+    it('boots upgraded JSON missing folioSources and sourceTags as uninitialized without error alerts, writes scoped JSON on confirm, and keeps broken configured slots separated', async () => {
+      const { fixture, config } = createProvisionedGraphFixture('graph-upgrade-unconfigured-json');
+      fixture.props.delete(DEFAULT_PROP_TARGETS['folio-sources'].ident);
+      const legacyJson = JSON.parse(serializeGraphSharedConfig(config)) as {
+        bindings: {
+          props: Record<string, unknown>;
+          sourceTags?: Record<string, unknown>;
+        };
+      };
+      delete legacyJson.bindings.props.folioSources;
+      delete legacyJson.bindings.sourceTags;
+      fixture.configPage!.rawConfig = JSON.stringify(legacyJson);
+
+      const cfgUuid = fixture.configPage!.uuid;
+      const local = makeLocalGraphState({
+        readwise: { accessToken: 'rw_up_json_tok', enabled: true },
+        zotero: { apiKey: 'zt_up_json_key', enabled: false },
+      });
+      const env = createMockControllerEnv(fixture, makeSettingsV2({ [cfgUuid]: local }));
+      const controller = createTestController({
+        sdk: env.sdk,
+        settingsAdapter: env.settingsAdapter,
+        extraAdapters: [makeMockZoteroAdapter()],
+      });
+
+      const bootSnap = await controller.boot();
+      expect(bootSnap.graph.status).toBe('uninitialized');
+      expect(bootSnap.graphConfig).not.toBeNull();
+      expect(bootSnap.graphConfig?.unconfiguredSlots?.props).toEqual(['folioSources']);
+      expect(bootSnap.sources['readwise-reader']).toEqual({
+        status: 'disconnected',
+        reason: 'shared_schema_paused',
+        lastError: null,
+      });
+
+      const initSharedRes = await controller.initializeSchema(bootSnap.graphConfig!);
+      expect(initSharedRes.ok).toBe(true);
+      expect(fixture.props.has(DEFAULT_PROP_TARGETS['folio-sources'].ident)).toBe(true);
+      const savedAfterShared = JSON.parse(String(fixture.configPage!.rawConfig)) as {
+        bindings: { props: Record<string, unknown>; sourceTags?: Record<string, unknown> };
+      };
+      expect('folioSources' in savedAfterShared.bindings.props).toBe(true);
+      expect('sourceTags' in savedAfterShared.bindings).toBe(false);
+
+      const afterSharedSnap = controller.getSnapshot();
+      expect(afterSharedSnap.graph.status).toBe('ready');
+      expect(afterSharedSnap.sources['readwise-reader']).toEqual({
+        status: 'disconnected',
+        reason: 'schema_uninitialized',
+        lastError: null,
+      });
+      expect(afterSharedSnap.localState?.sources['readwise-reader'].enabled).toBe(false);
+
+      const initRwRes = await controller.initializeSourceSchema('readwise-reader', {});
+      expect(initRwRes.ok).toBe(true);
+      const savedAfterRw = JSON.parse(String(fixture.configPage!.rawConfig)) as {
+        bindings: { sourceTags?: Record<string, unknown> };
+      };
+      expect(savedAfterRw.bindings.sourceTags?.['readwise-reader']).toBeDefined();
+      expect(savedAfterRw.bindings.sourceTags?.zotero).toBeUndefined();
+      expect(controller.getSnapshot().sourceSchemaReadiness['readwise-reader'].status).toBe(
+        'ready',
+      );
+      expect(controller.getSnapshot().sourceSchemaReadiness.zotero.status).toBe('unready');
+      await controller.dispose();
+
+      const { fixture: coFixture, config: coConfig } = createProvisionedGraphFixture(
+        'graph-upgrade-coexisting',
+      );
+      coFixture.props.delete(DEFAULT_PROP_TARGETS['folio-sources'].ident);
+      coFixture.tags.delete(TAG_SPECS.reference.defaultIdent);
+      const coRaw = JSON.parse(serializeGraphSharedConfig(coConfig)) as {
+        bindings: { props: Record<string, unknown>; sourceTags?: Record<string, unknown> };
+      };
+      delete coRaw.bindings.props.folioSources;
+      delete coRaw.bindings.sourceTags;
+      coFixture.configPage!.rawConfig = JSON.stringify(coRaw);
+
+      const coEnv = createMockControllerEnv(
+        coFixture,
+        makeSettingsV2({
+          [coFixture.configPage!.uuid]: makeLocalGraphState({
+            readwise: { accessToken: 'rw_co_tok', enabled: true },
+          }),
+        }),
+      );
+      const coController = createTestController({
+        sdk: coEnv.sdk,
+        settingsAdapter: coEnv.settingsAdapter,
+      });
+      const coBootSnap = await coController.boot();
+      expect(coBootSnap.graph.status).toBe('invalid_config');
+      if (
+        coBootSnap.graph.status === 'invalid_config' &&
+        coBootSnap.graph.error.descriptor.kind === 'config_bindings_invalid'
+      ) {
+        expect(coBootSnap.graph.error.descriptor.issues).toEqual([
+          {
+            code: 'MISSING_TAG',
+            slot: 'reference',
+            ident: TAG_SPECS.reference.defaultIdent,
+          },
+        ]);
+      }
+      const coInitRes = await coController.initializeSchema(coBootSnap.graphConfig!);
+      expect(coInitRes.ok).toBe(true);
+      expect(coFixture.tags.has(TAG_SPECS.reference.defaultIdent)).toBe(true);
+      expect(coFixture.props.has(DEFAULT_PROP_TARGETS['folio-sources'].ident)).toBe(true);
+      expect(coController.getSnapshot().graph.status).toBe('ready');
+      await coController.dispose();
     });
   });
 });

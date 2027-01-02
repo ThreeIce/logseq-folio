@@ -1505,6 +1505,7 @@ describe('validateAndResolveConfig', () => {
 
     expect(evaluateSharedSchemaReadiness(base, sharedOnlyCatalog)).toEqual({
       ready: true,
+      hasUnconfigured: false,
       issues: [],
     });
 
@@ -1614,7 +1615,7 @@ describe('validateAndResolveConfig', () => {
       deriveSourceStage(
         makeSnapshot(readyGraph, idleSource, disabledSource, {
           'readwise-reader': { status: 'unknown' },
-          zotero: { status: 'unready', issues: [] },
+          zotero: { status: 'unready', hasUnconfigured: false, issues: [] },
         }),
         'readwise-reader',
       ),
@@ -1623,7 +1624,7 @@ describe('validateAndResolveConfig', () => {
       deriveSourceStage(
         makeSnapshot(readyGraph, idleSource, disabledSource, {
           'readwise-reader': { status: 'unknown' },
-          zotero: { status: 'unready', issues: [] },
+          zotero: { status: 'unready', hasUnconfigured: false, issues: [] },
         }),
         'zotero',
       ),
@@ -1761,6 +1762,7 @@ describe('validateAndResolveConfig', () => {
     );
     expect(readinessSharedDisabled).toEqual({
       status: 'unready',
+      hasUnconfigured: false,
       issues: [
         {
           code: 'SHARED_TAG_DISABLED',
@@ -2104,5 +2106,104 @@ describe('validateAndResolveConfig', () => {
     expect(hasSourceSharedConfigChanges(withResolvedSourceDefault, unchanged, 'zotero')).toBe(
       false,
     );
+  });
+
+  it('tracks unconfigured JSON slots separately from configured invalid slots and supports coexistence', () => {
+    const base = createDefaultGraphConfig('2027-01-02T00:00:00.000Z');
+    const raw = JSON.parse(serializeGraphSharedConfig(base)) as {
+      bindings: {
+        tags: Record<string, unknown>;
+        props: Record<string, unknown>;
+        sourceTags?: Record<string, unknown>;
+      };
+    };
+    delete raw.bindings.props.folioSources;
+    delete raw.bindings.sourceTags;
+
+    const parsed = parseGraphSharedConfig(raw);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) {
+      return;
+    }
+
+    expect(parsed.value.unconfiguredSlots).toEqual({
+      tags: [],
+      props: ['folioSources'],
+      sourceTags: {
+        'readwise-reader': ['reference', 'documentNote', 'highlight'],
+        zotero: ['reference', 'documentNote', 'highlight'],
+      },
+    });
+
+    const reserialized = JSON.parse(serializeGraphSharedConfig(parsed.value)) as {
+      bindings: {
+        props: Record<string, unknown>;
+        sourceTags?: Record<string, unknown>;
+      };
+    };
+    expect('folioSources' in reserialized.bindings.props).toBe(false);
+    expect('sourceTags' in reserialized.bindings).toBe(false);
+
+    const defaultCatalog = createDefaultCatalog();
+    const propsWithoutFolioSources = new Map(defaultCatalog.propertiesByIdent);
+    propsWithoutFolioSources.delete(DEFAULT_PROP_TARGETS['folio-sources'].ident);
+    const catalogWithoutFolioSources: GraphSchemaCatalog = {
+      propertiesByIdent: propsWithoutFolioSources,
+      tagsByIdent: new Map(defaultCatalog.tagsByIdent),
+    };
+
+    expect(evaluateSharedSchemaReadiness(parsed.value, catalogWithoutFolioSources)).toEqual({
+      ready: false,
+      hasUnconfigured: true,
+      issues: [],
+    });
+
+    const tagsWithoutRef = new Map(catalogWithoutFolioSources.tagsByIdent);
+    tagsWithoutRef.delete(TAG_SPECS.reference.defaultIdent);
+    const catalogAlsoMissingRef: GraphSchemaCatalog = {
+      propertiesByIdent: new Map(catalogWithoutFolioSources.propertiesByIdent),
+      tagsByIdent: tagsWithoutRef,
+    };
+
+    expect(evaluateSharedSchemaReadiness(parsed.value, catalogAlsoMissingRef)).toEqual({
+      ready: false,
+      hasUnconfigured: true,
+      issues: [
+        {
+          code: 'MISSING_TAG',
+          slot: 'reference',
+          ident: TAG_SPECS.reference.defaultIdent,
+        },
+      ],
+    });
+
+    expect(
+      evaluateSourceSchemaReadiness('readwise-reader', parsed.value, catalogWithoutFolioSources),
+    ).toEqual({
+      status: 'unready',
+      hasUnconfigured: true,
+      issues: [],
+    });
+
+    const propsWithoutReaderUrl = new Map(catalogWithoutFolioSources.propertiesByIdent);
+    propsWithoutReaderUrl.delete(DEFAULT_PROP_TARGETS['reader-url'].ident);
+    const catalogAlsoMissingReaderUrl: GraphSchemaCatalog = {
+      propertiesByIdent: propsWithoutReaderUrl,
+      tagsByIdent: new Map(catalogWithoutFolioSources.tagsByIdent),
+    };
+
+    expect(
+      evaluateSourceSchemaReadiness('readwise-reader', parsed.value, catalogAlsoMissingReaderUrl),
+    ).toEqual({
+      status: 'unready',
+      hasUnconfigured: true,
+      issues: [
+        {
+          code: 'MISSING_PROPERTY',
+          slot: 'readerUrl',
+          ident: DEFAULT_PROP_TARGETS['reader-url'].ident,
+        },
+      ],
+    });
   });
 });

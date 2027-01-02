@@ -10,6 +10,8 @@ import {
   PROP_SPECS,
   PUBLIC_PROP_SLOTS,
   PUBLIC_TAG_SLOTS,
+  SHARED_PROP_SLOTS,
+  getSourcePropSlots,
 } from '../domain/schema-specs';
 import {
   SOURCE_IDS,
@@ -461,6 +463,12 @@ export const GraphSharedConfigV3Schema = Schema.Struct({
   }),
 });
 
+export interface UnconfiguredSchemaSlots {
+  readonly tags: readonly PublicTagSlot[];
+  readonly props: readonly PublicPropSlot[];
+  readonly sourceTags: Readonly<Record<SourceId, readonly PublicTagSlot[]>>;
+}
+
 export interface GraphSharedConfigV3 {
   readonly schemaVersion: 3;
   readonly updatedAt: string;
@@ -478,6 +486,197 @@ export interface GraphSharedConfigV3 {
     readonly multiClassDefaultTagIdents: Readonly<Partial<Record<NodePropSlot, string>>>;
     readonly propOptions: PropSlotOptions;
   };
+  readonly unconfiguredSlots?: UnconfiguredSchemaSlots;
+}
+
+const SHARED_PROP_SLOT_SET = new Set<PublicPropSlot>(SHARED_PROP_SLOTS);
+
+function normalizeUnconfiguredSlots(
+  raw: UnconfiguredSchemaSlots | undefined,
+): UnconfiguredSchemaSlots | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const tagSet = new Set<PublicTagSlot>(raw.tags);
+  const propSet = new Set<PublicPropSlot>(raw.props);
+  const tags = PUBLIC_TAG_SLOTS.filter((slot) => tagSet.has(slot));
+  const props = PUBLIC_PROP_SLOTS.filter((slot) => propSet.has(slot));
+  const sourceTags = {} as Record<SourceId, readonly PublicTagSlot[]>;
+  let hasAnySourceTag = false;
+  for (const sourceId of SOURCE_IDS) {
+    const slotSet = new Set<PublicTagSlot>(raw.sourceTags[sourceId] ?? []);
+    const missing = PUBLIC_TAG_SLOTS.filter((slot) => slotSet.has(slot));
+    sourceTags[sourceId] = missing;
+    if (missing.length > 0) {
+      hasAnySourceTag = true;
+    }
+  }
+  if (tags.length === 0 && props.length === 0 && !hasAnySourceTag) {
+    return undefined;
+  }
+  return { tags, props, sourceTags };
+}
+
+function attachUnconfiguredSlots(
+  config: GraphSharedConfigV3,
+  unconfiguredSlots: UnconfiguredSchemaSlots | undefined,
+): GraphSharedConfigV3 {
+  const normalized = normalizeUnconfiguredSlots(unconfiguredSlots);
+  if (normalized === undefined) {
+    if (config.unconfiguredSlots === undefined) {
+      return config;
+    }
+    return {
+      schemaVersion: config.schemaVersion,
+      updatedAt: config.updatedAt,
+      titleSanitization: config.titleSanitization,
+      sources: config.sources,
+      bindings: config.bindings,
+    };
+  }
+  return {
+    ...config,
+    unconfiguredSlots: normalized,
+  };
+}
+
+export function isSharedTagSlotUnconfigured(
+  config: GraphSharedConfigV3 | null,
+  slot: PublicTagSlot,
+): boolean {
+  return config?.unconfiguredSlots?.tags.includes(slot) ?? false;
+}
+
+export function isPropSlotUnconfigured(
+  config: GraphSharedConfigV3 | null,
+  slot: PublicPropSlot,
+): boolean {
+  return config?.unconfiguredSlots?.props.includes(slot) ?? false;
+}
+
+export function isSourceTagSlotUnconfigured(
+  config: GraphSharedConfigV3 | null,
+  sourceId: SourceId,
+  slot: PublicTagSlot,
+): boolean {
+  return config?.unconfiguredSlots?.sourceTags[sourceId].includes(slot) ?? false;
+}
+
+export function hasUnconfiguredSharedSlots(config: GraphSharedConfigV3 | null): boolean {
+  const unconfigured = config?.unconfiguredSlots;
+  if (unconfigured === undefined) {
+    return false;
+  }
+  if (unconfigured.tags.length > 0) {
+    return true;
+  }
+  return unconfigured.props.some((slot) => SHARED_PROP_SLOT_SET.has(slot));
+}
+
+export function hasUnconfiguredSourceSlots(
+  config: GraphSharedConfigV3 | null,
+  sourceId: SourceId,
+): boolean {
+  const unconfigured = config?.unconfiguredSlots;
+  if (unconfigured === undefined) {
+    return false;
+  }
+  if (unconfigured.sourceTags[sourceId].length > 0) {
+    return true;
+  }
+  const sourcePropSet = new Set<PublicPropSlot>(getSourcePropSlots(sourceId));
+  return unconfigured.props.some((slot) => sourcePropSet.has(slot));
+}
+
+export function withUnconfiguredSourceScopes(config: GraphSharedConfigV3): GraphSharedConfigV3 {
+  const existing = config.unconfiguredSlots;
+  const props = new Set<PublicPropSlot>(existing?.props ?? []);
+  const sourceTags = {} as Record<SourceId, readonly PublicTagSlot[]>;
+  for (const sourceId of SOURCE_IDS) {
+    sourceTags[sourceId] = [...PUBLIC_TAG_SLOTS];
+    for (const slot of getSourcePropSlots(sourceId)) {
+      props.add(slot);
+    }
+  }
+  return attachUnconfiguredSlots(config, {
+    tags: existing?.tags ?? [],
+    props: [...props],
+    sourceTags,
+  });
+}
+
+export function markSharedScopeConfigured(config: GraphSharedConfigV3): GraphSharedConfigV3 {
+  const existing = config.unconfiguredSlots;
+  if (existing === undefined) {
+    return config;
+  }
+  return attachUnconfiguredSlots(config, {
+    tags: [],
+    props: existing.props.filter((slot) => !SHARED_PROP_SLOT_SET.has(slot)),
+    sourceTags: existing.sourceTags,
+  });
+}
+
+export function markSourceScopeConfigured(
+  config: GraphSharedConfigV3,
+  sourceId: SourceId,
+): GraphSharedConfigV3 {
+  const existing = config.unconfiguredSlots;
+  if (existing === undefined) {
+    return config;
+  }
+  const sourcePropSet = new Set<PublicPropSlot>(getSourcePropSlots(sourceId));
+  return attachUnconfiguredSlots(config, {
+    tags: existing.tags,
+    props: existing.props.filter((slot) => !sourcePropSet.has(slot)),
+    sourceTags: {
+      ...existing.sourceTags,
+      [sourceId]: [],
+    },
+  });
+}
+
+function detectUnconfiguredSlotsFromRaw(
+  decoded: Record<string, unknown>,
+): UnconfiguredSchemaSlots | undefined {
+  const rawBindings = Predicate.isObject(decoded.bindings)
+    ? (decoded.bindings as Record<string, unknown>)
+    : null;
+  const rawTags =
+    rawBindings !== null && Predicate.isObject(rawBindings.tags)
+      ? (rawBindings.tags as Record<string, unknown>)
+      : null;
+  const rawProps =
+    rawBindings !== null && Predicate.isObject(rawBindings.props)
+      ? (rawBindings.props as Record<string, unknown>)
+      : null;
+  const rawSourceTags =
+    rawBindings !== null && Predicate.isObject(rawBindings.sourceTags)
+      ? (rawBindings.sourceTags as Record<string, unknown>)
+      : null;
+
+  const missingTags = PUBLIC_TAG_SLOTS.filter(
+    (slot) => rawTags === null || rawTags[slot] === undefined,
+  );
+  const missingProps = PUBLIC_PROP_SLOTS.filter(
+    (slot) => rawProps === null || rawProps[slot] === undefined,
+  );
+  const missingSourceTags = {} as Record<SourceId, readonly PublicTagSlot[]>;
+  for (const sourceId of SOURCE_IDS) {
+    const rawForSource =
+      rawSourceTags !== null && Predicate.isObject(rawSourceTags[sourceId])
+        ? (rawSourceTags[sourceId] as Record<string, unknown>)
+        : null;
+    missingSourceTags[sourceId] = PUBLIC_TAG_SLOTS.filter(
+      (slot) => rawForSource === null || rawForSource[slot] === undefined,
+    );
+  }
+
+  return normalizeUnconfiguredSlots({
+    tags: missingTags,
+    props: missingProps,
+    sourceTags: missingSourceTags,
+  });
 }
 
 export type ParseGraphConfigResult =
@@ -601,14 +800,25 @@ export function parseGraphSharedConfig(raw: unknown): ParseGraphConfigResult {
 
   const result = decodeGraphSharedConfig(decoded);
   if (Result.isSuccess(result)) {
-    return { ok: true, value: result.success };
+    const unconfiguredSlots = detectUnconfiguredSlotsFromRaw(decoded as Record<string, unknown>);
+    return {
+      ok: true,
+      value: attachUnconfiguredSlots(result.success, unconfiguredSlots),
+    };
   }
   return { ok: false, error: result.failure.message };
 }
 
 export function serializeGraphSharedConfig(config: GraphSharedConfigV3): string {
-  const tags = {} as Record<PublicTagSlot, TagSlotBindingConfig>;
+  const unconfigured = config.unconfiguredSlots;
+  const unconfiguredTags = new Set<PublicTagSlot>(unconfigured?.tags ?? []);
+  const unconfiguredProps = new Set<PublicPropSlot>(unconfigured?.props ?? []);
+
+  const tags: Partial<Record<PublicTagSlot, TagSlotBindingConfig>> = {};
   for (const slot of PUBLIC_TAG_SLOTS) {
+    if (unconfiguredTags.has(slot)) {
+      continue;
+    }
     const slotCfg = config.bindings.tags[slot];
     tags[slot] = {
       enabled: Boolean(slotCfg.enabled),
@@ -616,22 +826,39 @@ export function serializeGraphSharedConfig(config: GraphSharedConfigV3): string 
     };
   }
 
-  const sourceTags = {} as Record<SourceId, Record<PublicTagSlot, SourceTagSlotBindingConfig>>;
+  const sourceTags: Partial<
+    Record<SourceId, Partial<Record<PublicTagSlot, SourceTagSlotBindingConfig>>>
+  > = {};
+  let hasAnyConfiguredSourceTag = false;
   for (const sourceId of SOURCE_IDS) {
+    const unconfiguredForSource = new Set<PublicTagSlot>(
+      unconfigured?.sourceTags[sourceId] ?? [],
+    );
     const sourceCfg = config.bindings.sourceTags[sourceId];
-    const slots = {} as Record<PublicTagSlot, SourceTagSlotBindingConfig>;
+    const slots: Partial<Record<PublicTagSlot, SourceTagSlotBindingConfig>> = {};
+    let hasConfiguredForSource = false;
     for (const slot of PUBLIC_TAG_SLOTS) {
+      if (unconfiguredForSource.has(slot)) {
+        continue;
+      }
       const slotCfg = sourceCfg[slot];
       slots[slot] = {
         enabled: Boolean(slotCfg.enabled),
         target: sanitizeSourceTagBindingTarget(slotCfg.target),
       };
+      hasConfiguredForSource = true;
     }
-    sourceTags[sourceId] = slots;
+    if (hasConfiguredForSource) {
+      sourceTags[sourceId] = slots;
+      hasAnyConfiguredSourceTag = true;
+    }
   }
 
-  const props = {} as Record<PublicPropSlot, PropSlotBindingConfig>;
+  const props: Partial<Record<PublicPropSlot, PropSlotBindingConfig>> = {};
   for (const slot of PUBLIC_PROP_SLOTS) {
+    if (unconfiguredProps.has(slot)) {
+      continue;
+    }
     const slotCfg = config.bindings.props[slot];
     props[slot] = {
       enabled: Boolean(slotCfg.enabled),
@@ -650,8 +877,8 @@ export function serializeGraphSharedConfig(config: GraphSharedConfigV3): string 
   const readwise = config.sources['readwise-reader'];
   const zotero = config.sources.zotero;
 
-  const canonical: GraphSharedConfigV3 = {
-    schemaVersion: 3,
+  const canonical = {
+    schemaVersion: 3 as const,
     updatedAt: config.updatedAt,
     titleSanitization: {
       slashReplacement: config.titleSanitization.slashReplacement,
@@ -681,7 +908,7 @@ export function serializeGraphSharedConfig(config: GraphSharedConfigV3): string 
     },
     bindings: {
       tags,
-      sourceTags,
+      ...(hasAnyConfiguredSourceTag ? { sourceTags } : {}),
       props,
       multiClassDefaultTagIdents,
       propOptions: {

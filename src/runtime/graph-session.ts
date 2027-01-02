@@ -13,7 +13,10 @@ import {
   type CatalogCoordinator,
 } from '../catalog/catalog-coordinator';
 import type { CatalogStorageShape } from '../catalog/storage';
-import type { GraphSharedConfigV3 } from '../config/graph-config';
+import {
+  withUnconfiguredSourceScopes,
+  type GraphSharedConfigV3,
+} from '../config/graph-config';
 import {
   createDefaultGraphLocalState,
   createDefaultReadwiseCursor,
@@ -1296,13 +1299,16 @@ export function makeGraphSession(
               const nowMs = yield* Clock.currentTimeMillis;
               const issues: readonly ValidationIssue[] =
                 readiness.status === 'unready' ? readiness.issues : [];
-              const sourceError = store.makeError(
-                SOURCE_ERROR_CODES.sourceSchemaInvalid,
-                { kind: 'source_schema_invalid', sourceId, issues },
-                true,
-                nowMs,
-                buildTokenSecrets(token),
-              );
+              const hasIssues = issues.length > 0;
+              const sourceError = hasIssues
+                ? store.makeError(
+                    SOURCE_ERROR_CODES.sourceSchemaInvalid,
+                    { kind: 'source_schema_invalid', sourceId, issues },
+                    true,
+                    nowMs,
+                    buildTokenSecrets(token),
+                  )
+                : null;
               const patchedLocal = updateSourceSlice(currentLocal, sourceId, (s) => ({
                 ...s,
                 enabled: false,
@@ -1329,7 +1335,7 @@ export function makeGraphSession(
                 type: 'SOURCE_SCHEMA_INVALIDATED',
                 error: sourceError,
               });
-              if (options.notify) {
+              if (options.notify && sourceError !== null) {
                 yield* maybeNotifySyncIssue(sourceId, 'poll', {
                   kind: 'terminal_failure',
                   failure: {
@@ -1590,6 +1596,23 @@ export function makeGraphSession(
                 schemaCatalog,
               );
               if (!sharedReadiness.ready) {
+                store.patch({
+                  graphConfig: loadedConfig.config,
+                  configPageUuid: pageUuid,
+                  localState: resolvedLocal,
+                });
+                if (sharedReadiness.issues.length === 0) {
+                  store.dispatchGraph({
+                    type: 'BOOT_UNINITIALIZED',
+                    graphKey,
+                  });
+                  pauseSourcesForSharedSchemaInvalid(
+                    resolvedLocal,
+                    loadedConfig.config,
+                    schemaCatalog,
+                  );
+                  return store.getSnapshot();
+                }
                 const nowMs = yield* Clock.currentTimeMillis;
                 const sharedError = store.makeError(
                   'INVALID_CONFIG_BINDINGS',
@@ -1597,11 +1620,6 @@ export function makeGraphSession(
                   true,
                   nowMs,
                 );
-                store.patch({
-                  graphConfig: loadedConfig.config,
-                  configPageUuid: pageUuid,
-                  localState: resolvedLocal,
-                });
                 yield* degradeSharedSchema(pageUuid, sharedError, resolvedLocal, {
                   mode: 'boot',
                   graphKey,
@@ -1753,9 +1771,9 @@ export function makeGraphSession(
                     Effect.gen(function* () {
                       const lockedSnap = store.getSnapshot();
                       const effectiveDraft =
-                        wasInvalidConfig && lockedSnap.graphConfig !== null
+                        lockedSnap.graphConfig !== null
                           ? mergeSharedSchemaIntoConfig(lockedSnap.graphConfig, draftConfig)
-                          : draftConfig;
+                          : withUnconfiguredSourceScopes(draftConfig);
                       return yield* provideSdk(
                         executeSharedSchemaSavePipeline({
                           mode: 'initialize',

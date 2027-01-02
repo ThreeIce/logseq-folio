@@ -2,13 +2,15 @@ import * as Cause from 'effect/Cause';
 import * as Clock from 'effect/Clock';
 import * as Effect from 'effect/Effect';
 import * as Exit from 'effect/Exit';
-import type {
-  GraphSharedConfigV3,
-  PropSlotBindingConfig,
-  ReadwiseAdmissionRules,
-  ReadwiseImportRules,
-  SourceTagSlotBindingConfig,
-  ZoteroAdmissionRules,
+import {
+  markSharedScopeConfigured,
+  markSourceScopeConfigured,
+  type GraphSharedConfigV3,
+  type PropSlotBindingConfig,
+  type ReadwiseAdmissionRules,
+  type ReadwiseImportRules,
+  type SourceTagSlotBindingConfig,
+  type ZoteroAdmissionRules,
 } from '../config/graph-config';
 import {
   DEFAULT_STARTUP_DELAY_SECONDS,
@@ -16,6 +18,7 @@ import {
   type PerGraphLocalState,
 } from '../config/local-config';
 import {
+  evaluateSharedSchemaReadiness,
   validateAndResolveConfig,
   type ValidationIssue,
 } from '../config/validator';
@@ -596,10 +599,10 @@ export function executeSharedSchemaSavePipeline(
           kind: 'shared',
         });
         const nowMs = yield* Clock.currentTimeMillis;
-        const configToSave: GraphSharedConfigV3 = {
+        const configToSave: GraphSharedConfigV3 = markSharedScopeConfigured({
           ...provisioned.updatedConfig,
           updatedAt: new Date(nowMs).toISOString(),
-        };
+        });
         const saved = yield* saveSharedConfig(
           configToSave,
           params.existingConfigPageUuid ?? undefined,
@@ -691,24 +694,24 @@ export function executeSourceSchemaSavePipeline(
       params.onSchemaCatalogLoaded(catalog);
     }
 
-    const sharedValidation = validateAndResolveConfig(params.draftConfig, catalog, {
-      scope: { kind: 'shared' },
-      allowPendingDefaults: false,
-      allowMultiClassFallback: true,
-    });
-    if (!sharedValidation.ok) {
+    const sharedReadiness = evaluateSharedSchemaReadiness(params.draftConfig, catalog);
+    if (!sharedReadiness.ready) {
       const nowMs = yield* Clock.currentTimeMillis;
       return {
         ok: false as const,
         stage: 'shared_validation' as const,
         schemaCatalog: catalog,
         error: params.makeError(
-          'INVALID_CONFIG_BINDINGS',
-          { kind: 'config_bindings_invalid', issues: sharedValidation.issues },
+          sharedReadiness.issues.length > 0
+            ? 'INVALID_CONFIG_BINDINGS'
+            : SOURCE_ERROR_CODES.schemaNotInitialized,
+          sharedReadiness.issues.length > 0
+            ? { kind: 'config_bindings_invalid', issues: sharedReadiness.issues }
+            : { kind: 'schema_not_initialized' },
           true,
           nowMs,
         ),
-        issues: sharedValidation.issues,
+        issues: sharedReadiness.issues,
       };
     }
 
@@ -751,10 +754,13 @@ export function executeSourceSchemaSavePipeline(
           sourceId: params.sourceId,
         });
         const nowMs = yield* Clock.currentTimeMillis;
-        const configToSave: GraphSharedConfigV3 = {
-          ...provisioned.updatedConfig,
-          updatedAt: new Date(nowMs).toISOString(),
-        };
+        const configToSave: GraphSharedConfigV3 = markSourceScopeConfigured(
+          {
+            ...provisioned.updatedConfig,
+            updatedAt: new Date(nowMs).toISOString(),
+          },
+          params.sourceId,
+        );
         const saved = yield* saveSharedConfig(configToSave, params.existingConfigPageUuid, {
           locale: params.locale,
         });

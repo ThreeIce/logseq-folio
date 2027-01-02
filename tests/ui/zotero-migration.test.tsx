@@ -300,6 +300,7 @@ describe('ZoteroLocalMigrationSection & modals', () => {
           'readwise-reader': { status: 'ready', warnings: [] },
           zotero: {
             status: 'unready',
+            hasUnconfigured: false,
             issues: [
               {
                 code: 'MISSING_PROPERTY',

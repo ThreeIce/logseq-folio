@@ -21,6 +21,7 @@ import {
 import {
   BUILTIN_CLASS_IDENTS,
   DEFAULT_PROP_TARGETS,
+  PROP_SPECS,
   PUBLIC_TAG_SLOTS,
   SHARED_PROP_SLOTS,
   SOURCE_TAG_SPECS,
@@ -648,6 +649,7 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
         'readwise-reader': { status: 'ready', warnings: [] },
         zotero: {
           status: 'unready',
+          hasUnconfigured: false,
           issues: [
             {
               code: 'MISSING_PROPERTY',
@@ -2251,6 +2253,7 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
       sourceSchemaReadiness: {
         'readwise-reader': {
           status: 'unready',
+          hasUnconfigured: false,
           issues: [
             {
               code: 'MISSING_PROPERTY',
@@ -2519,9 +2522,10 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
       localState: makeReadyLocalState({ readwiseConnected: false, zoteroConnected: false }),
       schemaCatalog: readyCatalog,
       sourceSchemaReadiness: {
-        'readwise-reader': { status: 'unready', issues: rwRuntimeIssues },
+        'readwise-reader': { status: 'unready', hasUnconfigured: false, issues: rwRuntimeIssues },
         zotero: {
           status: 'unready',
+          hasUnconfigured: false,
           issues: [
             {
               code: 'MISSING_PROPERTY',
@@ -3025,6 +3029,7 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
       sourceSchemaReadiness: {
         'readwise-reader': {
           status: 'unready',
+          hasUnconfigured: false,
           issues: [
             {
               code: 'SHARED_TAG_DISABLED',
@@ -3092,6 +3097,7 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
       sourceSchemaReadiness: {
         'readwise-reader': {
           status: 'unready',
+          hasUnconfigured: false,
           issues: [
             {
               code: 'SHARED_TAG_DISABLED',
@@ -3120,5 +3126,120 @@ describe('Preact Main UI (4-Tab Multi-Source Settings: 同步状态, Readwise, Z
 
     expect(submitBtn2.disabled).toBe(false);
     expect(container2.querySelector('.folio-alerts')).toBeNull();
+  });
+
+  it('distinguishes unconfigured upgrade slots from configured invalid slots and unifies non-ready Schema button as Initialize Schema', async () => {
+    const baseConfig = createDefaultGraphConfig('2027-01-02T00:00:00.000Z');
+    const upgradedConfig: GraphSharedConfigV3 = {
+      ...baseConfig,
+      unconfiguredSlots: {
+        tags: [],
+        props: ['folioSources'],
+        sourceTags: {
+          'readwise-reader': ['reference', 'documentNote', 'highlight'],
+          zotero: ['reference', 'documentNote', 'highlight'],
+        },
+      },
+    };
+    const sharedPropsWithoutFolioSources: SnapshotPropertySchema[] = SHARED_PROP_SLOTS.filter(
+      (slot) => slot !== 'folioSources',
+    ).map((slot, idx) => {
+      const target = DEFAULT_PROP_TARGETS[PROP_SPECS[slot].defaultKey];
+      return {
+        entityId: 100 + idx,
+        uuid: `p-${slot}`,
+        ident: target.ident,
+        title: target.displayName,
+        type: target.type,
+        cardinality: target.cardinality,
+        classes: [],
+      };
+    });
+    const upgradedCatalog = makeCatalog({
+      tags: makeSharedTags(),
+      props: sharedPropsWithoutFolioSources,
+    });
+
+    const container = createContainer();
+    const { controller, spies } = createFakeController({
+      graph: { status: 'uninitialized', graphKey: 'upgrade-db', lastError: null },
+      graphConfig: upgradedConfig,
+      configPageUuid: 'cfg-upgrade',
+      localState: makeReadyLocalState(),
+      schemaCatalog: upgradedCatalog,
+    });
+
+    render(h(App, { controller, initialTab: 'schema' }), container);
+    await flushUi();
+
+    expect(container.querySelector('.folio-alerts')).toBeNull();
+    expect(container.querySelector('[data-slot="folioSources"]')?.getAttribute('data-marked')).toBe(
+      'true',
+    );
+    expect(container.querySelector('[data-slot="title"]')?.getAttribute('data-marked')).toBe(
+      'false',
+    );
+    const initBtn = container.querySelector(
+      '.folio-footer .folio-btn--primary',
+    ) as HTMLButtonElement;
+    expect(initBtn.textContent?.trim()).toBe('初始化 Schema');
+    expect(initBtn.disabled).toBe(false);
+
+    const coexistingCatalog = makeCatalog({
+      tags: makeSharedTags().filter((t) => t.ident !== TAG_SPECS.reference.defaultIdent),
+      props: sharedPropsWithoutFolioSources,
+    });
+    const container2 = createContainer();
+    const fake2 = createFakeController({
+      graph: {
+        status: 'invalid_config',
+        graphKey: 'coexisting-db',
+        configPageUuid: 'cfg-co',
+        error: {
+          code: 'INVALID_CONFIG_BINDINGS',
+          descriptor: {
+            kind: 'config_bindings_invalid',
+            issues: [
+              {
+                code: 'MISSING_TAG',
+                slot: 'reference',
+                ident: TAG_SPECS.reference.defaultIdent,
+              },
+            ],
+          },
+          recoverable: true,
+          occurredAt: '2027-01-02T00:00:00.000Z',
+        },
+      },
+      graphConfig: upgradedConfig,
+      configPageUuid: 'cfg-co',
+      localState: makeReadyLocalState(),
+      schemaCatalog: coexistingCatalog,
+    });
+
+    render(h(App, { controller: fake2.controller, initialTab: 'schema' }), container2);
+    await flushUi();
+
+    expect(
+      container2.querySelector('[data-slot="folioSources"]')?.getAttribute('data-marked'),
+    ).toBe('true');
+    expect(container2.querySelector('[data-slot="reference"]')?.getAttribute('data-marked')).toBe(
+      'true',
+    );
+    const alertText = container2.querySelector('.folio-alerts')?.textContent ?? '';
+    expect(alertText).toContain(TAG_SPECS.reference.defaultIdent);
+    expect(alertText).not.toContain(DEFAULT_PROP_TARGETS['folio-sources'].ident);
+
+    const initBtn2 = container2.querySelector(
+      '.folio-footer .folio-btn--primary',
+    ) as HTMLButtonElement;
+    expect(initBtn2.textContent?.trim()).toBe('初始化 Schema');
+    expect(initBtn2.disabled).toBe(false);
+
+    clickElement(initBtn2);
+    await flushUi();
+    expect(fake2.spies.initializeSchema).toHaveBeenCalledTimes(1);
+    expect(fake2.spies.saveSchemaConfig).not.toHaveBeenCalled();
+    expect(spies.saveSchemaConfig).not.toHaveBeenCalled();
   });
 });

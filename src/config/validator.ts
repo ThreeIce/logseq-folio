@@ -33,7 +33,15 @@ import type {
   ValidationIssueCode,
   ValidationWarning,
 } from '../i18n/descriptors';
-import { isValidTitleReplacement, type GraphSharedConfigV3 } from './graph-config';
+import {
+  hasUnconfiguredSharedSlots,
+  hasUnconfiguredSourceSlots,
+  isPropSlotUnconfigured,
+  isSharedTagSlotUnconfigured,
+  isSourceTagSlotUnconfigured,
+  isValidTitleReplacement,
+  type GraphSharedConfigV3,
+} from './graph-config';
 
 export type { ValidationIssue, ValidationIssueCode, ValidationWarning };
 
@@ -57,17 +65,23 @@ export interface ValidateConfigOptions {
   readonly allowMultiClassFallback?: boolean;
   readonly allowedPendingDefaultPropSlots?: ReadonlySet<PublicPropSlot>;
   readonly allowedPendingDefaultTagSlots?: ReadonlySet<PublicTagSlot>;
+  readonly ignoreUnconfiguredSlots?: boolean;
 }
 
 export interface SharedSchemaReadiness {
   readonly ready: boolean;
+  readonly hasUnconfigured: boolean;
   readonly issues: readonly ValidationIssue[];
 }
 
 export type SourceSchemaReadiness =
   | { readonly status: 'unknown' }
   | { readonly status: 'ready'; readonly warnings: readonly ValidationWarning[] }
-  | { readonly status: 'unready'; readonly issues: readonly ValidationIssue[] };
+  | {
+      readonly status: 'unready';
+      readonly hasUnconfigured: boolean;
+      readonly issues: readonly ValidationIssue[];
+    };
 
 export type SourceSchemaReadinessMap = Readonly<Record<SourceId, SourceSchemaReadiness>>;
 
@@ -464,6 +478,16 @@ export function validateAndResolveConfig(
   if (scope.kind === 'source_only' || scope.kind === 'source_effective') {
     const sourceTagBindings = config.bindings.sourceTags[scope.sourceId];
     for (const slot of PUBLIC_TAG_SLOTS) {
+      if (
+        opts.ignoreUnconfiguredSlots &&
+        isSourceTagSlotUnconfigured(config, scope.sourceId, slot)
+      ) {
+        resolvedTags[slot] = {
+          slot,
+          enabled: false,
+        };
+        continue;
+      }
       const slotCfg = sourceTagBindings[slot];
       if (!slotCfg.enabled) {
         resolvedTags[slot] = {
@@ -513,6 +537,13 @@ export function validateAndResolveConfig(
     }
   } else {
     for (const slot of PUBLIC_TAG_SLOTS) {
+      if (opts.ignoreUnconfiguredSlots && isSharedTagSlotUnconfigured(config, slot)) {
+        resolvedTags[slot] = {
+          slot,
+          enabled: false,
+        };
+        continue;
+      }
       const slotCfg = config.bindings.tags[slot];
       if (!slotCfg.enabled) {
         resolvedTags[slot] = {
@@ -544,7 +575,10 @@ export function validateAndResolveConfig(
   const resolvedProps = {} as Record<PublicPropSlot, ResolvedPropBinding>;
 
   for (const slot of PUBLIC_PROP_SLOTS) {
-    if (!activePropSlots.has(slot)) {
+    if (
+      !activePropSlots.has(slot) ||
+      (opts.ignoreUnconfiguredSlots && isPropSlotUnconfigured(config, slot))
+    ) {
       resolvedProps[slot] = {
         slot,
         enabled: false,
@@ -786,15 +820,19 @@ export function evaluateSharedSchemaReadiness(
   config: GraphSharedConfigV3,
   catalog: GraphSchemaCatalog,
 ): SharedSchemaReadiness {
+  const hasUnconfigured = hasUnconfiguredSharedSlots(config);
   const result = validateAndResolveConfig(config, catalog, {
     scope: { kind: 'shared' },
     allowPendingDefaults: false,
     allowMultiClassFallback: true,
+    ignoreUnconfiguredSlots: true,
   });
-  if (result.ok) {
-    return { ready: true, issues: [] };
-  }
-  return { ready: false, issues: result.issues };
+  const issues = result.ok ? [] : result.issues;
+  return {
+    ready: !hasUnconfigured && issues.length === 0,
+    hasUnconfigured,
+    issues,
+  };
 }
 
 export function evaluateSourceSchemaReadiness(
@@ -805,15 +843,18 @@ export function evaluateSourceSchemaReadiness(
   if (config === null || catalog === null) {
     return { status: 'unknown' };
   }
+  const hasUnconfigured = hasUnconfiguredSourceSlots(config, sourceId);
   const result = validateAndResolveConfig(config, catalog, {
     scope: { kind: 'source_only', sourceId },
     allowPendingDefaults: false,
     allowMultiClassFallback: true,
+    ignoreUnconfiguredSlots: true,
   });
-  if (result.ok) {
+  const issues = result.ok ? [] : result.issues;
+  if (!hasUnconfigured && result.ok) {
     return { status: 'ready', warnings: result.warnings };
   }
-  return { status: 'unready', issues: result.issues };
+  return { status: 'unready', hasUnconfigured, issues };
 }
 
 export function deriveSourceStage(

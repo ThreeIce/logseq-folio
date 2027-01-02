@@ -1,9 +1,12 @@
-import type {
-  GraphSharedConfigV3,
-  PropBindingTarget,
-  SourceTagBindingTarget,
-  TagBindingTarget,
-  TitleSanitizationConfig,
+import {
+  isPropSlotUnconfigured,
+  isSharedTagSlotUnconfigured,
+  isSourceTagSlotUnconfigured,
+  type GraphSharedConfigV3,
+  type PropBindingTarget,
+  type SourceTagBindingTarget,
+  type TagBindingTarget,
+  type TitleSanitizationConfig,
 } from '../config/graph-config';
 import {
   findPendingDefaultPropertyConflict,
@@ -117,6 +120,10 @@ export function isTagSlotMarked(params: TagSlotMarkerParams): boolean {
   const spec = TAG_SPECS[slot];
   const draftSlot = draftConfig.bindings.tags[slot];
 
+  if (isSharedTagSlotUnconfigured(persistedConfig, slot)) {
+    return true;
+  }
+
   if (draftSlot.enabled) {
     if (graphUninitialized) {
       return true;
@@ -155,6 +162,10 @@ export function isSourceTagSlotMarked(params: SourceTagSlotMarkerParams): boolea
   const { sourceId, slot, draftConfig, persistedConfig, schemaCatalog, graphUninitialized } = params;
   const spec = SOURCE_TAG_SPECS[sourceId][slot];
   const draftSlot = draftConfig.bindings.sourceTags[sourceId][slot];
+
+  if (isSourceTagSlotUnconfigured(persistedConfig, sourceId, slot)) {
+    return true;
+  }
 
   if (draftSlot.enabled) {
     if (graphUninitialized) {
@@ -205,6 +216,10 @@ export function isPropSlotMarked(params: PropSlotMarkerParams): boolean {
   const { slot, draftConfig, persistedConfig, schemaCatalog, graphUninitialized } = params;
   const spec = PROP_SPECS[slot];
   const draftSlot = draftConfig.bindings.props[slot];
+
+  if (isPropSlotUnconfigured(persistedConfig, slot)) {
+    return true;
+  }
 
   if (draftSlot.enabled) {
     if (graphUninitialized) {
